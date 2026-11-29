@@ -7,15 +7,16 @@ import (
 	"fmt"
 	"strings"
 
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// The queries in this file belong to the Verifier-panel audit contract (wire
-// v0.6.3-verifier-flow.1). The generated bindings in proto/ predate it, so the
-// few fields Cortex needs are read from the wire encoding directly; every
-// field number below is the contract's. A chain that does not serve a query
-// answers ErrQueryUnsupported, which callers treat as "the feature is off".
+// The queries in this file belong to the Verifier-panel audit contract. The
+// first of them were written before the generated bindings carried it and read
+// the few fields Cortex needs from the wire encoding directly; every field
+// number below is the contract's. A chain that does not serve a query answers
+// ErrQueryUnsupported, which callers treat as "the feature is off".
 
 // ErrQueryUnsupported is a chain that does not implement the query.
 var ErrQueryUnsupported = errors.New("Keeper query is not supported by this chain")
@@ -271,4 +272,62 @@ func auditCapabilityOf(unknown []byte) bool {
 		}
 	})
 	return audit
+}
+
+// PanelRevealWindow is the length of the reveal phase of a task's Verifier
+// panel rounds: the task's frozen deadlines.reveal_window_blocks, at most half
+// of anchor_panel_vote_window_blocks. A round's commit deadline is its vote
+// deadline minus this value (when that is not before the assignment height).
+func (c *KeeperABCIClient) PanelRevealWindow(ctx context.Context, taskID string) (uint64, error) {
+	_, key, err := canonicalTaskKey(taskID)
+	if err != nil {
+		return 0, err
+	}
+	var response taskv1.QueryTaskFrozenParamsResponse
+	if err := c.query(ctx, taskQuery+"TaskFrozenParams", 0, &taskv1.QueryTaskFrozenParamsRequest{TaskId: key}, &response); err != nil {
+		if unsupportedQuery(err) {
+			return 0, fmt.Errorf("%w: %sTaskFrozenParams", ErrQueryUnsupported, taskQuery)
+		}
+		return 0, err
+	}
+	params := response.GetParams()
+	if params.GetDeadlines() == nil || params.GetVerification() == nil {
+		return 0, fmt.Errorf("Keeper TaskFrozenParams answered without deadlines or verification parameters for task %s", taskID)
+	}
+	return PanelRevealWindowOf(params.GetDeadlines().GetRevealWindowBlocks(), params.GetVerification().GetAnchorPanelVoteWindowBlocks()), nil
+}
+
+// PanelRevealWindowOf is the chain's rule for the reveal window of a panel
+// round.
+func PanelRevealWindowOf(revealWindowBlocks, panelVoteWindowBlocks uint64) uint64 {
+	if half := panelVoteWindowBlocks / 2; revealWindowBlocks > half {
+		return half
+	}
+	return revealWindowBlocks
+}
+
+// PanelCommitDeadline is the last height a commit of a drawn panel round is
+// accepted at, by the chain's rule.
+func PanelCommitDeadline(assignmentHeight, voteDeadlineHeight, revealWindow uint64) uint64 {
+	if voteDeadlineHeight >= revealWindow && voteDeadlineHeight-revealWindow >= assignmentHeight {
+		return voteDeadlineHeight - revealWindow
+	}
+	return voteDeadlineHeight
+}
+
+// AnchorAudit reads a task's audit row. ErrNotFound: the chain holds none (it
+// is removed with the task at cleanup).
+func (c *KeeperABCIClient) AnchorAudit(ctx context.Context, taskID string) (*taskv1.AnchorAuditState, error) {
+	_, key, err := canonicalTaskKey(taskID)
+	if err != nil {
+		return nil, err
+	}
+	var response taskv1.QueryAnchorAuditResponse
+	if err := c.query(ctx, taskQuery+"AnchorAudit", 0, &taskv1.QueryAnchorAuditRequest{TaskId: key}, &response); err != nil {
+		return nil, err
+	}
+	if response.GetAudit() == nil {
+		return nil, ErrNotFound
+	}
+	return response.GetAudit(), nil
 }

@@ -5,6 +5,7 @@ package nodewire
 // hash, so it can be locked before the Worker's values are readable.
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -86,6 +87,10 @@ type ResultReceiptV3 struct {
 	MetricLeafCount                   uint32
 	VerifierEvidenceKeyCommitment     []byte // Hash32, ZERO32 in plaintext
 	ServiceSignature                  []byte // excluded from the preimage
+	// ProofVerdict (wire field 20) is set by the Verifier of a panel round and
+	// only there. It is not a preimage field: VerifierValueRoot is its digest
+	// (ProofVerdictResultDigest), and that is signed.
+	ProofVerdict *ProofVerdictResultV1 `json:",omitempty"`
 }
 
 // ResultReceiptSigningPreimage frames the seventeen signed fields in schema
@@ -123,6 +128,18 @@ func ResultReceiptSigningPreimage(receipt ResultReceiptV3) ([]byte, error) {
 	}
 	if err := requirePlaintextSlot("verifier_evidence_key_commitment", receipt.VerifierEvidenceKeyCommitment); err != nil {
 		return nil, err
+	}
+	// A proof verdict is signed through verifier_value_root, so a receipt whose
+	// verdict is not the one its root commits to is refused before it is
+	// signed: the signature would cover a verdict other than the one sent.
+	if receipt.ProofVerdict != nil {
+		root, err := ProofVerdictResultDigest(chainID, receipt.TaskID, receipt.VerifyRound, receipt.VerifierOperatorAddress, *receipt.ProofVerdict)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(root[:], receipt.VerifierValueRoot) {
+			return nil, fmt.Errorf("verifier_value_root is not the digest of the proof verdict the receipt carries")
+		}
 	}
 	// The count is fixed by the summary, so a receipt that disagrees with its
 	// own summary is refused before it is signed.

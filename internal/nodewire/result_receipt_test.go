@@ -67,6 +67,12 @@ func TestResultReceiptBindsEveryFieldAndRejectsLegacySchema(t *testing.T) {
 				field.SetBytes(bytes.Repeat([]byte{0x42}, 32))
 			case reflect.Struct:
 				changed.MetricSummary.FiniteCount++
+			case reflect.Ptr:
+				// The proof verdict of a panel round is bound through
+				// verifier_value_root: one the root does not commit to is refused.
+				changed.ProofVerdict = &nodewire.ProofVerdictResultV1{
+					OpeningHash: make([]byte, 32), ProofHash: make([]byte, 32), Verdict: nodewire.AnchorVerdictUnavailable,
+				}
 			}
 			got, err := nodewire.ResultReceiptSigningDigest(changed)
 			if name == "ServiceSignature" {
