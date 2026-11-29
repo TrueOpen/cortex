@@ -19,13 +19,14 @@ import (
 // descriptorSHA256 pins the exact bytes the bindings were generated from.
 //
 // It is `buf build` (buf v1.71.0, the version wire's contract workflow pins)
-// of wire commit e365a4850d5276508aa3ec5cee0307b4ce5e6590, the Phase 1
-// contract plus the model support confirmation relay. That commit is not a
-// release; re-pin to the release asset once it is tagged.
-const descriptorSHA256 = "c20a85c3a87d4a830af9d7e8a0d4e748476791f350d7d446622e6cb99f1ae3ae"
+// of the wire fork tag v0.6.4-two-step-sampling.2 (commit
+// 3e7971972a8753b0ee59aab6dccd04256d25f0f5), the image the node vendors for
+// the Verifier-panel flow. That tag is not an upstream release; re-pin to the
+// release asset once it is tagged.
+const descriptorSHA256 = "8da8ffa2aaf9521bb862ffcff98b681dd8aef4e33c8f4e14dc820308d0145b7f"
 
 func main() {
-	descriptor := flag.String("descriptor", "proto/testdata/wire-e365a48.binpb", "pinned wire descriptor")
+	descriptor := flag.String("descriptor", "proto/testdata/wire-v0.6.4-two-step-sampling.2.binpb", "pinned wire descriptor")
 	out := flag.String("out", "bin/.chain-bindings", "empty scratch output directory")
 	flag.Parse()
 	data, err := os.ReadFile(*descriptor)
@@ -82,20 +83,42 @@ func main() {
 	// nexus ingress is a connect-go client, and the model-service boundary is
 	// plain gRPC. Running either over the other's file would emit a second,
 	// unused client for the same service.
+	_, protocErr := exec.LookPath("protoc")
 	for _, plugin := range []string{"go", "connect-go", "go-grpc"} {
-		args := []string{"--descriptor_set_in=" + *descriptor, "--" + plugin + "_out=" + *out, "--" + plugin + "_opt=paths=source_relative"}
+		opts := []string{"paths=source_relative"}
 		for _, name := range names {
-			args = append(args, "--"+plugin+"_opt=M"+name+"=github.com/TrueOpen/cortex/proto/"+filepath.ToSlash(filepath.Dir(name)))
+			opts = append(opts, "M"+name+"=github.com/TrueOpen/cortex/proto/"+filepath.ToSlash(filepath.Dir(name)))
 		}
+		var targets []string
 		switch plugin {
 		case "go":
-			args = append(args, names...)
+			targets = names
 		case "connect-go":
-			args = append(args, "nexus/v1/ingress.proto")
+			targets = []string{"nexus/v1/ingress.proto"}
 		case "go-grpc":
-			args = append(args, "cortex/v1/model_management.proto")
+			targets = []string{"cortex/v1/model_management.proto"}
 		}
-		cmd := exec.Command("protoc", args...)
+		var cmd *exec.Cmd
+		if protocErr == nil {
+			args := []string{"--descriptor_set_in=" + *descriptor, "--" + plugin + "_out=" + *out}
+			for _, opt := range opts {
+				args = append(args, "--"+plugin+"_opt="+opt)
+			}
+			cmd = exec.Command("protoc", append(args, targets...)...)
+		} else {
+			// No protoc: buf drives the same local plugin over the same image.
+			// The plugin output is identical; only the "protoc" line of the
+			// generated header reads "(unknown)".
+			template := "version: v2\nplugins:\n  - local: protoc-gen-" + plugin + "\n    out: " + *out + "\n    opt:\n"
+			for _, opt := range opts {
+				template += "      - " + opt + "\n"
+			}
+			args := []string{"generate", *descriptor, "--template", template}
+			for _, target := range targets {
+				args = append(args, "--path", target)
+			}
+			cmd = exec.Command("buf", args...)
+		}
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		check(cmd.Run())
 	}

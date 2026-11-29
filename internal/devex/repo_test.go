@@ -230,8 +230,9 @@ func TestChainBindingProvenanceIsRecorded(t *testing.T) {
 	for _, want := range []string{
 		"e365a4850d5276508aa3ec5cee0307b4ce5e6590",
 		"v0.5.2-0.20261105094325-e365a4850d52",
-		"c20a85c3a87d4a830af9d7e8a0d4e748476791f350d7d446622e6cb99f1ae3ae",
-		"proto/testdata/wire-e365a48.binpb",
+		"8da8ffa2aaf9521bb862ffcff98b681dd8aef4e33c8f4e14dc820308d0145b7f",
+		"proto/testdata/wire-v0.6.4-two-step-sampling.2.binpb",
+		"3e7971972a8753b0ee59aab6dccd04256d25f0f5",
 		// The descriptor is a buf build, so the provenance names the buf
 		// version that reproduces it as well as the commit.
 		"buf@v1.71.0",
