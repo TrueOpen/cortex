@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -262,8 +263,15 @@ func unsupportedQuery(err error) bool {
 		strings.Contains(text, "unknown service") || strings.Contains(text, "unknown method")
 }
 
-// auditCapabilityOf reads ModelCapabilityState.audit_capability (field 7) from
-// the fields the generated bindings do not know yet.
+// modelAuditCapability reads ModelCapabilityState.audit_capability. The
+// generated bindings carry the field; a message decoded by bindings that
+// predate it keeps field 7 among its unknown fields, and that is read too, so
+// the answer does not depend on which generation decoded the row.
+func modelAuditCapability(state *hubv1.ModelCapabilityState) bool {
+	return state.GetAuditCapability() || auditCapabilityOf(state.ProtoReflect().GetUnknown())
+}
+
+// auditCapabilityOf reads audit_capability (field 7) from raw fields.
 func auditCapabilityOf(unknown []byte) bool {
 	audit := false
 	_ = walkFields(unknown, func(num protowire.Number, typ protowire.Type, varint uint64, _ []byte) {

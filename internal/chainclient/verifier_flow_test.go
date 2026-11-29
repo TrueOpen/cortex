@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"testing"
 
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 func vfVarint(b []byte, num protowire.Number, v uint64) []byte {
@@ -120,5 +122,46 @@ func TestAuditCapabilityIsReadFromTheUnknownField(t *testing.T) {
 	only.AuditCapability = false
 	if err := only.Validate(); err == nil {
 		t.Fatal("a row with no capability is still refused")
+	}
+}
+
+// The audit capability is read from the typed field of the current bindings
+// and, for a row decoded by older ones, from its raw field 7. Reading only the
+// raw field reported every audit-only node as not capable once the bindings
+// knew the field.
+func TestModelAuditCapabilityReadsTheTypedField(t *testing.T) {
+	raw, err := proto.Marshal(&hubv1.ModelCapabilityState{OperatorAddress: "op", AuditCapability: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded hubv1.ModelCapabilityState
+	if err := proto.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !modelAuditCapability(&decoded) {
+		t.Fatal("audit_capability set on chain was read as unset")
+	}
+	if modelAuditCapability(&hubv1.ModelCapabilityState{InferenceCapability: true}) {
+		t.Fatal("audit_capability unset was read as set")
+	}
+	legacy := &hubv1.ModelCapabilityState{}
+	legacy.ProtoReflect().SetUnknown(vfVarint(nil, 7, 1))
+	if !modelAuditCapability(legacy) {
+		t.Fatal("raw field 7 was not read")
+	}
+}
+
+func TestPanelCommitDeadlineFollowsTheChainRule(t *testing.T) {
+	if got := PanelRevealWindowOf(10, 120); got != 10 {
+		t.Fatalf("reveal window %d", got)
+	}
+	if got := PanelRevealWindowOf(100, 120); got != 60 {
+		t.Fatalf("reveal window is at most half the vote window, got %d", got)
+	}
+	if got := PanelCommitDeadline(100, 160, 10); got != 150 {
+		t.Fatalf("commit deadline %d", got)
+	}
+	if got := PanelCommitDeadline(100, 105, 10); got != 105 {
+		t.Fatalf("a window that would start before the assignment leaves the whole round to commit, got %d", got)
 	}
 }

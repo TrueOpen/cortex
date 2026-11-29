@@ -216,3 +216,43 @@ func TestPanelExitsAreTheLogprobExits(t *testing.T) {
 		t.Fatalf("refused commit: %+v %v", delivery, err)
 	}
 }
+
+// The vectors published with the chain's panel round rule (interface contract
+// 20.13a-V): commit hash, commit signing digest and result signing digest.
+func TestPanelRoundMatchesThePublishedVectors(t *testing.T) {
+	var digests []codec.Hash
+	v, round, verdict := panelVerifier(t, func(c *Config) {
+		c.ServiceAuthorizationNonce = 7
+		c.Signer = signer.DigestSignerFunc(func(_ context.Context, req signer.DigestRequest) ([]byte, error) {
+			digests = append(digests, req.Digest)
+			return make([]byte, 64), nil
+		})
+	})
+	if v.cfg.VerifierAddress != "trueopen1yg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zvdrad2" {
+		t.Fatalf("verifier address %s", v.cfg.VerifierAddress)
+	}
+	round.CommitDeadlineHeight, round.VerifyDeadlineHeight = 1000, 1000
+	var salt codec.Hash
+	for i := range salt {
+		salt[i] = byte(i + 1)
+	}
+	_, commitHash, err := v.PanelCommitment(round, verdict, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := commitHash.String(); got != "f411fcc63d0d0f3ea0425abcddbef17e747d8670b96ebb0f8e83c691d04ecf14" {
+		t.Fatalf("commit hash %s", got)
+	}
+	ctx := context.Background()
+	if _, err := v.SignPanelCommit(ctx, round, commitHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.SignPanelResult(ctx, round, verdict, salt, commitHash); err != nil {
+		t.Fatal(err)
+	}
+	if len(digests) != 2 ||
+		digests[0].String() != "6a19b647e400d75f6a132767eb11abbbbcd233a4b1bf3eecc101ded2f9c2634c" ||
+		digests[1].String() != "f7d55e59732f3a49e7f126e7585860bcc392c0296f4e27bea0c8da8e8c744d6a" {
+		t.Fatalf("signed digests %v", digests)
+	}
+}
