@@ -459,6 +459,74 @@ type ResultReceiptMessage struct {
 	VerifierValueRoot                 ProtoBytes32         `json:"verifier_value_root"`
 	MetricLeafCount                   ProtoUint32          `json:"metric_leaf_count"`
 	VerifierEvidenceKeyCommitment     ProtoBytes32         `json:"verifier_evidence_key_commitment"`
+	// ProofVerdict is set on the result of a Verifier panel round (the audit
+	// of an anchor task) and only there: the Verifier's verdict on the
+	// Worker's proof, whose digest is verifier_value_root.
+	ProofVerdict *ProofVerdictResultMessage `json:"proof_verdict,omitempty"`
+}
+
+// The AnchorVerdictV1 names a proof verdict may carry.
+const (
+	AnchorVerdictPass        = "ANCHOR_VERDICT_V1_PASS"
+	AnchorVerdictReject      = "ANCHOR_VERDICT_V1_REJECT"
+	AnchorVerdictUnavailable = "ANCHOR_VERDICT_V1_UNAVAILABLE"
+)
+
+// MaxPanelVerifyRound is the last round number a Verifier panel round of an
+// anchor audit can have: 2 is the panel round, and at most one late round and
+// one challenge round follow it.
+const MaxPanelVerifyRound ProtoUint32 = 4
+
+// AnchorPositionVerdictMessage mirrors task.v1.AnchorPositionVerdictV1.
+type AnchorPositionVerdictMessage struct {
+	Position ProtoUint64 `json:"position"`
+	Verdict  string      `json:"verdict"`
+}
+
+// ProofVerdictResultMessage mirrors task.v1.ProofVerdictResultV1.
+type ProofVerdictResultMessage struct {
+	OpeningHash ProtoBytes32                   `json:"opening_hash"`
+	ProofHash   ProtoBytes32                   `json:"proof_hash"`
+	Verdict     string                         `json:"verdict"`
+	Verdicts    []AnchorPositionVerdictMessage `json:"verdicts,omitempty"`
+}
+
+// validateProofVerdict checks the shape of a revealed proof verdict; whether
+// it names the audit's opening, proof and sampled positions is the chain's
+// check.
+func validateProofVerdict(v ProofVerdictResultMessage) error {
+	if err := validateHashHex(v.OpeningHash.Hex()); err != nil {
+		return fmt.Errorf("proof verdict opening_hash: %w", err)
+	}
+	if err := validateHashHex(v.ProofHash.Hex()); err != nil {
+		return fmt.Errorf("proof verdict proof_hash: %w", err)
+	}
+	switch v.Verdict {
+	case AnchorVerdictPass, AnchorVerdictReject:
+		if len(v.Verdicts) == 0 {
+			return fmt.Errorf("a PASS or REJECT proof verdict lists the sampled positions")
+		}
+		rejects := 0
+		for _, p := range v.Verdicts {
+			switch p.Verdict {
+			case AnchorVerdictPass:
+			case AnchorVerdictReject:
+				rejects++
+			default:
+				return fmt.Errorf("proof verdict position %d has verdict %q, not PASS or REJECT", p.Position, p.Verdict)
+			}
+		}
+		if (v.Verdict == AnchorVerdictPass) != (rejects == 0) {
+			return fmt.Errorf("proof verdict %s disagrees with its position verdicts", v.Verdict)
+		}
+	case AnchorVerdictUnavailable:
+		if len(v.Verdicts) != 0 {
+			return fmt.Errorf("an UNAVAILABLE proof verdict lists no positions")
+		}
+	default:
+		return fmt.Errorf("proof verdict %q is not PASS, REJECT or UNAVAILABLE", v.Verdict)
+	}
+	return nil
 }
 
 // SubmitVerifyResultMessage mirrors task.v1.MsgSubmitVerifyResult.
@@ -532,8 +600,6 @@ func ValidateMessagePayload(kind Kind, payload []byte) error {
 		target = &SubmitVerifyResultMessage{}
 	case MsgReportDataUnavailable:
 		target = &ReportDataUnavailableMessage{}
-	case MsgSubmitAnchorPanelVote:
-		target = &SubmitAnchorPanelVoteMessage{}
 	case MsgSettleTask:
 		target = &SettleTaskMessage{}
 	case MsgSweepDeadline:
@@ -563,8 +629,6 @@ func ValidateMessagePayload(kind Kind, payload []byte) error {
 	case *SubmitVerifyResultMessage:
 		return validateMessageType(kind, *value)
 	case *ReportDataUnavailableMessage:
-		return validateMessageType(kind, *value)
-	case *SubmitAnchorPanelVoteMessage:
 		return validateMessageType(kind, *value)
 	case *SettleTaskMessage:
 		return validateMessageType(kind, *value)
@@ -656,12 +720,6 @@ func validateMessageType(kind Kind, value any) error {
 			return messageTypeMismatch(kind)
 		}
 		return validateReportDataUnavailable(m)
-	case MsgSubmitAnchorPanelVote:
-		m, ok := value.(SubmitAnchorPanelVoteMessage)
-		if !ok {
-			return messageTypeMismatch(kind)
-		}
-		return validateSubmitAnchorPanelVote(m)
 	case MsgSettleTask:
 		m, ok := value.(SettleTaskMessage)
 		if !ok {
@@ -862,8 +920,11 @@ func validateSubmitVerifyCommit(m SubmitVerifyCommitMessage) error {
 	if c.SchemaVersion != TaskWireSchemaVersionV1 {
 		return fmt.Errorf("verify commit schema_version must be %d", TaskWireSchemaVersionV1)
 	}
-	if c.VerifyRound < 1 || c.VerifyRound > 2 {
-		return fmt.Errorf("verify commit verify_round must be %d", VerifyRoundV1)
+	// Rounds 1 and 2 are the task's verification and challenge rounds; 2 to
+	// MaxPanelVerifyRound are also the panel rounds of an anchor audit, whose
+	// commit is this same message.
+	if c.VerifyRound < 1 || c.VerifyRound > MaxPanelVerifyRound {
+		return fmt.Errorf("verify commit verify_round must be between %d and %d", VerifyRoundV1, MaxPanelVerifyRound)
 	}
 	if err := requireStrings(c.ChainID, c.VerifierOperatorAddress); err != nil {
 		return err
@@ -892,6 +953,9 @@ func validateSubmitVerifyResult(m SubmitVerifyResultMessage) error {
 		return fmt.Errorf("verify result verifier_evidence_key_commitment must be ZERO32 in plaintext")
 	}
 	// metric_leaf_count 0 is a legal zero-token output (no leaves at all).
+	if r.ProofVerdict != nil {
+		return validateProofVerdictResult(r)
+	}
 	if r.VerifyRound < 1 || r.VerifyRound > 2 {
 		return fmt.Errorf("verify result verify_round must be %d", VerifyRoundV1)
 	}
@@ -916,6 +980,53 @@ func validateSubmitVerifyResult(m SubmitVerifyResultMessage) error {
 	}
 	if r.ServiceAuthorizationNonce == 0 || r.ExpiryHeight == 0 || r.VerifierEvidenceManifestSizeBytes == 0 {
 		return fmt.Errorf("verify result service_authorization_nonce and expiry_height are required")
+	}
+	return validateSignatureHex(r.ServiceSignature.Hex())
+}
+
+// validateProofVerdictResult is the result of a Verifier panel round: the
+// receipt reveals a proof verdict and its logprob fields carry their empty
+// values (the chain refuses anything else).
+func validateProofVerdictResult(r ResultReceiptMessage) error {
+	if r.VerifyRound < 2 || r.VerifyRound > MaxPanelVerifyRound {
+		return fmt.Errorf("a proof verdict result names a panel round (2 to %d), not round %d", MaxPanelVerifyRound, r.VerifyRound)
+	}
+	if err := requireStrings(r.ChainID, r.VerifierOperatorAddress); err != nil {
+		return err
+	}
+	if unavailableHash32(r.GenerationParamsDigest) {
+		return ErrGenerationParamsDigestUnavailable
+	}
+	for _, field := range []struct{ name, hex string }{
+		{"task_id", r.TaskID.Hex()},
+		{"generation_params_digest", r.GenerationParamsDigest.Hex()},
+		{"salt", r.Salt.Hex()},
+		{"verifier_value_root", r.VerifierValueRoot.Hex()},
+	} {
+		if err := validateHashHex(field.hex); err != nil {
+			return fmt.Errorf("verify result %s: %w", field.name, err)
+		}
+	}
+	if r.Salt.Hex() == zeroHash32Hex {
+		return fmt.Errorf("verify result salt must not be ZERO32")
+	}
+	for _, field := range []struct{ name, hex string }{
+		{"metric_root", r.MetricRoot.Hex()},
+		{"aggregate_proof_hash", r.AggregateProofHash.Hex()},
+		{"verifier_evidence_bundle_hash", r.VerifierEvidenceBundleHash.Hex()},
+	} {
+		if field.hex != zeroHash32Hex {
+			return fmt.Errorf("a proof verdict result carries no logprob commitment: %s must be ZERO32", field.name)
+		}
+	}
+	if r.MetricSummary != (MetricSummaryMessage{}) || r.MetricLeafCount != 0 || r.VerifierEvidenceManifestSizeBytes != 0 {
+		return fmt.Errorf("a proof verdict result carries no logprob metrics")
+	}
+	if r.ServiceAuthorizationNonce == 0 || r.ExpiryHeight == 0 {
+		return fmt.Errorf("verify result service_authorization_nonce and expiry_height are required")
+	}
+	if err := validateProofVerdict(*r.ProofVerdict); err != nil {
+		return err
 	}
 	return validateSignatureHex(r.ServiceSignature.Hex())
 }

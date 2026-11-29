@@ -18,6 +18,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
 	"github.com/TrueOpen/cortex/internal/txclient/txclienttest"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
 // auditOnlyKeeper is a chain that assigns one panel round to this node.
@@ -32,8 +33,20 @@ func (k *auditOnlyKeeper) PanelAssignments(_ context.Context, operator string) (
 	k.asked.Add(1)
 	return []chainclient.PanelAssignment{{
 		TaskID: auditOnlyTask, PanelRound: 2, Kind: 1, AssignmentHeight: 10, VoteDeadlineHeight: 70,
-		Audit: []byte{1, 2, 3}, ModelID: strings.Repeat("1c", 32), ProfileVersion: 1, RegistrationHash: strings.Repeat("2d", 32),
+		Audit: []byte{0x0a, 0x01, 0xab}, ModelID: strings.Repeat("1c", 32), ProfileVersion: 1, RegistrationHash: strings.Repeat("2d", 32),
 	}}, nil
+}
+
+func (k *auditOnlyKeeper) PanelRevealWindow(context.Context, string) (uint64, error) { return 10, nil }
+
+func (k *auditOnlyKeeper) CommittedHeight(context.Context) (uint64, error) { return 20, nil }
+
+func (k *auditOnlyKeeper) TaskReceiptFacts(context.Context, string) (chainclient.TaskReceiptFactsAnswer, error) {
+	return chainclient.TaskReceiptFactsAnswer{}, chainclient.ErrNotFound
+}
+
+func (k *auditOnlyKeeper) AnchorAudit(context.Context, string) (*taskv1.AnchorAuditState, error) {
+	return &taskv1.AnchorAuditState{}, nil
 }
 
 func (k *auditOnlyKeeper) VerifierCandidateMember(context.Context, string, uint32, string) (chainclient.VerifierCandidateMemberSnapshot, error) {

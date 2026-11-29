@@ -75,15 +75,20 @@ type VerifierConfig struct {
 }
 
 // AuditDutyConfig is the audit capability: the node takes the anchor audit
-// panel rounds the chain assigns to it and hands them to the local Verifier
-// program through a spool directory (assignments in, one of three votes out).
-// It needs no engine and no GPU. Off by default.
+// panel rounds the chain assigns to it, hands them to the local Verifier
+// program through a spool directory, and commits to and then reveals the
+// verdict the program writes there, signed with the node's service key (the
+// logprob verification flow, with a verdict on the Worker's proof as the
+// result). It needs no engine and no GPU. Off by default.
 type AuditDutyConfig struct {
 	Enabled bool `yaml:"enabled"`
-	// SpoolDir holds assignments/, votes/ and the ledger of votes. The
-	// Verifier program reads the first and writes the second.
+	// SpoolDir holds assignments/, votes/ and the ledger of committed rounds
+	// (verdicts and their salts). The Verifier program reads the first and
+	// writes the second.
 	SpoolDir string `yaml:"spool_dir"`
-	// PollMS paces the read of the chain's assignments; 0 is 10000.
+	// PollMS paces the read of the chain's assignments and of the spool; 0 is
+	// 10000. Keep it well below the reveal window of a panel round times the
+	// block time.
 	PollMS uint64 `yaml:"poll_ms"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
@@ -94,10 +99,10 @@ type AuditDutyConfig struct {
 	// inference and no logprob verification. local_identity.model_service_id
 	// and model_management are not needed.
 	Only bool `yaml:"only"`
-	// SubmitVotes makes this node broadcast MsgSubmitAnchorPanelVote for the
-	// votes the Verifier program writes to the spool (needs tx.enabled and a
-	// signer that can sign transactions). Off by default: the Verifier
-	// program broadcasts its own vote. Enable it on one side only.
+	// SubmitVotes is retired. It made the node broadcast the plain panel vote,
+	// a message the chain now refuses in every case; a panel verdict is
+	// committed and revealed by this node itself whenever the audit capability
+	// is on. A configuration that still sets it is refused.
 	SubmitVotes bool `yaml:"submit_votes"`
 }
 
@@ -1278,11 +1283,11 @@ func (c *Config) Validate() error {
 	if c.Verifier.Audit.Enabled && strings.TrimSpace(c.Verifier.Audit.SpoolDir) == "" {
 		problems = append(problems, "verifier.audit.spool_dir is required when verifier.audit.enabled is true")
 	}
-	if !c.Verifier.Audit.Enabled && (c.Verifier.Audit.Only || c.Verifier.Audit.SubmitVotes) {
-		problems = append(problems, "verifier.audit.only and verifier.audit.submit_votes need verifier.audit.enabled")
+	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Only {
+		problems = append(problems, "verifier.audit.only needs verifier.audit.enabled")
 	}
-	if c.Verifier.Audit.SubmitVotes && !c.Tx.Enabled {
-		problems = append(problems, "verifier.audit.submit_votes needs tx.enabled: without a transaction path the Verifier program must broadcast its own vote")
+	if c.Verifier.Audit.SubmitVotes {
+		problems = append(problems, "verifier.audit.submit_votes is retired: the chain refuses the plain panel vote; with verifier.audit.enabled this node commits to and reveals the Verifier program's verdict itself. Remove the setting")
 	}
 	// Backward compatibility: the deprecated evidence.* keys are accepted for one
 	// release. Any value set under evidence.* is copied into artifacts.* only

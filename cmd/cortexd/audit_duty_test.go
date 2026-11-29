@@ -9,17 +9,45 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
-	"github.com/TrueOpen/cortex/internal/txclient"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
+// auditKeeper is a chain without panel rounds that can answer everything the
+// audit duty reads.
 type auditKeeper struct{ daemon.KeeperClient }
 
 func (auditKeeper) PanelAssignments(context.Context, string) ([]chainclient.PanelAssignment, error) {
 	return nil, chainclient.ErrQueryUnsupported
 }
+func (auditKeeper) CommittedHeight(context.Context) (uint64, error)           { return 1, nil }
+func (auditKeeper) PanelRevealWindow(context.Context, string) (uint64, error) { return 0, nil }
+func (auditKeeper) TaskReceiptFacts(context.Context, string) (chainclient.TaskReceiptFactsAnswer, error) {
+	return chainclient.TaskReceiptFactsAnswer{}, chainclient.ErrNotFound
+}
+func (auditKeeper) AnchorAudit(context.Context, string) (*taskv1.AnchorAuditState, error) {
+	return nil, chainclient.ErrNotFound
+}
+func (auditKeeper) CommittedCurrentServiceKey(context.Context, string, string) (chainclient.ServiceKeySnapshot, uint64, error) {
+	return chainclient.ServiceKeySnapshot{Status: "ACTIVE"}, 1, nil
+}
+
+// assignmentsOnlyKeeper is the Keeper client of an older build: it lists
+// assignments and reads nothing else.
+type assignmentsOnlyKeeper struct{ daemon.KeeperClient }
+
+func (assignmentsOnlyKeeper) PanelAssignments(context.Context, string) ([]chainclient.PanelAssignment, error) {
+	return nil, nil
+}
 
 func cleanHost() auditduty.Host {
 	return auditduty.Host{Env: func(string) string { return "" }, Exists: func(string) bool { return false }}
+}
+
+func auditConfig(t *testing.T) config.Config {
+	cfg := config.Config{ChainID: "chain-1"}
+	cfg.LocalIdentity.OperatorAddress = "op"
+	cfg.Verifier.Audit = config.AuditDutyConfig{Enabled: true, SpoolDir: t.TempDir()}
+	return cfg
 }
 
 func TestAuditDutyIsOffByDefault(t *testing.T) {
@@ -30,8 +58,8 @@ func TestAuditDutyIsOffByDefault(t *testing.T) {
 }
 
 func TestAuditDutyRefusesABlockProducersMachine(t *testing.T) {
-	cfg := config.Config{}
-	cfg.Verifier.Audit = config.AuditDutyConfig{Enabled: true, SpoolDir: t.TempDir(), NodeHomes: []string{"/srv/node"}}
+	cfg := auditConfig(t)
+	cfg.Verifier.Audit.NodeHomes = []string{"/srv/node"}
 	host := auditduty.Host{Env: func(string) string { return "" },
 		Exists: func(p string) bool { return p == "/srv/node/config/priv_validator_key.json" }}
 	rt := &daemon.Runtime{}
@@ -43,12 +71,9 @@ func TestAuditDutyRefusesABlockProducersMachine(t *testing.T) {
 }
 
 func TestAuditDutyStartsOnACleanMachine(t *testing.T) {
-	cfg := config.Config{ChainID: "chain-1"}
-	cfg.LocalIdentity.OperatorAddress = "op"
-	cfg.Verifier.Audit = config.AuditDutyConfig{Enabled: true, SpoolDir: t.TempDir()}
 	rt := &daemon.Runtime{}
 	rt.Dependencies.Keeper = auditKeeper{}
-	r, err := newAuditDuty(cfg, rt, cleanHost())
+	r, err := newAuditDuty(auditConfig(t), rt, cleanHost())
 	if err != nil || r == nil {
 		t.Fatalf("got %v %v", r, err)
 	}
@@ -57,66 +82,40 @@ func TestAuditDutyStartsOnACleanMachine(t *testing.T) {
 	}
 }
 
-type fakeTx struct {
-	reqs   []txclient.Request
-	reject string
-}
-
-func (f *fakeTx) Submit(_ context.Context, r txclient.Request) (txclient.Observation, error) {
-	f.reqs = append(f.reqs, r)
-	if f.reject != "" {
-		return txclient.Observation{Rejected: true, RejectReason: f.reject}, nil
-	}
-	return txclient.Observation{Accepted: true}, nil
-}
-
-func TestPanelVoteSubmitterBroadcastsTheSpoolVote(t *testing.T) {
-	const task = "aa00000000000000000000000000000000000000000000000000000000000000"
-	const h1 = "0100000000000000000000000000000000000000000000000000000000000000"
-	tx := &fakeTx{}
-	ready := false
-	s := &panelVoteSubmitter{operator: "op", workload: func() (txclient.Client, string) {
-		if !ready {
-			return nil, ""
-		}
-		return tx, "svc"
-	}}
-	vote := auditduty.VoteFile{TaskID: task, PanelRound: 2, Vote: auditduty.VoteReject, OpeningHash: h1, ProofHash: h1,
-		Positions: []auditduty.PositionVerdict{{Position: 4, Verdict: auditduty.VotePass}, {Position: 9, Verdict: auditduty.VoteReject}}}
-	if err := s.SubmitPanelVote(context.Background(), vote); err == nil {
-		t.Fatal("before the service identity is confirmed nothing can be sent")
-	}
-	ready = true
-	if err := s.SubmitPanelVote(context.Background(), vote); err != nil {
-		t.Fatal(err)
-	}
-	if len(tx.reqs) != 1 || tx.reqs[0].Kind != txclient.MsgSubmitAnchorPanelVote || tx.reqs[0].GasPayer != "svc" {
-		t.Fatalf("requests %+v", tx.reqs)
-	}
-	payload := string(tx.reqs[0].Payload)
-	for _, want := range []string{`"panel_round":2`, `"verdict":"ANCHOR_VERDICT_V1_REJECT"`, `"verifier_operator_address":"op"`, `"submitter_address":"svc"`, `"position":"9"`} {
-		if !strings.Contains(payload, want) {
-			t.Fatalf("payload %s lacks %s", payload, want)
-		}
-	}
-	tx.reject = "panel round is closed"
-	if err := s.SubmitPanelVote(context.Background(), vote); err == nil || !strings.Contains(err.Error(), "refused") {
-		t.Fatalf("a refusal must be reported, got %v", err)
-	}
-}
-
-func TestVoteSubmissionIsOptIn(t *testing.T) {
-	cfg := config.Config{ChainID: "chain-1"}
-	cfg.LocalIdentity.OperatorAddress = "op"
-	cfg.Verifier.Audit = config.AuditDutyConfig{Enabled: true, SpoolDir: t.TempDir()}
+func TestAuditDutyNeedsAKeeperThatReadsTheRound(t *testing.T) {
 	rt := &daemon.Runtime{}
-	rt.Dependencies.Keeper = auditKeeper{}
-	if _, err := newAuditDuty(cfg, rt, cleanHost()); err != nil {
-		t.Fatal(err)
+	rt.Dependencies.Keeper = assignmentsOnlyKeeper{}
+	if _, err := newAuditDuty(auditConfig(t), rt, cleanHost()); err == nil {
+		t.Fatal("a Keeper client that cannot read audit rows and task parameters cannot commit or reveal")
 	}
+}
+
+// Before the node's service identity is confirmed nothing can be signed, and
+// a node with neither a relay nor a transaction path says so instead of
+// keeping a signed commit to itself.
+func TestAuditVerifierNeedsAnIdentityAndAnExit(t *testing.T) {
+	cfg := auditConfig(t)
+	source := auditVerifier(cfg, &daemon.Runtime{}, auditKeeper{})
+	if _, _, err := source(context.Background()); err == nil || !strings.Contains(err.Error(), "service identity") {
+		t.Fatalf("unconfirmed identity: %v", err)
+	}
+	rt := &daemon.Runtime{ServiceAddress: "svc"}
+	if _, _, err := auditVerifier(cfg, rt, auditKeeper{})(context.Background()); err == nil || !strings.Contains(err.Error(), "no way to put a panel commit on chain") {
+		t.Fatalf("no exit: %v", err)
+	}
+}
+
+// The plain panel vote is gone: the chain refuses it, and a configuration that
+// still asks for it is refused at start instead of silently doing nothing.
+func TestThePlainVoteSwitchIsRetired(t *testing.T) {
 	var c config.Config
 	c.Verifier.Audit = config.AuditDutyConfig{Enabled: true, SpoolDir: "/x", SubmitVotes: true}
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "submit_votes needs tx.enabled") {
-		t.Fatalf("submit_votes without a transaction path must be refused, got %v", err)
+	c.Tx.Enabled = true
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "submit_votes is retired") {
+		t.Fatalf("got %v", err)
+	}
+	c.Verifier.Audit = config.AuditDutyConfig{Only: true}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "needs verifier.audit.enabled") {
+		t.Fatalf("got %v", err)
 	}
 }

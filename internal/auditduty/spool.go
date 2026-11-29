@@ -2,6 +2,7 @@ package auditduty
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,22 +10,27 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/TrueOpen/cortex/internal/nodewire"
 )
 
 // The local protocol between Cortex and the Verifier program is a spool
 // directory with two sub-directories:
 //
 //	assignments/<task_id>-<panel_round>.json   written by Cortex, read by the program
-//	votes/<task_id>-<panel_round>.json         written by the program, read by Cortex
+//	votes/<task_id>-<panel_round>.json         written by the program once, read by Cortex
 //
 // Every file is written under a temporary name and renamed into place, so a
-// reader never sees half a file. Cortex removes an assignment file when its
-// round is no longer open for this Verifier. A vote file is final: the first
-// vote read for a round is kept and a later, different file for the same
-// round is refused.
+// reader never sees half a file.
+//
+// The program only judges. Its verdict file says PASS, REJECT or UNAVAILABLE
+// for one round; Cortex owns the salt, and signs and sends the commit and the
+// result with its service key, as it does for a logprob verification round. A
+// verdict file is final: the first valid file read for a round is kept and a
+// later, different file for the same round is refused.
 
-// Vote values of the local protocol; they are the chain's AnchorVerdictV1 names
-// a panel member may cast.
+// Verdict values of the local protocol; they are the chain's AnchorVerdictV1
+// names a panel Verifier may reveal.
 const (
 	VotePass        = "PASS"
 	VoteReject      = "REJECT"
@@ -34,13 +40,17 @@ const (
 // ProtocolVersion is written into every assignment file.
 const ProtocolVersion = 1
 
+// VerdictFileVersion is the verdict file version Cortex accepts. Version 1 was
+// the plain vote the chain no longer takes.
+const VerdictFileVersion = 2
+
 // AssignmentFile is assignments/<task_id>-<panel_round>.json.
 type AssignmentFile struct {
 	Version            int    `json:"version"`
 	ChainID            string `json:"chain_id"`
 	VerifierOperator   string `json:"verifier_operator"`
 	TaskID             string `json:"task_id"`     // 64 lowercase hex
-	PanelRound         uint32 `json:"panel_round"` // 1, 2, 3 ... per task, never reused
+	PanelRound         uint32 `json:"panel_round"` // the verify-round number of the panel round
 	Kind               uint32 `json:"kind"`        // AnchorPanelRoundKindV1
 	AssignmentHeight   uint64 `json:"assignment_height"`
 	VoteDeadlineHeight uint64 `json:"vote_deadline_height"`
@@ -51,24 +61,33 @@ type AssignmentFile struct {
 	AuditB64 string `json:"audit_b64"`
 }
 
-// PositionVerdict is one sampled position of a PASS or REJECT vote.
+// PositionVerdict is one sampled position of a PASS or REJECT verdict.
 type PositionVerdict struct {
 	Position uint64 `json:"position"`
 	Verdict  string `json:"verdict"` // PASS or REJECT
 }
 
-// VoteFile is votes/<task_id>-<panel_round>.json.
-type VoteFile struct {
-	TaskID     string `json:"task_id"`
-	PanelRound uint32 `json:"panel_round"`
-	Vote       string `json:"vote"`
-	// OpeningHash and ProofHash are the hashes the program audited (64 lowercase
-	// hex); the chain refuses a vote whose hashes are not the recorded ones.
-	OpeningHash string `json:"opening_hash,omitempty"`
-	ProofHash   string `json:"proof_hash,omitempty"`
-	// Positions lists exactly the sampled positions for PASS and REJECT and is
-	// empty for UNAVAILABLE.
-	Positions []PositionVerdict `json:"positions,omitempty"`
+// VerdictFile is votes/<task_id>-<panel_round>.json, version 2.
+type VerdictFile struct {
+	Version          int    `json:"version"`
+	ChainID          string `json:"chain_id"`
+	TaskID           string `json:"task_id"`
+	PanelRound       uint32 `json:"panel_round"`
+	VerifierOperator string `json:"verifier_operator"`
+	Vote             string `json:"vote"`
+	// OpeningHash and ProofHash are the audit row's (64 lowercase hex), for
+	// every verdict: the chain refuses a result that names others.
+	OpeningHash string `json:"opening_hash"`
+	ProofHash   string `json:"proof_hash"`
+	// Positions lists exactly the sampled positions, in the audit row's order,
+	// for PASS and REJECT and is empty for UNAVAILABLE.
+	Positions []PositionVerdict `json:"positions"`
+	// VerifierValueRoot is the digest of the fields above as the chain hashes
+	// them. Cortex recomputes it and refuses a file that does not hash to it.
+	VerifierValueRoot string `json:"verifier_value_root"`
+	// Informational; the chain's answer decides.
+	CommitDeadlineHeight uint64 `json:"commit_deadline_height,omitempty"`
+	WrittenHeight        uint64 `json:"written_height,omitempty"`
 }
 
 var (
@@ -76,24 +95,60 @@ var (
 	spoolName  = regexp.MustCompile(`^([0-9a-f]{64})-([0-9]{1,10})\.json$`)
 )
 
-// maxVoteFileBytes bounds what Cortex reads from the program.
-const maxVoteFileBytes = 1 << 20
+// maxVerdictFileBytes bounds what Cortex reads from the program.
+const maxVerdictFileBytes = 1 << 20
 
-// Validate checks a vote against the protocol; it does not judge the audit.
-func (v VoteFile) Validate() error {
+var verdictNumbers = map[string]uint32{
+	VotePass: nodewire.AnchorVerdictPass, VoteReject: nodewire.AnchorVerdictReject, VoteUnavailable: nodewire.AnchorVerdictUnavailable,
+}
+
+// ProofVerdict is the file's content as the chain message that reveals it.
+func (v VerdictFile) ProofVerdict() (nodewire.ProofVerdictResultV1, error) {
+	number, ok := verdictNumbers[v.Vote]
+	if !ok {
+		return nodewire.ProofVerdictResultV1{}, fmt.Errorf("vote %q is not PASS, REJECT or UNAVAILABLE", v.Vote)
+	}
+	opening, err1 := hex.DecodeString(v.OpeningHash)
+	proof, err2 := hex.DecodeString(v.ProofHash)
+	if err1 != nil || err2 != nil || len(opening) != 32 || len(proof) != 32 {
+		return nodewire.ProofVerdictResultV1{}, errors.New("opening_hash and proof_hash are 64 lowercase hex characters each")
+	}
+	out := nodewire.ProofVerdictResultV1{OpeningHash: opening, ProofHash: proof, Verdict: number}
+	for _, p := range v.Positions {
+		number, ok := verdictNumbers[p.Verdict]
+		if !ok || p.Verdict == VoteUnavailable {
+			return nodewire.ProofVerdictResultV1{}, fmt.Errorf("position %d has verdict %q, not PASS or REJECT", p.Position, p.Verdict)
+		}
+		out.Verdicts = append(out.Verdicts, nodewire.PositionVerdictV1{Position: p.Position, Verdict: number})
+	}
+	return out, nil
+}
+
+// Validate checks a verdict file against the protocol for one round of one
+// Verifier on one chain. It does not judge the audit.
+func (v VerdictFile) Validate(chainID, operator string) error {
+	if v.Version != VerdictFileVersion {
+		return fmt.Errorf("verdict file version is %d, not %d (a version 1 file is the plain vote the chain no longer takes)", v.Version, VerdictFileVersion)
+	}
+	if v.ChainID != chainID {
+		return fmt.Errorf("verdict file is for chain %q, this node is on %q", v.ChainID, chainID)
+	}
+	if v.VerifierOperator != operator {
+		return fmt.Errorf("verdict file is for Verifier %q, this node is %q", v.VerifierOperator, operator)
+	}
 	if !hash32Text.MatchString(v.TaskID) {
 		return errors.New("task_id is not 64 lowercase hex characters")
 	}
-	if v.PanelRound == 0 {
-		return errors.New("panel_round is zero")
+	if v.PanelRound < 2 {
+		return fmt.Errorf("panel_round %d is not a panel round", v.PanelRound)
+	}
+	if !hash32Text.MatchString(v.OpeningHash) || !hash32Text.MatchString(v.ProofHash) {
+		return errors.New("a verdict names the opening and proof hashes of the audit row")
 	}
 	switch v.Vote {
 	case VotePass, VoteReject:
-		if !hash32Text.MatchString(v.OpeningHash) || !hash32Text.MatchString(v.ProofHash) {
-			return fmt.Errorf("a %s vote names the opening and proof hashes it audited", v.Vote)
-		}
 		if len(v.Positions) == 0 {
-			return fmt.Errorf("a %s vote lists the sampled positions", v.Vote)
+			return fmt.Errorf("a %s verdict lists the sampled positions", v.Vote)
 		}
 		rejects := 0
 		for _, p := range v.Positions {
@@ -106,17 +161,51 @@ func (v VoteFile) Validate() error {
 			}
 		}
 		if v.Vote == VotePass && rejects != 0 {
-			return errors.New("a PASS vote has a rejected position")
+			return errors.New("a PASS verdict has a rejected position")
 		}
 		if v.Vote == VoteReject && rejects == 0 {
-			return errors.New("a REJECT vote has no rejected position")
+			return errors.New("a REJECT verdict has no rejected position")
 		}
 	case VoteUnavailable:
 		if len(v.Positions) != 0 {
-			return errors.New("an UNAVAILABLE vote lists no positions")
+			return errors.New("an UNAVAILABLE verdict lists no positions")
 		}
 	default:
 		return fmt.Errorf("vote %q is not PASS, REJECT or UNAVAILABLE", v.Vote)
+	}
+	verdict, err := v.ProofVerdict()
+	if err != nil {
+		return err
+	}
+	taskID, _ := hex.DecodeString(v.TaskID)
+	root, err := nodewire.ProofVerdictResultDigest(v.ChainID, taskID, v.PanelRound, v.VerifierOperator, verdict)
+	if err != nil {
+		return err
+	}
+	if hex.EncodeToString(root[:]) != v.VerifierValueRoot {
+		return fmt.Errorf("verdict file does not hash to its verifier_value_root: the content hashes to %x, the file says %q", root, v.VerifierValueRoot)
+	}
+	return nil
+}
+
+// MatchesAudit checks the verdict against the audit row the chain holds: the
+// chain refuses a result that names another opening or proof, or that does not
+// judge exactly the sampled positions in order, and a commit to such a verdict
+// could never be opened.
+func (v VerdictFile) MatchesAudit(openingHash, proofHash []byte, positions []uint64) error {
+	if hex.EncodeToString(openingHash) != v.OpeningHash || hex.EncodeToString(proofHash) != v.ProofHash {
+		return errors.New("verdict names another opening or proof than the chain recorded for the audit")
+	}
+	if v.Vote == VoteUnavailable {
+		return nil
+	}
+	if len(v.Positions) != len(positions) {
+		return fmt.Errorf("verdict judges %d positions, the audit sampled %d", len(v.Positions), len(positions))
+	}
+	for i, p := range v.Positions {
+		if p.Position != positions[i] {
+			return fmt.Errorf("verdict position %d is %d, the audit sampled %d there", i, p.Position, positions[i])
+		}
 	}
 	return nil
 }
@@ -187,46 +276,46 @@ func (s *Spool) keys(sub string) ([]string, error) {
 	return out, nil
 }
 
-// Votes reads every vote file. A file that does not parse, fails Validate or
-// is named for another round than it carries is returned in bad, keyed by
-// file name, and never as a vote.
-func (s *Spool) Votes() (votes map[string]VoteFile, bad map[string]error, err error) {
-	keys, err := s.keys("votes")
+// RemoveVerdict drops the verdict file of a round whose audit is final.
+func (s *Spool) RemoveVerdict(key string) error {
+	err := os.Remove(filepath.Join(s.dir, "votes", key+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// VerdictKeys lists the rounds that have a verdict file.
+func (s *Spool) VerdictKeys() ([]string, error) { return s.keys("votes") }
+
+// Verdict reads the verdict file of one round. found is false when there is
+// no file. The file's bytes are returned with it: their digest identifies the
+// file a commit was made for. A file that is too large, is not JSON or is
+// named for another round than it carries is an error; the caller checks the
+// content (Validate, MatchesAudit).
+func (s *Spool) Verdict(key string) (verdict VerdictFile, raw []byte, found bool, err error) {
+	path := filepath.Join(s.dir, "votes", key+".json")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return VerdictFile{}, nil, false, nil
+	}
 	if err != nil {
-		return nil, nil, err
+		return VerdictFile{}, nil, false, fmt.Errorf("audit spool: %w", err)
 	}
-	votes, bad = map[string]VoteFile{}, map[string]error{}
-	for _, key := range keys {
-		path := filepath.Join(s.dir, "votes", key+".json")
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if info.Size() > maxVoteFileBytes {
-			bad[key] = fmt.Errorf("vote file is %d bytes, above the %d limit", info.Size(), maxVoteFileBytes)
-			continue
-		}
-		body, err := os.ReadFile(path)
-		if err != nil {
-			bad[key] = err
-			continue
-		}
-		var v VoteFile
-		if err := json.Unmarshal(body, &v); err != nil {
-			bad[key] = fmt.Errorf("vote file is not JSON: %w", err)
-			continue
-		}
-		if err := v.Validate(); err != nil {
-			bad[key] = err
-			continue
-		}
-		if roundKey(v.TaskID, v.PanelRound) != key {
-			bad[key] = errors.New("vote file is named for another round than it carries")
-			continue
-		}
-		votes[key] = v
+	if info.Size() > maxVerdictFileBytes {
+		return VerdictFile{}, nil, true, fmt.Errorf("verdict file is %d bytes, above the %d limit", info.Size(), maxVerdictFileBytes)
 	}
-	return votes, bad, nil
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		return VerdictFile{}, nil, true, fmt.Errorf("audit spool: %w", err)
+	}
+	if err := json.Unmarshal(raw, &verdict); err != nil {
+		return VerdictFile{}, raw, true, fmt.Errorf("verdict file is not JSON: %w", err)
+	}
+	if roundKey(verdict.TaskID, verdict.PanelRound) != key {
+		return VerdictFile{}, raw, true, errors.New("verdict file is named for another round than it carries")
+	}
+	return verdict, raw, true, nil
 }
 
 // EncodeAudit is the audit_b64 form of an audit row.

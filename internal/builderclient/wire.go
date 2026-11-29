@@ -101,7 +101,7 @@ func ResultReceiptProto(receipt nodewire.ResultReceiptV3) (*bustaskv1.ResultRece
 		value := receipt.MetricSummary.UnionJSP99FP1e6.Value
 		summary.UnionJsP99Fp_1E6 = &value
 	}
-	return &bustaskv1.ResultReceiptV3{
+	out := &bustaskv1.ResultReceiptV3{
 		SchemaVersion:                     receipt.SchemaVersion,
 		ChainId:                           receipt.ChainID,
 		TaskId:                            append([]byte(nil), receipt.TaskID...),
@@ -120,7 +120,22 @@ func ResultReceiptProto(receipt nodewire.ResultReceiptV3) (*bustaskv1.ResultRece
 		VerifierValueRoot:                 append([]byte(nil), receipt.VerifierValueRoot...),
 		MetricLeafCount:                   receipt.MetricLeafCount,
 		VerifierEvidenceKeyCommitment:     append([]byte(nil), receipt.VerifierEvidenceKeyCommitment...),
-	}, nil
+	}
+	// A panel round reveals a proof verdict (field 20); its logprob fields are
+	// empty, the metric summary included.
+	if verdict := receipt.ProofVerdict; verdict != nil {
+		out.MetricSummary = nil
+		out.ProofVerdict = &bustaskv1.ProofVerdictResultV1{
+			OpeningHash: append([]byte(nil), verdict.OpeningHash...), ProofHash: append([]byte(nil), verdict.ProofHash...),
+			Verdict: bustaskv1.AnchorVerdictV1(verdict.Verdict),
+		}
+		for _, p := range verdict.Verdicts {
+			out.ProofVerdict.Verdicts = append(out.ProofVerdict.Verdicts, &bustaskv1.AnchorPositionVerdictV1{
+				Position: p.Position, Verdict: bustaskv1.AnchorVerdictV1(p.Verdict),
+			})
+		}
+	}
+	return out, nil
 }
 
 // CandidateMemberRefMessage is the task-plane carrier of the Keeper candidate
