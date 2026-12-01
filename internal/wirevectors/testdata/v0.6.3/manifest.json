@@ -166,8 +166,15 @@
       "path": "task/dispatch_v1.json",
       "origin": "wire",
       "contract_section": "Generation-bound dispatch proofs and attempt-bound output signatures; docs/PHASE1_CONTRACT.md",
-      "bytes": 141861,
-      "sha256": "e906018ba8fef066f7b13ea4d2264b8c8aa693db361565f182da5706b4aa9014"
+      "bytes": 147378,
+      "sha256": "69d123afbe7d9bbb3dd688f998ad66851717e67c03f37c7a1187b4dc2ef5ae04"
+    },
+    {
+      "path": "task/node_inventory_v1.json",
+      "origin": "wire",
+      "contract_section": "Node inventory report GPU UUID hash, mutations and stateless validation; docs/NODE_INVENTORY_REPORT.md",
+      "bytes": 25270,
+      "sha256": "7da5fd5bd91a0de42e9644614f6ebf5f8d515a2779490c70e14e337c02ce7830"
     },
     {
       "path": "task/generation_params_ranges_v1.json",
@@ -419,6 +426,20 @@
       "contract_section": "Tool Call Parser V1: qwen3_coder@1 grammar, value trimming and arguments encoding",
       "bytes": 14421,
       "sha256": "83310e3ad4f5cf3c350b289b9e4c3e3edc4bf196515693f85c63ebc3af12df99"
+    },
+    {
+      "path": "parser/reasoning_glm47_v1.json",
+      "origin": "wire",
+      "contract_section": "Reasoning Parser V1: glm47@1 reasoning separation and its hand-off to the tool-call parsers",
+      "bytes": 7730,
+      "sha256": "2fc5dd289a1f2de6751e82ad2217a2ad63526c8ed68f1246206f111ba6993e69"
+    },
+    {
+      "path": "parser/tool_call_glm47_v1.json",
+      "origin": "wire",
+      "contract_section": "Tool Call Parser V1: glm47@1 grammar, raw values and arguments encoding",
+      "bytes": 13240,
+      "sha256": "2d0bc79b21eeeefe89eec2ca69e4737c4a624fbaee1d42e41fb68753bff3acf2"
     }
   ]
 }
