@@ -180,6 +180,7 @@ the corresponding flag always has higher precedence.
 | `CORTEX_KEEPER_API` | `--keeper-api` | deprecated compatibility setting; Keeper reads use `node.rpc_endpoint` |
 | `CORTEX_KEEPER_POLL_INTERVAL_MS` | `--keeper-poll-interval-ms` | `keeper.poll_interval_ms` |
 | `CORTEX_KEEPER_MAX_LAG_BLOCKS` | `--keeper-max-lag-blocks` | `keeper.max_lag_blocks` |
+| `CORTEX_KEEPER_FAST_JOIN_LOOKBACK_BLOCKS` | `--keeper-fast-join-lookback-blocks` | `keeper.fast_join_lookback_blocks` |
 | `CORTEX_TASK_RETRY_DELAY_MS` | `--task-retry-delay-ms` | `task_execution.retry_delay_ms` |
 | `CORTEX_TASK_MAX_RETRY_ATTEMPTS` | `--task-max-retry-attempts` | `task_execution.max_retry_attempts` |
 | `CORTEX_TASK_INPUT_RESOLVER` | `--task-input-resolver` | `task_execution.input_resolver` |
@@ -327,6 +328,20 @@ settled. Drain those tasks on the previous release first, or start v0.3 from
 an empty `store.path` and `artifacts.root`. The check reads only the local
 store: v0.3 starts from a fresh genesis, so the new chain knows nothing about
 these tasks.
+
+### Joining a long-running chain with an empty store
+
+An empty store reads chain events from genesis, one block read per block, so
+on a chain of a few million blocks the node is not ready for hours. Set
+`keeper.fast_join_lookback_blocks` to start the first scan that many blocks
+behind the committed tip instead. It applies only to an empty store (no event
+cursor, no evidence, no infer or verify record); a store that holds anything
+keeps its cursor, so leaving it set is harmless on restarts. Events inside the
+lookback are applied as usual, each against the chain's own snapshot of its
+task, so the lookback must cover a task's whole life: use at least the
+evidence retention window (`artifacts.minimum_retention_blocks`, 100800 by
+default). Values below 7200 are refused. The node logs the first block it
+reads and how many it skipped.
 
 Pre-v0.3 evidence of finished tasks does not block startup: it is logged as a
 warning and removed by the normal retention cleanup (`cortexctl evidence

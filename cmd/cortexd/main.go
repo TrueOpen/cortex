@@ -100,6 +100,7 @@ type daemonFlags struct {
 	keeperAPI                    string
 	keeperPollInterval           string
 	keeperMaxLagBlocks           string
+	keeperFastJoinLookback       string
 	taskRetryDelay               string
 	taskMaxRetryAttempts         string
 	taskInputResolver            string
@@ -149,7 +150,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"model-max-concurrency": "model_max_concurrency",
 				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
-				"task-retry-delay-ms":     "task_retry_delay_ms",
+				"keeper-fast-join-lookback-blocks": "keeper_fast_join_lookback_blocks", "task-retry-delay-ms": "task_retry_delay_ms",
 				"task-max-retry-attempts": "task_max_retry_attempts",
 				"task-input-resolver":     "task_input_resolver",
 				"task-fixture-root":       "task_fixture_root",
@@ -204,6 +205,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.keeperAPI, "keeper-api", "", "deprecated Keeper REST endpoint (ignored for reads)")
 	flags.StringVar(&values.keeperPollInterval, "keeper-poll-interval-ms", "", "Keeper polling interval in milliseconds")
 	flags.StringVar(&values.keeperMaxLagBlocks, "keeper-max-lag-blocks", "", "maximum allowed Keeper lag in blocks")
+	flags.StringVar(&values.keeperFastJoinLookback, "keeper-fast-join-lookback-blocks", "", "with an empty store, start reading chain events this many blocks behind the tip instead of at genesis (0: replay from genesis)")
 	flags.StringVar(&values.taskRetryDelay, "task-retry-delay-ms", "", "task retry delay in milliseconds")
 	flags.StringVar(&values.taskMaxRetryAttempts, "task-max-retry-attempts", "", "bound on task queue retries for rows with no protocol deadline")
 	flags.StringVar(&values.taskInputResolver, "task-input-resolver", "", "task input resolver: fixture or nexus")
@@ -926,6 +928,9 @@ func newKeeperPollerWithTaskRunner(cfg config.Config, rt *daemon.Runtime, taskRu
 		MaxChainLag:          cfg.Keeper.MaxLagBlocks,
 		ObserveChainProgress: rt.ObserveChainProgress,
 		OnRetryableFailure:   logKeeperPollFailure,
+		FastJoinLookback:     cfg.Keeper.FastJoinLookbackBlocks,
+		ChainHeight:          keeperChainHeight(rt),
+		OnFastJoin:           logFastJoin,
 		EffectSink: func(ctx context.Context, effects []daemon.ReconcilerEffect) error {
 			if len(effects) > 0 {
 				if taskRunner == nil {
@@ -974,6 +979,28 @@ func logQuarantinedKeeperEffect(effect daemon.ReconcilerEffect, err error) {
 		slog.String("type", string(effect.Type)),
 		slog.String("task", effect.TaskID),
 		slog.Any("error", err))
+}
+
+// keeperChainHeight reads the committed tip a fast join measures back from.
+func keeperChainHeight(rt *daemon.Runtime) func(context.Context) (uint64, error) {
+	return func(ctx context.Context) (uint64, error) {
+		if rt.Dependencies.Keeper == nil {
+			return 0, fmt.Errorf("no Keeper client to read the chain height from")
+		}
+		return rt.Dependencies.Keeper.ChainHeight(ctx)
+	}
+}
+
+func logFastJoin(result daemon.FastJoinResult) {
+	switch result.Outcome {
+	case daemon.FastJoinApplied:
+		slog.Info("fast join: the store is empty, so chain events are read from behind the tip instead of from genesis",
+			"chain_height", result.ChainHeight, "first_block", result.CursorHeight+1, "skipped_blocks", result.CursorHeight)
+	case daemon.FastJoinStoreNotFresh:
+		slog.Info("fast join is configured but the store already holds state; its event cursor is kept")
+	case daemon.FastJoinChainTooShort:
+		slog.Info("fast join: the chain is shorter than the lookback; reading from genesis", "chain_height", result.ChainHeight)
+	}
 }
 
 func logKeeperPollFailure(attempt int, delay time.Duration, err error) {

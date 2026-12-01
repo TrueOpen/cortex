@@ -328,6 +328,21 @@ func (s *Store) KeeperLastProcessedHeight(ctx context.Context) (uint64, error) {
 	return height, nil
 }
 
+// HasKeeperCursor reports whether the Keeper event cursor was ever written. A
+// store that has processed no event yet has none; KeeperLastProcessedHeight
+// reads it as 0 either way.
+func (s *Store) HasKeeperCursor(ctx context.Context) (bool, error) {
+	_, err := s.getContext(ctx, keeperHeightKey)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrNotFound):
+		return false, nil
+	default:
+		return false, fmt.Errorf("get keeper last processed height: %w", err)
+	}
+}
+
 func (s *Store) AdvanceKeeperLastProcessedHeight(ctx context.Context, height uint64) (bool, error) {
 	return s.setKeeperLastProcessedHeight(ctx, height, true)
 }
