@@ -289,3 +289,12 @@ health:
 #     # offered to any Builder and every order is refused. The node keeps its
 #     # Builder streams and raises its hand for panel rounds.
 #     only: false
+# Display-only GPU inventory reported to the Builders (wire
+# docs/NODE_INVENTORY_REPORT.md). Off by default; never affects readiness.
+# inventory:
+#   enabled: false
+#   source: nvidia_smi           # or none
+#   nvidia_smi_path: nvidia-smi
+#   region: ""                   # upper-case ISO 3166-1 alpha-2, e.g. SG
+#   refresh_interval_ms: 3600000 # how often the GPUs are read again
+#   validity_blocks: 1800        # 2..14400; re-signed at half of it

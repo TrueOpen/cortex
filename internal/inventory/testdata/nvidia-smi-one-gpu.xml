@@ -1,0 +1,30 @@
+<?xml version="1.0" ?>
+<!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v12.dtd">
+<nvidia_smi_log>
+	<timestamp>Mon Dec  1 08:00:00 2026</timestamp>
+	<driver_version>615.71.10</driver_version>
+	<cuda_version>13.4</cuda_version>
+	<attached_gpus>1</attached_gpus>
+	<gpu id="00000000:00:10.0">
+		<product_name>NVIDIA RTX PRO 6000 Blackwell Server Edition</product_name>
+		<product_brand>NVIDIA RTX</product_brand>
+		<uuid>GPU-11111111-2222-3333-4444-555555555555</uuid>
+		<minor_number>0</minor_number>
+		<fb_memory_usage>
+			<total>97887 MiB</total>
+			<reserved>585 MiB</reserved>
+			<used>89585 MiB</used>
+			<free>7717 MiB</free>
+		</fb_memory_usage>
+		<bar1_memory_usage>
+			<total>131072 MiB</total>
+			<used>1 MiB</used>
+			<free>131071 MiB</free>
+		</bar1_memory_usage>
+		<cc_protected_memory_usage>
+			<total>0 MiB</total>
+			<used>0 MiB</used>
+			<free>0 MiB</free>
+		</cc_protected_memory_usage>
+	</gpu>
+</nvidia_smi_log>
