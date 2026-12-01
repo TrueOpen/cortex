@@ -62,6 +62,48 @@ type Config struct {
 	Health            HealthConfig            `yaml:"health"`
 	ModelManifest     ModelManifestConfig     `yaml:"model_manifest"`
 	Dispatch          DispatchConfig          `yaml:"dispatch"`
+	Verifier          VerifierConfig          `yaml:"verifier"`
+}
+
+// AuditOnly reports a node that serves the audit capability and nothing else:
+// no model service, no inference, no logprob verification.
+func (c *Config) AuditOnly() bool { return c.Verifier.Audit.Enabled && c.Verifier.Audit.Only }
+
+// VerifierConfig groups the Verifier duties that need no model service.
+type VerifierConfig struct {
+	Audit AuditDutyConfig `yaml:"audit"`
+}
+
+// AuditDutyConfig is the audit capability: the node takes the anchor audit
+// panel rounds the chain assigns to it, hands them to the local Verifier
+// program through a spool directory, and commits to and then reveals the
+// verdict the program writes there, signed with the node's service key (the
+// logprob verification flow, with a verdict on the Worker's proof as the
+// result). It needs no engine and no GPU. Off by default.
+type AuditDutyConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// SpoolDir holds assignments/, votes/ and the ledger of committed rounds
+	// (verdicts and their salts). The Verifier program reads the first and
+	// writes the second.
+	SpoolDir string `yaml:"spool_dir"`
+	// PollMS paces the read of the chain's assignments and of the spool; 0 is
+	// 10000. Keep it well below the reveal window of a panel round times the
+	// block time.
+	PollMS uint64 `yaml:"poll_ms"`
+	// NodeHomes are additional chain node home directories to check for a
+	// block producer's key material. The node refuses to start with the audit
+	// capability on a machine where any is found.
+	NodeHomes []string `yaml:"node_homes"`
+	// Only makes the node an audit-only Verifier: it has no model service, its
+	// support declaration carries audit_capability alone, and it serves no
+	// inference and no logprob verification. local_identity.model_service_id
+	// and model_management are not needed.
+	Only bool `yaml:"only"`
+	// SubmitVotes is retired. It made the node broadcast the plain panel vote,
+	// a message the chain now refuses in every case; a panel verdict is
+	// committed and revealed by this node itself whenever the audit capability
+	// is on. A configuration that still sets it is refused.
+	SubmitVotes bool `yaml:"submit_votes"`
 }
 
 // DefaultHandraiseRootHistory bounds HeldRootDigests per Builder. It is a
@@ -124,8 +166,17 @@ type DispatchConfig struct {
 	AnchorMaxSequenceTokens uint64 `yaml:"anchor_max_sequence_tokens"`
 	// AnchorInputBytesPerToken is the bytes one prompt token is assumed to
 	// take in that comparison; 0 is 1, the bound that is certain.
-	AnchorInputBytesPerToken uint64               `yaml:"anchor_input_bytes_per_token"`
-	Stream                   DispatchStreamConfig `yaml:"stream"`
+	AnchorInputBytesPerToken uint64 `yaml:"anchor_input_bytes_per_token"`
+	// HonourChainPause makes the node ask the chain whether dispatch to it is
+	// paused (a late submission is pending, the bond is unbonding, the node
+	// is jailed) and, while it is, withdraw the standing handraise and refuse
+	// offers with the reason dispatch_paused; both resume when the chain
+	// clears the pause. It also logs when the period's order quota is used
+	// up. Off by default; on a chain without the query it changes nothing.
+	HonourChainPause bool `yaml:"honour_chain_pause"`
+	// ChainPauseRefreshMS is how old the chain's answer may be; 0 is 5000.
+	ChainPauseRefreshMS uint64               `yaml:"chain_pause_refresh_ms"`
+	Stream              DispatchStreamConfig `yaml:"stream"`
 	// ReceiptRescueMarginBlocks: blocks before infer_deadline_height an
 	// unaccepted receipt is self-submitted (CD §8.5, S5 Q11).
 	ReceiptRescueMarginBlocks uint64                 `yaml:"receipt_rescue_margin_blocks"`
@@ -392,7 +443,7 @@ func (c *Config) dispatchProblems() []string {
 	if s.ReconnectMinMS > maxDurationMS || s.ReconnectMaxMS > maxDurationMS {
 		problems = append(problems, fmt.Sprintf("dispatch.stream reconnect bounds are too large (at most %d)", maxDurationMS))
 	}
-	if c.ModelManagement.MaxConcurrency == 0 {
+	if c.ModelManagement.MaxConcurrency == 0 && !c.AuditOnly() {
 		problems = append(problems, "model_management.max_concurrency must be greater than zero when dispatch.builders is set: it is the standing handraise capacity")
 	}
 	// Without tx.enabled the node has no direct transaction path (a file://
@@ -1221,8 +1272,11 @@ func (c *Config) collectRequiredFields(modelTransport, inputResolver string) []r
 		required = append(required,
 			requiredField{field: "local_identity.operator_address", value: c.LocalIdentity.OperatorAddress, consumer: "taskdataauth"},
 			requiredField{field: "local_identity.service_key_ref", value: c.LocalIdentity.ServiceKeyRef, consumer: "signer"},
-			requiredField{field: "local_identity.model_service_id", value: c.LocalIdentity.ModelServiceID, consumer: "modelservice"},
 		)
+		if !c.AuditOnly() {
+			required = append(required,
+				requiredField{field: "local_identity.model_service_id", value: c.LocalIdentity.ModelServiceID, consumer: "modelservice"})
+		}
 		if c.Tx.Enabled {
 			required = append(required,
 				requiredField{field: "node.rest_endpoint", value: c.Node.RESTEndpoint, consumer: "chainclient"},
@@ -1243,6 +1297,15 @@ func (c *Config) Validate() error {
 	}
 	if problem := retiredDutiesProblem(c.LocalIdentity.Duties); problem != "" {
 		problems = append(problems, problem)
+	}
+	if c.Verifier.Audit.Enabled && strings.TrimSpace(c.Verifier.Audit.SpoolDir) == "" {
+		problems = append(problems, "verifier.audit.spool_dir is required when verifier.audit.enabled is true")
+	}
+	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Only {
+		problems = append(problems, "verifier.audit.only needs verifier.audit.enabled")
+	}
+	if c.Verifier.Audit.SubmitVotes {
+		problems = append(problems, "verifier.audit.submit_votes is retired: the chain refuses the plain panel vote; with verifier.audit.enabled this node commits to and reveals the Verifier program's verdict itself. Remove the setting")
 	}
 	// Backward compatibility: the deprecated evidence.* keys are accepted for one
 	// release. Any value set under evidence.* is copied into artifacts.* only

@@ -1,0 +1,886 @@
+package auditduty
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/verifier"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+// A Verifier panel round runs like a logprob verification round: three
+// Verifiers are drawn, each commits to its result, then reveals it. The
+// Runner does this node's part of it. The result itself, a verdict on the
+// Worker's proof, is made by the operator's local Verifier program and read
+// from the spool; the commit and the result are assembled, signed with the
+// service key and delivered by internal/verifier, the code a logprob round
+// uses.
+//
+// Rules the Runner keeps, whatever the chain or the program does:
+//
+//   - nothing is sent without a verdict file, and the Runner never makes up a
+//     verdict of its own, UNAVAILABLE included: no file by the commit deadline
+//     is this operator's own miss;
+//   - a verdict file read after the commit deadline is not used;
+//   - the salt and the verdict are stored durably before the commit is sent,
+//     so a restart between commit and reveal still reveals;
+//   - one commit per round: the first valid verdict file is final, and every
+//     later send repeats the stored commit;
+//   - only what was committed is revealed: the result is built from the stored
+//     verdict and salt and refused unless it opens the stored commit hash.
+
+// Chain is what the Runner reads from the chain.
+type Chain interface {
+	// PanelAssignments lists the open panel rounds the operator is a member of.
+	PanelAssignments(ctx context.Context, operatorAddress string) ([]chainclient.PanelAssignment, error)
+	// CommittedHeight is the last committed block height.
+	CommittedHeight(ctx context.Context) (uint64, error)
+	// PanelRevealWindow is the length of the reveal phase of the task's panel
+	// rounds.
+	PanelRevealWindow(ctx context.Context, taskID string) (uint64, error)
+	// TaskReceiptFacts serves the task's accepted_task_hash and
+	// generation_params_digest.
+	TaskReceiptFacts(ctx context.Context, taskID string) (chainclient.TaskReceiptFactsAnswer, error)
+	// AnchorAudit reads a task's audit row; chainclient.ErrNotFound when the
+	// chain no longer holds it.
+	AnchorAudit(ctx context.Context, taskID string) (*taskv1.AnchorAuditState, error)
+	// VerifyCommit reads one member's commit row of a round
+	// (task.v1.Query/VerifyCommit, which answers every panel round the audit
+	// row records); chainclient.ErrNotFound when the member has none.
+	VerifyCommit(ctx context.Context, taskID string, verifyRound uint32, verifierOperator string) (chainclient.VerifyCommitSnapshot, error)
+}
+
+// VerifierSource returns the Verifier that signs and delivers for this node
+// now: its current service key binding and its commit and result exits. It
+// fails while the node's service identity is not confirmed.
+type VerifierSource func(ctx context.Context) (*verifier.Verifier, uint64, error)
+
+// Config is what a Runner needs.
+type Config struct {
+	ChainID  string
+	Operator string
+	Chain    Chain
+	Spool    *Spool
+	// Verifier builds the signing and delivering Verifier and reports the
+	// current service_authorization_nonce.
+	Verifier  VerifierSource
+	PollEvery time.Duration
+	Logger    *slog.Logger
+}
+
+// DefaultPollEvery paces the assignment poll.
+const DefaultPollEvery = 10 * time.Second
+
+// ledgerLimit bounds the rounds remembered after they closed.
+const ledgerLimit = 4096
+
+// Reasons a round is closed for this node without a revealed verdict.
+const (
+	closedNoVerdict    = "no_verdict_file_by_commit_deadline"
+	closedLateVerdict  = "verdict_file_after_commit_deadline"
+	closedCommitMissed = "commit_not_accepted_by_commit_deadline"
+	closedRevealMissed = "result_not_accepted_by_round_end"
+	closedByChain      = "round_closed_by_chain"
+)
+
+// Runner moves assignments into the spool and commits to and reveals the
+// verdicts the Verifier program writes there.
+type Runner struct {
+	cfg Config
+	log *slog.Logger
+
+	stepMu sync.Mutex // one Step at a time
+	mu     sync.Mutex // the ledger
+	ledger ledger
+	wake   chan struct{}
+	// refused remembers the files already reported, by digest, so a bad file
+	// is logged once and not at every poll.
+	refused     map[string]string
+	unsupported bool
+	// sendAfter holds back the next send of a round's commit ("c:"+key) or
+	// result ("r:"+key): after a failure, with a growing delay, so a send the
+	// chain refuses is not paid for at every poll; and after a relayed send,
+	// until the chain had time to show it.
+	sendAfter map[string]time.Time
+	failures  map[string]int
+	now       func() time.Time
+}
+
+// relayRecheck is how long a relayed commit or result is given to appear on
+// chain before it is handed to the relay again.
+const relayRecheck = 30 * time.Second
+
+// maxSendBackoff bounds the delay between two failed sends of one message.
+const maxSendBackoff = time.Minute
+
+func (r *Runner) due(slot string) bool { return !r.now().Before(r.sendAfter[slot]) }
+
+// noteSend records the outcome of a send: a failure backs off, a relayed send
+// that the chain has not confirmed waits relayRecheck, anything else clears.
+func (r *Runner) noteSend(slot string, err error, unconfirmed bool) {
+	switch {
+	case err != nil:
+		r.failures[slot]++
+		delay := r.cfg.PollEvery << min(r.failures[slot]-1, 6)
+		if delay > maxSendBackoff {
+			delay = maxSendBackoff
+		}
+		r.sendAfter[slot] = r.now().Add(delay)
+	case unconfirmed:
+		r.sendAfter[slot] = r.now().Add(relayRecheck)
+	default:
+		delete(r.sendAfter, slot)
+		delete(r.failures, slot)
+	}
+}
+
+type ledgerEntry struct {
+	// Issued is set once the assignment was written for the program.
+	Issued bool `json:"issued"`
+	// Seq orders entries for pruning.
+	Seq uint64 `json:"seq"`
+
+	AssignmentHeight   uint64 `json:"assignment_height,omitempty"`
+	VoteDeadlineHeight uint64 `json:"vote_deadline_height,omitempty"`
+	CommitDeadline     uint64 `json:"commit_deadline_height,omitempty"`
+
+	// Verdict is the first valid verdict file read for the round; it is final.
+	Verdict *VerdictFile `json:"verdict,omitempty"`
+	// FileDigest is the SHA-256 of that file's bytes.
+	FileDigest string `json:"file_digest,omitempty"`
+	// Salt, TaskHash and CommitHash are fixed with the verdict and never change.
+	Salt       string `json:"salt,omitempty"`
+	TaskHash   string `json:"task_hash,omitempty"`
+	CommitHash string `json:"commit_hash,omitempty"`
+	// Commit is the signed commit as it is sent; a resend repeats it.
+	Commit *nodewire.VerifyCommitV1 `json:"commit,omitempty"`
+	// CommitSent: the commit was handed to an exit. CommitAccepted: the chain
+	// holds it (an accepted transaction of this node, or the chain's event).
+	CommitSent     bool `json:"commit_sent,omitempty"`
+	CommitAccepted bool `json:"commit_accepted,omitempty"`
+
+	// RevealWindow is R, the length of the round's reveal phase; the commit
+	// deadline is the vote deadline minus R.
+	RevealWindow uint64 `json:"reveal_window_blocks,omitempty"`
+	// RevealOpen is set by the chain's reveal-phase event of the round, or
+	// derived from the members' commit rows when every member has committed.
+	RevealOpen     bool   `json:"reveal_open,omitempty"`
+	RevealDeadline uint64 `json:"reveal_deadline_height,omitempty"`
+	// Receipt is the signed result as it is sent.
+	Receipt        *nodewire.ResultReceiptV3 `json:"receipt,omitempty"`
+	RevealSent     bool                      `json:"reveal_sent,omitempty"`
+	RevealAccepted bool                      `json:"reveal_accepted,omitempty"`
+
+	// Closed is why nothing more is sent for the round, when that is so.
+	Closed string `json:"closed,omitempty"`
+}
+
+type ledger struct {
+	Next   uint64                  `json:"next"`
+	Rounds map[string]*ledgerEntry `json:"rounds"`
+}
+
+// NewRunner loads the ledger kept in the spool directory, so a verdict stays
+// final and a committed round is still revealed after a restart.
+func NewRunner(cfg Config) (*Runner, error) {
+	if cfg.Chain == nil || cfg.Spool == nil || cfg.Operator == "" || cfg.ChainID == "" || cfg.Verifier == nil {
+		return nil, errors.New("audit duty needs the chain reader, a spool, the chain id, the operator address and the signing Verifier")
+	}
+	if cfg.PollEvery <= 0 {
+		cfg.PollEvery = DefaultPollEvery
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	r := &Runner{
+		cfg: cfg, log: cfg.Logger.With("component", "audit-duty"), ledger: ledger{Rounds: map[string]*ledgerEntry{}},
+		wake: make(chan struct{}, 1), refused: map[string]string{},
+		sendAfter: map[string]time.Time{}, failures: map[string]int{}, now: time.Now,
+	}
+	body, err := os.ReadFile(r.ledgerPath())
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, fmt.Errorf("audit duty ledger: %w", err)
+	default:
+		if err := json.Unmarshal(body, &r.ledger); err != nil {
+			return nil, fmt.Errorf("audit duty ledger %s is unreadable; it holds the salts of committed rounds, so it is not rebuilt silently: %w", r.ledgerPath(), err)
+		}
+		if r.ledger.Rounds == nil {
+			r.ledger.Rounds = map[string]*ledgerEntry{}
+		}
+	}
+	return r, nil
+}
+
+func (r *Runner) ledgerPath() string { return filepath.Join(r.cfg.Spool.dir, "ledger.json") }
+
+// Run polls until ctx ends. A failed step is logged and retried; it never
+// ends the node.
+func (r *Runner) Run(ctx context.Context) error {
+	r.log.Info("audit capability is on: this node takes panel assignments, hands them to the local Verifier program, "+
+		"and commits to and reveals the verdicts the program writes", "spool_dir", r.cfg.Spool.dir)
+	t := time.NewTicker(r.cfg.PollEvery)
+	defer t.Stop()
+	for {
+		if err := r.Step(ctx); err != nil && ctx.Err() == nil {
+			r.log.Warn("audit duty step failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		case <-r.wake:
+		}
+	}
+}
+
+// ObserveEvent takes the chain's accepted-commit and reveal-phase events. The
+// reveal phase of a round starts in the block the last member commits, which
+// can be long before the commit deadline. The event is the quick way a
+// Verifier learns it (as in a logprob round); the members' commit rows are the
+// way that does not depend on receiving it (see everyMemberCommitted). An
+// event of a round this node holds no verdict for changes nothing.
+func (r *Runner) ObserveEvent(_ context.Context, event chainclient.KeeperEvent) error {
+	round, err := strconv.ParseUint(strings.TrimSpace(event.Attributes["verify_round"]), 10, 32)
+	if err != nil || round < 2 || event.TaskID == "" {
+		return nil
+	}
+	key := roundKey(event.TaskID, uint32(round))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.ledger.Rounds[key]
+	if e == nil || e.Verdict == nil {
+		return nil
+	}
+	changed := false
+	switch event.Type {
+	case chainclient.KeeperEventCommitAccepted:
+		if event.Verifier == r.cfg.Operator && !e.CommitAccepted {
+			e.CommitSent, e.CommitAccepted, changed = true, true, true
+		}
+	case chainclient.KeeperEventRevealPhaseStarted:
+		if !e.RevealOpen {
+			e.RevealOpen, changed = true, true
+			e.RevealDeadline, _ = strconv.ParseUint(strings.TrimSpace(event.Attributes["reveal_deadline_height"]), 10, 64)
+			r.log.Info("the chain opened the reveal phase of a panel round", "task_id", event.TaskID, "verify_round", round,
+				"reveal_deadline_height", e.RevealDeadline)
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := r.saveLocked(); err != nil {
+		return err
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Step runs one poll: new assignments in, verdict files read, commits and
+// results sent, finished rounds cleared.
+func (r *Runner) Step(ctx context.Context) error {
+	r.stepMu.Lock()
+	defer r.stepMu.Unlock()
+	rows, err := r.cfg.Chain.PanelAssignments(ctx, r.cfg.Operator)
+	if errors.Is(err, chainclient.ErrQueryUnsupported) {
+		if !r.unsupported {
+			r.unsupported = true
+			r.log.Warn("this chain does not serve panel assignments; the audit capability is idle until it does")
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read panel assignments: %w", err)
+	}
+	r.unsupported = false
+	height, err := r.cfg.Chain.CommittedHeight(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain height: %w", err)
+	}
+	open := map[string]bool{}
+	var firstErr error
+	for _, row := range rows {
+		key := roundKey(row.TaskID, row.PanelRound)
+		if open[key] {
+			continue // the same round listed twice in one answer
+		}
+		open[key] = true
+		if err := r.stepRound(ctx, key, row, height); err != nil {
+			r.log.Warn("panel round step failed; it is retried at the next poll", "task_id", row.TaskID, "panel_round", row.PanelRound, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if err := r.clearFinished(ctx, open); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// stepRound advances one open round as far as it can go at this height.
+func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.PanelAssignment, height uint64) error {
+	written, err := r.cfg.Spool.PutAssignment(AssignmentFile{
+		Version: ProtocolVersion, ChainID: r.cfg.ChainID, VerifierOperator: r.cfg.Operator,
+		TaskID: row.TaskID, PanelRound: row.PanelRound, Kind: row.Kind,
+		AssignmentHeight: row.AssignmentHeight, VoteDeadlineHeight: row.VoteDeadlineHeight,
+		ModelID: row.ModelID, ProfileVersion: row.ProfileVersion, RegistrationHash: row.RegistrationHash,
+		AuditB64: EncodeAudit(row.Audit),
+	})
+	if err != nil {
+		return err
+	}
+	if written {
+		r.log.Info("panel assignment handed to the Verifier program", "task_id", row.TaskID, "panel_round", row.PanelRound,
+			"vote_deadline_height", row.VoteDeadlineHeight)
+	}
+	e, err := r.update(key, func(e *ledgerEntry) bool {
+		if e.Issued && e.AssignmentHeight == row.AssignmentHeight && e.VoteDeadlineHeight == row.VoteDeadlineHeight {
+			return false
+		}
+		e.Issued, e.AssignmentHeight, e.VoteDeadlineHeight = true, row.AssignmentHeight, row.VoteDeadlineHeight
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if e.Closed != "" || e.RevealAccepted {
+		return nil
+	}
+	if row.AssignmentHeight == 0 || row.VoteDeadlineHeight == 0 {
+		return nil // the round is listed before its draw
+	}
+	if e.CommitDeadline == 0 {
+		window, err := r.cfg.Chain.PanelRevealWindow(ctx, row.TaskID)
+		if err != nil {
+			return fmt.Errorf("read the reveal window: %w", err)
+		}
+		deadline := chainclient.PanelCommitDeadline(row.AssignmentHeight, row.VoteDeadlineHeight, window)
+		if e, err = r.update(key, func(e *ledgerEntry) bool {
+			e.CommitDeadline, e.RevealWindow = deadline, row.VoteDeadlineHeight-deadline
+			return true
+		}); err != nil {
+			return err
+		}
+	}
+	var audit taskv1.AnchorAuditState
+	if err := proto.Unmarshal(row.Audit, &audit); err != nil {
+		return fmt.Errorf("decode the audit row: %w", err)
+	}
+	if e.Verdict == nil {
+		if e, err = r.takeVerdict(ctx, key, row, &audit, e, height); err != nil || e.Verdict == nil {
+			return err
+		}
+	} else {
+		r.refuseSecondVerdict(key, e)
+	}
+	round := verifier.PanelRound{
+		TaskID: row.TaskID, VerifyRound: row.PanelRound, CommitDeadlineHeight: e.CommitDeadline, VerifyDeadlineHeight: row.VoteDeadlineHeight,
+	}
+	if round.TaskHash, err = hex.DecodeString(e.TaskHash); err != nil {
+		return fmt.Errorf("ledger task hash: %w", err)
+	}
+	if !e.CommitAccepted && r.due("c:"+key) {
+		e, err = r.commit(ctx, key, round, e, height)
+		r.noteSend("c:"+key, err, e.CommitSent && !e.CommitAccepted)
+		if err != nil {
+			return err
+		}
+	}
+	if !e.CommitSent || e.Closed != "" || !r.due("r:"+key) {
+		return nil
+	}
+	e, err = r.reveal(ctx, key, round, &audit, e, height)
+	r.noteSend("r:"+key, err, e.RevealSent && !e.RevealAccepted)
+	return err
+}
+
+// takeVerdict reads the round's verdict file. A valid file read no later than
+// the commit deadline becomes the round's verdict, with a fresh salt, and is
+// stored before anything is sent.
+func (r *Runner) takeVerdict(ctx context.Context, key string, row chainclient.PanelAssignment, audit *taskv1.AnchorAuditState, e ledgerEntry, height uint64) (ledgerEntry, error) {
+	file, raw, found, readErr := r.cfg.Spool.Verdict(key)
+	if !found {
+		if height > e.CommitDeadline {
+			r.log.Warn("no verdict file by the commit deadline: nothing is sent for this round (this operator's own miss)",
+				"task_id", row.TaskID, "panel_round", row.PanelRound, "commit_deadline_height", e.CommitDeadline, "height", height)
+			return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedNoVerdict; return true })
+		}
+		return e, nil
+	}
+	digest := sha256.Sum256(raw)
+	fileDigest := hex.EncodeToString(digest[:])
+	if readErr == nil {
+		readErr = file.Validate(r.cfg.ChainID, r.cfg.Operator)
+	}
+	if readErr == nil {
+		readErr = file.MatchesAudit(audit.GetOpeningHash(), audit.GetWorkerProofHash(), audit.GetPositions())
+	}
+	if readErr != nil {
+		if r.refused[key] != fileDigest {
+			r.refused[key] = fileDigest
+			r.log.Error("verdict file from the Verifier program refused; it is not repaired and nothing is sent for it",
+				"file", key+".json", "error", readErr)
+		}
+		if height > e.CommitDeadline {
+			return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedNoVerdict; return true })
+		}
+		return e, nil
+	}
+	if height > e.CommitDeadline {
+		r.log.Error("verdict file appeared after the commit deadline: nothing is sent for this round",
+			"task_id", row.TaskID, "panel_round", row.PanelRound, "commit_deadline_height", e.CommitDeadline, "height", height)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedLateVerdict; return true })
+	}
+	facts, err := r.cfg.Chain.TaskReceiptFacts(ctx, row.TaskID)
+	if err != nil {
+		return e, fmt.Errorf("read the task facts: %w", err)
+	}
+	if facts.TaskID != row.TaskID || len(facts.AcceptedTaskHash) != 32 {
+		return e, fmt.Errorf("the chain answered the task facts of another task or without an accepted task hash")
+	}
+	v, _, err := r.cfg.Verifier(ctx)
+	if err != nil {
+		return e, err
+	}
+	verdict, err := file.ProofVerdict()
+	if err != nil {
+		return e, err
+	}
+	salt, err := verifier.NewPanelSalt()
+	if err != nil {
+		return e, err
+	}
+	round := verifier.PanelRound{TaskID: row.TaskID, VerifyRound: row.PanelRound, TaskHash: facts.AcceptedTaskHash}
+	valueRoot, commitHash, err := v.PanelCommitment(round, verdict, salt)
+	if err != nil {
+		return e, err
+	}
+	if hex.EncodeToString(valueRoot[:]) != file.VerifierValueRoot {
+		return e, fmt.Errorf("the value root derived for the commit is not the verdict file's")
+	}
+	r.log.Info("verdict received from the Verifier program", "task_id", row.TaskID, "panel_round", row.PanelRound, "vote", file.Vote,
+		"commit_hash", commitHash.String())
+	return r.update(key, func(e *ledgerEntry) bool {
+		if e.Verdict != nil {
+			return false
+		}
+		e.Verdict, e.FileDigest = &file, fileDigest
+		e.Salt, e.TaskHash, e.CommitHash = hex.EncodeToString(salt[:]), hex.EncodeToString(facts.AcceptedTaskHash), hex.EncodeToString(commitHash[:])
+		return true
+	})
+}
+
+// refuseSecondVerdict reports a verdict file that differs from the one the
+// round's verdict was taken from.
+func (r *Runner) refuseSecondVerdict(key string, e ledgerEntry) {
+	_, raw, found, _ := r.cfg.Spool.Verdict(key)
+	if !found {
+		return
+	}
+	digest := sha256.Sum256(raw)
+	if got := hex.EncodeToString(digest[:]); got != e.FileDigest && r.refused[key] != got {
+		r.refused[key] = got
+		r.log.Error("a different verdict file for a round that already has one refused: a verdict is final",
+			"file", key+".json", "kept", e.Verdict.Vote)
+	}
+}
+
+// commit sends the round's commit. It is signed once and stored before it is
+// sent; a later attempt repeats the stored commit (the chain answers a repeat
+// with a no-op) unless the service key binding changed, in which case the
+// same commit hash is signed again.
+func (r *Runner) commit(ctx context.Context, key string, round verifier.PanelRound, e ledgerEntry, height uint64) (ledgerEntry, error) {
+	if e.CommitSent {
+		// Handed to an exit before (a relay, or a send before a restart): the
+		// chain's commit row answers whether it landed, without waiting for
+		// the accepted-commit event.
+		if _, row := r.commitRow(ctx, round.TaskID, round.VerifyRound, r.cfg.Operator); row == rowFound {
+			r.log.Info("panel commit found on chain", "task_id", round.TaskID, "panel_round", round.VerifyRound)
+			return r.update(key, func(e *ledgerEntry) bool { e.CommitAccepted = true; return true })
+		} else if row == rowAbsent && height > e.CommitDeadline {
+			r.log.Error("the commit is not on chain and the commit deadline has passed: nothing more is sent for this round",
+				"task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_deadline_height", e.CommitDeadline, "height", height)
+			return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedCommitMissed; return true })
+		}
+	}
+	if height > e.CommitDeadline {
+		if e.CommitSent {
+			return e, nil // the chain did not say; the reveal step finds out whether it landed
+		}
+		r.log.Error("the commit was not accepted by the commit deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_deadline_height", e.CommitDeadline, "height", height)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedCommitMissed; return true })
+	}
+	v, nonce, err := r.cfg.Verifier(ctx)
+	if err != nil {
+		return e, err
+	}
+	commitHash, err := hashFromHex(e.CommitHash)
+	if err != nil {
+		return e, err
+	}
+	if e.Commit == nil || e.Commit.ServiceAuthorizationNonce != nonce {
+		signed, err := v.SignPanelCommit(ctx, round, commitHash)
+		if err != nil {
+			return e, err
+		}
+		if e, err = r.update(key, func(e *ledgerEntry) bool { e.Commit = &signed; return true }); err != nil {
+			return e, err
+		}
+	}
+	delivery, err := v.DeliverPanelCommit(ctx, round, *e.Commit)
+	if err != nil && !alreadyOnChain(err) {
+		return e, fmt.Errorf("deliver the commit: %w", err)
+	}
+	accepted := delivery.ChainAccepted || err != nil
+	r.log.Info("panel commit sent", "task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_hash", e.CommitHash,
+		"relayed", delivery.Relayed, "chain_accepted", accepted, "tx_hash", delivery.TxHash)
+	return r.update(key, func(e *ledgerEntry) bool {
+		e.CommitSent = true
+		e.CommitAccepted = e.CommitAccepted || accepted
+		return true
+	})
+}
+
+// reveal sends the round's result once the reveal phase is open: the chain
+// announced it, the commit deadline has passed, or another member's result is
+// already on chain.
+func (r *Runner) reveal(ctx context.Context, key string, round verifier.PanelRound, audit *taskv1.AnchorAuditState, e ledgerEntry, height uint64) (ledgerEntry, error) {
+	var others bool
+	var members []string
+	var closedHeight uint64
+	for _, state := range audit.GetPanelRounds() {
+		if state.GetPanelRound() != round.VerifyRound {
+			continue
+		}
+		members, closedHeight = state.GetMembers(), state.GetClosedHeight()
+		for _, vote := range state.GetVotes() {
+			if vote.GetVerifierOperatorAddress() == r.cfg.Operator {
+				return r.update(key, func(e *ledgerEntry) bool { e.RevealSent, e.RevealAccepted = true, true; return true })
+			}
+			others = true
+		}
+	}
+	if closedHeight != 0 {
+		r.log.Error("the chain closed the round before this node's result was accepted", "task_id", round.TaskID,
+			"panel_round", round.VerifyRound, "closed_height", closedHeight)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedByChain; return true })
+	}
+	if !e.RevealOpen && height <= e.CommitDeadline && !others {
+		if !e.CommitAccepted {
+			return e, nil
+		}
+		start, ok := r.everyMemberCommitted(ctx, round, members)
+		if !ok {
+			return e, nil
+		}
+		deadline := min(start+e.revealWindow(round), round.VerifyDeadlineHeight)
+		r.log.Info("every member committed: the reveal phase of the panel round is open", "task_id", round.TaskID,
+			"panel_round", round.VerifyRound, "reveal_phase_start_height", start, "reveal_deadline_height", deadline)
+		var err error
+		if e, err = r.update(key, func(e *ledgerEntry) bool { e.RevealOpen, e.RevealDeadline = true, deadline; return true }); err != nil {
+			return e, err
+		}
+	}
+	last := round.VerifyDeadlineHeight
+	if e.RevealOpen && e.RevealDeadline != 0 && e.RevealDeadline < last {
+		last = e.RevealDeadline
+	}
+	if height > last {
+		r.log.Error("the result was not accepted by the end of the reveal phase", "task_id", round.TaskID, "panel_round", round.VerifyRound,
+			"reveal_deadline_height", last, "height", height)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedRevealMissed; return true })
+	}
+	v, nonce, err := r.cfg.Verifier(ctx)
+	if err != nil {
+		return e, err
+	}
+	if e.Receipt == nil || e.Receipt.ServiceAuthorizationNonce != nonce {
+		facts, err := r.cfg.Chain.TaskReceiptFacts(ctx, round.TaskID)
+		if err != nil {
+			return e, fmt.Errorf("read the task facts: %w", err)
+		}
+		if facts.TaskID != round.TaskID {
+			return e, fmt.Errorf("the chain answered the task facts of another task")
+		}
+		round.GenerationParamsDigest = facts.GenerationParamsDigest
+		verdict, err := e.Verdict.ProofVerdict()
+		if err != nil {
+			return e, err
+		}
+		salt, err := hashFromHex(e.Salt)
+		if err != nil {
+			return e, err
+		}
+		committed, err := hashFromHex(e.CommitHash)
+		if err != nil {
+			return e, err
+		}
+		receipt, err := v.SignPanelResult(ctx, round, verdict, salt, committed)
+		if err != nil {
+			return e, err
+		}
+		if e, err = r.update(key, func(e *ledgerEntry) bool { e.Receipt = &receipt; return true }); err != nil {
+			return e, err
+		}
+	}
+	delivery, err := v.DeliverPanelResult(ctx, round, *e.Receipt)
+	if err != nil && !alreadyOnChain(err) {
+		// Not marked sent: the next poll tries again while the round is open.
+		return e, fmt.Errorf("deliver the result: %w", err)
+	}
+	accepted := delivery.ChainAccepted || err != nil
+	r.log.Info("panel result sent", "task_id", round.TaskID, "panel_round", round.VerifyRound, "vote", e.Verdict.Vote,
+		"relayed", delivery.Relayed, "chain_accepted", accepted, "tx_hash", delivery.TxHash)
+	return r.update(key, func(e *ledgerEntry) bool {
+		e.RevealSent = true
+		e.RevealAccepted = e.RevealAccepted || accepted
+		return true
+	})
+}
+
+// rowState is what the chain said about one member's commit row.
+type rowState int
+
+const (
+	// rowUnknown: the chain did not answer for this round (a node before panel
+	// rounds became queryable answers only rounds 1 and 2) or the read failed.
+	// It changes nothing: the Runner keeps to the chain's events.
+	rowUnknown rowState = iota
+	rowAbsent
+	rowFound
+)
+
+// commitRow reads one member's commit row of a round.
+func (r *Runner) commitRow(ctx context.Context, taskID string, round uint32, member string) (uint64, rowState) {
+	row, err := r.cfg.Chain.VerifyCommit(ctx, taskID, round, member)
+	switch {
+	case err == nil:
+		return row.CommitHeight, rowFound
+	case errors.Is(err, chainclient.ErrNotFound):
+		return 0, rowAbsent
+	default:
+		r.log.Debug("panel commit row not readable; relying on the chain's events", "task_id", taskID, "panel_round", round,
+			"member", member, "error", err)
+		return 0, rowUnknown
+	}
+}
+
+// everyMemberCommitted derives the start of the reveal phase from the chain's
+// commit rows, as the chain itself does: once every member of the round has a
+// commit, the reveal phase starts at the highest commit height. It is how a
+// node that missed the reveal-phase event, or was down when it was emitted,
+// still reveals in time.
+func (r *Runner) everyMemberCommitted(ctx context.Context, round verifier.PanelRound, members []string) (uint64, bool) {
+	if len(members) == 0 {
+		return 0, false
+	}
+	var start uint64
+	for _, member := range members {
+		height, row := r.commitRow(ctx, round.TaskID, round.VerifyRound, member)
+		if row != rowFound {
+			return 0, false
+		}
+		start = max(start, height)
+	}
+	return start, true
+}
+
+// revealWindow is R of the round. A ledger written before R was recorded
+// derives it from the two deadlines it holds.
+func (e ledgerEntry) revealWindow(round verifier.PanelRound) uint64 {
+	if e.RevealWindow != 0 {
+		return e.RevealWindow
+	}
+	return round.VerifyDeadlineHeight - e.CommitDeadline
+}
+
+// alreadyOnChain reports the chain's refusal of a commit or result of this
+// Verifier that differs only in its signature from the one it already holds
+// (a re-signed repeat after a key rotation). The content cannot differ: both
+// were built from the one stored verdict and salt.
+func alreadyOnChain(err error) bool {
+	text := err.Error()
+	return strings.Contains(text, "conflicting verify commit replay") || strings.Contains(text, "conflicting verify result replay")
+}
+
+// clearFinished removes the files of rounds the chain no longer lists once the
+// task's audit is final (or gone), and prunes the ledger.
+func (r *Runner) clearFinished(ctx context.Context, open map[string]bool) error {
+	assignments, err := r.cfg.Spool.AssignmentKeys()
+	if err != nil {
+		return err
+	}
+	verdicts, err := r.cfg.Spool.VerdictKeys()
+	if err != nil {
+		return err
+	}
+	final := map[string]bool{}
+	isFinal := func(key string) bool {
+		taskID, _, _ := strings.Cut(key, "-")
+		if done, seen := final[taskID]; seen {
+			return done
+		}
+		audit, err := r.cfg.Chain.AnchorAudit(ctx, taskID)
+		done := errors.Is(err, chainclient.ErrNotFound) || (err == nil && audit.GetResultHeight() != 0)
+		final[taskID] = done
+		return done
+	}
+	for _, key := range assignments {
+		if !open[key] && isFinal(key) {
+			if err := r.cfg.Spool.RemoveAssignment(key); err != nil {
+				return err
+			}
+		}
+	}
+	for _, key := range verdicts {
+		r.mu.Lock()
+		_, issued := r.ledger.Rounds[key]
+		r.mu.Unlock()
+		if !open[key] && !issued {
+			if r.refused[key] != "unassigned" {
+				r.refused[key] = "unassigned"
+				r.log.Error("verdict file for a round this node was never assigned refused", "file", key+".json")
+			}
+			continue
+		}
+		if !open[key] && isFinal(key) {
+			if err := r.cfg.Spool.RemoveVerdict(key); err != nil {
+				return err
+			}
+			delete(r.refused, key)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.ledger.Rounds) <= ledgerLimit {
+		return nil
+	}
+	type aged struct {
+		key string
+		seq uint64
+	}
+	var closed []aged
+	for key, e := range r.ledger.Rounds {
+		if !open[key] {
+			closed = append(closed, aged{key, e.Seq})
+		}
+	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].seq < closed[j].seq })
+	for i := 0; i < len(closed) && len(r.ledger.Rounds) > ledgerLimit; i++ {
+		delete(r.ledger.Rounds, closed[i].key)
+	}
+	return r.saveLocked()
+}
+
+// update changes one ledger entry and stores the ledger before it returns, so
+// what a caller sends next is already durable. change reports whether it
+// changed anything. The returned entry is a copy.
+func (r *Runner) update(key string, change func(*ledgerEntry) bool) (ledgerEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.ledger.Rounds[key]
+	created := e == nil
+	if created {
+		r.ledger.Next++
+		e = &ledgerEntry{Seq: r.ledger.Next}
+		r.ledger.Rounds[key] = e
+	}
+	if change(e) || created {
+		if err := r.saveLocked(); err != nil {
+			return *e, err
+		}
+	}
+	return *e, nil
+}
+
+// saveLocked writes the ledger and syncs it to disk before renaming it into
+// place: the salt of a commit must survive a crash that follows the send.
+func (r *Runner) saveLocked() error {
+	body, err := json.Marshal(r.ledger)
+	if err != nil {
+		return err
+	}
+	tmp := r.ledgerPath() + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("audit duty ledger: %w", err)
+	}
+	if _, err = f.Write(body); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("audit duty ledger: %w", err)
+	}
+	if err := os.Rename(tmp, r.ledgerPath()); err != nil {
+		return fmt.Errorf("audit duty ledger: %w", err)
+	}
+	if dir, err := os.Open(r.cfg.Spool.dir); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
+}
+
+func hashFromHex(text string) (codec.Hash, error) {
+	raw, err := hex.DecodeString(text)
+	if err != nil || len(raw) != 32 {
+		return codec.Hash{}, fmt.Errorf("ledger value %q is not a 32-byte hash", text)
+	}
+	return codec.Hash(raw), nil
+}
+
+// RoundState is what the Runner holds for one round, for the operator and for
+// tests.
+type RoundState struct {
+	Vote           string
+	CommitHash     string
+	CommitSent     bool
+	CommitAccepted bool
+	RevealSent     bool
+	RevealAccepted bool
+	Closed         string
+}
+
+// Recorded returns the state kept for a round; ok is false when the round has
+// no verdict and is not closed.
+func (r *Runner) Recorded(taskID string, round uint32) (RoundState, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.ledger.Rounds[roundKey(taskID, round)]
+	if e == nil || (e.Verdict == nil && e.Closed == "") {
+		return RoundState{}, false
+	}
+	state := RoundState{
+		CommitHash: e.CommitHash, CommitSent: e.CommitSent, CommitAccepted: e.CommitAccepted,
+		RevealSent: e.RevealSent, RevealAccepted: e.RevealAccepted, Closed: e.Closed,
+	}
+	if e.Verdict != nil {
+		state.Vote = e.Verdict.Vote
+	}
+	return state, true
+}

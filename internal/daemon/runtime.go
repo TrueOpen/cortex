@@ -113,6 +113,10 @@ type Runtime struct {
 	// lastReady is the last CheckWorkloadReadiness verdict.
 	lastReady atomic.Bool
 
+	// verifyRoundObserver is the audit duty's view of accepted-commit and
+	// reveal-phase events (SetVerifyRoundObserver).
+	verifyRoundObserver *verifyRoundObserverSlot
+
 	// anchorAdmission is the ADR-0040 admission gate, built on first use.
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
@@ -393,12 +397,14 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	}
 
 	var reconciler *Reconciler
+	verifyRoundObserver := &verifyRoundObserverSlot{}
 	if cfg.UsesRealDependencies() && deps.Keeper != nil {
 		taskReader, _ := deps.Keeper.(KeeperTaskReader)
 		modelReader, _ := deps.Keeper.(KeeperModelRegistryReader)
 		reconciler = NewReconciler(ReconcilerOptions{
-			TaskReader:  taskReader,
-			ModelReader: modelReader,
+			TaskReader:         taskReader,
+			ModelReader:        modelReader,
+			OnVerifyRoundEvent: verifyRoundObserver.observe,
 			// Quarantined events are skipped so the cursor can advance past
 			// permanent chain history the node cannot parse. Skipping silently
 			// would hide a contract mismatch, so log every one.
@@ -583,6 +589,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	}
 
 	runtime := &Runtime{
+		verifyRoundObserver:         verifyRoundObserver,
 		Store:                       db,
 		Dependencies:                deps,
 		KeeperEvents:                keeperEvents,
@@ -637,4 +644,30 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		}
 	}
 	return runtime, nil
+}
+
+// verifyRoundObserverSlot lets a consumer built after the Runtime (the audit
+// duty) receive the reconciler's accepted-commit and reveal-phase events.
+type verifyRoundObserverSlot struct {
+	fn atomic.Pointer[func(context.Context, chainclient.KeeperEvent) error]
+}
+
+func (s *verifyRoundObserverSlot) observe(ctx context.Context, event chainclient.KeeperEvent) error {
+	if s == nil {
+		return nil
+	}
+	if fn := s.fn.Load(); fn != nil {
+		return (*fn)(ctx, event)
+	}
+	return nil
+}
+
+// SetVerifyRoundObserver registers the consumer of the chain's accepted-commit
+// and reveal-phase events. An error it returns stops the event page, so the
+// event is delivered again.
+func (r *Runtime) SetVerifyRoundObserver(fn func(context.Context, chainclient.KeeperEvent) error) {
+	if r == nil || r.verifyRoundObserver == nil || fn == nil {
+		return
+	}
+	r.verifyRoundObserver.fn.Store(&fn)
 }

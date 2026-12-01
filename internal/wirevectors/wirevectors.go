@@ -33,12 +33,12 @@ import (
 // is the version go.mod pins.
 // Raising the go.mod dependency without recopying these is a drift this
 // constant makes visible in a diff.
-const WireVersion = "v0.6.1"
+const WireVersion = "v0.6.2"
 
 // WireCommit is the commit the WireVersion tag points to.
-const WireCommit = "b1f470f4030cf9d23f2ebe1e42665b5bf24609e2"
+const WireCommit = "ac563a9ebbd72205adf0627c9c52caf1c874fe9a"
 
-//go:embed testdata/v0.6.1
+//go:embed testdata/v0.6.2
 var released embed.FS
 
 // vectorSet is one embedded copy of wire's testdata and the checksum of the
@@ -51,8 +51,8 @@ type vectorSet struct {
 }
 
 var releasedSet = vectorSet{
-	fs: released, dir: "testdata/v0.6.1", version: WireVersion,
-	manifestSum: "76ae4848136e791dbda306f5b26c38be4800c18ea84fc3a9fd3f97be9ac6440f",
+	fs: released, dir: "testdata/v0.6.2", version: WireVersion,
+	manifestSum: "f1930f9a080a174e55c7f796ff76b30de56ae811db23c1ed0cfa21f2c209c1fd",
 }
 
 // File returns exact released fixture bytes after checking their provenance.
@@ -240,4 +240,31 @@ func DispatchSection(section string, target any) error {
 		return fmt.Errorf("decode wire dispatch section %s: %w", section, err)
 	}
 	return nil
+}
+
+const panelRoundPath = "task/anchor_panel_round_v1.json"
+
+// PanelRoundDigest returns the digest wire publishes for one named vector of
+// the Verifier-panel round (proof verdict value root, commit hash, commit and
+// reveal signing digests).
+func PanelRoundDigest(name string) (string, error) {
+	data, err := File(panelRoundPath)
+	if err != nil {
+		return "", err
+	}
+	var file struct {
+		Vectors []struct {
+			Name      string `json:"name"`
+			DigestHex string `json:"digest_hex"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return "", fmt.Errorf("decode wire panel round vectors: %w", err)
+	}
+	for _, vector := range file.Vectors {
+		if vector.Name == name && vector.DigestHex != "" {
+			return vector.DigestHex, nil
+		}
+	}
+	return "", fmt.Errorf("wire %s publishes no panel round vector %q", WireVersion, name)
 }

@@ -209,6 +209,13 @@ dispatch:
   # does not serve these Profiles without a bound.
   # anchor_max_sequence_tokens: 1500
   # anchor_input_bytes_per_token: 1
+  # Ask the chain whether dispatch to this Worker is paused (late submission
+  # pending, unbonding, jailed). While it is, the standing handraise is
+  # withdrawn and offers are refused with the reason dispatch_paused; both
+  # resume when the chain clears it. Also logs when the period's order quota
+  # is used up. Off by default; no effect on a chain without the query.
+  # honour_chain_pause: false
+  # chain_pause_refresh_ms: 5000
   # A signed refusal counts in a Builder's reject rate unless the order is
   # above the bounds its network exempts (the Builder's
   # reject_rate_exempt_output_tokens / reject_rate_exempt_input_bytes): keep
@@ -245,3 +252,35 @@ dispatch:
   #   reserve_ttl_s: 1800
 health:
   bind: 127.0.0.1:8081
+
+# Audit capability: serve as a Verifier of anchor audits without a model
+# service. Three Verifiers are drawn for an audit, check the Worker's proof and
+# vote: the logprob verification flow (hand-raise, commit, then reveal) with a
+# verdict on the proof as the result. The node raises its hand for panel rounds
+# (verify round 2 and above), and when it is drawn it hands the round to the
+# local Verifier program through a spool directory:
+#   <spool_dir>/assignments/<task_id>-<panel_round>.json   written by this node
+#   <spool_dir>/votes/<task_id>-<panel_round>.json         written by the program, once
+# The program only judges (PASS, REJECT or UNAVAILABLE). This node owns the
+# salt, commits to the verdict before the commit deadline and reveals it in the
+# reveal phase, both signed with its service key and sent through the Task
+# Builder relay or, with tx.enabled, by this node. Without a verdict file by
+# the commit deadline it sends nothing. The salt of a committed round is kept
+# in <spool_dir>/ledger.json: do not delete it while a round is open.
+# The operator support declaration carries audit_capability. The node
+# refuses to start with this enabled on a machine that holds a block
+# producer's key material (priv_validator_key.json and the like). Off by default.
+# verifier:
+#   audit:
+#     enabled: false
+#     spool_dir: /var/lib/cortex/audit-spool
+#     # Keep poll_ms well below the reveal window of a panel round times the
+#     # block time: the result must be sent inside that window.
+#     poll_ms: 10000
+#     node_homes: []
+#     # only: true makes this an audit-only node: no model service
+#     # (model_management and local_identity.model_service_id are not needed),
+#     # the support declaration carries audit_capability alone, no Profile is
+#     # offered to any Builder and every order is refused. The node keeps its
+#     # Builder streams and raises its hand for panel rounds.
+#     only: false
