@@ -24,6 +24,10 @@ import (
 // verdict the program writes there, signed with its service key: the logprob
 // verification flow with a proof verdict as the result. The commit and the
 // result leave through the exits of a logprob round (auditVerifier).
+// The production Keeper client is what newAuditDuty asserts at run time; this
+// keeps a missing method a build failure instead of a refusal at start.
+var _ auditduty.Chain = (*chainclient.KeeperABCIClient)(nil)
+
 func newAuditDuty(cfg config.Config, rt *daemon.Runtime, host auditduty.Host) (*auditduty.Runner, error) {
 	audit := cfg.Verifier.Audit
 	if !audit.Enabled {

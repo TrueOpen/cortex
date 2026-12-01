@@ -27,6 +27,9 @@ func (auditKeeper) TaskReceiptFacts(context.Context, string) (chainclient.TaskRe
 func (auditKeeper) AnchorAudit(context.Context, string) (*taskv1.AnchorAuditState, error) {
 	return nil, chainclient.ErrNotFound
 }
+func (auditKeeper) VerifyCommit(context.Context, string, uint32, string) (chainclient.VerifyCommitSnapshot, error) {
+	return chainclient.VerifyCommitSnapshot{}, chainclient.ErrNotFound
+}
 func (auditKeeper) CommittedCurrentServiceKey(context.Context, string, string) (chainclient.ServiceKeySnapshot, uint64, error) {
 	return chainclient.ServiceKeySnapshot{Status: "ACTIVE"}, 1, nil
 }

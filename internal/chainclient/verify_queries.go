@@ -18,6 +18,9 @@ type VerifyCommitSnapshot struct {
 	VerifierOperatorAddress string
 	CommitKey               []byte
 	CommitHash              []byte
+	// CommitHeight is the height the chain accepted the commit at. The reveal
+	// phase of a Verifier panel round starts at the highest of its members'.
+	CommitHeight uint64
 }
 
 // VerifyCommitReader is what the reveal gate needs (CD §6.2 V13).
@@ -55,5 +58,6 @@ func (c *KeeperABCIClient) VerifyCommit(ctx context.Context, taskID string, veri
 	return VerifyCommitSnapshot{
 		Height: height, TaskID: taskIDBytes, VerifyRound: verifyRound, VerifierOperatorAddress: verifierOperator,
 		CommitKey: append([]byte(nil), row.GetCommitKey()...), CommitHash: append([]byte(nil), row.GetCommitHash()...),
+		CommitHeight: row.GetCommitHeight(),
 	}, nil
 }

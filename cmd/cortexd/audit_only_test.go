@@ -49,6 +49,10 @@ func (k *auditOnlyKeeper) AnchorAudit(context.Context, string) (*taskv1.AnchorAu
 	return &taskv1.AnchorAuditState{}, nil
 }
 
+func (k *auditOnlyKeeper) VerifyCommit(context.Context, string, uint32, string) (chainclient.VerifyCommitSnapshot, error) {
+	return chainclient.VerifyCommitSnapshot{}, chainclient.ErrNotFound
+}
+
 func (k *auditOnlyKeeper) VerifierCandidateMember(context.Context, string, uint32, string) (chainclient.VerifierCandidateMemberSnapshot, error) {
 	return chainclient.VerifierCandidateMemberSnapshot{}, chainclient.ErrVerifierWindowNotReady
 }

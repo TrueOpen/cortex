@@ -88,6 +88,10 @@ type fakeChain struct {
 	final    map[string]bool
 	err      error
 	twice    bool // list every round twice
+	// commits holds the commit rows the chain serves, by round key and member;
+	// commitErr answers every commit read, as a chain that cannot.
+	commits   map[string]map[string]uint64
+	commitErr error
 }
 
 type fakeRound struct {
@@ -99,12 +103,13 @@ type fakeRound struct {
 	positions  []uint64
 	otherVotes []string // operators with a revealed verdict
 	ownVote    bool
+	closed     uint64 // the chain closed the round at this height
 }
 
 func (c *fakeChain) audit(r fakeRound) []byte {
 	state := &taskv1.AnchorPanelRoundState{
 		PanelRound: r.round, Kind: taskv1.AnchorPanelRoundKindV1(r.kind), AssignmentHeight: r.assigned, VoteDeadlineHeight: r.deadline,
-		Members: []string{c.operator, address(c.t, 0x51), address(c.t, 0x52)},
+		Members: []string{c.operator, address(c.t, 0x51), address(c.t, 0x52)}, ClosedHeight: r.closed,
 	}
 	for _, other := range r.otherVotes {
 		state.Votes = append(state.Votes, &taskv1.AnchorPanelVoteState{VerifierOperatorAddress: other, Verdict: taskv1.AnchorVerdictV1_ANCHOR_VERDICT_V1_PASS})
@@ -145,6 +150,29 @@ func (c *fakeChain) TaskReceiptFacts(_ context.Context, taskID string) (chaincli
 		ProfileExecutionSnapshotHash: bytes.Repeat([]byte{0x77}, 32),
 	}}, nil
 }
+func (c *fakeChain) VerifyCommit(_ context.Context, taskID string, round uint32, member string) (chainclient.VerifyCommitSnapshot, error) {
+	if c.commitErr != nil {
+		return chainclient.VerifyCommitSnapshot{}, c.commitErr
+	}
+	height, ok := c.commits[roundKey(taskID, round)][member]
+	if !ok {
+		return chainclient.VerifyCommitSnapshot{}, chainclient.ErrNotFound
+	}
+	return chainclient.VerifyCommitSnapshot{VerifierOperatorAddress: member, VerifyRound: round, CommitHeight: height}, nil
+}
+
+// commitAt records a member's commit row at a height.
+func (c *fakeChain) commitAt(task string, round uint32, member string, height uint64) {
+	if c.commits == nil {
+		c.commits = map[string]map[string]uint64{}
+	}
+	key := roundKey(task, round)
+	if c.commits[key] == nil {
+		c.commits[key] = map[string]uint64{}
+	}
+	c.commits[key][member] = height
+}
+
 func (c *fakeChain) AnchorAudit(_ context.Context, taskID string) (*taskv1.AnchorAuditState, error) {
 	if c.final[taskID] {
 		return &taskv1.AnchorAuditState{ResultHeight: 1}, nil
