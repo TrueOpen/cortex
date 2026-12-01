@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/TrueOpen/cortex/internal/adminapi"
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/buildinfo"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -32,6 +33,10 @@ import (
 )
 
 var runtimeBuilder = buildDaemonRuntime
+
+// auditHost is what the audit capability's block-producer check reads; tests
+// replace it.
+var auditHost = auditduty.OSHost
 
 func buildDaemonRuntime(ctx context.Context, cfg config.Config) (*daemon.Runtime, error) {
 	return daemon.BuildRuntimeWithOptions(ctx, cfg, daemonRuntimeOptions())
@@ -340,6 +345,18 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	// runner that needs the model registry, which is built in this function.
 	if renewer := newSupportRenewer(cfg, runtime, registry); renewer != nil {
 		runners = append(runners, renewer.Run)
+	}
+	auditRunner, err := newAuditDuty(cfg, runtime, auditHost())
+	if err != nil {
+		cleanupRuntime()
+		stopRuntime()
+		close(runtimeDone)
+		_ = adminServer.Close()
+		_ = server.Shutdown(context.Background())
+		return err
+	}
+	if auditRunner != nil {
+		runners = append(runners, auditRunner.Run)
 	}
 	if len(runners) > 0 {
 		go func() {
@@ -786,7 +803,12 @@ func runRuntimeRunnerGroupWithStarted(ctx context.Context, runners []runtimeRunn
 }
 
 func newTaskRunner(cfg config.Config, rt *daemon.Runtime) (*daemon.TaskRunner, error) {
-	if !cfg.UsesRealDependencies() || rt == nil || rt.Store == nil || rt.Dependencies.Model == nil || rt.Dependencies.Builder == nil {
+	// An audit-only node has no model service, and still needs the runner's
+	// Builder streams: panel rounds arrive on them. It is never offered or
+	// assigned work that needs a model (its handraise offers nothing, every
+	// offer is refused, and round 1 OPEN_VERIFY is dropped).
+	noModel := rt != nil && rt.Dependencies.Model == nil && !cfg.AuditOnly()
+	if !cfg.UsesRealDependencies() || rt == nil || rt.Store == nil || noModel || rt.Dependencies.Builder == nil {
 		return nil, nil
 	}
 	identityStatus, ok := rt.Dependencies.Diagnostics.Dependency("keeper_identity")
@@ -996,8 +1018,9 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 		SupporterAddress: cfg.LocalIdentity.OperatorAddress,
 		// Duty selection is retired: a node declares every profile it supports
 		// for both responsibilities, because it can be drawn for either.
-		InferenceCapability:        true,
-		VerificationCapability:     true,
+		InferenceCapability:        !cfg.AuditOnly(),
+		VerificationCapability:     !cfg.AuditOnly(),
+		AuditCapability:            cfg.Verifier.Audit.Enabled,
 		RequireSupportConfirmation: cfg.UsesRealDependencies(),
 	}
 	if cfg.Mode == config.ModeFake {

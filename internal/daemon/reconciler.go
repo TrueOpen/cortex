@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,6 +40,12 @@ type ReconcilerOptions struct {
 	// the chain has just removed must stop being an admissible bus sender on the
 	// next frame, not at the end of a cache window.
 	OnBuilderSetUpdated func()
+	// OnVerifyRoundEvent is handed every accepted-commit and reveal-phase
+	// event before anything else is derived from it. The audit duty uses it to
+	// learn that a Verifier panel round it committed in has entered its reveal
+	// phase: such a round has no verifier assignment row the task runner could
+	// follow. An error stops the page, so the event is replayed.
+	OnVerifyRoundEvent func(context.Context, chainclient.KeeperEvent) error
 }
 
 type KeeperTaskReader interface {
@@ -159,6 +166,13 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 			}
 		}
 
+		if r.opts.OnVerifyRoundEvent != nil &&
+			(event.Type == chainclient.KeeperEventCommitAccepted || event.Type == chainclient.KeeperEventRevealPhaseStarted) {
+			if err := r.opts.OnVerifyRoundEvent(ctx, event); err != nil {
+				return nil, fmt.Errorf("verify round event observer: %w", err)
+			}
+		}
+
 		// dispatch_recorded needs no Task snapshot here: the Dispatcher re-reads
 		// it through QueryDispatchRecord, the authority for the record (W6).
 		if event.Type == chainclient.KeeperEventDispatchRecorded {
@@ -183,6 +197,11 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 		}
 
 		authoritative, snapshot, assignmentDigest, err := r.authoritativeTaskEvent(ctx, event)
+		if errors.Is(err, errPanelRoundEvent) {
+			// Nothing in the task plane follows a panel round; the audit duty
+			// has already seen the event (OnVerifyRoundEvent).
+			continue
+		}
 		if err != nil {
 			// The chain view is unreadable or disagrees, so the event is
 			// reported and dropped as before. One recovery survives that: a
@@ -422,6 +441,9 @@ func (r *Reconciler) authoritativeTaskEvent(ctx context.Context, event chainclie
 			return chainclient.KeeperEvent{}, chainclient.TaskSnapshot{}, codec.Hash{}, fmt.Errorf("event verifier %q is absent from Keeper formal verifier set", event.Verifier)
 		}
 		if event.Type == chainclient.KeeperEventRevealPhaseStarted {
+			if panelRoundRevealEvent(event, snapshot.VerifierAssignment) {
+				return chainclient.KeeperEvent{}, chainclient.TaskSnapshot{}, codec.Hash{}, errPanelRoundEvent
+			}
 			if err := bindAuthoritativeRevealDeadline(&event, snapshot.VerifierAssignment); err != nil {
 				return chainclient.KeeperEvent{}, chainclient.TaskSnapshot{}, codec.Hash{}, err
 			}
@@ -481,6 +503,29 @@ func bindAuthoritativeSettlement(event *chainclient.KeeperEvent, settlement chai
 	}
 	event.Phase = verdict
 	return nil
+}
+
+// errPanelRoundEvent marks a reveal-phase event of a Verifier panel round.
+var errPanelRoundEvent = errors.New("reveal phase of a Verifier panel round")
+
+// panelRoundRevealEvent reports an EventRevealPhaseStarted that announces a
+// Verifier panel round of an anchor audit and not the round the task's
+// verifier assignment describes. The chain stores no verifier assignment for a
+// panel round, so there is no reveal deadline to bind the event to: binding it
+// to the task's own round would read a zero deadline, answer with a retryable
+// error and hold the event poller on that block for as long as the task is
+// not settled.
+//
+// A panel round is told apart by its number: it is not the assignment's round,
+// and it is either above 2 (a task has verification rounds 1 and 2 only) or
+// the round after a verification round that selected no Verifier, which is
+// what every anchor task has and what can have no challenge round 2.
+func panelRoundRevealEvent(event chainclient.KeeperEvent, assignment chainclient.VerifierAssignmentSnapshot) bool {
+	round, err := strconv.ParseUint(strings.TrimSpace(event.Attributes["verify_round"]), 10, 32)
+	if err != nil || round < 2 || round == assignment.VerifyRound.Uint64() {
+		return false
+	}
+	return round > 2 || len(assignment.FormalVerifierSet) == 0
 }
 
 // bindAuthoritativeRevealDeadline checks the reveal deadline an

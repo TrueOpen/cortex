@@ -173,7 +173,7 @@ func resultMessage(cfg Config, r nodewire.ResultReceiptV3) (txclient.SubmitVerif
 	}
 	h := func(b []byte) txclient.ProtoBytes32 { return txclient.ProtoBytes32(hex.EncodeToString(b)) }
 	s := r.MetricSummary
-	return txclient.SubmitVerifyResultMessage{
+	message := txclient.SubmitVerifyResultMessage{
 		Receipt: txclient.ResultReceiptMessage{
 			SchemaVersion: txclient.ProtoUint32(r.SchemaVersion), ChainID: r.ChainID, TaskID: h(r.TaskID),
 			VerifyRound: txclient.ProtoUint32(r.VerifyRound), VerifierOperatorAddress: r.VerifierOperatorAddress,
@@ -195,5 +195,26 @@ func resultMessage(cfg Config, r nodewire.ResultReceiptV3) (txclient.SubmitVerif
 			VerifierEvidenceKeyCommitment: h(key),
 		},
 		SubmitterAddress: cfg.SignerAddress,
-	}, nil
+	}
+	// The result of a Verifier panel round reveals a proof verdict.
+	if verdict := r.ProofVerdict; verdict != nil {
+		names := map[uint32]string{
+			nodewire.AnchorVerdictPass: txclient.AnchorVerdictPass, nodewire.AnchorVerdictReject: txclient.AnchorVerdictReject,
+			nodewire.AnchorVerdictUnavailable: txclient.AnchorVerdictUnavailable,
+		}
+		name, ok := names[verdict.Verdict]
+		if !ok {
+			return txclient.SubmitVerifyResultMessage{}, fmt.Errorf("proof verdict %d is not PASS, REJECT or UNAVAILABLE", verdict.Verdict)
+		}
+		out := &txclient.ProofVerdictResultMessage{OpeningHash: h(verdict.OpeningHash), ProofHash: h(verdict.ProofHash), Verdict: name}
+		for _, p := range verdict.Verdicts {
+			position, ok := names[p.Verdict]
+			if !ok || p.Verdict == nodewire.AnchorVerdictUnavailable {
+				return txclient.SubmitVerifyResultMessage{}, fmt.Errorf("position %d has verdict %d, not PASS or REJECT", p.Position, p.Verdict)
+			}
+			out.Verdicts = append(out.Verdicts, txclient.AnchorPositionVerdictMessage{Position: txclient.ProtoUint64(p.Position), Verdict: position})
+		}
+		message.Receipt.ProofVerdict = out
+	}
+	return message, nil
 }
