@@ -101,6 +101,12 @@ type daemonFlags struct {
 	keeperPollInterval           string
 	keeperMaxLagBlocks           string
 	keeperFastJoinLookback       string
+	inventoryEnabled             string
+	inventorySource              string
+	inventoryNvidiaSMIPath       string
+	inventoryRegion              string
+	inventoryRefreshIntervalMS   string
+	inventoryValidityBlocks      string
 	taskRetryDelay               string
 	taskMaxRetryAttempts         string
 	taskInputResolver            string
@@ -151,6 +157,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
 				"keeper-fast-join-lookback-blocks": "keeper_fast_join_lookback_blocks", "task-retry-delay-ms": "task_retry_delay_ms",
+				"inventory-enabled": "inventory_enabled", "inventory-source": "inventory_source", "inventory-nvidia-smi-path": "inventory_nvidia_smi_path",
+				"inventory-region": "inventory_region", "inventory-refresh-interval-ms": "inventory_refresh_interval_ms", "inventory-validity-blocks": "inventory_validity_blocks",
 				"task-max-retry-attempts": "task_max_retry_attempts",
 				"task-input-resolver":     "task_input_resolver",
 				"task-fixture-root":       "task_fixture_root",
@@ -206,6 +214,12 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.keeperPollInterval, "keeper-poll-interval-ms", "", "Keeper polling interval in milliseconds")
 	flags.StringVar(&values.keeperMaxLagBlocks, "keeper-max-lag-blocks", "", "maximum allowed Keeper lag in blocks")
 	flags.StringVar(&values.keeperFastJoinLookback, "keeper-fast-join-lookback-blocks", "", "with an empty store, start reading chain events this many blocks behind the tip instead of at genesis (0: replay from genesis)")
+	flags.StringVar(&values.inventoryEnabled, "inventory-enabled", "", "report this host's GPUs to the Builders (display only)")
+	flags.StringVar(&values.inventorySource, "inventory-source", "", "where the GPUs are read from: nvidia_smi or none")
+	flags.StringVar(&values.inventoryNvidiaSMIPath, "inventory-nvidia-smi-path", "", "path of nvidia-smi")
+	flags.StringVar(&values.inventoryRegion, "inventory-region", "", "operator-reported ISO 3166-1 alpha-2 region, upper case")
+	flags.StringVar(&values.inventoryRefreshIntervalMS, "inventory-refresh-interval-ms", "", "how often the GPUs are read again, in milliseconds")
+	flags.StringVar(&values.inventoryValidityBlocks, "inventory-validity-blocks", "", "how many blocks one inventory report is valid (2..14400)")
 	flags.StringVar(&values.taskRetryDelay, "task-retry-delay-ms", "", "task retry delay in milliseconds")
 	flags.StringVar(&values.taskMaxRetryAttempts, "task-max-retry-attempts", "", "bound on task queue retries for rows with no protocol deadline")
 	flags.StringVar(&values.taskInputResolver, "task-input-resolver", "", "task input resolver: fixture or nexus")
@@ -659,6 +673,15 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 	}
 	var runners []runtimeRunner
 	cleanup := func() {}
+	inventoryReporter, inventoryOff := newNodeInventoryReporter(cfg, rt)
+	logNodeInventoryOff(cfg, inventoryOff)
+	workload := func() []runtimeRunner {
+		runs := workloadRunners(rt, taskRunner)
+		if inventoryReporter != nil && len(runs) > 0 {
+			runs = append(runs, inventoryReporter.Run)
+		}
+		return runs
+	}
 	poller := newKeeperPollerWithTaskRunner(cfg, rt, taskRunner)
 	if poller != nil {
 		runners = append(runners, poller.Run)
@@ -688,14 +711,14 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 				if err := rt.ActivateWorkload(readiness.ServiceAddress, readiness.ServicePubkey); err != nil {
 					return err
 				}
-				return runRuntimeRunnerGroupWithStarted(ctx, workloadRunners(rt, taskRunner), started)
+				return runRuntimeRunnerGroupWithStarted(ctx, workload(), started)
 			},
 		})
 		runners = append(runners, controller.Run)
 		return runners, cleanup, nil
 	}
 
-	legacyWorkload := workloadRunners(rt, taskRunner)
+	legacyWorkload := workload()
 	// Without dynamic readiness the workload runners start unconditionally and
 	// run for the process lifetime, so the workload is live from here on.
 	if health != nil && len(legacyWorkload) > 0 {

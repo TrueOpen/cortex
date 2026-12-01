@@ -1,12 +1,19 @@
 # Wire Bindings
 
-Cortex consumes the descriptor of the wire **v0.6.2** release (tag commit
-`ac563a9ebbd72205adf0627c9c52caf1c874fe9a`), its published `wire.binpb`
-asset. v0.6.2 is the v0.6.1 contract plus the Verifier-panel audit flow
+Cortex consumes the descriptor of wire commit
+`30d1b61e8c000532a02b5f48f923414c1999e4bb`, the **v0.6.3 release candidate**:
+v0.6.2 plus the display-only node inventory report (`IngressAPI.ReportNodeInventory`,
+`ListNodeInventories`, `GetNodeInventory`, wire docs/NODE_INVENTORY_REPORT.md).
+Only `nexus/v1/ingress.pb.go` and `nexus/v1/nexusv1connect/ingress.connect.go`
+change. go.mod pins the candidate's pseudo-version for verification; it moves
+to the `v0.6.3` tag, whose `wire.binpb` must carry the same digest (the release
+commit changes only the changelog), before this is merged.
+
+v0.6.2 (tag commit `ac563a9ebbd72205adf0627c9c52caf1c874fe9a`) is the v0.6.1 contract plus the Verifier-panel audit flow
 (`task/v1/anchor_panel.proto`, audit capability, Worker quota), two-step
 sampling, and the proof verdict of a panel Verifier
-(`ProofVerdictResultV1`, `ResultReceiptV3.proof_verdict` = 20). go.mod pins
-`github.com/TrueOpen/wire v0.6.2`; there is no `replace` line.
+(`ProofVerdictResultV1`, `ResultReceiptV3.proof_verdict` = 20). There is no
+`replace` line.
 
 This replaces the devnet-only pin of the fork tag
 `v0.6.4-two-step-sampling.2` (commit
@@ -31,7 +38,9 @@ Google Protobuf descriptor graph. The previous mixed Node revisions,
 handwritten `Frozen*` subsets and duplicate Bus Task types are retired.
 
 The cross-language test vectors in `internal/wirevectors` are `testdata/v1` of
-the v0.6.2 release, which adds `task/anchor_panel_round_v1.json`,
+the v0.6.3 release candidate (v0.6.2 plus `task/node_inventory_v1.json`, the
+node inventory row of `task/dispatch_v1.json` and the GLM-4.7 parser vectors).
+v0.6.2 added `task/anchor_panel_round_v1.json`,
 `task/anchor_two_step_sampling_v1.json` and the two input-token vectors to
 v0.6.1. Against rc.2, v0.3.0 retires `ModelState.active_profile_count`
 (field 4 is reserved: ACTIVE is derived from model support alone), adds the
@@ -269,17 +278,16 @@ read stale it resubmits the same confirmation every
 
 ## Reproduction
 
-The descriptor is committed as `proto/testdata/wire-v0.6.2.binpb`.
+The descriptor is committed as `proto/testdata/wire-v0.6.3.binpb`.
 Its SHA-256 is
-`ef66a66fd2039e3c4233a0c024636306dd2e4c8b8d1d011c9f7074c226952579`.
+`bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398`.
 
-It is byte for byte the `wire.binpb` asset of the v0.6.2 release (the release's
-`wire.binpb.sha256` names the same digest), and `buf build` of the tagged tree
-with the buf version wire's `contract.yml` pins reproduces it:
+It is `buf build` of the candidate tree with the buf version wire's
+`contract.yml` pins:
 
 ```sh
 git clone https://github.com/TrueOpen/wire && cd wire
-git checkout ac563a9ebbd72205adf0627c9c52caf1c874fe9a && mkdir -p build
+git checkout 30d1b61e8c000532a02b5f48f923414c1999e4bb && mkdir -p build
 go run github.com/bufbuild/buf/cmd/buf@v1.71.0 build -o build/wire.binpb
 shasum -a 256 build/wire.binpb
 ```
@@ -325,7 +333,7 @@ Nexus provenance is also recorded in `proto/nexus/v1/README.md`.
 
 ## Active Contracts
 
-Released fixture bytes are kept unchanged under `internal/wirevectors/testdata/v0.6.2`.
+Released fixture bytes are kept unchanged under `internal/wirevectors/testdata/v0.6.3`.
 wire v0.3.0 is a reviewed breaking release:
 
 - `model_id` is a Hash32 (`TRUEOPEN_MODEL_ID_V1`). Cortex carries it as 64

@@ -36,7 +36,7 @@ func TestHubDomainRefusesAnUnpublishedDomain(t *testing.T) {
 	}
 }
 
-// Every v0.6.2 file this repository derives must be registered in the
+// Every v0.6.3 file this repository derives must be registered in the
 // release manifest.
 func TestReleasedVectorsMatchTheirManifest(t *testing.T) {
 	for _, path := range []string{
@@ -61,13 +61,14 @@ func TestReleasedVectorsMatchTheirManifest(t *testing.T) {
 		"hub/manifest_uri_v1.json",
 		"hub/model_support_relay_v1.json",
 		"task/anchor_panel_round_v1.json",
+		"task/node_inventory_v1.json",
 	} {
 		if _, err := File(path); err != nil {
 			t.Fatalf("File(%s): %v", path, err)
 		}
 	}
 	if _, err := File("task/infer_receipt_v2.json"); err == nil {
-		t.Fatal("File() error = nil for a file wire v0.6.2 does not publish")
+		t.Fatal("File() error = nil for a file wire v0.6.3 does not publish")
 	}
 }
 

@@ -800,6 +800,134 @@
       "signature_hex": "4687a40eb5ddbedb859e39550d1104a6388b54bb47795811c48644c5db766b9469a1ce30b1dc2ebf9282a6271663a48fc80beea76effe08175fc602f8680fc48"
     },
     {
+      "contract_section": "Node inventory report signing projection; docs/NODE_INVENTORY_REPORT.md",
+      "digest_hex": "c3495f3f7e7bb5d3953b5d39eedc9cf07b4251dfe6fcc4d8686ae88441bdd14e",
+      "domain": "TRUEOPEN_NODE_INVENTORY_REPORT_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-phase1-vector-1"
+        },
+        {
+          "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+          "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1",
+          "name": "operator_address",
+          "type": "address"
+        },
+        {
+          "name": "service_authorization_nonce",
+          "type": "uint64",
+          "value": 1
+        },
+        {
+          "name": "report_sequence",
+          "type": "uint64",
+          "value": 1764547200000
+        },
+        {
+          "name": "issued_height",
+          "type": "uint64",
+          "value": 1000
+        },
+        {
+          "name": "expiry_height",
+          "type": "uint64",
+          "value": 15400
+        },
+        {
+          "name": "region",
+          "type": "string",
+          "utf8": "SG"
+        },
+        {
+          "name": "cortex_version",
+          "type": "string",
+          "utf8": "v0.7.0"
+        },
+        {
+          "name": "driver_version",
+          "type": "string",
+          "utf8": "580.95.05"
+        },
+        {
+          "name": "cuda_version",
+          "type": "string",
+          "utf8": "13.0"
+        },
+        {
+          "fields": [
+            {
+              "name": "element_count",
+              "type": "uint32",
+              "value": 2
+            },
+            {
+              "fields": [
+                {
+                  "name": "index",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "product_name",
+                  "type": "string",
+                  "utf8": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+                },
+                {
+                  "name": "memory_total_mib",
+                  "type": "uint64",
+                  "value": 97887
+                },
+                {
+                  "hex": "6628fd768123af06c7c8fd04e29f82b50fdb26830b68f08f29c4f8d3e43fb845",
+                  "name": "uuid_hash",
+                  "type": "bytes"
+                }
+              ],
+              "name": "element",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "index",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "product_name",
+                  "type": "string",
+                  "utf8": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+                },
+                {
+                  "name": "memory_total_mib",
+                  "type": "uint64",
+                  "value": 97887
+                },
+                {
+                  "hex": "a0f24abf416cf44228cebb3164cb9d0dee5c95657a536850d2ff2b0dcb25fdeb",
+                  "name": "uuid_hash",
+                  "type": "bytes"
+                }
+              ],
+              "name": "element",
+              "type": "frame"
+            }
+          ],
+          "name": "gpus",
+          "type": "frame"
+        }
+      ],
+      "message_name": "nexus.v1.NodeInventoryReportV1",
+      "name": "nexus_v1_nodeinventoryreportv1",
+      "preimage_hex": "0000000000000021545255454f50454e5f4e4f44455f494e56454e544f52595f5245504f52545f56310000000000000018747275656f70656e2d7068617365312d766563746f722d3100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f10000000000000008000000000000000100000000000000080000019ad7358400000000000000000800000000000003e800000000000000080000000000003c2800000000000000025347000000000000000676302e372e3000000000000000093538302e39352e3035000000000000000431332e30000000000000010c0000000000000004000000020000000000000078000000000000000400000000000000000000002c4e5649444941205254582050524f203630303020426c61636b77656c6c205365727665722045646974696f6e00000000000000080000000000017e5f00000000000000206628fd768123af06c7c8fd04e29f82b50fdb26830b68f08f29c4f8d3e43fb8450000000000000078000000000000000400000001000000000000002c4e5649444941205254582050524f203630303020426c61636b77656c6c205365727665722045646974696f6e00000000000000080000000000017e5f0000000000000020a0f24abf416cf44228cebb3164cb9d0dee5c95657a536850d2ff2b0dcb25fdeb",
+      "protobuf_hex": "0a18747275656f70656e2d7068617365312d766563746f722d31122f747275656f70656e3172666a7a3772337538743635746561766835757471756a336b7776736a39383370336a636c7a1801208088d6b9ad3328e80730a8783a025347420676302e372e304a093538302e39352e3035520431332e305a560800122c4e5649444941205254582050524f203630303020426c61636b77656c6c205365727665722045646974696f6e18dffc0522206628fd768123af06c7c8fd04e29f82b50fdb26830b68f08f29c4f8d3e43fb8455a560801122c4e5649444941205254582050524f203630303020426c61636b77656c6c205365727665722045646974696f6e18dffc052220a0f24abf416cf44228cebb3164cb9d0dee5c95657a536850d2ff2b0dcb25fdeb62402c52341e980fbdd2212f72ba54265978ab9a910a206e6baf1b6631737068fbf84f13ec3fefcecd56b30255dae1284b72bc610d81559dbd9686eddd699399740b",
+      "public_key_hex": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "signature_field": 12,
+      "signature_hex": "2c52341e980fbdd2212f72ba54265978ab9a910a206e6baf1b6631737068fbf84f13ec3fefcecd56b30255dae1284b72bc610d81559dbd9686eddd699399740b"
+    },
+    {
       "contract_section": "Direct dispatch canonical signing projections",
       "digest_hex": "6f39480bac66396916941f1aaa09baddcb1c60e84dcf3fdbf086e81e6128f05e",
       "domain": "TRUEOPEN_OPEN_VERIFY_V1",

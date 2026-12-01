@@ -33,12 +33,13 @@ import (
 // is the version go.mod pins.
 // Raising the go.mod dependency without recopying these is a drift this
 // constant makes visible in a diff.
-const WireVersion = "v0.6.2"
+const WireVersion = "v0.6.3"
 
-// WireCommit is the commit the WireVersion tag points to.
-const WireCommit = "ac563a9ebbd72205adf0627c9c52caf1c874fe9a"
+// WireCommit is the commit the WireVersion tag points to. Until v0.6.3 is
+// tagged it is the release candidate the vectors were copied from.
+const WireCommit = "30d1b61e8c000532a02b5f48f923414c1999e4bb"
 
-//go:embed testdata/v0.6.2
+//go:embed testdata/v0.6.3
 var released embed.FS
 
 // vectorSet is one embedded copy of wire's testdata and the checksum of the
@@ -51,8 +52,8 @@ type vectorSet struct {
 }
 
 var releasedSet = vectorSet{
-	fs: released, dir: "testdata/v0.6.2", version: WireVersion,
-	manifestSum: "f1930f9a080a174e55c7f796ff76b30de56ae811db23c1ed0cfa21f2c209c1fd",
+	fs: released, dir: "testdata/v0.6.3", version: WireVersion,
+	manifestSum: "f4d6a0c850c08ab8faa4464b01c7f61a855a7a6b00d656959f9c4915c94e30f7",
 }
 
 // File returns exact released fixture bytes after checking their provenance.

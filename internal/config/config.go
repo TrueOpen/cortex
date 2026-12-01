@@ -63,7 +63,36 @@ type Config struct {
 	ModelManifest     ModelManifestConfig     `yaml:"model_manifest"`
 	Dispatch          DispatchConfig          `yaml:"dispatch"`
 	Verifier          VerifierConfig          `yaml:"verifier"`
+	Inventory         InventoryConfig         `yaml:"inventory"`
 }
+
+// InventoryConfig is the display-only GPU inventory this node reports to its
+// Builders (wire docs/NODE_INVENTORY_REPORT.md). Off by default.
+type InventoryConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Source is where the GPUs are read from: nvidia_smi (the default) or none.
+	Source        string `yaml:"source"`
+	NvidiaSMIPath string `yaml:"nvidia_smi_path"`
+	// Region is the operator's own ISO 3166-1 alpha-2 code, upper case; empty
+	// reports none.
+	Region string `yaml:"region"`
+	// RefreshIntervalMS is how often the GPUs are read again; 0 means one hour.
+	RefreshIntervalMS uint64 `yaml:"refresh_interval_ms"`
+	// ValidityBlocks is how long one report is valid; 0 means 1800, the
+	// validity a Builder accepts by default. At most 14400, the Builders' cap.
+	ValidityBlocks uint64 `yaml:"validity_blocks"`
+}
+
+// Inventory sources.
+const (
+	InventorySourceNvidiaSMI = "nvidia_smi"
+	InventorySourceNone      = "none"
+)
+
+// MaxInventoryValidityBlocks is the Builders' hard cap on a report's validity.
+const MaxInventoryValidityBlocks = 14400
+
+var inventoryRegion = regexp.MustCompile(`^[A-Z]{2}$`)
 
 // AuditOnly reports a node that serves the audit capability and nothing else:
 // no model service, no inference, no logprob verification.
@@ -1062,6 +1091,12 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_KEEPER_POLL_INTERVAL_MS":            "keeper_poll_interval_ms",
 	"CORTEX_KEEPER_MAX_LAG_BLOCKS":              "keeper_max_lag_blocks",
 	"CORTEX_KEEPER_FAST_JOIN_LOOKBACK_BLOCKS":   "keeper_fast_join_lookback_blocks",
+	"CORTEX_INVENTORY_ENABLED":                  "inventory_enabled",
+	"CORTEX_INVENTORY_SOURCE":                   "inventory_source",
+	"CORTEX_INVENTORY_NVIDIA_SMI_PATH":          "inventory_nvidia_smi_path",
+	"CORTEX_INVENTORY_REGION":                   "inventory_region",
+	"CORTEX_INVENTORY_REFRESH_INTERVAL_MS":      "inventory_refresh_interval_ms",
+	"CORTEX_INVENTORY_VALIDITY_BLOCKS":          "inventory_validity_blocks",
 	"CORTEX_TASK_RETRY_DELAY_MS":                "task_retry_delay_ms",
 	"CORTEX_TASK_MAX_RETRY_ATTEMPTS":            "task_max_retry_attempts",
 	"CORTEX_TASK_INPUT_RESOLVER":                "task_input_resolver",
@@ -1149,6 +1184,30 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.TaskExecution.MaxOutputBytes = parsed
+	case "inventory_enabled":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid inventory_enabled %q: %w", value, err)
+		}
+		cfg.Inventory.Enabled = parsed
+	case "inventory_source":
+		cfg.Inventory.Source = value
+	case "inventory_nvidia_smi_path":
+		cfg.Inventory.NvidiaSMIPath = value
+	case "inventory_region":
+		cfg.Inventory.Region = value
+	case "inventory_refresh_interval_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Inventory.RefreshIntervalMS = parsed
+	case "inventory_validity_blocks":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Inventory.ValidityBlocks = parsed
 	case "nexus_builder_operator_address":
 		cfg.Nexus.BuilderOperatorAddress = value
 	case "nexus_allow_insecure_descriptor":
@@ -1326,6 +1385,17 @@ func (c *Config) Validate() error {
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Only {
 		problems = append(problems, "verifier.audit.only needs verifier.audit.enabled")
+	}
+	switch c.Inventory.Source {
+	case "", InventorySourceNvidiaSMI, InventorySourceNone:
+	default:
+		problems = append(problems, fmt.Sprintf("inventory.source %q must be %s or %s", c.Inventory.Source, InventorySourceNvidiaSMI, InventorySourceNone))
+	}
+	if region := c.Inventory.Region; region != "" && !inventoryRegion.MatchString(region) {
+		problems = append(problems, fmt.Sprintf("inventory.region %q must be an upper-case ISO 3166-1 alpha-2 code or empty", region))
+	}
+	if v := c.Inventory.ValidityBlocks; v != 0 && (v < 2 || v > MaxInventoryValidityBlocks) {
+		problems = append(problems, fmt.Sprintf("inventory.validity_blocks must be 0 (1800) or 2..%d", MaxInventoryValidityBlocks))
 	}
 	if c.Verifier.Audit.SubmitVotes {
 		problems = append(problems, "verifier.audit.submit_votes is retired: the chain refuses the plain panel vote; with verifier.audit.enabled this node commits to and reveals the Verifier program's verdict itself. Remove the setting")

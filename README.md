@@ -181,6 +181,12 @@ the corresponding flag always has higher precedence.
 | `CORTEX_KEEPER_POLL_INTERVAL_MS` | `--keeper-poll-interval-ms` | `keeper.poll_interval_ms` |
 | `CORTEX_KEEPER_MAX_LAG_BLOCKS` | `--keeper-max-lag-blocks` | `keeper.max_lag_blocks` |
 | `CORTEX_KEEPER_FAST_JOIN_LOOKBACK_BLOCKS` | `--keeper-fast-join-lookback-blocks` | `keeper.fast_join_lookback_blocks` |
+| `CORTEX_INVENTORY_ENABLED` | `--inventory-enabled` | `inventory.enabled` |
+| `CORTEX_INVENTORY_SOURCE` | `--inventory-source` | `inventory.source` |
+| `CORTEX_INVENTORY_NVIDIA_SMI_PATH` | `--inventory-nvidia-smi-path` | `inventory.nvidia_smi_path` |
+| `CORTEX_INVENTORY_REGION` | `--inventory-region` | `inventory.region` |
+| `CORTEX_INVENTORY_REFRESH_INTERVAL_MS` | `--inventory-refresh-interval-ms` | `inventory.refresh_interval_ms` |
+| `CORTEX_INVENTORY_VALIDITY_BLOCKS` | `--inventory-validity-blocks` | `inventory.validity_blocks` |
 | `CORTEX_TASK_RETRY_DELAY_MS` | `--task-retry-delay-ms` | `task_execution.retry_delay_ms` |
 | `CORTEX_TASK_MAX_RETRY_ATTEMPTS` | `--task-max-retry-attempts` | `task_execution.max_retry_attempts` |
 | `CORTEX_TASK_INPUT_RESOLVER` | `--task-input-resolver` | `task_execution.input_resolver` |
@@ -328,6 +334,27 @@ settled. Drain those tasks on the previous release first, or start v0.3 from
 an empty `store.path` and `artifacts.root`. The check reads only the local
 store: v0.3 starts from a fresh genesis, so the new chain knows nothing about
 these tasks.
+
+### GPU inventory report
+
+With `inventory.enabled`, the node reads its GPUs with `nvidia-smi -q -x` and
+keeps a report of them, signed with its current service key, at every Builder
+in `dispatch.builders` (IngressAPI `ReportNodeInventory`, wire
+docs/NODE_INVENTORY_REPORT.md). It is display data for explorers: it never
+enters dispatch or settlement, and a failure to report is logged and retried
+without touching readiness. The report carries each card's driver-reported
+name and memory and a hash of its UUID (so a card several nodes on one host
+share is counted once), the driver and CUDA versions, the Cortex version and
+the optional `inventory.region` (upper-case ISO 3166-1 alpha-2).
+
+A report is valid for `inventory.validity_blocks` (default 1800, the validity
+a Builder accepts by default; at most 14400) and is signed again at half of
+it, when the GPUs change (read every `inventory.refresh_interval_ms`, one hour
+by default) and when the service key rotates. It runs with the workload, once
+the service key is confirmed. It stays off with the fake model transport, on
+an audit-only node and when the model service is not on this host (its GPUs
+are not the ones this node can read). A Builder without the feature answers
+Unimplemented and is asked again an hour later.
 
 ### Joining a long-running chain with an empty store
 
