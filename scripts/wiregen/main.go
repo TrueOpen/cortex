@@ -18,15 +18,13 @@ import (
 
 // descriptorSHA256 pins the exact bytes the bindings were generated from.
 //
-// It is `buf build` (buf v1.71.0, the version wire's contract workflow pins)
-// of the wire fork tag v0.6.4-two-step-sampling.2 (commit
-// 3e7971972a8753b0ee59aab6dccd04256d25f0f5), the image the node vendors for
-// the Verifier-panel flow. That tag is not an upstream release; re-pin to the
-// release asset once it is tagged.
-const descriptorSHA256 = "8da8ffa2aaf9521bb862ffcff98b681dd8aef4e33c8f4e14dc820308d0145b7f"
+// It is the wire v0.6.2 release asset wire.binpb (tag commit
+// ac563a9ebbd72205adf0627c9c52caf1c874fe9a): `buf build` (buf v1.71.0, the
+// version wire's contract workflow pins) of the tagged tree.
+const descriptorSHA256 = "ef66a66fd2039e3c4233a0c024636306dd2e4c8b8d1d011c9f7074c226952579"
 
 func main() {
-	descriptor := flag.String("descriptor", "proto/testdata/wire-v0.6.4-two-step-sampling.2.binpb", "pinned wire descriptor")
+	descriptor := flag.String("descriptor", "proto/testdata/wire-v0.6.2.binpb", "pinned wire descriptor")
 	out := flag.String("out", "bin/.chain-bindings", "empty scratch output directory")
 	flag.Parse()
 	data, err := os.ReadFile(*descriptor)

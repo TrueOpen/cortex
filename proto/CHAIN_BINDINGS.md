@@ -1,18 +1,25 @@
 # Wire Bindings
 
-**Devnet-only pin (drop before merge).** Cortex consumes the descriptor of the
-wire fork tag `v0.6.4-two-step-sampling.2` (commit
-`3e7971972a8753b0ee59aab6dccd04256d25f0f5`), the tag the node's
-Verifier-panel integration branch vendors. It is not an upstream release: it is
-the v0.6.1 contract plus the Verifier-panel audit flow
+Cortex consumes the descriptor of the wire **v0.6.2** release (tag commit
+`ac563a9ebbd72205adf0627c9c52caf1c874fe9a`), its published `wire.binpb`
+asset. v0.6.2 is the v0.6.1 contract plus the Verifier-panel audit flow
 (`task/v1/anchor_panel.proto`, audit capability, Worker quota), two-step
 sampling, and the proof verdict of a panel Verifier
-(`ProofVerdictResultV1`, `ResultReceiptV3.proof_verdict` = 20). go.mod resolves
-`github.com/TrueOpen/wire` from the fork through a `replace` line. When wire
-releases the contract, pin the release, take its published `wire.binpb`, and
-regenerate.
+(`ProofVerdictResultV1`, `ResultReceiptV3.proof_verdict` = 20). go.mod pins
+`github.com/TrueOpen/wire v0.6.2`; there is no `replace` line.
 
-The previous generation was built from `TrueOpen/wire` commit
+This replaces the devnet-only pin of the fork tag
+`v0.6.4-two-step-sampling.2` (commit
+`3e7971972a8753b0ee59aab6dccd04256d25f0f5`). Against that tag, v0.6.2 drops
+the retired `MsgSubmitAnchorPanelVote`, `MsgRequestAnchorReaudit` and the
+`RETRY` panel round kind (number 2 is reserved), deprecates the
+`VerificationParamsV1` panel fields the chain no longer reads (26-31), and
+changes comments. Field numbers of every message Cortex reads or signs are
+unchanged. Six generated files differ in content (`task/v1/anchor.pb.go`,
+`anchor_panel.pb.go`, `msg_assignment.pb.go`, `params.pb.go`, `result.pb.go`,
+`tx.pb.go`); no hand-written source needed a change.
+
+The generation before the fork tag was built from `TrueOpen/wire` commit
 `e365a4850d5276508aa3ec5cee0307b4ce5e6590` (e365a48, pseudo-version
 `v0.5.2-0.20261105094325-e365a4850d52`) while go.mod already pinned `v0.6.1`;
 this regeneration closes that gap as well (`task/v1/anchor.proto`,
@@ -24,7 +31,9 @@ Google Protobuf descriptor graph. The previous mixed Node revisions,
 handwritten `Frozen*` subsets and duplicate Bus Task types are retired.
 
 The cross-language test vectors in `internal/wirevectors` are `testdata/v1` of
-the v0.6.1 release. Against rc.2, v0.3.0 retires `ModelState.active_profile_count`
+the v0.6.2 release, which adds `task/anchor_panel_round_v1.json`,
+`task/anchor_two_step_sampling_v1.json` and the two input-token vectors to
+v0.6.1. Against rc.2, v0.3.0 retires `ModelState.active_profile_count`
 (field 4 is reserved: ACTIVE is derived from model support alone), adds the
 model-support deactivation cursor that runs after a model is FROZEN or DELISTED
 with its per-block budget
@@ -260,18 +269,17 @@ read stale it resubmits the same confirmation every
 
 ## Reproduction
 
-The descriptor is committed as `proto/testdata/wire-v0.6.4-two-step-sampling.2.binpb`.
+The descriptor is committed as `proto/testdata/wire-v0.6.2.binpb`.
 Its SHA-256 is
-`8da8ffa2aaf9521bb862ffcff98b681dd8aef4e33c8f4e14dc820308d0145b7f`.
+`ef66a66fd2039e3c4233a0c024636306dd2e4c8b8d1d011c9f7074c226952579`.
 
-It is byte for byte the `wire/wire.binpb` the node vendors for the same tag
-(the node's `wire/pin.json` names the same digest). The fork tag has no release
-asset; the image is `buf build` of the tagged tree with the buf version wire's
-`contract.yml` pins:
+It is byte for byte the `wire.binpb` asset of the v0.6.2 release (the release's
+`wire.binpb.sha256` names the same digest), and `buf build` of the tagged tree
+with the buf version wire's `contract.yml` pins reproduces it:
 
 ```sh
-git clone https://github.com/TrueOpen/wire && cd wire   # or the fork that carries the tag
-git checkout 3e7971972a8753b0ee59aab6dccd04256d25f0f5 && mkdir -p build
+git clone https://github.com/TrueOpen/wire && cd wire
+git checkout ac563a9ebbd72205adf0627c9c52caf1c874fe9a && mkdir -p build
 go run github.com/bufbuild/buf/cmd/buf@v1.71.0 build -o build/wire.binpb
 shasum -a 256 build/wire.binpb
 ```
@@ -285,9 +293,9 @@ tools before running. Where `protoc` is not installed, `scripts/wiregen` drives
 the same plugins through `buf generate` over the descriptor image; the plugin
 output is the same and only the `protoc` line of the file header reads
 `(unknown)`. The files regenerated for `v0.6.4-two-step-sampling.2` were produced that
-way (the 23 files that changed; the unchanged ones keep their header, and
-`cortex/v1/model_management_grpc.pb.go` was not regenerated because `cortex.v1`
-did not change).
+way. For v0.6.2 `protoc` was used: only the six files whose content changed were
+adopted and carry `protoc v6.33.2`; every other file generated identical
+content and keeps its existing header.
 
 The three service plugins are not interchangeable and each covers one file:
 connect-go generates the Nexus ingress client, go-grpc generates the
@@ -317,7 +325,7 @@ Nexus provenance is also recorded in `proto/nexus/v1/README.md`.
 
 ## Active Contracts
 
-Released fixture bytes are kept unchanged under `internal/wirevectors/testdata/v0.6.1`.
+Released fixture bytes are kept unchanged under `internal/wirevectors/testdata/v0.6.2`.
 wire v0.3.0 is a reviewed breaking release:
 
 - `model_id` is a Hash32 (`TRUEOPEN_MODEL_ID_V1`). Cortex carries it as 64

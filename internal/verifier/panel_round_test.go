@@ -12,6 +12,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/wirevectors"
 )
 
 type panelExits struct {
@@ -240,7 +241,15 @@ func TestPanelRoundMatchesThePublishedVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := commitHash.String(); got != "f411fcc63d0d0f3ea0425abcddbef17e747d8670b96ebb0f8e83c691d04ecf14" {
+	published := func(name string) string {
+		t.Helper()
+		digest, err := wirevectors.PanelRoundDigest(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+	if got := commitHash.String(); got != published("result_commitment") {
 		t.Fatalf("commit hash %s", got)
 	}
 	ctx := context.Background()
@@ -251,8 +260,8 @@ func TestPanelRoundMatchesThePublishedVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(digests) != 2 ||
-		digests[0].String() != "6a19b647e400d75f6a132767eb11abbbbcd233a4b1bf3eecc101ded2f9c2634c" ||
-		digests[1].String() != "f7d55e59732f3a49e7f126e7585860bcc392c0296f4e27bea0c8da8e8c744d6a" {
+		digests[0].String() != published("commit_signing_digest") ||
+		digests[1].String() != published("reveal_signing_digest") {
 		t.Fatalf("signed digests %v", digests)
 	}
 }

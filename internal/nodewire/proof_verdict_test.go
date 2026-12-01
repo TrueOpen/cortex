@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"testing"
+
+	"github.com/TrueOpen/cortex/internal/wirevectors"
 )
 
 // The vector published with the node's panel commit-reveal rule (interface
@@ -24,9 +26,12 @@ func TestProofVerdictResultDigestMatchesTheNodeVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "0a3d9ef67e6be4b621cc3d40980f0e4d4b3ad44e91a4c1243f5d5771d4db2817"
+	want, err := wirevectors.PanelRoundDigest("proof_verdict_result")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if hex.EncodeToString(got[:]) != want {
-		t.Fatalf("verifier_value_root = %x, the node's vector is %s", got, want)
+		t.Fatalf("verifier_value_root = %x, wire's vector is %s", got, want)
 	}
 
 	// Every hashed member moves the digest; the order of positions is hashed.

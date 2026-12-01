@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	connectrpc.com/connect v1.18.1
-	github.com/TrueOpen/wire v0.6.4-two-step-sampling.2
+	github.com/TrueOpen/wire v0.6.2
 	github.com/cockroachdb/pebble/v2 v2.1.6
 	github.com/cosmos/gogoproto v1.4.12
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
@@ -57,5 +57,3 @@ require (
 	golang.org/x/text v0.38.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240318140521-94a12d6c2237 // indirect
 )
-
-replace github.com/TrueOpen/wire => github.com/yuqi19880516-ship-it/wire v0.6.4-two-step-sampling.2
