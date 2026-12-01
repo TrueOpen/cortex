@@ -49,6 +49,11 @@ node:
 keeper:
   poll_interval_ms: 1000
   max_lag_blocks: 20
+  # With an empty store only: start reading chain events this many blocks
+  # behind the tip instead of replaying the chain from genesis. Cover a
+  # task's whole life (at least artifacts.minimum_retention_blocks); 0 or
+  # absent replays from genesis; values below 7200 are refused.
+  # fast_join_lookback_blocks: 100800
 task_execution:
   # The wait after the FIRST failed attempt, measured from when that attempt
   # finished. Later attempts double it, up to max_retry_delay_ms.

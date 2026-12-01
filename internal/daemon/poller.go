@@ -71,6 +71,14 @@ type KeeperPollerConfig struct {
 	MaxRetryBackoff      time.Duration
 	OnRetryableFailure   func(attempt int, delay time.Duration, err error)
 	ObserveChainProgress func(ChainProgress)
+
+	// FastJoinLookback, when non-zero, lets a fresh store start its event
+	// cursor this many blocks behind the committed tip instead of at genesis
+	// (FastJoinCursor). ChainHeight reads that tip. Applied once, before the
+	// first scan; a store that already holds anything is left as it is.
+	FastJoinLookback uint64
+	ChainHeight      func(context.Context) (uint64, error)
+	OnFastJoin       func(FastJoinResult)
 }
 
 type ChainProgress struct {
@@ -105,6 +113,8 @@ type KeeperPoller struct {
 	// only decides when the next one starts, so a wake that was wrong, repeated
 	// or lost costs at most one early scan or one interval of patience.
 	wake chan WakeSource
+	// joined is set once the fast-join decision has been made for this run.
+	joined bool
 }
 
 func NewKeeperPoller(db *store.Store, keeper KeeperEventClient, reconciler *Reconciler, cfg KeeperPollerConfig) *KeeperPoller {
@@ -148,6 +158,18 @@ func (p *KeeperPoller) RunOnce(ctx context.Context) error {
 	}
 	if p.reconciler == nil {
 		return fmt.Errorf("keeper reconciler is required")
+	}
+	if !p.joined {
+		if p.cfg.FastJoinLookback > 0 {
+			result, err := FastJoinCursor(ctx, p.store, p.cfg.ChainHeight, p.cfg.FastJoinLookback)
+			if err != nil {
+				return err
+			}
+			if p.cfg.OnFastJoin != nil {
+				p.cfg.OnFastJoin(result)
+			}
+		}
+		p.joined = true
 	}
 	processedHeight, err := p.store.KeeperLastProcessedHeight(ctx)
 	if err != nil {

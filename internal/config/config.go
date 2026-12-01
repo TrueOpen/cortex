@@ -611,6 +611,15 @@ type TxConfig struct {
 	GasLimit     uint64 `yaml:"gas_limit"`
 }
 
+// MinFastJoinLookbackBlocks is the smallest keeper.fast_join_lookback_blocks
+// accepted: the longest order lifetime wire publishes for a fresh network. It
+// is a floor against a typo, not a recommendation: a task's deadlines
+// (inference, evidence, verification, anchor audit, settlement) run on after
+// its order, so the lookback should cover a task's whole life. The evidence
+// retention window is the span the node already keeps a task's data for, and
+// is the recommended value.
+const MinFastJoinLookbackBlocks = 7200
+
 type KeeperConfig struct {
 	// APIURL is deprecated. Keeper reads use node.rpc_endpoint via ABCI query.
 	APIURL         string `yaml:"api_url"`
@@ -623,6 +632,13 @@ type KeeperConfig struct {
 	// knob that matters there.
 	EventPageBlocks       uint64 `yaml:"event_page_blocks"`
 	EventFetchConcurrency int    `yaml:"event_fetch_concurrency"`
+	// FastJoinLookbackBlocks, when non-zero, lets a node whose store is empty
+	// start reading chain events this many blocks behind the tip instead of
+	// replaying the chain from genesis. A store that holds anything keeps its
+	// cursor. Zero (the default) replays from genesis. At least
+	// MinFastJoinLookbackBlocks; recommended: the evidence retention window
+	// (artifacts.minimum_retention_blocks, 100800 by default).
+	FastJoinLookbackBlocks uint64 `yaml:"fast_join_lookback_blocks"`
 }
 
 // Task input resolver modes. fixture reads plaintext input from a local
@@ -1045,6 +1061,7 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_KEEPER_API":                         "keeper_api",
 	"CORTEX_KEEPER_POLL_INTERVAL_MS":            "keeper_poll_interval_ms",
 	"CORTEX_KEEPER_MAX_LAG_BLOCKS":              "keeper_max_lag_blocks",
+	"CORTEX_KEEPER_FAST_JOIN_LOOKBACK_BLOCKS":   "keeper_fast_join_lookback_blocks",
 	"CORTEX_TASK_RETRY_DELAY_MS":                "task_retry_delay_ms",
 	"CORTEX_TASK_MAX_RETRY_ATTEMPTS":            "task_max_retry_attempts",
 	"CORTEX_TASK_INPUT_RESOLVER":                "task_input_resolver",
@@ -1116,6 +1133,12 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Keeper.MaxLagBlocks = parsed
+	case "keeper_fast_join_lookback_blocks":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Keeper.FastJoinLookbackBlocks = parsed
 	case "task_input_resolver":
 		cfg.TaskExecution.InputResolver = value
 	case "task_fixture_root":
@@ -1327,6 +1350,10 @@ func (c *Config) Validate() error {
 	}
 	if c.Artifacts.MinimumRetentionBlocks == 0 {
 		c.Artifacts.MinimumRetentionBlocks = 100800
+	}
+	if c.Keeper.FastJoinLookbackBlocks != 0 && c.Keeper.FastJoinLookbackBlocks < MinFastJoinLookbackBlocks {
+		problems = append(problems, fmt.Sprintf("keeper.fast_join_lookback_blocks must be 0 (replay from genesis) or at least %d; recommended %d (the evidence retention window)",
+			MinFastJoinLookbackBlocks, c.Artifacts.MinimumRetentionBlocks))
 	}
 	if c.Artifacts.SweepGracePeriod == 0 {
 		c.Artifacts.SweepGracePeriod = time.Hour
