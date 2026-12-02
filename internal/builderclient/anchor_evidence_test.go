@@ -85,6 +85,54 @@ func TestWorkerEvidenceRequirementsAdmitTheAnchorThird(t *testing.T) {
 	}
 }
 
+// A Profile whose anchor requirement carries commitment schema 2 asks the chain
+// for two-step sampling. The Worker serves it like a schema 1 Profile: the
+// requirement set is admitted and the receipt commitment is the same digest.
+func TestWorkerEvidenceRequirementsAdmitTheTwoStepAnchorSchema(t *testing.T) {
+	twoStep := append(WorkerEvidenceRequirementsV3(), WorkerAnchorEvidenceRequirementV1())
+	twoStep[2].CommitmentSchemaVersion = nodewire.WorkerAnchorCommitmentSchemaVersionV2
+	if err := ValidateWorkerEvidenceRequirementsV3(twoStep); err != nil || !ProfileRequiresAnchorOpening(twoStep) {
+		t.Fatalf("anchor requirement at schema 2: %v, anchor=%t", err, ProfileRequiresAnchorOpening(twoStep))
+	}
+	unknown := append(WorkerEvidenceRequirementsV3(), WorkerAnchorEvidenceRequirementV1())
+	unknown[2].CommitmentSchemaVersion = 3
+	if err := ValidateWorkerEvidenceRequirementsV3(unknown); err == nil {
+		t.Fatal("an anchor requirement at schema 3 was accepted")
+	}
+	// Schema 2 is the anchor requirement's only: the token opening stays at 1.
+	token := append(WorkerEvidenceRequirementsV3(), WorkerAnchorEvidenceRequirementV1())
+	token[1].CommitmentSchemaVersion = 2
+	if err := ValidateWorkerEvidenceRequirementsV3(token); err == nil {
+		t.Fatal("a token requirement at schema 2 was accepted")
+	}
+
+	// The receipt commitment does not depend on the requirement's schema, and
+	// the Profile check of a signed receipt admits it under both.
+	anchor := []byte(`{"request_id":"cmpl-1"}`)
+	committed, err := WorkerAnchorEvidenceCommitment(WorkerEvidenceFacts{
+		ChainID: "chain-A", TaskID: strings.Repeat("11", 32), AcceptedTaskHash: strings.Repeat("22", 32),
+		WorkerOperatorAddress: anchorVectorOperator, EvidenceSchemaHash: strings.Repeat("33", 32),
+		AnchorCommitHash: codec.HashBytes(anchor), AnchorCommitSizeBytes: uint64(len(anchor)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitments := []EvidenceCommitment{
+		{EvidenceKind: nodewire.EvidenceKindWorkerValueOpening, EvidenceHashOrRoot: codec.HashBytes([]byte("value")), EncodedSizeBytes: 1},
+		{EvidenceKind: nodewire.EvidenceKindWorkerTokenOpening, EvidenceHashOrRoot: codec.HashBytes([]byte("token")), EncodedSizeBytes: 1},
+		committed,
+	}
+	oneStep := append(WorkerEvidenceRequirementsV3(), WorkerAnchorEvidenceRequirementV1())
+	for name, requirements := range map[string][]InferEvidenceRequirement{"schema 1": oneStep, "schema 2": twoStep} {
+		if err := ValidateProfileEvidenceCommitments(requirements, commitments); err != nil {
+			t.Errorf("anchor requirement at %s: %v", name, err)
+		}
+	}
+	if err := ValidateProfileEvidenceCommitments(unknown, commitments); err == nil {
+		t.Fatal("a receipt was admitted under an anchor requirement at schema 3")
+	}
+}
+
 func TestWorkerAnchorEvidenceConfirmation(t *testing.T) {
 	anchor := []byte(`{"request_id":"cmpl-1"}`)
 	facts := WorkerEvidenceFacts{

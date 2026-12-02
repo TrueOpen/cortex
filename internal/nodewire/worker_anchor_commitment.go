@@ -16,7 +16,21 @@ import (
 const (
 	DomainWorkerAnchorCommitmentV1               = "TRUEOPEN_WORKER_ANCHOR_COMMITMENT_V1"
 	WorkerAnchorCommitmentSchemaVersionV1 uint32 = 1
+	// WorkerAnchorCommitmentSchemaVersionV2 marks a Profile whose anchor audit
+	// uses two-step sampling: the selected Worker records the hash of its
+	// per-row commitment list on the chain before the positions are drawn. It
+	// is a value of the Profile's requirement only. The receipt commitment of
+	// such a Profile is the V1 commitment, schema_version 1 in the preimage
+	// (node x/shared/types/evidence.go).
+	WorkerAnchorCommitmentSchemaVersionV2 uint32 = 2
 )
+
+// IsWorkerAnchorCommitmentSchemaVersion reports whether version is an anchor
+// commitment schema a Profile may require: 1 (one-step sampling) or 2 (two-step
+// sampling). Both carry the same receipt commitment, WorkerAnchorCommitmentV1.
+func IsWorkerAnchorCommitmentSchemaVersion(version uint32) bool {
+	return version == WorkerAnchorCommitmentSchemaVersionV1 || version == WorkerAnchorCommitmentSchemaVersionV2
+}
 
 // WorkerAnchorCommitmentV1 is in preimage order.
 type WorkerAnchorCommitmentV1 struct {

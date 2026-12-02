@@ -47,6 +47,10 @@ func WorkerEvidenceRequirementsV3() []InferEvidenceRequirement {
 // required_infer_evidence to be exactly the wire v0.3.0 Worker shape: the value
 // opening at schema 3, then the token opening at schema 1, each with a positive
 // size bound. Code that indexes the two Worker commitments checks this first.
+//
+// The optional anchor requirement may carry commitment schema 1 or 2. Schema 2
+// asks the chain for two-step sampling of the audit; the commitment the receipt
+// carries is the same one in both cases.
 func ValidateWorkerEvidenceRequirementsV3(requirements []InferEvidenceRequirement) error {
 	want := WorkerEvidenceRequirementsV3()
 	// ADR-0040: a Profile may require the C-level anchor opening as a third
@@ -58,9 +62,12 @@ func ValidateWorkerEvidenceRequirementsV3(requirements []InferEvidenceRequiremen
 		return fmt.Errorf("locked profile must require the Worker value and token openings, optionally followed by the anchor opening; got %d requirements", len(requirements))
 	}
 	for i, requirement := range requirements {
-		if requirement.EvidenceKind != want[i].EvidenceKind || requirement.CommitmentSchemaVersion != want[i].CommitmentSchemaVersion ||
-			requirement.MaxEncodedSizeBytes == 0 {
-			return fmt.Errorf("locked profile must require the Worker value opening (schema 3) then the token opening (schema 1), optionally then the anchor opening (schema 1), each with a size bound")
+		schemaOK := requirement.CommitmentSchemaVersion == want[i].CommitmentSchemaVersion
+		if want[i].EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening {
+			schemaOK = nodewire.IsWorkerAnchorCommitmentSchemaVersion(requirement.CommitmentSchemaVersion)
+		}
+		if requirement.EvidenceKind != want[i].EvidenceKind || !schemaOK || requirement.MaxEncodedSizeBytes == 0 {
+			return fmt.Errorf("locked profile must require the Worker value opening (schema 3) then the token opening (schema 1), optionally then the anchor opening (schema 1 or 2), each with a size bound")
 		}
 	}
 	return nil
@@ -455,13 +462,14 @@ func ValidateProfileEvidenceCommitments(requirements []InferEvidenceRequirement,
 		}
 		supported := requirement.EvidenceKind == nodewire.EvidenceKindWorkerValueOpening && requirement.CommitmentSchemaVersion == nodewire.WorkerValueCommitmentSchemaVersionV3 ||
 			requirement.EvidenceKind == nodewire.EvidenceKindWorkerTokenOpening && requirement.CommitmentSchemaVersion == nodewire.WorkerTokenCommitmentSchemaVersionV1 ||
-			requirement.EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening && requirement.CommitmentSchemaVersion == nodewire.WorkerAnchorCommitmentSchemaVersionV1
+			requirement.EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening && nodewire.IsWorkerAnchorCommitmentSchemaVersion(requirement.CommitmentSchemaVersion)
 		if !supported {
 			return fmt.Errorf(
 				"required_evidence_commitments[%d] uses an unsupported commitment schema %d for evidence_kind %d: "+
-					"wire v0.3.0 defines WORKER_VALUE_OPENING at schema %d and WORKER_TOKEN_OPENING at schema %d; ADR-0040 defines WORKER_ANCHOR_OPENING at schema %d",
+					"wire v0.3.0 defines WORKER_VALUE_OPENING at schema %d and WORKER_TOKEN_OPENING at schema %d; ADR-0040 defines WORKER_ANCHOR_OPENING at schemas %d and %d",
 				index, requirement.CommitmentSchemaVersion, requirement.EvidenceKind,
-				nodewire.WorkerValueCommitmentSchemaVersionV3, nodewire.WorkerTokenCommitmentSchemaVersionV1, nodewire.WorkerAnchorCommitmentSchemaVersionV1)
+				nodewire.WorkerValueCommitmentSchemaVersionV3, nodewire.WorkerTokenCommitmentSchemaVersionV1,
+				nodewire.WorkerAnchorCommitmentSchemaVersionV1, nodewire.WorkerAnchorCommitmentSchemaVersionV2)
 		}
 		if commitment.EncodedSizeBytes == 0 || commitment.EncodedSizeBytes > requirement.MaxEncodedSizeBytes {
 			return fmt.Errorf(
