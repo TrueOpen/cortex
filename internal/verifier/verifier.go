@@ -395,7 +395,7 @@ func (v *Verifier) profileEvidenceLimits(state TaskState, profile chainclient.Cu
 		kind := nodewire.EvidenceKind(req.EvidenceKind)
 		supported := kind == nodewire.EvidenceKindWorkerValueOpening && req.CommitmentSchemaVersion == nodewire.WorkerValueCommitmentSchemaVersionV3 ||
 			kind == nodewire.EvidenceKindWorkerTokenOpening && req.CommitmentSchemaVersion == nodewire.WorkerTokenCommitmentSchemaVersionV1 ||
-			kind == nodewire.EvidenceKindWorkerAnchorOpening && req.CommitmentSchemaVersion == nodewire.WorkerAnchorCommitmentSchemaVersionV1
+			kind == nodewire.EvidenceKindWorkerAnchorOpening && nodewire.IsWorkerAnchorCommitmentSchemaVersion(req.CommitmentSchemaVersion)
 		if !supported {
 			return nil, fmt.Errorf("locked profile requires unsupported evidence kind %d at commitment schema %d", req.EvidenceKind, req.CommitmentSchemaVersion)
 		}
