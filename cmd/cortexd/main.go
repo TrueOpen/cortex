@@ -685,6 +685,11 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 	poller := newKeeperPollerWithTaskRunner(cfg, rt, taskRunner)
 	if poller != nil {
 		runners = append(runners, poller.Run)
+		// Keeps the configured Builders resolved ahead of the tasks that
+		// open output streams to them (see daemon.BuilderEndpointWarmer).
+		if warm := daemon.NewBuilderEndpointWarmer(rt.BuilderEndpoints, cfg.Dispatch.Builders, 0, nil); warm != nil {
+			runners = append(runners, warm.Run)
+		}
 	}
 	// Warmed alongside the poller rather than on its own, so a deployment with
 	// no poller is not left with the warm as its only runner: one that returns
@@ -867,6 +872,9 @@ func newTaskRunner(cfg config.Config, rt *daemon.Runtime) (*daemon.TaskRunner, e
 	taskReader, _ = rt.Dependencies.Keeper.(daemon.KeeperTaskReader)
 	var profileReader daemon.KeeperProfileReader
 	profileReader, _ = rt.Dependencies.Keeper.(daemon.KeeperProfileReader)
+	// The task runner reads only a profile's registered content, which never
+	// changes for a (model, version): read it from the chain once.
+	profileReader = daemon.NewRegisteredProfileCache(profileReader)
 	var verifierMemberReader daemon.VerifierMemberReader
 	verifierMemberReader, _ = rt.Dependencies.Keeper.(daemon.VerifierMemberReader)
 	if !fakeOutput {
