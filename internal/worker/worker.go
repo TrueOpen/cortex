@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -131,6 +132,11 @@ type Worker struct {
 	// taskFactsCache retains the immutable facts of each task this Worker has
 	// read them for. See taskFacts.
 	taskFactsCache map[string]taskfacts.Facts
+	// confirmationsMu serializes the storage-confirmation checkpoints of the
+	// Task Builders this Worker finalizes on concurrently, so the persistence
+	// layer sees one writer at a time, as it did when the Builders were
+	// finalized one after another.
+	confirmationsMu sync.Mutex
 }
 
 // producedOutput holds the material produced by a single inference run.
@@ -1050,17 +1056,32 @@ func (w *Worker) relayReceiptAndUpload(ctx context.Context, event chainclient.As
 	if err != nil {
 		return err
 	}
+	// The Builders are finalized concurrently. Each one's upload is independent
+	// of the others' -- separate connections, separate confirmations, separate
+	// checkpoints -- and one after another the relay cost the sum of three
+	// Builders' round trips instead of the slowest one's. The results are still
+	// read back in the chain's frozen order, so finalized and failures come out
+	// the same however the goroutines interleave.
+	errs := make([]error, len(builders))
+	var wg sync.WaitGroup
+	for i, builder := range builders {
+		if done[builder.OperatorAddress] {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, builder BuilderEndpoint) {
+			defer wg.Done()
+			errs[i] = w.finalizeOnBuilder(ctx, event, output, receipt, ref, builder, bundles)
+		}(i, builder)
+	}
+	wg.Wait()
 	var (
 		finalized []string
 		failures  []error
 	)
-	for _, builder := range builders {
-		if done[builder.OperatorAddress] {
-			finalized = append(finalized, builder.OperatorAddress)
-			continue
-		}
-		if err := w.finalizeOnBuilder(ctx, event, output, receipt, ref, builder, bundles); err != nil {
-			failures = append(failures, fmt.Errorf("finalize task result on Task Builder %s: %w", builder.OperatorAddress, err))
+	for i, builder := range builders {
+		if !done[builder.OperatorAddress] && errs[i] != nil {
+			failures = append(failures, fmt.Errorf("finalize task result on Task Builder %s: %w", builder.OperatorAddress, errs[i]))
 			continue
 		}
 		finalized = append(finalized, builder.OperatorAddress)
@@ -1126,24 +1147,32 @@ func (w *Worker) finalizeOnBuilder(ctx context.Context, event chainclient.Assign
 func (w *Worker) finalizeOnBuilderAt(ctx context.Context, event chainclient.AssignmentFinalized, output []byte, receipt builderclient.SignedInferReceipt, ref ReceivingBuilderRef, endpoint BuilderEndpoint, bundles []workerBundle) error {
 	dialCtx := builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash)
 	outputKey := builderclient.TaskDataKey{TaskHash: receipt.TaskHash, SessionID: event.SessionID, TaskID: event.TaskID, Kind: builderclient.DataKindOutput, ContentHash: receipt.OutputHash}
-	// Each bundle is staged and finalized on its own: a finalize closes exactly
-	// one Worker evidence kind, and the Builder re-derives that kind's
-	// commitment from what it holds before it confirms.
-	var records []StorageConfirmationCheckpoint
-	for _, bundle := range bundles {
+	// Every object of every bundle is staged before the first finalize, and
+	// concurrently. A staged object is only STORED: the Builder ties nothing
+	// to the order objects arrive in, and a finalize checks what it holds when
+	// it runs. Staged one at a time, the objects cost one round trip each.
+	bundleKeys := make([]builderclient.TaskDataKey, len(bundles))
+	var objects []stagedObject
+	for i, bundle := range bundles {
 		for _, artifact := range bundle.decoded.Artifacts {
 			key := builderclient.EvidenceObjectKey(receipt.TaskHash, event.SessionID, event.TaskID, builderclient.DataKindEvidenceArtifact, artifact.ContentHash, builderclient.EvidenceProducerWorker, 1, w.cfg.WorkerAddress, bundle.kind)
-			if err := w.stageObject(dialCtx, endpoint, key, "", bundle.artifacts[artifact.ID]); err != nil {
-				return err
-			}
+			objects = append(objects, stagedObject{key: key, data: bundle.artifacts[artifact.ID]})
 		}
 		bundleKey, err := workerBundleKey(receipt, event.SessionID, event.TaskID, bundle.kind)
 		if err != nil {
 			return err
 		}
-		if err := w.stageObject(dialCtx, endpoint, bundleKey, "", bundle.manifest); err != nil {
-			return err
-		}
+		bundleKeys[i] = bundleKey
+		objects = append(objects, stagedObject{key: bundleKey, data: bundle.manifest})
+	}
+	if err := w.stageObjects(dialCtx, endpoint, objects); err != nil {
+		return err
+	}
+	// Each bundle is still finalized on its own and in order: a finalize closes
+	// exactly one Worker evidence kind, and the Builder re-derives that kind's
+	// commitment from what it holds before it confirms.
+	responses := make([]builderclient.FinalizeTaskResultResponse, len(bundles))
+	for i, bundle := range bundles {
 		request := builderclient.FinalizeTaskResultRequest{TaskHash: receipt.TaskHash, SessionID: event.SessionID, TaskID: event.TaskID, Receipt: receipt, EvidenceKind: bundle.kind}
 		digest, err := builderclient.TaskDataFinalizeResultBodyDigest(request)
 		if err != nil {
@@ -1153,18 +1182,26 @@ func (w *Worker) finalizeOnBuilderAt(ctx context.Context, event chainclient.Assi
 		if err != nil {
 			return err
 		}
-		finalized, err := w.cfg.TaskData.FinalizeTaskResult(dialCtx, endpoint.Endpoint, request)
+		responses[i], err = w.cfg.TaskData.FinalizeTaskResult(dialCtx, endpoint.Endpoint, request)
 		if err != nil {
 			return err
 		}
-		// Resolved by operator rather than by "the assigned Builder": this
-		// confirmation was signed by the Builder the loop is on, and verifying it
-		// against another member's service key would reject every honest
-		// confirmation the other two return.
-		current, err := w.currentReceivingBuilder(ctx, ref, endpoint.OperatorAddress)
-		if err != nil {
-			return err
-		}
+	}
+	// Resolved by operator rather than by "the assigned Builder": these
+	// confirmations were signed by the Builder this call is on, and verifying
+	// them against another member's service key would reject every honest
+	// confirmation the other two return.
+	//
+	// Resolved once, after the last finalize, rather than after each one: every
+	// confirmation is still checked against the identity the Builder holds once
+	// it has signed them all, which is no older than any per-bundle read was.
+	current, err := w.currentReceivingBuilder(ctx, ref, endpoint.OperatorAddress)
+	if err != nil {
+		return err
+	}
+	var records []StorageConfirmationCheckpoint
+	for b, bundle := range bundles {
+		finalized, bundleKey := responses[b], bundleKeys[b]
 		if len(finalized.EvidenceBundleConfirmations) != 1 {
 			return fmt.Errorf("finalization must confirm exactly one Worker bundle")
 		}
@@ -1193,8 +1230,47 @@ func (w *Worker) finalizeOnBuilderAt(ctx context.Context, event chainclient.Assi
 	// Persisted only once this Builder's whole set verified. A half-written set
 	// would read back as a Builder that still owes material, which is the same
 	// thing a failure reads as, and re-uploading to it is harmless.
+	w.confirmationsMu.Lock()
+	defer w.confirmationsMu.Unlock()
 	for _, record := range records {
 		if err := w.cfg.Persistence.CheckpointStorageConfirmation(ctx, record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type stagedObject struct {
+	key  builderclient.TaskDataKey
+	data []byte
+}
+
+// maxConcurrentStages bounds the uploads one Task Builder receives from one
+// task at a time. A task carries about ten objects per Builder, so this is
+// enough to send them in one wave without opening an unbounded number of
+// streams if a Profile ever asks for many more.
+const maxConcurrentStages = 8
+
+// stageObjects uploads objects to one Task Builder concurrently and waits for
+// all of them. The error returned is the first one in objects' order, so the
+// same failure is reported however the uploads interleave; a certificate
+// rotation fails every upload alike and still reaches finalizeOnBuilder's retry.
+func (w *Worker) stageObjects(ctx context.Context, endpoint BuilderEndpoint, objects []stagedObject) error {
+	errs := make([]error, len(objects))
+	slots := make(chan struct{}, maxConcurrentStages)
+	var wg sync.WaitGroup
+	for i, object := range objects {
+		wg.Add(1)
+		go func(i int, object stagedObject) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			errs[i] = w.stageObject(ctx, endpoint, object.key, "", object.data)
+		}(i, object)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}

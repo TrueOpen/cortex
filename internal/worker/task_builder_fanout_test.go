@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 
@@ -186,5 +189,72 @@ func TestWorkerRetriesWhenTwoOfThreeTaskBuildersAreDown(t *testing.T) {
 	_, err := New(h.worker.cfg).HandleAssignmentFinalized(context.Background(), event)
 	if !builderclient.IsRetryable(err) {
 		t.Fatalf("err = %v, want retryable below the ceil(2/3) floor", err)
+	}
+}
+
+// countingTaskBuilderSetProvider counts the Task Builder list reads, which on a
+// live node are directory or chain reads.
+type countingTaskBuilderSetProvider struct {
+	taskBuilderSetProvider
+	listReads *atomic.Int32
+}
+
+func (p countingTaskBuilderSetProvider) ResolveReceivingBuilders(ctx context.Context, ref ReceivingBuilderRef) ([]BuilderEndpoint, error) {
+	p.listReads.Add(1)
+	return p.taskBuilderSetProvider.ResolveReceivingBuilders(ctx, ref)
+}
+
+// The three Task Builders are finalized at the same time, not one after
+// another, and each re-reads its identity once to verify its confirmations
+// rather than once per bundle. One after another, a Worker far from the
+// Builders spent the sum of three Builders' round trips on every order.
+func TestWorkerFinalizesOnTaskBuildersConcurrently(t *testing.T) {
+	h := newHarness(t)
+	event := finalizedTask()
+	set := withTaskBuilderSet(t, h)
+	var listReads atomic.Int32
+	h.worker.cfg.ReceivingBuilder = countingTaskBuilderSetProvider{taskBuilderSetProvider{set: set}, &listReads}
+	h.seedPreparedOutput(t, event)
+
+	// Each Builder's first finalize waits until every Builder has reached its
+	// own. Finalized one after another, the first would wait for the others
+	// forever; the timeout turns that into a failure instead of a hang.
+	var (
+		mu       sync.Mutex
+		arrived  = map[string]bool{}
+		all      = make(chan struct{})
+		timedOut atomic.Bool
+	)
+	h.taskData.beforeFinalize = func(endpoint string) {
+		mu.Lock()
+		if !arrived[endpoint] {
+			arrived[endpoint] = true
+			if len(arrived) == len(set.endpoints) {
+				close(all)
+			}
+		}
+		mu.Unlock()
+		select {
+		case <-all:
+		case <-time.After(3 * time.Second):
+			timedOut.Store(true)
+		}
+	}
+
+	if _, err := New(h.worker.cfg).HandleAssignmentFinalized(context.Background(), event); err != nil {
+		t.Fatalf("HandleAssignmentFinalized: %v", err)
+	}
+	if timedOut.Load() {
+		t.Fatal("a Task Builder's finalize waited for the others in vain: the Builders were finalized one at a time")
+	}
+	for _, builder := range set.endpoints {
+		if got := confirmationsFor(h.persistence.confirmations, builder.OperatorAddress); got != 3 {
+			t.Fatalf("Task Builder %s stored %d confirmations, want 3", builder.OperatorAddress, got)
+		}
+	}
+	// One read resolves the set the uploads go to; then one per Builder, after
+	// its last finalize, to verify that Builder's confirmations.
+	if got, want := int(listReads.Load()), 1+len(set.endpoints); got != want {
+		t.Fatalf("Task Builder list reads = %d, want %d", got, want)
 	}
 }
