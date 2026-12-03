@@ -241,13 +241,25 @@ func newBuilderEndpoints(directory *builderdirectory.Resolver, keeper builderSer
 }
 
 func (b *builderEndpoints) ResolveBuilderEndpoint(ctx context.Context, operatorAddress string) (BuilderEndpoint, error) {
+	return b.resolveBuilderEndpoint(ctx, operatorAddress, false)
+}
+
+func (b *builderEndpoints) WarmBuilderEndpoint(ctx context.Context, operatorAddress string) (BuilderEndpoint, error) {
+	return b.resolveBuilderEndpoint(ctx, operatorAddress, true)
+}
+
+func (b *builderEndpoints) resolveBuilderEndpoint(ctx context.Context, operatorAddress string, refresh bool) (BuilderEndpoint, error) {
 	operator := strings.TrimSpace(operatorAddress)
 	if operator == "" || operator != operatorAddress {
 		return BuilderEndpoint{}, fmt.Errorf("Builder operator address is required and must be canonical")
 	}
 	var descriptorErr error
 	if b.directory != nil {
-		identity, err := b.directory.Resolve(ctx, operator)
+		resolve := b.directory.Resolve
+		if refresh {
+			resolve = b.directory.Refresh
+		}
+		identity, err := resolve(ctx, operator)
 		switch {
 		case err == nil:
 			pin := ""

@@ -36,6 +36,50 @@ func (c *testClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+func TestRefreshKeepsFreshValueAvailableAndExtendsWindow(t *testing.T) {
+	clock := newTestClock()
+	cache := newCache[string](30*time.Second, clock.Now)
+	ctx := context.Background()
+	if _, err := cache.get(ctx, "builder", func(context.Context) (string, uint64, error) {
+		return "old", 1, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(20 * time.Second)
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	defer close(release)
+	go func() {
+		_, err := cache.refresh(ctx, "builder", func(context.Context) (string, uint64, error) {
+			close(started)
+			<-release
+			return "new", 2, nil
+		})
+		done <- err
+	}()
+	<-started
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	value, err := cache.get(readCtx, "builder", func(context.Context) (string, uint64, error) {
+		t.Error("fresh cache should remain available during refresh")
+		return "unexpected", 3, nil
+	})
+	if err != nil || value != "old" {
+		t.Fatalf("during refresh: value=%q error=%v", value, err)
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(15 * time.Second)
+	value, err = cache.get(ctx, "builder", func(context.Context) (string, uint64, error) {
+		t.Error("refresh should extend the cache window")
+		return "unexpected", 3, nil
+	})
+	if err != nil || value != "new" {
+		t.Fatalf("after original expiry: value=%q error=%v", value, err)
+	}
+}
+
 func (k *stubKeeper) builderReads() int {
 	// Every resolution starts with CommittedBuilder, so counting the heights it
 	// recorded counts resolutions that actually reached the chain.

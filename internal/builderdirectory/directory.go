@@ -151,11 +151,23 @@ func New(keeper KeeperReader, opts Options) (*Resolver, error) {
 // per Task. Failures are never cached, and an identity read at a lower committed
 // height never replaces a higher one.
 func (r *Resolver) Resolve(ctx context.Context, operatorAddress string) (Identity, error) {
+	return r.resolve(ctx, operatorAddress, false)
+}
+
+func (r *Resolver) Refresh(ctx context.Context, operatorAddress string) (Identity, error) {
+	return r.resolve(ctx, operatorAddress, true)
+}
+
+func (r *Resolver) resolve(ctx context.Context, operatorAddress string, refresh bool) (Identity, error) {
 	operator := strings.TrimSpace(operatorAddress)
 	if operator == "" || operator != operatorAddress {
 		return Identity{}, fmt.Errorf("Builder operator address is required and must be canonical")
 	}
-	return r.cache.get(ctx, operator, func(ctx context.Context) (Identity, uint64, error) {
+	read := r.cache.get
+	if refresh {
+		read = r.cache.refresh
+	}
+	return read(ctx, operator, func(ctx context.Context) (Identity, uint64, error) {
 		identity, err := r.resolveOnChain(ctx, operator)
 		if err != nil {
 			return Identity{}, 0, err

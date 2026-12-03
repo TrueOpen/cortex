@@ -93,9 +93,17 @@ func newCache[T any](ttl time.Duration, now func() time.Time) *cache[T] {
 // get returns the cached value for key, filling it through fill when absent or
 // stale. fill reports the value and the committed height it was read at.
 func (c *cache[T]) get(ctx context.Context, key string, fill func(context.Context) (T, uint64, error)) (T, error) {
+	return c.getOrRefresh(ctx, key, fill, false)
+}
+
+func (c *cache[T]) refresh(ctx context.Context, key string, fill func(context.Context) (T, uint64, error)) (T, error) {
+	return c.getOrRefresh(ctx, key, fill, true)
+}
+
+func (c *cache[T]) getOrRefresh(ctx context.Context, key string, fill func(context.Context) (T, uint64, error), refresh bool) (T, error) {
 	var zero T
 	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok && c.now().Before(entry.expiresAt) {
+	if entry, ok := c.entries[key]; !refresh && ok && c.now().Before(entry.expiresAt) {
 		c.mu.Unlock()
 		return entry.value, nil
 	}
