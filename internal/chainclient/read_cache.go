@@ -153,6 +153,28 @@ func minCommittedHeight(ctx context.Context) uint64 {
 	return height
 }
 
+type heightMaxAgeKey struct{}
+
+// WithHeightMaxAge lets reads made under ctx reuse a cached committed height
+// up to maxAge old, when that is longer than the client's own maxAge. It is
+// for a caller that runs far more often than blocks are produced and whose
+// check does not need the newest block: each reuse also reuses the service-key
+// read pinned to that height. It is ignored while the read cache is off, and a
+// WithMinCommittedHeight on the same ctx still forces a fresh read.
+func WithHeightMaxAge(ctx context.Context, maxAge time.Duration) context.Context {
+	if maxAge <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, heightMaxAgeKey{}, maxAge)
+}
+
+func heightMaxAge(ctx context.Context, own time.Duration) time.Duration {
+	if maxAge, _ := ctx.Value(heightMaxAgeKey{}).(time.Duration); maxAge > own {
+		return maxAge
+	}
+	return own
+}
+
 // committedHeight returns a cached committed height, or reads /abci_info once
 // on behalf of every caller that arrives while the read is in flight.
 func (c *KeeperABCIClient) committedHeight(ctx context.Context) (uint64, error) {
@@ -186,7 +208,7 @@ func (c *KeeperABCIClient) committedHeight(ctx context.Context) (uint64, error) 
 		cache.mu.Unlock()
 		return height, nil
 	}
-	if cache.height != 0 && time.Since(cache.heightReadAt) < cache.heightMaxAge {
+	if cache.height != 0 && time.Since(cache.heightReadAt) < heightMaxAge(ctx, cache.heightMaxAge) {
 		height := cache.height
 		cache.mu.Unlock()
 		return height, nil
