@@ -72,7 +72,13 @@ func (w *BuilderEndpointWarmer) Warm(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		_, err := w.endpoints.ResolveBuilderEndpoint(ctx, builder)
+		resolve := w.endpoints.ResolveBuilderEndpoint
+		if warmer, ok := w.endpoints.(interface {
+			WarmBuilderEndpoint(context.Context, string) (BuilderEndpoint, error)
+		}); ok {
+			resolve = warmer.WarmBuilderEndpoint
+		}
+		_, err := resolve(ctx, builder)
 		switch {
 		case err != nil && !w.failed[builder]:
 			w.failed[builder] = true
