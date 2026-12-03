@@ -29,22 +29,22 @@ func TestWorkerStagesCanonicalBundleBeforeFinalizingAvailability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Each bundle uploads its artifacts and then its manifest, value bundle
-	// first: worker_values, manifest, generated_token_ids, generation_params,
-	// input_token_ids, manifest.
+	// Every object is staged before the first finalize: four artifacts
+	// (worker_values; generated_token_ids, generation_params, input_token_ids)
+	// and the two manifests. They are staged concurrently, so they are found by
+	// key rather than by position.
 	if len(h.taskData.uploads) != 6 {
 		t.Fatalf("uploads = %d, want four artifacts and two manifests", len(h.taskData.uploads))
 	}
 	receipt := result.TaskDataReceipt
 	for bundle, spec := range []struct {
-		manifestAt int
-		kind       nodewire.EvidenceKind
-		artifacts  []string
+		kind      nodewire.EvidenceKind
+		artifacts []string
 	}{
-		{1, nodewire.EvidenceKindWorkerValueOpening, []string{"worker_values"}},
-		{5, nodewire.EvidenceKindWorkerTokenOpening, []string{"generated_token_ids", "generation_params", "input_token_ids"}},
+		{nodewire.EvidenceKindWorkerValueOpening, []string{"worker_values"}},
+		{nodewire.EvidenceKindWorkerTokenOpening, []string{"generated_token_ids", "generation_params", "input_token_ids"}},
 	} {
-		manifestUpload := h.taskData.uploads[spec.manifestAt]
+		manifestUpload := manifestUploadOf(t, h.taskData.uploads, spec.kind)
 		manifest, err := evidencebundle.Decode(manifestUpload.Data)
 		if err != nil {
 			t.Fatal(err)
@@ -68,10 +68,10 @@ func TestWorkerStagesCanonicalBundleBeforeFinalizingAvailability(t *testing.T) {
 			if artifact.ID != spec.artifacts[i] {
 				t.Fatalf("bundle %d artifacts not sorted: %+v", bundle, manifest.Artifacts)
 			}
-			upload := h.taskData.uploads[spec.manifestAt-len(spec.artifacts)+i]
 			data := stored[artifact.ID]
 			want := builderclient.EvidenceObjectKey(receipt.TaskHash, event.SessionID, event.TaskID, builderclient.DataKindEvidenceArtifact, codec.HashBytes(data).String(), builderclient.EvidenceProducerWorker, 1, workerTestOperatorAddress, spec.kind)
-			if upload.Key != want || string(upload.Data) != string(data) {
+			upload, ok := uploadOf(h.taskData.uploads, want)
+			if !ok || string(upload.Data) != string(data) {
 				t.Fatalf("artifact %s scope or bytes differ", artifact.ID)
 			}
 		}
@@ -79,6 +79,11 @@ func TestWorkerStagesCanonicalBundleBeforeFinalizingAvailability(t *testing.T) {
 	finalize := slicesIndex(events, "task-data:finalize")
 	if finalize < 0 || len(h.persistence.confirmations) != 3 {
 		t.Fatalf("finalize events = %v", events)
+	}
+	for i, event := range events {
+		if event == "task-data:upload" && i > finalize {
+			t.Fatalf("an object was staged after the first finalize: %v", events)
+		}
 	}
 	for _, metadata := range h.taskData.TaskDataMetadata {
 		if metadata.Readiness != builderclient.TaskDataReady {
@@ -508,4 +513,30 @@ func TestWorkerRecoveryRefusesSelfConsistentTampering(t *testing.T) {
 			}
 		})
 	}
+}
+
+// uploadOf finds the staged object with key. The Worker stages a Builder's
+// objects concurrently, so their order in the recording is not fixed.
+func uploadOf(uploads []builderclient.UploadTaskResultRequest, key builderclient.TaskDataKey) (builderclient.UploadTaskResultRequest, bool) {
+	for _, upload := range uploads {
+		if upload.Key == key {
+			return upload, true
+		}
+	}
+	return builderclient.UploadTaskResultRequest{}, false
+}
+
+// manifestUploadOf finds the one staged manifest of a Worker evidence kind.
+func manifestUploadOf(t *testing.T, uploads []builderclient.UploadTaskResultRequest, kind nodewire.EvidenceKind) builderclient.UploadTaskResultRequest {
+	t.Helper()
+	var found []builderclient.UploadTaskResultRequest
+	for _, upload := range uploads {
+		if upload.Key.Kind == builderclient.DataKindEvidenceManifest && upload.Key.EvidenceKind == kind {
+			found = append(found, upload)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("staged manifests of kind %v = %d, want one", kind, len(found))
+	}
+	return found[0]
 }

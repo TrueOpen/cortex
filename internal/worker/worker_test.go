@@ -396,14 +396,17 @@ func TestWorkerRetriesWithStableReceiptAndOutputMaterial(t *testing.T) {
 	if h.model.InferCalls != 1 {
 		t.Fatalf("model infer calls = %d, want the durable prepared output reused", h.model.InferCalls)
 	}
-	// The first evidence artifact fails once, then four artifacts and two
-	// manifests are staged on retry. The already stored output stream is reused.
-	if len(h.taskData.relays) != 2 || len(h.taskData.uploads) != 7 {
-		t.Fatalf("relay/upload attempts = %d/%d, want 2/7", len(h.taskData.relays), len(h.taskData.uploads))
+	// The objects are staged in one concurrent wave, so the upload that fails
+	// does not stop the other five: the first attempt sends all four artifacts
+	// and two manifests, and the retry sends them again. The already stored
+	// output stream is reused.
+	if len(h.taskData.relays) != 2 || len(h.taskData.uploads) != 12 {
+		t.Fatalf("relay/upload attempts = %d/%d, want 2/12", len(h.taskData.relays), len(h.taskData.uploads))
 	}
-	for index, upload := range h.taskData.uploads[:2] {
-		if upload.Key.Kind != builderclient.DataKindEvidenceArtifact {
-			t.Fatalf("upload[%d] kind = %s, want the evidence attempts first", index, upload.Key.Kind)
+	first, retry := h.taskData.uploads[:6], h.taskData.uploads[6:]
+	for index, upload := range h.taskData.uploads {
+		if upload.Key.Kind == builderclient.DataKindOutput {
+			t.Fatalf("upload[%d] re-sent the stored output", index)
 		}
 	}
 	// The frozen receipt carries task_hash and the evidence commitments itself,
@@ -411,11 +414,20 @@ func TestWorkerRetriesWithStableReceiptAndOutputMaterial(t *testing.T) {
 	if !reflect.DeepEqual(h.taskData.relays[0].Receipt, h.taskData.relays[1].Receipt) {
 		t.Fatal("receipt responsibility facts changed across retry")
 	}
-	if !bytes.Equal(h.taskData.uploads[0].Data, h.taskData.uploads[1].Data) ||
-		h.taskData.uploads[0].Key != h.taskData.uploads[1].Key {
-		t.Fatal("output upload material changed across retry")
+	// uploads[0] is the attempt that failed. Its retry carries the same object
+	// under a fresh request nonce.
+	failed := first[0]
+	var again *builderclient.UploadTaskResultRequest
+	for i := range retry {
+		if retry[i].Key == failed.Key {
+			again = &retry[i]
+			break
+		}
 	}
-	if bytes.Equal(h.taskData.uploads[0].Auth.RequestNonce, h.taskData.uploads[1].Auth.RequestNonce) {
+	if again == nil || !bytes.Equal(failed.Data, again.Data) {
+		t.Fatal("upload material changed across retry")
+	}
+	if bytes.Equal(failed.Auth.RequestNonce, again.Auth.RequestNonce) {
 		t.Fatal("retry reused a task-data request nonce")
 	}
 	if len(h.persistence.receipts) != 1 {
@@ -1021,6 +1033,11 @@ func (s workerTestServiceKeys) CommittedCurrentServiceKey(context.Context, strin
 	return s.binding, height, s.err
 }
 
+// taskDataFakeMu serializes the task-data and storage-confirmation fakes: the
+// Worker finalizes on its Task Builders concurrently and stages each one's
+// objects concurrently, and the fakes append to shared slices and maps.
+var taskDataFakeMu sync.Mutex
+
 type recordingTaskData struct {
 	*builderclient.FakeClient
 	events  *[]string
@@ -1052,6 +1069,9 @@ type recordingTaskData struct {
 	// finalizeCalls counts every finalize request per bundle kind, including
 	// ones the Builder answers idempotently.
 	finalizeCalls map[nodewire.EvidenceKind]int
+	// beforeFinalize runs at the start of every finalize, outside the fake's
+	// lock, so a test can hold one Builder's finalize until another's arrives.
+	beforeFinalize func(endpoint string)
 }
 
 func (*recordingTaskData) GetTaskDataMetadata(context.Context, string, builderclient.GetTaskDataMetadataRequest) (builderclient.TaskDataMetadata, error) {
@@ -1067,6 +1087,8 @@ func (*recordingTaskData) SubmitVerifyCommit(context.Context, string, buildercli
 }
 
 func (c *recordingTaskData) SubmitInferReceipt(ctx context.Context, endpoint string, request builderclient.SubmitInferReceiptRequest) error {
+	taskDataFakeMu.Lock()
+	defer taskDataFakeMu.Unlock()
 	c.endpoints = append(c.endpoints, endpoint)
 	pin, _ := builderclient.TLSPubkeyHashFromContext(ctx)
 	c.pins = append(c.pins, pin)
@@ -1080,6 +1102,8 @@ func (c *recordingTaskData) SubmitInferReceipt(ctx context.Context, endpoint str
 }
 
 func (c *recordingTaskData) UploadTaskResultObject(ctx context.Context, endpoint string, request builderclient.UploadTaskResultRequest) (builderclient.TaskDataMetadata, error) {
+	taskDataFakeMu.Lock()
+	defer taskDataFakeMu.Unlock()
 	c.endpoints = append(c.endpoints, endpoint)
 	pin, _ := builderclient.TLSPubkeyHashFromContext(ctx)
 	c.pins = append(c.pins, pin)
@@ -1102,6 +1126,11 @@ func (c *recordingTaskData) UploadTaskResultObject(ctx context.Context, endpoint
 }
 
 func (c *recordingTaskData) FinalizeTaskResult(ctx context.Context, endpoint string, request builderclient.FinalizeTaskResultRequest) (builderclient.FinalizeTaskResultResponse, error) {
+	if c.beforeFinalize != nil {
+		c.beforeFinalize(endpoint)
+	}
+	taskDataFakeMu.Lock()
+	defer taskDataFakeMu.Unlock()
 	c.endpoints = append(c.endpoints, endpoint)
 	pin, _ := builderclient.TLSPubkeyHashFromContext(ctx)
 	c.pins = append(c.pins, pin)
@@ -1328,6 +1357,8 @@ func (r *recordingPersistence) InferReceipts(_ context.Context, _ string) ([]Inf
 }
 
 func (r *recordingPersistence) CheckpointStorageConfirmation(_ context.Context, record StorageConfirmationCheckpoint) error {
+	taskDataFakeMu.Lock()
+	defer taskDataFakeMu.Unlock()
 	record.Signature = append([]byte(nil), record.Signature...)
 	r.confirmations = append(r.confirmations, record)
 	r.record("confirmation:persist")
@@ -1487,11 +1518,10 @@ func TestWorkerRelaysExactReceiptAndEvidenceFacts(t *testing.T) {
 		t.Fatalf("evidence commitments = %#v, want the value and token openings", relay.Receipt.RequiredEvidenceCommitments)
 	}
 	for i, want := range []struct {
-		kind       nodewire.EvidenceKind
-		manifestAt int
-	}{{nodewire.EvidenceKindWorkerValueOpening, 1}, {nodewire.EvidenceKindWorkerTokenOpening, 5}} {
+		kind nodewire.EvidenceKind
+	}{{nodewire.EvidenceKindWorkerValueOpening}, {nodewire.EvidenceKindWorkerTokenOpening}} {
 		commitment := relay.Receipt.RequiredEvidenceCommitments[i]
-		manifestBytes := h.taskData.uploads[want.manifestAt].Data
+		manifestBytes := manifestUploadOf(t, h.taskData.uploads, want.kind).Data
 		manifest, err := evidencebundle.Decode(manifestBytes)
 		if err != nil {
 			t.Fatal(err)
