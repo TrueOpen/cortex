@@ -286,6 +286,9 @@ func TestAdapterBackedCortexFlowRegisterSupportInferVerifySettlementCleanupAndRe
 	// receipt is built, because the digests it prints are the ones a peer derives
 	// for itself: if they stop reaching the log, a disagreement with Nexus or
 	// Keeper becomes undiagnosable from this node's side.
+	// The Worker emits trace records from the goroutines that stage its
+	// objects, so the collector is guarded.
+	var traceMu sync.Mutex
 	var traceRecords []observability.LogRecord
 	generation := generationfixture.New(t, taskID, modelID, "INTEGRATION_ACCEPTED_TASK_HASH_V1")
 	workerNode := worker.New(worker.Config{
@@ -331,7 +334,11 @@ func TestAdapterBackedCortexFlowRegisterSupportInferVerifySettlementCleanupAndRe
 		TaskFacts:        taskfacts.ReaderFunc(generation.TaskFacts),
 		GenerationReader: generation,
 		SnapshotReader:   &workerSnapshotReader{assignment: assignment},
-		Trace:            &tasktrace.Trace{Emit: func(record observability.LogRecord) { traceRecords = append(traceRecords, record) }},
+		Trace: &tasktrace.Trace{Emit: func(record observability.LogRecord) {
+			traceMu.Lock()
+			traceRecords = append(traceRecords, record)
+			traceMu.Unlock()
+		}},
 	})
 	// With the locked Profile's evidence schema supplied, the Worker can now
 	// sign a frozen task.v1.InferReceiptV1 and upload its output.
@@ -933,8 +940,11 @@ func (s integrationServiceKeys) CommittedCurrentServiceKey(context.Context, stri
 
 type integrationTaskData struct {
 	*builderclient.FakeClient
-	builderPrivate      *secp256k1.PrivateKey
-	relays              []builderclient.SubmitInferReceiptRequest
+	builderPrivate *secp256k1.PrivateKey
+	relays         []builderclient.SubmitInferReceiptRequest
+	// uploadsMu guards uploads: the Worker stages a task's objects in
+	// parallel, so this wrapper is called concurrently.
+	uploadsMu           sync.Mutex
 	uploads             []builderclient.UploadTaskResultRequest
 	commitRelays        []builderclient.SubmitVerifyCommitRequest
 	verifierFinalizeErr error
@@ -959,7 +969,9 @@ func (c *integrationTaskData) SubmitVerifyCommit(_ context.Context, _ string, re
 }
 
 func (c *integrationTaskData) UploadTaskResultObject(ctx context.Context, endpoint string, request builderclient.UploadTaskResultRequest) (builderclient.TaskDataMetadata, error) {
+	c.uploadsMu.Lock()
 	c.uploads = append(c.uploads, request)
+	c.uploadsMu.Unlock()
 	return c.FakeClient.UploadTaskResultObject(ctx, endpoint, request)
 }
 

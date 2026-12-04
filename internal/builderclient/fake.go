@@ -22,8 +22,13 @@ type FakeClient struct {
 	UploadedTaskResults     []UploadTaskResultRequest
 	UploadedOutputStreams   []OutputStreamRequest
 	UploadedOutputFins      []OutputFin
-	// outputStreamsMu guards the three fields OpenTaskOutputStream touches. It
-	// is the only method the Worker calls concurrently; see the comment there.
+	// taskDataMu guards the three fields above, which UploadTaskResultObject
+	// writes. The Worker stages a task's objects in parallel, so that method
+	// is called concurrently and used to race: two uploads would read and
+	// write the same map at once, which crashes the process rather than
+	// failing a test, and left the integration suites flaky.
+	taskDataMu sync.Mutex
+	// outputStreamsMu guards the three fields OpenTaskOutputStream touches.
 	outputStreamsMu           sync.Mutex
 	outputStreams             map[string][]OutputChunk
 	SubmittedInferReceipts    []SubmitInferReceiptRequest
@@ -152,6 +157,8 @@ func (f *FakeClient) UploadTaskResultObject(_ context.Context, _ string, req Upl
 	if _, err := validateUploadTaskResultRequest(req); err != nil {
 		return TaskDataMetadata{}, err
 	}
+	f.taskDataMu.Lock()
+	defer f.taskDataMu.Unlock()
 	if f.TaskData == nil {
 		f.TaskData = map[TaskDataKey][]byte{}
 	}
