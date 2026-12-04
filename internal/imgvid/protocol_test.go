@@ -2,6 +2,7 @@ package imgvid
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"testing"
 )
@@ -82,7 +83,7 @@ func TestVerdictAttribution(t *testing.T) {
 		{"FAIL", "frames", WorkerFailed}, {"FAIL", "file", WorkerFailed},
 		{"ABSTAIN", "gateway_file", NoConsensus}, {"ABSTAIN", "encoding_env", NoConsensus},
 		{"ABSTAIN", "request_not_registered", NoConsensus},
-		{"ABSTAIN", "opening_unavailable", NoConsensus},
+		{"ABSTAIN", "opening_unavailable", OpeningUnavailable},
 		{"VERIFIER_FAIL", "verifier", VerifierFailed},
 	} {
 		got, err := ClassifyVerdict(input.vote, input.kind)
@@ -90,9 +91,33 @@ func TestVerdictAttribution(t *testing.T) {
 			t.Errorf("%+v: %v, %v", input, got, err)
 		}
 	}
-	for _, input := range [][2]string{{"VERIFIER_FAIL", "env_mismatch"}, {"FAIL", "verifier"}, {"FAIL", "unknown"}, {"PASS", "steps"}, {"ABSTAIN", "steps"}, {"", ""}} {
+	for _, input := range [][2]string{{"FAIL", "verifier"}, {"FAIL", "unknown"}, {"PASS", "steps"}, {"ABSTAIN", "steps"}, {"", ""}} {
 		if _, err := ClassifyVerdict(input[0], input[1]); err == nil {
 			t.Errorf("accepted %v", input)
+		}
+	}
+}
+
+// The start-up vote is reported apart from the unsupported combinations, so a caller can stop taking tasks for the
+// model instead of treating it as one more unknown verdict.
+func TestEnvMismatchIsNotAVerdict(t *testing.T) {
+	got, err := ClassifyVerdict("VERIFIER_FAIL", "env_mismatch")
+	if !errors.Is(err, ErrEnvMismatch) || got != 0 {
+		t.Fatalf("outcome = %v, %v", got, err)
+	}
+	if _, err := ClassifyVerdict("VERIFIER_FAIL", "unknown"); errors.Is(err, ErrEnvMismatch) {
+		t.Error("unknown kind reported as an environment mismatch")
+	}
+}
+
+// The panel reveal names each outcome, and ivc.order.panel_vote gives opening_unavailable its own verdict.
+func TestOutcomeNames(t *testing.T) {
+	for outcome, want := range map[Outcome]string{
+		Passed: "PASS", WorkerFailed: "REJECT", OpeningUnavailable: "UNAVAILABLE",
+		NoConsensus: "NO_VERDICT", VerifierFailed: "VERIFIER_FAIL", 0: "Outcome(0)",
+	} {
+		if got := outcome.String(); got != want {
+			t.Errorf("Outcome(%d) = %q, want %q", uint8(outcome), got, want)
 		}
 	}
 }

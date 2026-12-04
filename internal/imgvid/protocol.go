@@ -4,18 +4,45 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"unicode/utf8"
 )
 
+// Outcome is the panel verdict an IVC verdict attributes to, matching the verdicts ivc.order.panel_vote reveals.
 type Outcome uint8
 
 const (
 	Passed Outcome = iota + 1
 	WorkerFailed
+	// OpeningUnavailable is platform-side: the Verifier could not obtain the opening from the storage, or the
+	// bytes differ from the upload-receipt hash. It reveals as UNAVAILABLE with no abstain reason, so it stays
+	// separate from the abstentions that carry one.
+	OpeningUnavailable
 	NoConsensus
 	VerifierFailed
 )
+
+func (o Outcome) String() string {
+	switch o {
+	case Passed:
+		return "PASS"
+	case WorkerFailed:
+		return "REJECT"
+	case OpeningUnavailable:
+		return "UNAVAILABLE"
+	case NoConsensus:
+		return "NO_VERDICT"
+	case VerifierFailed:
+		return "VERIFIER_FAIL"
+	}
+	return fmt.Sprintf("Outcome(%d)", uint8(o))
+}
+
+// ErrEnvMismatch reports the start-up vote `ivc verify` prints before it takes any task, when the local environment
+// does not match the registry. It is not a per-task verdict: the node is not ready for the model and must not take
+// tasks for it.
+var ErrEnvMismatch = errors.New("IVC environment does not match the registry")
 
 func DeriveSample(beaconHex, requestID string, steps uint64) ([2]uint64, error) {
 	var sample [2]uint64
@@ -61,13 +88,17 @@ func ClassifyVerdict(vote, kind string) (Outcome, error) {
 		}
 	case "ABSTAIN":
 		switch kind {
-		case "encoding_env", "gateway_file", "request_not_registered", "opening_unavailable":
+		case "opening_unavailable":
+			return OpeningUnavailable, nil
+		case "encoding_env", "gateway_file", "request_not_registered":
 			return NoConsensus, nil
 		}
 	case "VERIFIER_FAIL":
 		switch kind {
 		case "verifier":
 			return VerifierFailed, nil
+		case "env_mismatch":
+			return 0, ErrEnvMismatch
 		}
 	}
 	return 0, fmt.Errorf("unsupported IVC verdict vote=%q kind=%q", vote, kind)
