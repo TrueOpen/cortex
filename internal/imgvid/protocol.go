@@ -34,9 +34,17 @@ func DeriveSample(beaconHex, requestID string, steps uint64) ([2]uint64, error) 
 	hasher.Write(beacon)
 	hasher.Write([]byte(requestID))
 	digest := hasher.Sum(nil)
+	return SampleFromRaw([2]uint64{binary.BigEndian.Uint64(digest[:8]), binary.BigEndian.Uint64(digest[8:16])}, steps)
+}
+
+func SampleFromRaw(raw [2]uint64, steps uint64) ([2]uint64, error) {
+	var sample [2]uint64
+	if steps < 2 {
+		return sample, fmt.Errorf("IVC sampling requires at least two steps")
+	}
 	half := steps / 2
-	sample[0] = binary.BigEndian.Uint64(digest[:8]) % half
-	sample[1] = half + binary.BigEndian.Uint64(digest[8:16])%(steps-half)
+	sample[0] = raw[0] % half
+	sample[1] = half + raw[1]%(steps-half)
 	return sample, nil
 }
 
@@ -53,12 +61,12 @@ func ClassifyVerdict(vote, kind string) (Outcome, error) {
 		}
 	case "ABSTAIN":
 		switch kind {
-		case "encoding_env", "gateway_file", "request_not_registered":
+		case "encoding_env", "gateway_file", "request_not_registered", "opening_unavailable":
 			return NoConsensus, nil
 		}
 	case "VERIFIER_FAIL":
 		switch kind {
-		case "verifier", "env_mismatch":
+		case "verifier":
 			return VerifierFailed, nil
 		}
 	}

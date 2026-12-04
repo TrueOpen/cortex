@@ -1,6 +1,47 @@
 package imgvid
 
-import "testing"
+import (
+	"encoding/json"
+	"math"
+	"testing"
+)
+
+func TestSampleFromRaw(t *testing.T) {
+	for _, input := range []struct {
+		raw   [2]uint64
+		steps uint64
+		want  [2]uint64
+	}{
+		{[2]uint64{0, 0}, 2, [2]uint64{0, 1}},
+		{[2]uint64{14, 14}, 5, [2]uint64{0, 4}},
+		{[2]uint64{math.MaxUint64, math.MaxUint64}, 30, [2]uint64{0, 15}},
+		{[2]uint64{9, 1}, 6, [2]uint64{0, 4}},
+	} {
+		got, err := SampleFromRaw(input.raw, input.steps)
+		if err != nil || got != input.want {
+			t.Errorf("%+v: %v, %v", input, got, err)
+		}
+	}
+	for _, steps := range []uint64{0, 1} {
+		if _, err := SampleFromRaw([2]uint64{}, steps); err == nil {
+			t.Errorf("accepted %d steps", steps)
+		}
+	}
+}
+
+func TestPassNullKind(t *testing.T) {
+	var verdict struct {
+		Vote string `json:"vote"`
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal([]byte(`{"vote":"PASS","kind":null}`), &verdict); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ClassifyVerdict(verdict.Vote, verdict.Kind)
+	if err != nil || got != Passed {
+		t.Fatalf("outcome = %v, %v", got, err)
+	}
+}
 
 func TestSampleHalves(t *testing.T) {
 	for steps := uint64(2); steps <= 101; steps++ {
@@ -41,14 +82,15 @@ func TestVerdictAttribution(t *testing.T) {
 		{"FAIL", "frames", WorkerFailed}, {"FAIL", "file", WorkerFailed},
 		{"ABSTAIN", "gateway_file", NoConsensus}, {"ABSTAIN", "encoding_env", NoConsensus},
 		{"ABSTAIN", "request_not_registered", NoConsensus},
-		{"VERIFIER_FAIL", "verifier", VerifierFailed}, {"VERIFIER_FAIL", "env_mismatch", VerifierFailed},
+		{"ABSTAIN", "opening_unavailable", NoConsensus},
+		{"VERIFIER_FAIL", "verifier", VerifierFailed},
 	} {
 		got, err := ClassifyVerdict(input.vote, input.kind)
 		if err != nil || got != input.want {
 			t.Errorf("%+v: %v, %v", input, got, err)
 		}
 	}
-	for _, input := range [][2]string{{"FAIL", "verifier"}, {"FAIL", "unknown"}, {"PASS", "steps"}, {"ABSTAIN", "steps"}, {"", ""}} {
+	for _, input := range [][2]string{{"VERIFIER_FAIL", "env_mismatch"}, {"FAIL", "verifier"}, {"FAIL", "unknown"}, {"PASS", "steps"}, {"ABSTAIN", "steps"}, {"", ""}} {
 		if _, err := ClassifyVerdict(input[0], input[1]); err == nil {
 			t.Errorf("accepted %v", input)
 		}
