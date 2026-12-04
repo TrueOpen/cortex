@@ -24,11 +24,11 @@ import (
 )
 
 func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
-	data, err := os.ReadFile("../../proto/testdata/wire-v0.6.3.binpb")
+	data, err := os.ReadFile("../../proto/testdata/wire-pr69.binpb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != "bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398" {
+	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != "12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18" {
 		t.Fatalf("pinned wire descriptor changed: %s", got)
 	}
 	var set descriptorpb.FileDescriptorSet

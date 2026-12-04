@@ -19,13 +19,19 @@ import (
 // descriptorSHA256 pins the exact bytes the bindings were generated from.
 //
 // It is `buf build` (buf v1.71.0, the version wire's contract workflow pins)
-// of wire commit 30d1b61e8c00, the v0.6.3 release candidate (node inventory
-// report). The release changes only the changelog, so its wire.binpb is the
-// same image; re-check this digest against the release asset when tagged.
-const descriptorSHA256 = "bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398"
+// of wire commit be633fcdb038, the head of TrueOpen/wire#69, which publishes
+// the diffusion step sampling contract: the bindings need its abstain reason,
+// its video task type and the receipt and audit path members of the upload
+// header. The v0.6.3 release candidate 30d1b61e8c00 built to
+// bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398 with the
+// same toolchain. go.mod stays on the release candidate: #69's branch also
+// re-encodes DispatchRecordV1, which the pinned dispatch vectors still sign
+// without. Re-check this digest against the release asset when v0.6.3 and #69
+// are tagged.
+const descriptorSHA256 = "12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18"
 
 func main() {
-	descriptor := flag.String("descriptor", "proto/testdata/wire-v0.6.3.binpb", "pinned wire descriptor")
+	descriptor := flag.String("descriptor", "proto/testdata/wire-pr69.binpb", "pinned wire descriptor")
 	out := flag.String("out", "bin/.chain-bindings", "empty scratch output directory")
 	flag.Parse()
 	data, err := os.ReadFile(*descriptor)
