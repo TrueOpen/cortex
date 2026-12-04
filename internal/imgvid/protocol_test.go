@@ -3,9 +3,10 @@ package imgvid
 import (
 	"encoding/json"
 	"errors"
-	"os"
 	"strconv"
 	"testing"
+
+	"github.com/TrueOpen/cortex/internal/wirevectors"
 )
 
 const (
@@ -13,8 +14,8 @@ const (
 	requestID = "1111111111111111111111111111111111111111111111111111111111111111"
 )
 
-// The vectors of ANCHOR_DIFFUSION_STEP_SAMPLING_V1 §9, vendored from wire#69. They pin both halves of §5: the
-// positions the chain records for a beacon and a request ID, and the steps a verifier maps them to.
+// The sampling sections of wire's anchor_diffusion_v1.json. They pin both halves of §5: the positions the chain
+// records for a beacon and a request ID, and the steps a verifier maps them to.
 type samplingVectors struct {
 	SampleCases []struct {
 		Name      string   `json:"name"`
@@ -34,7 +35,7 @@ type samplingVectors struct {
 
 func loadVectors(t *testing.T) samplingVectors {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/anchor_diffusion_v1_sampling.json")
+	raw, err := wirevectors.PrereleaseFile(diffusionVectorPath)
 	if err != nil {
 		t.Fatal(err)
 	}

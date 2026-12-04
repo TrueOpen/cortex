@@ -1,0 +1,580 @@
+{
+  "schema": "trueopen.hub.model_profile_diffusion.v1",
+  "source": "docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md",
+  "notes": [
+    "One diffusion profile registration end to end: the model id, the evidence schema hash, the DiffusionModelProfileManifestV1 digest, the chain projection and the registration digest.",
+    "chain_id and proposer_address are those of model_profile_canonical_v3.json. Hash32 values in JSON are 0x followed by 64 lowercase hex, except ivc_registry.env_class_id, which is the checker's own 64-hex string used verbatim in the model id derivation.",
+    "ivc_registry.model_id and the evidence requirement's registration_hash both equal the model id of entry image-a in task/anchor_diffusion_v1.json; ivc_registry.registry_sha256 is the SHA-256 of that fixture's registry_file_utf8 bytes.",
+    "The evidence schema vector frames the same fields as evidence_schema_v1 in hub_domains_v1.json with the diffusion values: required_top_k 0, metric flags false, compared_top_k 0, numeric_scale and token_scope 0 (UNSPECIFIED), an empty metric_aggregate_proof_version, and one WORKER_ANCHOR_OPENING requirement of version 3 whose frame carries registration_hash as a fourth field.",
+    "manifest_projection lists which manifest member each projection field equals, as in model_registration_chain_v1.json. Artifact and schema hashes are placeholders: this fixture pins framing, not file content."
+  ],
+  "chain_id": "trueopen-golden-1",
+  "proposer_address": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+  "manifest": {
+    "artifacts": {
+      "file_manifest_hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "files": [
+        {
+          "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "path": "model_index.json",
+          "role": "MODEL_CONFIG",
+          "size_bytes": 609
+        },
+        {
+          "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "path": "scheduler/scheduler_config.json",
+          "role": "OTHER_REQUIRED",
+          "size_bytes": 479
+        },
+        {
+          "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "path": "tokenizer/tokenizer_config.json",
+          "role": "TOKENIZER_CONFIG",
+          "size_bytes": 737
+        },
+        {
+          "digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "path": "tokenizer/vocab.json",
+          "role": "TOKENIZER",
+          "size_bytes": 1059962
+        },
+        {
+          "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "path": "unet/diffusion_pytorch_model.safetensors",
+          "role": "WEIGHT_SHARD",
+          "size_bytes": 10270077736
+        }
+      ],
+      "model_config_hash": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "model_weight_digest": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "tokenizer_hash": "0x4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "batch_verification": {
+      "enabled": false,
+      "min_sample_count": 0,
+      "min_valid_sample_count": 0,
+      "pass_min_sample_pass_ratio_bps": 0,
+      "reject_min_sample_reject_ratio_bps": 0
+    },
+    "identity": {
+      "display_name": "Example Image A",
+      "model_id": "0xcfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa",
+      "previous_profile_version": 0,
+      "profile_version": 1
+    },
+    "ivc_registry": {
+      "entry": "image-a",
+      "env_class_id": "99c2824d6789e62c229f437d21ee7a7efe866a29d58d7aa447b452f77b7fca24",
+      "model_id": "0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8",
+      "registry_sha256": "0x4a60ecf6a896c9626c2a416dc86e79ef7ef5f91f572601719b7af4768354b3c2",
+      "registry_uri": "https://models.trueopen.example/diffusion/image-a/registry.json"
+    },
+    "manifest_version": 1,
+    "metadata": {
+      "display_tag_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "license_ref": "openrail++",
+      "metadata_uri": ""
+    },
+    "model_config_summary": {
+      "active_params": 2600000000,
+      "architecture": "diffusion",
+      "context_length": 0,
+      "modality": [
+        "IMAGE"
+      ],
+      "model_type": "example-unet",
+      "moe": {
+        "enabled": false,
+        "num_experts": 0,
+        "num_experts_per_tok": 0
+      },
+      "quantization": {
+        "bits": 16,
+        "method": "FP16"
+      },
+      "total_params": 3500000000
+    },
+    "pricing_profile": {
+      "initial_output_price": 2000,
+      "min_order_value": 100000,
+      "verify_ratio_bps": 1000
+    },
+    "profile_spec": {
+      "challenge_open_window_blocks": 100,
+      "generation_type": "SAMPLED",
+      "min_stake": {
+        "amount": 1000000,
+        "denom": "uusdc"
+      },
+      "require_encrypted": false,
+      "resource_tier": 3,
+      "schema_hash": "0x9999999999999999999999999999999999999999999999999999999999999999",
+      "task_types": [
+        "IMAGE_GENERATION"
+      ]
+    },
+    "runtime_requirements": {
+      "recommended_engine": "ivc",
+      "recommended_engine_version": "1.x",
+      "required_capabilities": [
+        "IVC_ENV_CLASS_MATCH",
+        "IVC_CHALLENGE_ALL_OPEN_SPECS"
+      ],
+      "required_top_k": 0,
+      "runtime_class": "DIFFUSION_STEP_SAMPLE_V1"
+    },
+    "source": {
+      "provider": "HUGGINGFACE",
+      "repo_id": "trueopen/diffusion-image-a",
+      "repo_type": "model",
+      "resolver_version": "HF_RESOLVER_V1",
+      "revision": "fedcba9876543210fedcba9876543210fedcba98",
+      "source_uri": "hf://trueopen/diffusion-image-a@fedcba9876543210fedcba9876543210fedcba98"
+    },
+    "timeout_bootstrap_profile": {
+      "bootstrap_valid_until_epoch": 1000,
+      "commit_timeout_bootstrap_blocks": 20,
+      "infer_timeout_bootstrap_blocks": 200,
+      "verify_timeout_bootstrap_blocks": 50
+    },
+    "verification_profile": {
+      "canonical_encoding_version": "RAW_FILE_SHA256_V1",
+      "evidence_schema": {
+        "required_infer_evidence": [
+          {
+            "commitment_schema_version": 3,
+            "evidence_kind": "WORKER_ANCHOR_OPENING",
+            "max_encoded_size_bytes": 16777216,
+            "registration_hash": "0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8"
+          }
+        ],
+        "schema_version": 1
+      },
+      "evidence_schema_hash": "0xca397212453232d5add5b536009f6b14e425521d80d2bf7c0d2f27bc55ef038f",
+      "include_generated_special_tokens": false,
+      "include_padding_tokens": false,
+      "include_prompt_tokens": false,
+      "judgment_function_version": "IVC_STEP_SAMPLE_V1",
+      "metric_aggregate_proof_version": "",
+      "metrics": {
+        "compare_logprob_diff": false,
+        "compare_rank_delta": false,
+        "compare_topk_jaccard": false,
+        "compare_union_js": false,
+        "compared_top_k": 0,
+        "numeric_scale": "UNSPECIFIED"
+      },
+      "require_finish_reason": false,
+      "require_output_token_ids": false,
+      "token_scope": "UNSPECIFIED",
+      "verification_mode": "SINGLE_SAMPLE",
+      "verification_profile_id": 1
+    },
+    "verification_thresholds": {
+      "pass_abs_logprob_diff_p95_max": 0,
+      "pass_abs_logprob_diff_p99_max": 0,
+      "pass_max_missing_compared_count": 0,
+      "pass_mean_abs_logprob_diff_max": 0,
+      "pass_min_finite_count": 0,
+      "pass_rank_delta_nonzero_rate_max": 0,
+      "pass_topk_jaccard_mean_min": 0,
+      "pass_union_js_p99_max": 0,
+      "reject_abs_logprob_diff_p95_min": 0,
+      "reject_abs_logprob_diff_p99_min": 0,
+      "reject_mean_abs_logprob_diff_min": 0,
+      "reject_rank_delta_nonzero_rate_min": 0,
+      "reject_topk_jaccard_mean_max": 0,
+      "reject_union_js_p99_min": 0
+    }
+  },
+  "manifest_projection": {
+    "batch_verification": "batch_verification",
+    "challenge_open_window_blocks": "profile_spec.challenge_open_window_blocks",
+    "generation_type": "profile_spec.generation_type",
+    "manifest_hash": "(the manifest digest)",
+    "manifest_uri": "(ProfileState.manifest_uri; not in the manifest)",
+    "min_stake": "profile_spec.min_stake",
+    "model_id": "identity.model_id",
+    "previous_profile_version": "identity.previous_profile_version",
+    "pricing_profile": "pricing_profile",
+    "profile_version": "identity.profile_version",
+    "reasoning_parser": "(always {}: a diffusion manifest has no parser blocks)",
+    "registration_fee": "(the registration fee paid; not in the manifest)",
+    "required_top_k": "runtime_requirements.required_top_k",
+    "resource_tier": "profile_spec.resource_tier",
+    "runtime_class": "runtime_requirements.runtime_class",
+    "schema_hash": "profile_spec.schema_hash",
+    "source": "source",
+    "task_types": "profile_spec.task_types",
+    "timeout_bootstrap_profile": "timeout_bootstrap_profile",
+    "tokenizer_hash": "artifacts.tokenizer_hash",
+    "tool_call_parser": "(always {}: a diffusion manifest has no parser blocks)",
+    "verification_profile": "verification_profile",
+    "verification_thresholds": "verification_thresholds"
+  },
+  "projection": {
+    "batch_verification": {
+      "enabled": false,
+      "min_sample_count": 0,
+      "min_valid_sample_count": 0,
+      "pass_min_sample_pass_ratio_bps": 0,
+      "reject_min_sample_reject_ratio_bps": 0
+    },
+    "challenge_open_window_blocks": 100,
+    "generation_type": "SAMPLED",
+    "manifest_hash": "0x98ad87bc68a908b5a1fa26ca95e6cc59788478777a44f86f90186450ac1fd41b",
+    "manifest_uri": "https://models.trueopen.example/diffusion/image-a/manifest-v1.json",
+    "min_stake": {
+      "amount": 1000000,
+      "denom": "uusdc"
+    },
+    "model_id": "0xcfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa",
+    "previous_profile_version": 0,
+    "pricing_profile": {
+      "initial_output_price": 2000,
+      "min_order_value": 100000,
+      "verify_ratio_bps": 1000
+    },
+    "profile_version": 1,
+    "reasoning_parser": {},
+    "registration_fee": {
+      "amount": 1000000,
+      "denom": "uusdc"
+    },
+    "required_top_k": 0,
+    "resource_tier": 3,
+    "runtime_class": "DIFFUSION_STEP_SAMPLE_V1",
+    "schema_hash": "0x9999999999999999999999999999999999999999999999999999999999999999",
+    "source": {
+      "provider": "HUGGINGFACE",
+      "repo_id": "trueopen/diffusion-image-a",
+      "repo_type": "model",
+      "resolver_version": "HF_RESOLVER_V1",
+      "revision": "fedcba9876543210fedcba9876543210fedcba98",
+      "source_uri": "hf://trueopen/diffusion-image-a@fedcba9876543210fedcba9876543210fedcba98"
+    },
+    "task_types": [
+      "IMAGE_GENERATION"
+    ],
+    "timeout_bootstrap_profile": {
+      "bootstrap_valid_until_epoch": 1000,
+      "commit_timeout_bootstrap_blocks": 20,
+      "infer_timeout_bootstrap_blocks": 200,
+      "verify_timeout_bootstrap_blocks": 50
+    },
+    "tokenizer_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+    "tool_call_parser": {},
+    "verification_profile": {
+      "canonical_encoding_version": "RAW_FILE_SHA256_V1",
+      "evidence_schema": {
+        "required_infer_evidence": [
+          {
+            "commitment_schema_version": 3,
+            "evidence_kind": "WORKER_ANCHOR_OPENING",
+            "max_encoded_size_bytes": 16777216,
+            "registration_hash": "0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8"
+          }
+        ],
+        "schema_version": 1
+      },
+      "evidence_schema_hash": "0xca397212453232d5add5b536009f6b14e425521d80d2bf7c0d2f27bc55ef038f",
+      "include_generated_special_tokens": false,
+      "include_padding_tokens": false,
+      "include_prompt_tokens": false,
+      "judgment_function_version": "IVC_STEP_SAMPLE_V1",
+      "metric_aggregate_proof_version": "",
+      "metrics": {
+        "compare_logprob_diff": false,
+        "compare_rank_delta": false,
+        "compare_topk_jaccard": false,
+        "compare_union_js": false,
+        "compared_top_k": 0,
+        "numeric_scale": "UNSPECIFIED"
+      },
+      "require_finish_reason": false,
+      "require_output_token_ids": false,
+      "token_scope": "UNSPECIFIED",
+      "verification_mode": "SINGLE_SAMPLE",
+      "verification_profile_id": 1
+    },
+    "verification_thresholds": {
+      "pass_abs_logprob_diff_p95_max": 0,
+      "pass_abs_logprob_diff_p99_max": 0,
+      "pass_max_missing_compared_count": 0,
+      "pass_mean_abs_logprob_diff_max": 0,
+      "pass_min_finite_count": 0,
+      "pass_rank_delta_nonzero_rate_max": 0,
+      "pass_topk_jaccard_mean_min": 0,
+      "pass_union_js_p99_max": 0,
+      "reject_abs_logprob_diff_p95_min": 0,
+      "reject_abs_logprob_diff_p99_min": 0,
+      "reject_mean_abs_logprob_diff_min": 0,
+      "reject_rank_delta_nonzero_rate_min": 0,
+      "reject_topk_jaccard_mean_max": 0,
+      "reject_union_js_p99_min": 0
+    }
+  },
+  "vectors": [
+    {
+      "name": "model_id_diffusion",
+      "domain": "TRUEOPEN_MODEL_ID_V1",
+      "framing": "H_FIELDS_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-golden-1"
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "utf8": "HUGGINGFACE"
+        },
+        {
+          "name": "repo_id",
+          "type": "string",
+          "utf8": "trueopen/diffusion-image-a"
+        },
+        {
+          "name": "proposer_address",
+          "type": "address",
+          "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1",
+          "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz"
+        }
+      ],
+      "digest_hex": "cfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa",
+      "preimage_hex": "0000000000000014545255454f50454e5f4d4f44454c5f49445f56310000000000000011747275656f70656e2d676f6c64656e2d31000000000000000b48554747494e4746414345000000000000001a747275656f70656e2f646966667573696f6e2d696d6167652d6100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f1",
+      "preimage_size_bytes": 134
+    },
+    {
+      "name": "evidence_schema_diffusion",
+      "domain": "TRUEOPEN_EVIDENCE_SCHEMA_V1",
+      "framing": "H_FIELDS_V1",
+      "fields": [
+        {
+          "name": "schema_version",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "hex": "cfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa",
+          "name": "model_id",
+          "type": "bytes"
+        },
+        {
+          "name": "profile_version",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "hex": "9999999999999999999999999999999999999999999999999999999999999999",
+          "name": "schema_hash",
+          "type": "bytes"
+        },
+        {
+          "hex": "4444444444444444444444444444444444444444444444444444444444444444",
+          "name": "tokenizer_hash",
+          "type": "bytes"
+        },
+        {
+          "name": "generation_type",
+          "type": "enum",
+          "value": 2
+        },
+        {
+          "name": "required_top_k",
+          "type": "uint32",
+          "value": 0
+        },
+        {
+          "fields": [
+            {
+              "bool": false,
+              "name": "enabled",
+              "type": "bool"
+            },
+            {
+              "name": "min_sample_count",
+              "type": "uint32",
+              "value": 0
+            },
+            {
+              "name": "min_valid_sample_count",
+              "type": "uint32",
+              "value": 0
+            },
+            {
+              "name": "pass_min_sample_pass_ratio_bps",
+              "type": "uint32",
+              "value": 0
+            },
+            {
+              "name": "reject_min_sample_reject_ratio_bps",
+              "type": "uint32",
+              "value": 0
+            }
+          ],
+          "name": "batch_verification",
+          "type": "frame"
+        },
+        {
+          "name": "verification_profile_id",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "name": "judgment_function_version",
+          "type": "string",
+          "utf8": "IVC_STEP_SAMPLE_V1"
+        },
+        {
+          "name": "canonical_encoding_version",
+          "type": "string",
+          "utf8": "RAW_FILE_SHA256_V1"
+        },
+        {
+          "name": "metric_aggregate_proof_version",
+          "type": "string",
+          "utf8": ""
+        },
+        {
+          "name": "verification_mode",
+          "type": "enum",
+          "value": 1
+        },
+        {
+          "name": "token_scope",
+          "type": "enum",
+          "value": 0
+        },
+        {
+          "bool": false,
+          "name": "include_generated_special_tokens",
+          "type": "bool"
+        },
+        {
+          "bool": false,
+          "name": "include_prompt_tokens",
+          "type": "bool"
+        },
+        {
+          "bool": false,
+          "name": "include_padding_tokens",
+          "type": "bool"
+        },
+        {
+          "bool": false,
+          "name": "require_output_token_ids",
+          "type": "bool"
+        },
+        {
+          "bool": false,
+          "name": "require_finish_reason",
+          "type": "bool"
+        },
+        {
+          "fields": [
+            {
+              "bool": false,
+              "name": "compare_logprob_diff",
+              "type": "bool"
+            },
+            {
+              "bool": false,
+              "name": "compare_rank_delta",
+              "type": "bool"
+            },
+            {
+              "bool": false,
+              "name": "compare_topk_jaccard",
+              "type": "bool"
+            },
+            {
+              "bool": false,
+              "name": "compare_union_js",
+              "type": "bool"
+            },
+            {
+              "name": "compared_top_k",
+              "type": "uint32",
+              "value": 0
+            },
+            {
+              "name": "numeric_scale",
+              "type": "enum",
+              "value": 0
+            }
+          ],
+          "name": "metric_spec",
+          "type": "frame"
+        },
+        {
+          "name": "requirement_count",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "fields": [
+            {
+              "name": "element_count",
+              "type": "uint32",
+              "value": 1
+            },
+            {
+              "name": "requirement_0",
+              "type": "frame",
+              "fields": [
+                {
+                  "name": "evidence_kind",
+                  "type": "enum",
+                  "value": 5
+                },
+                {
+                  "name": "commitment_schema_version",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "max_encoded_size_bytes",
+                  "type": "uint64",
+                  "value": 16777216
+                },
+                {
+                  "name": "registration_hash",
+                  "type": "bytes",
+                  "hex": "23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8"
+                }
+              ]
+            }
+          ],
+          "name": "requirements",
+          "type": "frame"
+        }
+      ],
+      "digest_hex": "ca397212453232d5add5b536009f6b14e425521d80d2bf7c0d2f27bc55ef038f",
+      "preimage_hex": "000000000000001b545255454f50454e5f45564944454e43455f534348454d415f56310000000000000004000000010000000000000020cfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa0000000000000004000000010000000000000020999999999999999999999999999999999999999999999999999999999999999900000000000000204444444444444444444444444444444444444444444444444444444444444444000000000000000400000002000000000000000400000000000000000000003900000000000000010000000000000000040000000000000000000000040000000000000000000000040000000000000000000000040000000000000000000000040000000100000000000000124956435f535445505f53414d504c455f563100000000000000125241575f46494c455f5348413235365f56310000000000000000000000000000000400000001000000000000000400000000000000000000000100000000000000000100000000000000000100000000000000000100000000000000000100000000000000003c0000000000000001000000000000000001000000000000000001000000000000000001000000000000000004000000000000000000000004000000000000000000000004000000010000000000000064000000000000000400000001000000000000005000000000000000040000000500000000000000040000000300000000000000080000000001000000000000000000002023d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8",
+      "preimage_size_bytes": 597
+    },
+    {
+      "name": "diffusion_model_manifest_v1",
+      "domain": "TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1",
+      "framing": "H_V1",
+      "payload_utf8": "{\"artifacts\":{\"file_manifest_hash\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"files\":[{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"path\":\"model_index.json\",\"role\":\"MODEL_CONFIG\",\"size_bytes\":609},{\"digest\":\"sha256:5555555555555555555555555555555555555555555555555555555555555555\",\"path\":\"scheduler/scheduler_config.json\",\"role\":\"OTHER_REQUIRED\",\"size_bytes\":479},{\"digest\":\"sha256:6666666666666666666666666666666666666666666666666666666666666666\",\"path\":\"tokenizer/tokenizer_config.json\",\"role\":\"TOKENIZER_CONFIG\",\"size_bytes\":737},{\"digest\":\"sha256:7777777777777777777777777777777777777777777777777777777777777777\",\"path\":\"tokenizer/vocab.json\",\"role\":\"TOKENIZER\",\"size_bytes\":1059962},{\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"path\":\"unet/diffusion_pytorch_model.safetensors\",\"role\":\"WEIGHT_SHARD\",\"size_bytes\":10270077736}],\"model_config_hash\":\"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"model_weight_digest\":\"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tokenizer_hash\":\"0x4444444444444444444444444444444444444444444444444444444444444444\"},\"batch_verification\":{\"enabled\":false,\"min_sample_count\":0,\"min_valid_sample_count\":0,\"pass_min_sample_pass_ratio_bps\":0,\"reject_min_sample_reject_ratio_bps\":0},\"identity\":{\"display_name\":\"Example Image A\",\"model_id\":\"0xcfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa\",\"previous_profile_version\":0,\"profile_version\":1},\"ivc_registry\":{\"entry\":\"image-a\",\"env_class_id\":\"99c2824d6789e62c229f437d21ee7a7efe866a29d58d7aa447b452f77b7fca24\",\"model_id\":\"0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8\",\"registry_sha256\":\"0x4a60ecf6a896c9626c2a416dc86e79ef7ef5f91f572601719b7af4768354b3c2\",\"registry_uri\":\"https://models.trueopen.example/diffusion/image-a/registry.json\"},\"manifest_version\":1,\"metadata\":{\"display_tag_hash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"license_ref\":\"openrail++\",\"metadata_uri\":\"\"},\"model_config_summary\":{\"active_params\":2600000000,\"architecture\":\"diffusion\",\"context_length\":0,\"modality\":[\"IMAGE\"],\"model_type\":\"example-unet\",\"moe\":{\"enabled\":false,\"num_experts\":0,\"num_experts_per_tok\":0},\"quantization\":{\"bits\":16,\"method\":\"FP16\"},\"total_params\":3500000000},\"pricing_profile\":{\"initial_output_price\":2000,\"min_order_value\":100000,\"verify_ratio_bps\":1000},\"profile_spec\":{\"challenge_open_window_blocks\":100,\"generation_type\":\"SAMPLED\",\"min_stake\":{\"amount\":1000000,\"denom\":\"uusdc\"},\"require_encrypted\":false,\"resource_tier\":3,\"schema_hash\":\"0x9999999999999999999999999999999999999999999999999999999999999999\",\"task_types\":[\"IMAGE_GENERATION\"]},\"runtime_requirements\":{\"recommended_engine\":\"ivc\",\"recommended_engine_version\":\"1.x\",\"required_capabilities\":[\"IVC_ENV_CLASS_MATCH\",\"IVC_CHALLENGE_ALL_OPEN_SPECS\"],\"required_top_k\":0,\"runtime_class\":\"DIFFUSION_STEP_SAMPLE_V1\"},\"source\":{\"provider\":\"HUGGINGFACE\",\"repo_id\":\"trueopen/diffusion-image-a\",\"repo_type\":\"model\",\"resolver_version\":\"HF_RESOLVER_V1\",\"revision\":\"fedcba9876543210fedcba9876543210fedcba98\",\"source_uri\":\"hf://trueopen/diffusion-image-a@fedcba9876543210fedcba9876543210fedcba98\"},\"timeout_bootstrap_profile\":{\"bootstrap_valid_until_epoch\":1000,\"commit_timeout_bootstrap_blocks\":20,\"infer_timeout_bootstrap_blocks\":200,\"verify_timeout_bootstrap_blocks\":50},\"verification_profile\":{\"canonical_encoding_version\":\"RAW_FILE_SHA256_V1\",\"evidence_schema\":{\"required_infer_evidence\":[{\"commitment_schema_version\":3,\"evidence_kind\":\"WORKER_ANCHOR_OPENING\",\"max_encoded_size_bytes\":16777216,\"registration_hash\":\"0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8\"}],\"schema_version\":1},\"evidence_schema_hash\":\"0xca397212453232d5add5b536009f6b14e425521d80d2bf7c0d2f27bc55ef038f\",\"include_generated_special_tokens\":false,\"include_padding_tokens\":false,\"include_prompt_tokens\":false,\"judgment_function_version\":\"IVC_STEP_SAMPLE_V1\",\"metric_aggregate_proof_version\":\"\",\"metrics\":{\"compare_logprob_diff\":false,\"compare_rank_delta\":false,\"compare_topk_jaccard\":false,\"compare_union_js\":false,\"compared_top_k\":0,\"numeric_scale\":\"UNSPECIFIED\"},\"require_finish_reason\":false,\"require_output_token_ids\":false,\"token_scope\":\"UNSPECIFIED\",\"verification_mode\":\"SINGLE_SAMPLE\",\"verification_profile_id\":1},\"verification_thresholds\":{\"pass_abs_logprob_diff_p95_max\":0,\"pass_abs_logprob_diff_p99_max\":0,\"pass_max_missing_compared_count\":0,\"pass_mean_abs_logprob_diff_max\":0,\"pass_min_finite_count\":0,\"pass_rank_delta_nonzero_rate_max\":0,\"pass_topk_jaccard_mean_min\":0,\"pass_union_js_p99_max\":0,\"reject_abs_logprob_diff_p95_min\":0,\"reject_abs_logprob_diff_p99_min\":0,\"reject_mean_abs_logprob_diff_min\":0,\"reject_rank_delta_nonzero_rate_min\":0,\"reject_topk_jaccard_mean_max\":0,\"reject_union_js_p99_min\":0}}",
+      "digest_hex": "98ad87bc68a908b5a1fa26ca95e6cc59788478777a44f86f90186450ac1fd41b"
+    },
+    {
+      "name": "diffusion_projection",
+      "domain": "TRUEOPEN_MODEL_CHAIN_PROJECTION_V3",
+      "framing": "H_V1",
+      "payload_utf8": "{\"batch_verification\":{\"enabled\":false,\"min_sample_count\":0,\"min_valid_sample_count\":0,\"pass_min_sample_pass_ratio_bps\":0,\"reject_min_sample_reject_ratio_bps\":0},\"challenge_open_window_blocks\":100,\"generation_type\":\"SAMPLED\",\"manifest_hash\":\"0x98ad87bc68a908b5a1fa26ca95e6cc59788478777a44f86f90186450ac1fd41b\",\"manifest_uri\":\"https://models.trueopen.example/diffusion/image-a/manifest-v1.json\",\"min_stake\":{\"amount\":1000000,\"denom\":\"uusdc\"},\"model_id\":\"0xcfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa\",\"previous_profile_version\":0,\"pricing_profile\":{\"initial_output_price\":2000,\"min_order_value\":100000,\"verify_ratio_bps\":1000},\"profile_version\":1,\"reasoning_parser\":{},\"registration_fee\":{\"amount\":1000000,\"denom\":\"uusdc\"},\"required_top_k\":0,\"resource_tier\":3,\"runtime_class\":\"DIFFUSION_STEP_SAMPLE_V1\",\"schema_hash\":\"0x9999999999999999999999999999999999999999999999999999999999999999\",\"source\":{\"provider\":\"HUGGINGFACE\",\"repo_id\":\"trueopen/diffusion-image-a\",\"repo_type\":\"model\",\"resolver_version\":\"HF_RESOLVER_V1\",\"revision\":\"fedcba9876543210fedcba9876543210fedcba98\",\"source_uri\":\"hf://trueopen/diffusion-image-a@fedcba9876543210fedcba9876543210fedcba98\"},\"task_types\":[\"IMAGE_GENERATION\"],\"timeout_bootstrap_profile\":{\"bootstrap_valid_until_epoch\":1000,\"commit_timeout_bootstrap_blocks\":20,\"infer_timeout_bootstrap_blocks\":200,\"verify_timeout_bootstrap_blocks\":50},\"tokenizer_hash\":\"0x4444444444444444444444444444444444444444444444444444444444444444\",\"tool_call_parser\":{},\"verification_profile\":{\"canonical_encoding_version\":\"RAW_FILE_SHA256_V1\",\"evidence_schema\":{\"required_infer_evidence\":[{\"commitment_schema_version\":3,\"evidence_kind\":\"WORKER_ANCHOR_OPENING\",\"max_encoded_size_bytes\":16777216,\"registration_hash\":\"0x23d9c37720f6ed0da5506e728e8ccd7ae91a628d4f396e5a1ee309e1360a00c8\"}],\"schema_version\":1},\"evidence_schema_hash\":\"0xca397212453232d5add5b536009f6b14e425521d80d2bf7c0d2f27bc55ef038f\",\"include_generated_special_tokens\":false,\"include_padding_tokens\":false,\"include_prompt_tokens\":false,\"judgment_function_version\":\"IVC_STEP_SAMPLE_V1\",\"metric_aggregate_proof_version\":\"\",\"metrics\":{\"compare_logprob_diff\":false,\"compare_rank_delta\":false,\"compare_topk_jaccard\":false,\"compare_union_js\":false,\"compared_top_k\":0,\"numeric_scale\":\"UNSPECIFIED\"},\"require_finish_reason\":false,\"require_output_token_ids\":false,\"token_scope\":\"UNSPECIFIED\",\"verification_mode\":\"SINGLE_SAMPLE\",\"verification_profile_id\":1},\"verification_thresholds\":{\"pass_abs_logprob_diff_p95_max\":0,\"pass_abs_logprob_diff_p99_max\":0,\"pass_max_missing_compared_count\":0,\"pass_mean_abs_logprob_diff_max\":0,\"pass_min_finite_count\":0,\"pass_rank_delta_nonzero_rate_max\":0,\"pass_topk_jaccard_mean_min\":0,\"pass_union_js_p99_max\":0,\"reject_abs_logprob_diff_p95_min\":0,\"reject_abs_logprob_diff_p99_min\":0,\"reject_mean_abs_logprob_diff_min\":0,\"reject_rank_delta_nonzero_rate_min\":0,\"reject_topk_jaccard_mean_max\":0,\"reject_union_js_p99_min\":0}}",
+      "digest_hex": "3d5e5ba7b76a339f0c876906ac038c6b02ebb9810fbe3df8b2ff10673b549e1a"
+    },
+    {
+      "name": "diffusion_registration",
+      "domain": "TRUEOPEN_MODEL_REGISTRATION_DIGEST_V3",
+      "framing": "H_V1",
+      "payload_utf8": "{\"chain_id\":\"trueopen-golden-1\",\"chain_projection_hash\":\"0x3d5e5ba7b76a339f0c876906ac038c6b02ebb9810fbe3df8b2ff10673b549e1a\",\"manifest_hash\":\"0x98ad87bc68a908b5a1fa26ca95e6cc59788478777a44f86f90186450ac1fd41b\",\"profile_version\":1,\"proposer_address\":\"trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz\"}",
+      "digest_hex": "75984d42ebb20019fea507e2dd849f22e739638fb40ac024d72b4ac22c4dc8a1"
+    }
+  ]
+}
