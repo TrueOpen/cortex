@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 )
 
@@ -392,3 +393,45 @@ func (s *Spool) Verdict(key string) (verdict VerdictFile, raw []byte, found bool
 
 // EncodeAudit is the audit_b64 form of an audit row.
 func EncodeAudit(raw []byte) string { return base64.StdEncoding.EncodeToString(raw) }
+
+// NewVerdictFile turns a diffusion panel member's decision into the verdict
+// file this package already consumes, so a version 3 audit reaches the
+// existing commit and reveal path rather than a second one. The
+// verifier_value_root is filled in here and checked again by Validate: the
+// member commits to it before it reveals, and a file that does not hash to it
+// could never be opened.
+func NewVerdictFile(chainID, taskID string, panelRound uint32, operator string, openingHash []byte, vote imgvid.Vote) (VerdictFile, error) {
+	file := VerdictFile{
+		Version: VerdictFileVersion, ChainID: chainID, TaskID: taskID, PanelRound: panelRound,
+		VerifierOperator: operator, Vote: vote.Verdict.String(),
+		// For commitment schema version 3 the proof hash is the opening hash.
+		OpeningHash: hex.EncodeToString(openingHash), ProofHash: hex.EncodeToString(openingHash),
+		CommitmentSchemaVersion: DiffusionCommitmentSchemaVersion,
+		AbstainReason:           vote.AbstainReason,
+	}
+	// A member whose own machinery failed must not reveal at all: it stays out
+	// of the round rather than voting either way about the Worker.
+	if vote.Verdict == imgvid.VerifierFailed {
+		return VerdictFile{}, errors.New("the member's own failure is not revealed: no verdict file is written for the round")
+	}
+	for _, position := range vote.Positions {
+		file.Positions = append(file.Positions, PositionVerdict{Position: position.Position, Verdict: position.Verdict.String()})
+	}
+	verdict, err := file.ProofVerdict()
+	if err != nil {
+		return VerdictFile{}, err
+	}
+	rawTaskID, err := hex.DecodeString(taskID)
+	if err != nil || len(rawTaskID) != 32 {
+		return VerdictFile{}, fmt.Errorf("task_id is not 64 lowercase hex characters")
+	}
+	root, err := nodewire.ProofVerdictResultDigest(chainID, rawTaskID, panelRound, operator, verdict)
+	if err != nil {
+		return VerdictFile{}, err
+	}
+	file.VerifierValueRoot = hex.EncodeToString(root[:])
+	if err := file.Validate(chainID, operator); err != nil {
+		return VerdictFile{}, err
+	}
+	return file, nil
+}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/txclient"
@@ -1048,4 +1049,68 @@ func testOperator(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return operator
+}
+
+// The diffusion member's decision has to reach the existing commit and reveal
+// path: Cortex runs the checker itself for a version 3 audit, so it is the
+// Verifier program, and a decision it cannot turn into a verdict file is a
+// round lost as this operator's own miss.
+func TestNewVerdictFileFromAPanelDecision(t *testing.T) {
+	const chainID, taskID = "trueopen-test-1", "11111111111111111111111111111111111111111111111111111111111111aa"
+	operator := testOperator(t)
+	opening := bytes.Repeat([]byte{0x33}, 32)
+	positions := []imgvid.PositionVerdict{
+		{Position: 0x174577600d9bf64d, Verdict: imgvid.Passed},
+		{Position: 0xfa0920fc525f5502, Verdict: imgvid.NoConsensus},
+	}
+	for name, c := range map[string]struct {
+		vote       imgvid.Vote
+		wantVote   string
+		wantReason string
+	}{
+		"pass": {
+			imgvid.Vote{Verdict: imgvid.Passed, Positions: []imgvid.PositionVerdict{
+				{Position: 5, Verdict: imgvid.Passed}, {Position: 9, Verdict: imgvid.Passed}}},
+			VotePass, "",
+		},
+		"reject with an unjudged position": {
+			imgvid.Vote{Verdict: imgvid.WorkerFailed, Positions: positions}, VoteReject, "",
+		},
+		"the opening was not available": {
+			imgvid.Vote{Verdict: imgvid.OpeningUnavailable}, VoteUnavailable, "",
+		},
+		"abstention": {
+			imgvid.Vote{Verdict: imgvid.NoConsensus, AbstainReason: "GATEWAY_FILE"}, VoteNoVerdict, "GATEWAY_FILE",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file, err := NewVerdictFile(chainID, taskID, 2, operator, opening, c.vote)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if file.Vote != c.wantVote || file.AbstainReason != c.wantReason {
+				t.Fatalf("vote = %q/%q, want %q/%q", file.Vote, file.AbstainReason, c.wantVote, c.wantReason)
+			}
+			// Version 3 reveals the opening hash as the proof hash.
+			if file.ProofHash != file.OpeningHash || file.CommitmentSchemaVersion != DiffusionCommitmentSchemaVersion {
+				t.Fatalf("file = %+v", file)
+			}
+			// The file has to survive the same reading the spool gives it.
+			if err := file.Validate(chainID, operator); err != nil {
+				t.Fatalf("the file this node wrote is one it would refuse: %v", err)
+			}
+			if len(file.Positions) != 0 {
+				if err := file.MatchesAudit(opening, opening, []uint64{file.Positions[0].Position, file.Positions[1].Position}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+
+	// A member whose own machinery failed stays out of the round: it must not
+	// write a verdict file at all, because every value it could write is a
+	// claim about the Worker it cannot back.
+	if _, err := NewVerdictFile(chainID, taskID, 2, operator, opening, imgvid.Vote{Verdict: imgvid.VerifierFailed}); err == nil {
+		t.Error("the member's own failure was turned into a vote")
+	}
 }

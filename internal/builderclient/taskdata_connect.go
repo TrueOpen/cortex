@@ -226,7 +226,11 @@ func (c *ConnectTaskDataClient) FetchTaskData(ctx context.Context, endpoint stri
 }
 
 func validateUploadTaskResultRequest(request UploadTaskResultRequest) (codec.Hash, error) {
-	if request.Key.Kind == DataKindOutput {
+	diffusion, err := validateDiffusionDelivery(request)
+	if err != nil {
+		return codec.Hash{}, err
+	}
+	if request.Key.Kind == DataKindOutput && !diffusion {
 		return codec.Hash{}, fmt.Errorf("OUTPUT requires UploadTaskOutputStream")
 	}
 	digest, err := TaskDataUploadBodyDigest(request.Key, request.SizeBytes, request.MediaType)
@@ -238,6 +242,10 @@ func validateUploadTaskResultRequest(request UploadTaskResultRequest) (codec.Has
 	}
 	var hash codec.Hash
 	switch request.Key.Kind {
+	case DataKindOutput:
+		// The delivered file of a version 3 task: the content hash is the
+		// receipt's output_hash, which the Worker signed.
+		hash = codec.HashBytes(request.Data)
 	case DataKindEvidenceManifest:
 		if request.Key.EvidenceProducerKind == EvidenceProducerWorker {
 			// Worker references carry the typed commitment; Finalize binds the
@@ -261,6 +269,41 @@ func validateUploadTaskResultRequest(request UploadTaskResultRequest) (codec.Has
 	return digest, nil
 }
 
+// validateDiffusionDelivery reports whether the upload is the delivered file
+// of a version 3 task and checks what the Builder will check before it signs a
+// confirmation. A Builder that refuses the upload fails the whole delivery and
+// the task then fails as a Worker timeout, so a malformed one is better caught
+// here than after the round trip.
+func validateDiffusionDelivery(request UploadTaskResultRequest) (bool, error) {
+	// The two members travel together: a receipt without the path cannot be
+	// linked to the anchor root, and a path without the receipt names no root.
+	if (request.InferReceipt == nil) != (len(request.OutputFilePath) == 0) {
+		return false, fmt.Errorf("a delivered file carries both the receipt and the audit path of its leaf")
+	}
+	if request.InferReceipt == nil {
+		return false, nil
+	}
+	if request.Key.Kind != DataKindOutput {
+		return false, fmt.Errorf("only an OUTPUT upload carries a receipt and an audit path")
+	}
+	if len(request.OutputFilePath) > MaxOutputFilePathLength {
+		return false, fmt.Errorf("audit path has %d siblings, at most %d are carried", len(request.OutputFilePath), MaxOutputFilePathLength)
+	}
+	receipt := request.InferReceipt
+	// The Builder checks the file against the receipt the Worker signed, so a
+	// mismatch here would be refused there.
+	if receipt.OutputSizeBytes != request.SizeBytes || uint64(len(request.Data)) != request.SizeBytes {
+		return false, fmt.Errorf("the receipt signs %d bytes, the upload carries %d", receipt.OutputSizeBytes, len(request.Data))
+	}
+	if hash := codec.HashBytes(request.Data); hex.EncodeToString(hash[:]) != receipt.OutputHash {
+		return false, fmt.Errorf("the uploaded file is not the receipt's output_hash")
+	}
+	if receipt.OutputLeafCount != 1 {
+		return false, fmt.Errorf("a delivered file is one leaf, the receipt says %d", receipt.OutputLeafCount)
+	}
+	return true, nil
+}
+
 func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endpoint string, request UploadTaskResultRequest) (TaskDataMetadata, error) {
 	if _, err := validateUploadTaskResultRequest(request); err != nil {
 		return TaskDataMetadata{}, err
@@ -272,6 +315,13 @@ func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endp
 	stream := client.UploadTaskResultObject(ctx)
 	c.authorize(stream.RequestHeader())
 	header := &nexusv1.UploadTaskResultObjectHeaderV1{ObjectRef: taskDataKeyToProto(request.Key), SizeBytes: request.SizeBytes, MediaType: request.MediaType, RequestAuth: taskDataRequestAuthToProto(request.Auth)}
+	if request.InferReceipt != nil {
+		header.InferReceipt = signedInferReceiptToProto(*request.InferReceipt)
+		header.OutputFilePath = make([][]byte, 0, len(request.OutputFilePath))
+		for _, sibling := range request.OutputFilePath {
+			header.OutputFilePath = append(header.OutputFilePath, append([]byte(nil), sibling[:]...))
+		}
+	}
 	send := func(frame *nexusv1.UploadTaskResultObjectRequest) error {
 		if err := stream.Send(frame); err != nil {
 			if _, closeErr := stream.CloseAndReceive(); closeErr != nil {

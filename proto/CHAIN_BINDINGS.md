@@ -295,6 +295,18 @@ shasum -a 256 build/wire.binpb
 The buf version is part of the pin. A different one may lay the same contract
 out differently, and the checksum is then the only thing that would notice.
 
+The descriptor moved here from wire commit
+`30d1b61e8c000532a02b5f48f923414c1999e4bb`, the v0.6.3 release candidate, which
+built to
+`bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398`. The same
+buf reproduces that image byte for byte, so the digest change above is the
+contract's and not the builder's. The bindings are taken from TrueOpen/wire#69
+while `go.mod` stays on the release candidate: the diffusion contract's
+members are in the descriptor, and #69's branch also re-encodes
+`DispatchRecordV1`, which the dispatch vectors `internal/wirevectors` pins
+still sign without. When #69 is merged and v0.6.3 is tagged, both move to the
+release together.
+
 Generation uses `protoc v6.33.2`, `protoc-gen-go v1.36.11`,
 `protoc-gen-connect-go v1.18.1` and `protoc-gen-go-grpc v1.6.2`. Install these
 tools before running. Where `protoc` is not installed, `scripts/wiregen` drives
