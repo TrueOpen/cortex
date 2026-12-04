@@ -1,0 +1,129 @@
+{
+  "schema": "trueopen.task.anchor_diffusion.v1",
+  "source": "docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md",
+  "_vendored_from": "TrueOpen/wire testdata/v1/task/anchor_diffusion_v1.json (PR #69, feature/image-video-audit-contract). Only the sampling sections are copied, verbatim; they are byte-identical in every revision of that file so far. Replace this file with the upstream vector once wire#69 is merged and the wire module is bumped.",
+  "notes": [
+    "Every 64-bit value above 2^53 is written as a decimal string (positions) or sits inside a string (request_json, inputs), so a reader with double-precision numbers reads this file exactly.",
+    "positions = [u64_be(h[0:8]), u64_be(h[8:16])], h = SHA-256(\"IVC-SAMPLE-1\" || sample_beacon || ascii(lowercase hex of task_id)); half = floor(S / 2); sampled_steps = [positions[0] mod half, half + positions[1] mod (S - half)]."
+  ],
+  "sample_cases": [
+    {
+      "name": "task_a",
+      "sample_beacon_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "task_id_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "positions": [
+        "1676877690694268493",
+        "18016968052358206722"
+      ],
+      "steps": 30,
+      "sampled_steps": [
+        3,
+        27
+      ]
+    },
+    {
+      "name": "task_b",
+      "sample_beacon_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "task_id_hex": "a0b1c2d3e4f5061728394a5b6c7d8e9fa0b1c2d3e4f5061728394a5b6c7d8e9f",
+      "positions": [
+        "15880053823318051593",
+        "247894090997039743"
+      ],
+      "steps": 30,
+      "sampled_steps": [
+        3,
+        28
+      ]
+    },
+    {
+      "name": "task_c_odd_steps",
+      "sample_beacon_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "task_id_hex": "00000000000000000000000000000000000000000000000000000000000000ff",
+      "positions": [
+        "8777792940561729829",
+        "10814612147450495275"
+      ],
+      "steps": 31,
+      "sampled_steps": [
+        4,
+        26
+      ]
+    },
+    {
+      "name": "task_b_two_steps",
+      "sample_beacon_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "task_id_hex": "a0b1c2d3e4f5061728394a5b6c7d8e9fa0b1c2d3e4f5061728394a5b6c7d8e9f",
+      "positions": [
+        "10017150780993509651",
+        "5639053205813857546"
+      ],
+      "steps": 2,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    }
+  ],
+  "step_mapping_cases": [
+    {
+      "name": "equal_values",
+      "positions": [
+        "12345",
+        "12345"
+      ],
+      "steps": 30,
+      "sampled_steps": [
+        0,
+        15
+      ]
+    },
+    {
+      "name": "second_below_first",
+      "positions": [
+        "18446744073709551615",
+        "0"
+      ],
+      "steps": 30,
+      "sampled_steps": [
+        0,
+        15
+      ]
+    },
+    {
+      "name": "both_max",
+      "positions": [
+        "18446744073709551615",
+        "18446744073709551615"
+      ],
+      "steps": 30,
+      "sampled_steps": [
+        0,
+        15
+      ]
+    },
+    {
+      "name": "two_steps",
+      "positions": [
+        "7",
+        "8"
+      ],
+      "steps": 2,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "three_steps",
+      "positions": [
+        "18446744073709551615",
+        "18446744073709551614"
+      ],
+      "steps": 3,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    }
+  ]
+}
