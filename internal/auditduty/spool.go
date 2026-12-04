@@ -35,7 +35,21 @@ const (
 	VotePass        = "PASS"
 	VoteReject      = "REJECT"
 	VoteUnavailable = "UNAVAILABLE"
+	// VoteNoVerdict is an abstention as a vote, and an unjudged position
+	// inside a REJECT. Only an audit of commitment schema version 3 has it.
+	VoteNoVerdict = "NO_VERDICT"
 )
+
+// DiffusionCommitmentSchemaVersion is the audit version that may abstain.
+const DiffusionCommitmentSchemaVersion uint32 = 3
+
+// The abstain reasons of a NO_VERDICT vote, and whose problem each names:
+// nobody's, the Builders', and the dispatch Builder's.
+var abstainReasons = map[string]uint32{
+	"ENCODING_ENV":    nodewire.AbstainReasonEncodingEnv,
+	"GATEWAY_FILE":    nodewire.AbstainReasonGatewayFile,
+	"REQUEST_INVALID": nodewire.AbstainReasonRequestInvalid,
+}
 
 // ProtocolVersion is written into every assignment file.
 const ProtocolVersion = 1
@@ -61,10 +75,13 @@ type AssignmentFile struct {
 	AuditB64 string `json:"audit_b64"`
 }
 
-// PositionVerdict is one sampled position of a PASS or REJECT verdict.
+// PositionVerdict is one sampled position of a PASS or REJECT verdict. In an
+// audit of commitment schema version 3 the position is the raw 64-bit sample
+// value the chain recorded, not a step number, and the verdict may be
+// NO_VERDICT for a position the program never reached.
 type PositionVerdict struct {
 	Position uint64 `json:"position"`
-	Verdict  string `json:"verdict"` // PASS or REJECT
+	Verdict  string `json:"verdict"` // PASS, REJECT, or NO_VERDICT in a version 3 REJECT
 }
 
 // VerdictFile is votes/<task_id>-<panel_round>.json, version 2.
@@ -80,8 +97,20 @@ type VerdictFile struct {
 	OpeningHash string `json:"opening_hash"`
 	ProofHash   string `json:"proof_hash"`
 	// Positions lists exactly the sampled positions, in the audit row's order,
-	// for PASS and REJECT and is empty for UNAVAILABLE.
+	// for PASS and REJECT and is empty for UNAVAILABLE and for an abstention.
 	Positions []PositionVerdict `json:"positions"`
+	// CommitmentSchemaVersion is the audit's. 3 is the diffusion step sampling
+	// audit, the only one that may abstain or leave a position unjudged;
+	// absent means 2, the existing anchor audit. Cortex does not read the
+	// version from the chain: the audit row does not carry it, and inventing a
+	// verdict shape the audit does not allow is the program's mistake to make,
+	// not Cortex's. The recomputed verifier_value_root is the backstop, since
+	// a shape the audit does not allow hashes to a root the chain refuses.
+	CommitmentSchemaVersion uint32 `json:"commitment_schema_version,omitempty"`
+	// AbstainReason is set exactly when the vote is NO_VERDICT: ENCODING_ENV,
+	// GATEWAY_FILE or REQUEST_INVALID. It is hashed into the root, so it is
+	// fixed at commit time and cannot be chosen at reveal.
+	AbstainReason string `json:"abstain_reason,omitempty"`
 	// VerifierValueRoot is the digest of the fields above as the chain hashes
 	// them. Cortex recomputes it and refuses a file that does not hash to it.
 	VerifierValueRoot string `json:"verifier_value_root"`
@@ -99,14 +128,20 @@ var (
 const maxVerdictFileBytes = 1 << 20
 
 var verdictNumbers = map[string]uint32{
-	VotePass: nodewire.AnchorVerdictPass, VoteReject: nodewire.AnchorVerdictReject, VoteUnavailable: nodewire.AnchorVerdictUnavailable,
+	VotePass: nodewire.AnchorVerdictPass, VoteReject: nodewire.AnchorVerdictReject,
+	VoteUnavailable: nodewire.AnchorVerdictUnavailable, VoteNoVerdict: nodewire.AnchorVerdictNoVerdict,
+}
+
+// abstains reports whether the file is an abstention of a version 3 audit.
+func (v VerdictFile) abstains() bool {
+	return v.Vote == VoteNoVerdict && v.CommitmentSchemaVersion == DiffusionCommitmentSchemaVersion
 }
 
 // ProofVerdict is the file's content as the chain message that reveals it.
 func (v VerdictFile) ProofVerdict() (nodewire.ProofVerdictResultV1, error) {
 	number, ok := verdictNumbers[v.Vote]
-	if !ok {
-		return nodewire.ProofVerdictResultV1{}, fmt.Errorf("vote %q is not PASS, REJECT or UNAVAILABLE", v.Vote)
+	if !ok || (v.Vote == VoteNoVerdict && v.CommitmentSchemaVersion != DiffusionCommitmentSchemaVersion) {
+		return nodewire.ProofVerdictResultV1{}, fmt.Errorf("vote %q is not a verdict of a commitment schema version %d audit", v.Vote, v.CommitmentSchemaVersion)
 	}
 	opening, err1 := hex.DecodeString(v.OpeningHash)
 	proof, err2 := hex.DecodeString(v.ProofHash)
@@ -114,10 +149,20 @@ func (v VerdictFile) ProofVerdict() (nodewire.ProofVerdictResultV1, error) {
 		return nodewire.ProofVerdictResultV1{}, errors.New("opening_hash and proof_hash are 64 lowercase hex characters each")
 	}
 	out := nodewire.ProofVerdictResultV1{OpeningHash: opening, ProofHash: proof, Verdict: number}
+	if v.Vote == VoteNoVerdict {
+		reason, ok := abstainReasons[v.AbstainReason]
+		if !ok {
+			return nodewire.ProofVerdictResultV1{}, fmt.Errorf("abstain_reason %q is not ENCODING_ENV, GATEWAY_FILE or REQUEST_INVALID", v.AbstainReason)
+		}
+		out.AbstainReason = reason
+	} else if v.AbstainReason != "" {
+		return nodewire.ProofVerdictResultV1{}, fmt.Errorf("a %s verdict carries no abstain_reason, got %q", v.Vote, v.AbstainReason)
+	}
 	for _, p := range v.Positions {
 		number, ok := verdictNumbers[p.Verdict]
-		if !ok || p.Verdict == VoteUnavailable {
-			return nodewire.ProofVerdictResultV1{}, fmt.Errorf("position %d has verdict %q, not PASS or REJECT", p.Position, p.Verdict)
+		if !ok || p.Verdict == VoteUnavailable ||
+			(p.Verdict == VoteNoVerdict && v.CommitmentSchemaVersion != DiffusionCommitmentSchemaVersion) {
+			return nodewire.ProofVerdictResultV1{}, fmt.Errorf("position %d has verdict %q, which this audit does not allow", p.Position, p.Verdict)
 		}
 		out.Verdicts = append(out.Verdicts, nodewire.PositionVerdictV1{Position: p.Position, Verdict: number})
 	}
@@ -145,33 +190,58 @@ func (v VerdictFile) Validate(chainID, operator string) error {
 	if !hash32Text.MatchString(v.OpeningHash) || !hash32Text.MatchString(v.ProofHash) {
 		return errors.New("a verdict names the opening and proof hashes of the audit row")
 	}
+	version3 := v.CommitmentSchemaVersion == DiffusionCommitmentSchemaVersion
+	if v.CommitmentSchemaVersion != 0 && !version3 {
+		return fmt.Errorf("commitment_schema_version %d is not a version this verdict file carries", v.CommitmentSchemaVersion)
+	}
 	switch v.Vote {
 	case VotePass, VoteReject:
 		if len(v.Positions) == 0 {
 			return fmt.Errorf("a %s verdict lists the sampled positions", v.Vote)
 		}
-		rejects := 0
+		rejects, unjudged := 0, 0
 		for _, p := range v.Positions {
 			switch p.Verdict {
 			case VotePass:
 			case VoteReject:
 				rejects++
+			case VoteNoVerdict:
+				// A version 3 REJECT decided by a check before the replay marks both
+				// positions NO_VERDICT, and one decided by the replay marks a position
+				// it never reached. A version 1 or 2 audit judges every position.
+				if !version3 || v.Vote != VoteReject {
+					return fmt.Errorf("position %d is NO_VERDICT, which only a version %d REJECT may carry",
+						p.Position, DiffusionCommitmentSchemaVersion)
+				}
+				unjudged++
 			default:
-				return fmt.Errorf("position %d has verdict %q, not PASS or REJECT", p.Position, p.Verdict)
+				return fmt.Errorf("position %d has verdict %q, not PASS, REJECT or NO_VERDICT", p.Position, p.Verdict)
 			}
 		}
-		if v.Vote == VotePass && rejects != 0 {
-			return errors.New("a PASS verdict has a rejected position")
+		if v.Vote == VotePass && (rejects != 0 || unjudged != 0) {
+			return errors.New("a PASS verdict has a position it did not pass")
 		}
-		if v.Vote == VoteReject && rejects == 0 {
+		// In a version 3 REJECT none of the positions needs to be REJECT: the
+		// check that decided it may be the opening, the frames or the file.
+		if v.Vote == VoteReject && rejects == 0 && !version3 {
 			return errors.New("a REJECT verdict has no rejected position")
 		}
 	case VoteUnavailable:
 		if len(v.Positions) != 0 {
 			return errors.New("an UNAVAILABLE verdict lists no positions")
 		}
+	case VoteNoVerdict:
+		if !version3 {
+			return fmt.Errorf("an abstention is only a verdict of a commitment schema version %d audit", DiffusionCommitmentSchemaVersion)
+		}
+		if len(v.Positions) != 0 {
+			return errors.New("an abstention lists no positions")
+		}
+		if _, ok := abstainReasons[v.AbstainReason]; !ok {
+			return fmt.Errorf("abstain_reason %q is not ENCODING_ENV, GATEWAY_FILE or REQUEST_INVALID", v.AbstainReason)
+		}
 	default:
-		return fmt.Errorf("vote %q is not PASS, REJECT or UNAVAILABLE", v.Vote)
+		return fmt.Errorf("vote %q is not PASS, REJECT, UNAVAILABLE or NO_VERDICT", v.Vote)
 	}
 	verdict, err := v.ProofVerdict()
 	if err != nil {
@@ -196,7 +266,9 @@ func (v VerdictFile) MatchesAudit(openingHash, proofHash []byte, positions []uin
 	if hex.EncodeToString(openingHash) != v.OpeningHash || hex.EncodeToString(proofHash) != v.ProofHash {
 		return errors.New("verdict names another opening or proof than the chain recorded for the audit")
 	}
-	if v.Vote == VoteUnavailable {
+	// UNAVAILABLE and an abstention name no position, so there is nothing to
+	// match; both are still refused if they name another opening or proof.
+	if v.Vote == VoteUnavailable || v.abstains() {
 		return nil
 	}
 	if len(v.Positions) != len(positions) {

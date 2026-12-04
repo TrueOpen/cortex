@@ -79,3 +79,84 @@ func TestProofVerdictResultDigestRefusesMalformedInput(t *testing.T) {
 		}
 	}
 }
+
+// Commitment schema version 3 adds two reveals a version 1 or 2 audit never
+// produces: a REJECT whose second position the member never reached, and an
+// abstention, which appends the reason as a ninth preimage field. Both come
+// from wire's own vectors, because the member commits to this digest before it
+// reveals: a Cortex that hashed either differently would commit to a value the
+// chain refuses to open, and the round would look like the operator's own miss.
+func TestProofVerdictResultDigestMatchesTheVersion3Vectors(t *testing.T) {
+	verifier, err := CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x22}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, opening := bytes.Repeat([]byte{0x11}, 32), bytes.Repeat([]byte{0x33}, 32)
+	for _, c := range []struct {
+		vector string
+		result ProofVerdictResultV1
+	}{
+		{"proof_verdict_result_v3_reject_unjudged_position", ProofVerdictResultV1{
+			OpeningHash: opening, ProofHash: opening, Verdict: AnchorVerdictReject,
+			Verdicts: []PositionVerdictV1{
+				{Position: 0x174577600d9bf64d, Verdict: AnchorVerdictReject},
+				{Position: 0xfa0920fc525f5502, Verdict: AnchorVerdictNoVerdict},
+			},
+		}},
+		{"proof_verdict_result_v3_abstain", ProofVerdictResultV1{
+			OpeningHash: opening, ProofHash: opening, Verdict: AnchorVerdictNoVerdict,
+			AbstainReason: AbstainReasonGatewayFile,
+		}},
+	} {
+		t.Run(c.vector, func(t *testing.T) {
+			got, err := ProofVerdictResultDigest("trueopen-test-1", task, 2, verifier, c.result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := wirevectors.PrereleasePanelRoundDigest(c.vector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hex.EncodeToString(got[:]) != want {
+				t.Fatalf("verifier_value_root = %x, wire's vector is %s", got, want)
+			}
+		})
+	}
+}
+
+// The reason is hashed, so it belongs to exactly the verdict that may carry
+// one. A reason smuggled onto a PASS, or an abstention without one, would
+// otherwise produce a digest the chain cannot reproduce.
+func TestAbstainReasonBelongsToAnAbstention(t *testing.T) {
+	verifier, _ := CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x22}, 20))
+	task := bytes.Repeat([]byte{0x11}, 32)
+	base := ProofVerdictResultV1{OpeningHash: make([]byte, 32), ProofHash: make([]byte, 32)}
+	for name, result := range map[string]ProofVerdictResultV1{
+		"abstention without a reason": withVerdict(base, AnchorVerdictNoVerdict, AbstainReasonUnspecified),
+		"abstention with reason 4":    withVerdict(base, AnchorVerdictNoVerdict, 4),
+		"pass with a reason":          withVerdict(base, AnchorVerdictPass, AbstainReasonGatewayFile),
+		"reject with a reason":        withVerdict(base, AnchorVerdictReject, AbstainReasonEncodingEnv),
+		"unavailable with a reason":   withVerdict(base, AnchorVerdictUnavailable, AbstainReasonRequestInvalid),
+	} {
+		if _, err := ProofVerdictResultDigest("c", task, 2, verifier, result); err == nil {
+			t.Errorf("%s was hashed", name)
+		}
+	}
+	// Each of the three reasons hashes to its own digest.
+	seen := map[string]string{}
+	for _, reason := range []uint32{AbstainReasonEncodingEnv, AbstainReasonGatewayFile, AbstainReasonRequestInvalid} {
+		digest, err := ProofVerdictResultDigest("c", task, 2, verifier, withVerdict(base, AnchorVerdictNoVerdict, reason))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other, clash := seen[hex.EncodeToString(digest[:])]; clash {
+			t.Fatalf("reason %d hashes like %s", reason, other)
+		}
+		seen[hex.EncodeToString(digest[:])] = string(rune('0' + reason))
+	}
+}
+
+func withVerdict(base ProofVerdictResultV1, verdict, reason uint32) ProofVerdictResultV1 {
+	base.Verdict, base.AbstainReason = verdict, reason
+	return base
+}

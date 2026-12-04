@@ -949,3 +949,103 @@ func TestAnUnreadableLedgerStopsTheNode(t *testing.T) {
 		t.Fatal("a ledger that cannot be read holds salts of committed rounds; it must not be replaced silently")
 	}
 }
+
+// A version 3 audit reveals two shapes no earlier audit has: an abstention,
+// which counts toward no side and names whose problem it was, and a REJECT
+// decided before the replay, whose positions are both unjudged. Cortex refuses
+// a verdict file it cannot turn into a reveal, so each has to be accepted here
+// or the operator's round is lost as its own miss.
+func TestVersion3VerdictShapes(t *testing.T) {
+	const chainID, taskID = "trueopen-test-1", "11111111111111111111111111111111111111111111111111111111111111aa"
+	operator := testOperator(t)
+	positions := []uint64{0x174577600d9bf64d, 0xfa0920fc525f5502}
+	base := VerdictFile{
+		Version: VerdictFileVersion, ChainID: chainID, TaskID: taskID, PanelRound: 2,
+		VerifierOperator: operator, OpeningHash: strings.Repeat("33", 32), ProofHash: strings.Repeat("33", 32),
+		CommitmentSchemaVersion: DiffusionCommitmentSchemaVersion,
+	}
+	reject := base
+	reject.Vote = VoteReject
+	reject.Positions = []PositionVerdict{
+		{Position: positions[0], Verdict: VoteNoVerdict}, {Position: positions[1], Verdict: VoteNoVerdict},
+	}
+	abstain := base
+	abstain.Vote, abstain.AbstainReason = VoteNoVerdict, "GATEWAY_FILE"
+
+	for name, file := range map[string]VerdictFile{"reject with both positions unjudged": reject, "abstention": abstain} {
+		signed := sealVerdict(t, file)
+		if err := signed.Validate(chainID, operator); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		opening, _ := hex.DecodeString(signed.OpeningHash)
+		if err := signed.MatchesAudit(opening, opening, positions); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		verdict, err := signed.ProofVerdict()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if verdict.Verdict != nodewire.AnchorVerdictReject && verdict.Verdict != nodewire.AnchorVerdictNoVerdict {
+			t.Errorf("%s: verdict = %d", name, verdict.Verdict)
+		}
+	}
+	if got, _ := sealVerdict(t, abstain).ProofVerdict(); got.AbstainReason != nodewire.AbstainReasonGatewayFile {
+		t.Errorf("abstain reason = %d, want %d", got.AbstainReason, nodewire.AbstainReasonGatewayFile)
+	}
+
+	// None of these shapes may pass: each would commit this node to a reveal
+	// the chain refuses, or invent an abstention on an audit that has none.
+	for name, mutate := range map[string]func(*VerdictFile){
+		"abstention on a version 2 audit": func(v *VerdictFile) { *v = abstain; v.CommitmentSchemaVersion = 0 },
+		"abstention without a reason":     func(v *VerdictFile) { *v = abstain; v.AbstainReason = "" },
+		"abstention with an unknown reason": func(v *VerdictFile) {
+			*v = abstain
+			v.AbstainReason = "BUILDER_SLOW"
+		},
+		"abstention that judges positions": func(v *VerdictFile) { *v = abstain; v.Positions = reject.Positions },
+		"unjudged position on a version 2 audit": func(v *VerdictFile) {
+			*v = reject
+			v.CommitmentSchemaVersion = 0
+		},
+		"reason on a REJECT":             func(v *VerdictFile) { *v = reject; v.AbstainReason = "GATEWAY_FILE" },
+		"PASS with an unjudged position": func(v *VerdictFile) { *v = reject; v.Vote = VotePass },
+		"unknown commitment version":     func(v *VerdictFile) { *v = abstain; v.CommitmentSchemaVersion = 4 },
+	} {
+		var bad VerdictFile
+		mutate(&bad)
+		if err := sealVerdict(t, bad).Validate(chainID, operator); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+// sealVerdict fills in the verifier_value_root the file must hash to, the way
+// the Verifier program does, so that Validate checks the shape rather than a
+// stale digest. A file whose shape cannot be hashed is returned unsealed and
+// Validate refuses it for that reason.
+func sealVerdict(t *testing.T, file VerdictFile) VerdictFile {
+	t.Helper()
+	verdict, err := file.ProofVerdict()
+	if err != nil {
+		return file
+	}
+	taskID, err := hex.DecodeString(file.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := nodewire.ProofVerdictResultDigest(file.ChainID, taskID, file.PanelRound, file.VerifierOperator, verdict)
+	if err != nil {
+		return file
+	}
+	file.VerifierValueRoot = hex.EncodeToString(root[:])
+	return file
+}
+
+func testOperator(t *testing.T) string {
+	t.Helper()
+	operator, err := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x22}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return operator
+}

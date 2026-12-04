@@ -41,11 +41,16 @@ const WireCommit = "30d1b61e8c000532a02b5f48f923414c1999e4bb"
 
 // PrereleaseCommit is the head of TrueOpen/wire#69, which publishes the
 // diffusion step sampling contract. Its vectors are embedded as their own set
-// rather than copied over the released ones: #69's branch also carries wire
-// changes this repository has not adopted, so refreshing the released set
-// would pull unrelated drift into every package that reads it. When #69 is
-// merged and v0.6.3 is tagged, delete prereleaseSet, move its files into the
-// released set and repoint the readers below.
+// rather than copied over the released ones, and go.mod still pins the
+// released commit, because #69's branch also carries wire changes this
+// repository has not adopted: between the two commits wire added a
+// reject_reason member to the dispatch messages, so the module at #69's head
+// encodes DispatchRecordV1 differently from the dispatch_v1.json vector the
+// released set pins, and internal/dispatchwire can no longer verify a
+// Builder's signature over it. Nothing the diffusion contract needs imports
+// the wire module, so the two move apart until that drift is adopted on its
+// own. When #69 is merged and v0.6.3 is tagged, delete prereleaseSet, move its
+// files into the released set and repoint the readers below.
 const PrereleaseCommit = "be633fcdb038525c985d699d6a7bef7b521e3696"
 
 //go:embed testdata/v0.6.3
@@ -277,6 +282,21 @@ func PanelRoundDigest(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return panelRoundDigest(data, name)
+}
+
+// PrereleasePanelRoundDigest is PanelRoundDigest over wire#69's copy of the
+// file, which adds the commitment schema version 3 reveals: a REJECT with an
+// unjudged position, and an abstention.
+func PrereleasePanelRoundDigest(name string) (string, error) {
+	data, err := PrereleaseFile(panelRoundPath)
+	if err != nil {
+		return "", err
+	}
+	return panelRoundDigest(data, name)
+}
+
+func panelRoundDigest(data []byte, name string) (string, error) {
 	var file struct {
 		Vectors []struct {
 			Name      string `json:"name"`
