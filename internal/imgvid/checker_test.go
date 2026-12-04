@@ -1,0 +1,170 @@
+package imgvid
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+// fakeChecker writes a shell script that answers like `ivc` and returns a
+// Checker that runs it as a real child process. The exit codes and the
+// one-JSON-line-per-task output are the parts of the contract Cortex depends
+// on, and a stub inside the process would not exercise either.
+func fakeChecker(t *testing.T, script string) *Checker {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the checker is run as a POSIX child process")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ivc")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return NewChecker(path, nil, filepath.Join(dir, "registry"), filepath.Join(dir, "work"))
+}
+
+// Exit code 2 is the checker refusing at start-up because the local
+// environment is not the registered one. It is not a verdict on any task: the
+// node must stop raising its hand for the model, so it has to be told apart
+// from a vote and from a crash.
+func TestCheckerReportsTheEnvironmentMismatchApart(t *testing.T) {
+	checker := fakeChecker(t, `echo '{"vote":"VERIFIER_FAIL","kind":"env_mismatch","reason":"torch 2.6 != 2.5.1"}'; exit 2`)
+	_, err := checker.Verify(context.Background(), "image-a", VerifyTask{Request: Request{RequestID: validRequestID}})
+	if !errors.Is(err, ErrEnvMismatch) {
+		t.Fatalf("err = %v, want ErrEnvMismatch", err)
+	}
+}
+
+// Exit 1 is a failed check, which is still a verdict and must be read; exit 3
+// is a usage error, which is this node's own bug and must not be read as one.
+func TestCheckerSeparatesAFailedCheckFromAUsageError(t *testing.T) {
+	verdict := fmt.Sprintf(`{"label":"t","request_id":"%s","vote":"FAIL","kind":"steps","sampled":[3,27],"replay":{"3":true,"27":false}}`, validRequestID)
+	checker := fakeChecker(t, `echo 'loading weights'
+echo '`+verdict+`'
+exit 1`)
+	result, err := checker.Verify(context.Background(), "image-a", VerifyTask{Request: Request{RequestID: validRequestID}})
+	if err != nil {
+		t.Fatalf("a failed check is still a verdict: %v", err)
+	}
+	if result.Vote != "FAIL" || result.Kind != "steps" {
+		t.Fatalf("verdict = %+v", result)
+	}
+
+	usage := fakeChecker(t, `echo 'usage: ivc verify'; exit 3`)
+	if _, err := usage.Verify(context.Background(), "image-a", VerifyTask{Request: Request{RequestID: validRequestID}}); err == nil || errors.Is(err, ErrEnvMismatch) {
+		t.Fatalf("a usage error must not be read as a verdict or an environment mismatch, got %v", err)
+	}
+}
+
+// The checker answers per task; a verdict for another request would make this
+// node reveal a vote it never computed.
+func TestCheckerRefusesAVerdictForAnotherRequest(t *testing.T) {
+	other := "ab" + validRequestID[2:]
+	checker := fakeChecker(t, `echo '{"request_id":"`+other+`","vote":"PASS","kind":null}'`)
+	if _, err := checker.Verify(context.Background(), "image-a", VerifyTask{Request: Request{RequestID: validRequestID}}); err == nil {
+		t.Fatal("a verdict for another request was accepted")
+	}
+}
+
+// A PASS carries a null kind, which has to decode to the empty string the
+// verdict table expects.
+func TestCheckerReadsAPassWithANullKind(t *testing.T) {
+	checker := fakeChecker(t, `echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null,"sampled":[3,27],"replay":{"3":true,"27":true}}'`)
+	result, err := checker.Verify(context.Background(), "image-a", VerifyTask{Request: Request{RequestID: validRequestID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := ClassifyVerdict(result.Vote, result.Kind)
+	if err != nil || outcome != Passed {
+		t.Fatalf("outcome = %v, %v", outcome, err)
+	}
+}
+
+// Generate writes the batch file the checker reads and takes the commitment
+// from the --out file, not from stdout, because stdout carries progress.
+func TestCheckerGenerateReadsTheCommitmentFile(t *testing.T) {
+	checker := fakeChecker(t, `
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--out" ]; then out="$arg"; fi
+  prev="$arg"
+done
+echo 'generating'
+cat > "$out" <<JSON
+[{"request_id":"`+validRequestID+`","root":"`+hexRepeat("11")+`","commit":"/tmp/c.json","opening":"/tmp/c.ivo","delivered":"/tmp/c.png","opening_bytes":4096,"opening_sha256":"`+hexRepeat("22")+`"}]
+JSON
+`)
+	got, err := checker.Generate(context.Background(), "image-a", []Request{{RequestID: validRequestID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Root != hexRepeat("11") || got[0].OpeningBytes != 4096 {
+		t.Fatalf("commitment = %+v", got)
+	}
+	// The batch file is what the checker is actually given; a request that did
+	// not reach it would be generated with other parameters than the order's.
+	batch, err := os.ReadFile(filepath.Join(checker.WorkDir, "batches-"+validRequestID+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batches [][]Request
+	if err := json.Unmarshal(batch, &batches); err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0].RequestID != validRequestID {
+		t.Fatalf("batch file = %s", batch)
+	}
+}
+
+// A commitment without a usable root or opening cannot be delivered: the
+// receipt would name a root nothing opens, and the Worker would be timed out
+// once the task was sampled.
+func TestCheckerRefusesAnUnusableCommitment(t *testing.T) {
+	for name, row := range map[string]string{
+		"short root":     `{"request_id":"` + validRequestID + `","root":"11","opening_bytes":1,"opening_sha256":"` + hexRepeat("22") + `"}`,
+		"no opening":     `{"request_id":"` + validRequestID + `","root":"` + hexRepeat("11") + `","opening_bytes":0,"opening_sha256":"` + hexRepeat("22") + `"}`,
+		"upper root":     `{"request_id":"` + validRequestID + `","root":"` + hexRepeat("AB") + `","opening_bytes":1,"opening_sha256":"` + hexRepeat("22") + `"}`,
+		"no opening sha": `{"request_id":"` + validRequestID + `","root":"` + hexRepeat("11") + `","opening_bytes":1,"opening_sha256":""}`,
+	} {
+		checker := fakeChecker(t, `
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--out" ]; then out="$arg"; fi
+  prev="$arg"
+done
+echo '[`+row+`]' > "$out"
+`)
+		if _, err := checker.Generate(context.Background(), "image-a", []Request{{RequestID: validRequestID}}); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+const validRequestID = "1111111111111111111111111111111111111111111111111111111111111111"
+
+func hexRepeat(pair string) string {
+	out := ""
+	for i := 0; i < 32; i++ {
+		out += pair
+	}
+	return out
+}
+
+func mustHash32(t *testing.T, text string) [32]byte {
+	t.Helper()
+	raw, err := hex.DecodeString(text)
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("%q is not 32 bytes of hex: %v", text, err)
+	}
+	var out [32]byte
+	copy(out[:], raw)
+	return out
+}
