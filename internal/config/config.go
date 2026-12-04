@@ -109,6 +109,42 @@ type VerifierConfig struct {
 // verdict the program writes there, signed with the node's service key (the
 // logprob verification flow, with a verdict on the Worker's proof as the
 // result). It needs no engine and no GPU. Off by default.
+// CheckerConfig points at the image and video step checker, `ivc`. The
+// checker owns the environment class, the weights and the arithmetic; this
+// node owns what the chain sees, and the boundary between them is a child
+// process. A node that cannot run the checker must not raise its hand for a
+// diffusion profile, so leaving this empty is how a node says it does not
+// check those models.
+type CheckerConfig struct {
+	// Program is the checker executable; Args are the arguments that come
+	// before the subcommand, for example {"-m", "ivc"} with program python3.
+	Program string   `yaml:"program"`
+	Args    []string `yaml:"args"`
+	// RegistryDir is the checker's registration directory, its --reg. The
+	// registry file there is the one whose SHA-256 the manifest pins.
+	RegistryDir string `yaml:"registry_dir"`
+	// WorkDir holds the checker's command files and this node's own copies of
+	// the material it checks. It is read during a round that may be open for
+	// many blocks, so it must not be a directory the system clears.
+	WorkDir string `yaml:"work_dir"`
+}
+
+// Enabled reports whether the node is configured to run the step checker.
+func (c CheckerConfig) Enabled() bool { return strings.TrimSpace(c.Program) != "" }
+
+// Validate refuses a half-configured checker: a node that believed it could
+// check a diffusion profile and then could not would raise its hand and miss
+// every round it was drawn into.
+func (c CheckerConfig) Validate() error {
+	if !c.Enabled() {
+		return nil
+	}
+	if strings.TrimSpace(c.RegistryDir) == "" || strings.TrimSpace(c.WorkDir) == "" {
+		return fmt.Errorf("verifier.audit.checker needs registry_dir and work_dir")
+	}
+	return nil
+}
+
 type AuditDutyConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// SpoolDir holds assignments/, votes/ and the ledger of committed rounds
@@ -123,6 +159,11 @@ type AuditDutyConfig struct {
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.
 	NodeHomes []string `yaml:"node_homes"`
+	// Checker configures the image and video step checker. With it set the
+	// node judges a diffusion audit itself instead of waiting for a program to
+	// write the verdict; without it those rounds are left to the spool like
+	// every other kind.
+	Checker CheckerConfig `yaml:"checker"`
 	// Only makes the node an audit-only Verifier: it has no model service, its
 	// support declaration carries audit_capability alone, and it serves no
 	// inference and no logprob verification. local_identity.model_service_id
@@ -1382,6 +1423,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Verifier.Audit.Enabled && strings.TrimSpace(c.Verifier.Audit.SpoolDir) == "" {
 		problems = append(problems, "verifier.audit.spool_dir is required when verifier.audit.enabled is true")
+	}
+	if err := c.Verifier.Audit.Checker.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
+		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Only {
 		problems = append(problems, "verifier.audit.only needs verifier.audit.enabled")

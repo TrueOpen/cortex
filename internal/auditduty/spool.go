@@ -13,6 +13,8 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // The local protocol between Cortex and the Verifier program is a spool
@@ -323,6 +325,28 @@ func (s *Spool) PutAssignment(a AssignmentFile) (written bool, err error) {
 	return true, nil
 }
 
+// PutVerdict writes a verdict Cortex judged itself, by the same rule the
+// Verifier program follows: a file for the round that is already there is
+// final and is never replaced, so the first verdict is the one committed to.
+func (s *Spool) PutVerdict(v VerdictFile) (written bool, err error) {
+	path := filepath.Join(s.dir, "votes", roundKey(v.TaskID, v.PanelRound)+".json")
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	}
+	body, err := json.Marshal(v)
+	if err != nil {
+		return false, err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		return false, fmt.Errorf("audit spool: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return false, fmt.Errorf("audit spool: %w", err)
+	}
+	return true, nil
+}
+
 // AssignmentKeys lists the rounds that have an assignment file.
 func (s *Spool) AssignmentKeys() ([]string, error) { return s.keys("assignments") }
 
@@ -434,4 +458,18 @@ func NewVerdictFile(chainID, taskID string, panelRound uint32, operator string, 
 		return VerdictFile{}, err
 	}
 	return file, nil
+}
+
+// DecodeAudit reads an audit_b64 back into the row it carries, for a reader
+// that has the assignment file rather than the chain row it was made from.
+func DecodeAudit(encoded string) (*taskv1.AnchorAuditState, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("decode audit_b64: %w", err)
+	}
+	var audit taskv1.AnchorAuditState
+	if err := proto.Unmarshal(raw, &audit); err != nil {
+		return nil, fmt.Errorf("decode the audit row: %w", err)
+	}
+	return &audit, nil
 }
