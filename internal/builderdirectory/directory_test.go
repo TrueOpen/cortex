@@ -299,12 +299,15 @@ func TestResolveRejectsRevokedOrForeignServiceKey(t *testing.T) {
 		t.Fatalf("err = %v, want revoked status rejection", err)
 	}
 
-	keeper.serviceKey.Status = "ACTIVE"
+	// A row that carries an emergency-revoke cutoff is REVOKED; the cutoff is
+	// at or below the served height, so the key is past it.
+	keeper.serviceKey.Status = "REVOKED"
 	keeper.serviceKey.RevokedHeight = chainclient.Uint64String(400)
 	if _, err := resolver.Resolve(context.Background(), testOperator); err == nil || !strings.Contains(err.Error(), "revoked at height") {
 		t.Fatalf("err = %v, want revocation-height rejection", err)
 	}
 
+	keeper.serviceKey.Status = "ACTIVE"
 	keeper.serviceKey.RevokedHeight = chainclient.Uint64String(0)
 	keeper.serviceKey.OperatorAddress = "trueopen1other"
 	if _, err := resolver.Resolve(context.Background(), testOperator); err == nil || !strings.Contains(err.Error(), "does not belong to Builder") {

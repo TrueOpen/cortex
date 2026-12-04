@@ -268,11 +268,19 @@ func validateServiceKey(key chainclient.ServiceKeySnapshot, operator string, hei
 	if key.ParticipantType != chainclient.ParticipantTypeBuilder || key.OperatorAddress != operator {
 		return fmt.Errorf("Keeper current service key does not belong to Builder %s", operator)
 	}
+	// An emergency revoke records a cutoff, and the key stays the Builder's
+	// signing authority for everything bound to a height below it. So the
+	// cutoff decides before the status does: a REVOKED key carrying one is
+	// refused only once the served height reaches it, and a key that is
+	// simply not ACTIVE, with no cutoff recorded, is refused outright.
+	if revoked := key.RevokedHeight.Uint64(); revoked != 0 {
+		if revoked <= height {
+			return fmt.Errorf("Builder %s current service key was revoked at height %d", operator, revoked)
+		}
+		return nil
+	}
 	if !strings.EqualFold(strings.TrimSpace(key.Status), "ACTIVE") {
 		return fmt.Errorf("Builder %s current service key status is %q", operator, key.Status)
-	}
-	if revoked := key.RevokedHeight.Uint64(); revoked != 0 && revoked <= height {
-		return fmt.Errorf("Builder %s current service key was revoked at height %d", operator, revoked)
 	}
 	return nil
 }

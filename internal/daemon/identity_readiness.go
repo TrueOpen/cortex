@@ -80,11 +80,14 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 	if !strings.EqualFold(key.ParticipantType, "CORTEX_NODE") || key.OperatorAddress != operator {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper current service key participant does not match configured operator")
 	}
-	if !strings.EqualFold(key.Status, "ACTIVE") {
+	// An emergency revoke records a cutoff and the key keeps signing below it,
+	// so the cutoff decides before the status does.
+	if revoked := key.RevokedHeight.Uint64(); revoked != 0 {
+		if revoked <= currentHeight {
+			return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key was revoked at height %d", revoked)
+		}
+	} else if !strings.EqualFold(key.Status, "ACTIVE") {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key status %q is not ACTIVE", key.Status)
-	}
-	if revoked := key.RevokedHeight.Uint64(); revoked != 0 && revoked <= currentHeight {
-		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key was revoked at height %d", revoked)
 	}
 	if key.ServiceAddress != node.CurrentServiceAddress || key.ServicePubkey != node.CurrentServicePubkey || key.AuthorizationNonce.Uint64() != node.AuthorizationNonce.Uint64() || key.CurrentDescriptorVersion != node.CurrentDescriptorVersion {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper Cortex node and current service key binding disagree")

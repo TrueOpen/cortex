@@ -376,10 +376,45 @@ func (s CurrentProfileSnapshot) Validate() error {
 	if err := s.VerificationProfile.EvidenceSchema.Validate(); err != nil {
 		return err
 	}
-	if s.RuntimeClass == "" || s.RequiredTopK == 0 || s.RequiredTopK != s.VerificationProfile.Metrics.ComparedTopK || len(s.TaskTypes) == 0 || s.GenerationType == "" || s.ResourceTier == 0 || s.MinStake.Uint64() == 0 || s.ChallengeOpenWindowBlocks.Uint64() == 0 {
+	return validateExecutionProjection(s)
+}
+
+// validateExecutionProjection checks the members the runtime class gives a
+// meaning to.
+func validateExecutionProjection(s CurrentProfileSnapshot) error {
+	if s.RuntimeClass == "" || len(s.TaskTypes) == 0 || s.GenerationType == "" || s.ResourceTier == 0 || s.MinStake.Uint64() == 0 || s.ChallengeOpenWindowBlocks.Uint64() == 0 {
 		return fmt.Errorf("current Keeper profile execution projection is incomplete")
 	}
+	// The top-k members belong to the text runtime class, which compares token
+	// log-probabilities. A diffusion profile has no token metrics at all and
+	// registers both as zero, so reading one through the text rule refused
+	// every image and video profile as incomplete.
+	switch s.RuntimeClass {
+	case RuntimeClassDiffusionStepSample:
+		if s.RequiredTopK != 0 || s.VerificationProfile.Metrics.ComparedTopK != 0 {
+			return fmt.Errorf("a diffusion profile has no token metrics, got required_top_k %d and compared_top_k %d",
+				s.RequiredTopK, s.VerificationProfile.Metrics.ComparedTopK)
+		}
+	default:
+		if s.RequiredTopK == 0 || s.RequiredTopK != s.VerificationProfile.Metrics.ComparedTopK {
+			return fmt.Errorf("current Keeper profile execution projection is incomplete")
+		}
+	}
 	return nil
+}
+
+// The runtime classes a registered profile may name. The class selects which
+// registration rules the profile was admitted under, and so which of its
+// members mean anything.
+const (
+	RuntimeClassCausalLMPrefillLogprobs = "CAUSAL_LM_PREFILL_LOGPROBS_V1"
+	RuntimeClassDiffusionStepSample     = "DIFFUSION_STEP_SAMPLE_V1"
+)
+
+// IsDiffusion reports whether the profile is checked by diffusion step
+// sampling rather than by token log-probabilities.
+func (s CurrentProfileSnapshot) IsDiffusion() bool {
+	return s.RuntimeClass == RuntimeClassDiffusionStepSample
 }
 
 type CurrentModelProfileSnapshot struct {
@@ -485,6 +520,12 @@ func (s ServiceKeySnapshot) Validate() error {
 	if s.AuthorizationNonce.Uint64() == 0 {
 		return fmt.Errorf("Keeper service key authorization nonce is required")
 	}
+	// An explicit emergency-revoke height is present only for a REVOKED key:
+	// a terminal state alone does not set the cutoff, and rotation folds it
+	// into the previous key's retirement height and clears it. Whether the
+	// cutoff has been reached is not decided here, because this snapshot
+	// carries no height; the readers that know the height they are serving
+	// compare the two themselves.
 	if s.RevokedHeight.Uint64() != 0 && s.Status != "REVOKED" {
 		return fmt.Errorf("Keeper service key revoke height is set on a %s key", s.Status)
 	}

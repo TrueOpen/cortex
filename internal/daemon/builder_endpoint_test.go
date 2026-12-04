@@ -203,6 +203,7 @@ func TestBuilderEndpointsBindsBootstrapToTheServedHeight(t *testing.T) {
 	}
 
 	revokedAtServedHeight := builderServiceKey()
+	revokedAtServedHeight.Status = "REVOKED"
 	revokedAtServedHeight.RevokedHeight = chainclient.Uint64String(4321)
 	resolver = newBuilderEndpoints(nil, &endpointKeeper{
 		descriptorErr:   fmt.Errorf("no descriptor"),
