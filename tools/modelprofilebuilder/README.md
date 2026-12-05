@@ -179,3 +179,35 @@ values equal the built-in defaults and are not calibrated for any model.
 - Pricing, timeouts and batch verification take JSON files
   (`--pricing-profile-json`, `--timeout-bootstrap-profile-json`,
   `--batch-verification-json`); run with `--help` for every flag.
+
+## Image and video models (`build_diffusion_profile.py`)
+
+Builds a `DiffusionModelProfileManifestV1` (wire v0.6.3
+`docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md` §8) from the step checker's
+registry (`registry.json` of TrueOpen/imgvid-check) and one of its entries.
+The file list, `registration_hash` (the entry's model id), `env_class_id` and
+the task types come from the registry entry; artifact hashes use the same
+rules as the text builder; the evidence schema carries the version-3
+requirement with `registration_hash`.
+
+```bash
+# framing check against wire's diffusion profile vector
+./tools/modelprofilebuilder/build_diffusion_profile.py \
+  --selftest tools/modelprofilebuilder/testdata/model_profile_diffusion_v1.json
+
+./tools/modelprofilebuilder/build_diffusion_profile.py \
+  --registry registry-l40s/registry.json --entry sdxl \
+  --snapshot ~/.cache/huggingface/hub/models--stabilityai--stable-diffusion-xl-base-1.0/snapshots/<revision> \
+  --verify-files \
+  --chain-id trueopen-testnet-1 --proposer-address trueopen1... \
+  --registry-uri https://.../registry.json \
+  --max-opening-bytes 16777216 \
+  --manifest-uri "" --output-dir out/sdxl
+```
+
+`--max-opening-bytes` must cover the largest opening file of the entry's open
+specs (imgvid-check docs: SDXL ~7.9 MB, Sana ~2.6 MB, Wan 1.3B 480p ~108 MB,
+720p ~580 MB). Placeholders that print a warning: `schema_hash` (no published
+producer, as for text), `manifest_uri` on the first pass, and every economic
+value left at its default (prices, stake, resource tier, timeouts,
+registration fee).
