@@ -657,7 +657,10 @@ func taskDataMetadataFromProto(wire *nexusv1.TaskDataObjectMetadataV1) (TaskData
 	if key.Kind == DataKindOutput && readiness == TaskDataReady && wire.OutputLeafCount == 0 {
 		return TaskDataMetadata{}, fmt.Errorf("READY OUTPUT requires signed chunk boundaries and leaf count")
 	}
-	if len(wire.ChunkLengths) > 0 || wire.OutputLeafCount > 0 {
+	// A delivered image or video file (wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1
+	// section 4.4) is one whole object: one output leaf and no chunk_lengths.
+	wholeFile := key.Kind == DataKindOutput && readiness == TaskDataReady && wire.OutputLeafCount == 1 && len(wire.ChunkLengths) == 0
+	if len(wire.ChunkLengths) > 0 || (wire.OutputLeafCount > 0 && !wholeFile) {
 		if key.Kind != DataKindOutput || readiness != TaskDataReady || uint64(len(wire.ChunkLengths)) != wire.OutputLeafCount {
 			return TaskDataMetadata{}, fmt.Errorf("chunk boundaries are only valid for READY OUTPUT")
 		}
