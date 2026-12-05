@@ -1505,6 +1505,9 @@ func (c *Config) Validate() error {
 	if err := c.Diffusion.Validate(); err != nil {
 		problems = append(problems, err.Error())
 	}
+	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {
+		problems = append(problems, "diffusion needs tx.enabled: this node records a sampled task's opening on chain itself")
+	}
 	if c.Diffusion.Enabled() && c.Verifier.Audit.Only {
 		problems = append(problems, "diffusion configures a Worker and verifier.audit.only runs no Worker")
 	}

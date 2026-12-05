@@ -294,7 +294,11 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 
 	registry := newModelRegistry(cfg, runtime)
 	modelRegistryEnabled := registry != nil
-	taskManager, err := newTaskRunner(cfg, runtime)
+	diffusion, err := newDiffusionWorker(cfg, runtime)
+	if err != nil {
+		return err
+	}
+	taskManager, err := newTaskRunnerWithDiffusion(cfg, runtime, diffusion)
 	if err != nil {
 		return err
 	}
@@ -374,6 +378,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if auditRunner != nil {
 		runners = append(runners, auditRunner.Run)
 	}
+	runners = append(runners, diffusionRunners(cfg, diffusion)...)
 	if len(runners) > 0 {
 		go func() {
 			defer close(runtimeDone)
@@ -833,6 +838,12 @@ func runRuntimeRunnerGroupWithStarted(ctx context.Context, runners []runtimeRunn
 }
 
 func newTaskRunner(cfg config.Config, rt *daemon.Runtime) (*daemon.TaskRunner, error) {
+	return newTaskRunnerWithDiffusion(cfg, rt, nil)
+}
+
+// newTaskRunnerWithDiffusion is newTaskRunner with the node's diffusion side
+// (nil: off), which both the executor and the Dispatcher read.
+func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion *daemon.DiffusionWorker) (*daemon.TaskRunner, error) {
 	// An audit-only node has no model service, and still needs the runner's
 	// Builder streams: panel rounds arrive on them. It is never offered or
 	// assigned work that needs a model (its handraise offers nothing, every
@@ -936,11 +947,12 @@ func newTaskRunner(cfg config.Config, rt *daemon.Runtime) (*daemon.TaskRunner, e
 		TaskReader:           taskReader,
 		Diagnostic:           logTaskRunnerDiagnostic,
 		OnQuarantinedEffect:  logQuarantinedKeeperEffect,
+		Diffusion:            diffusion,
 	}
 	link := wireDispatchRunnerConfig(&runnerCfg, rt)
 	runner := daemon.NewTaskRunner(runnerCfg)
 	if link != nil {
-		plane, err := newDispatchPlane(cfg, rt, runner, evidenceStore)
+		plane, err := newDispatchPlane(cfg, rt, runner, evidenceStore, diffusion)
 		if err != nil {
 			return nil, err
 		}
