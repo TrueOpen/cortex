@@ -149,6 +149,10 @@ type TaskRunnerConfig struct {
 	// and MsgReportDataUnavailable's bitmap follows. Nil falls back to the
 	// task's receiving Builder alone.
 	TaskBuilders chainclient.SelectedTaskBuildersReader
+	// Diffusion works the tasks of an image or video profile (runtime class
+	// DIFFUSION_STEP_SAMPLE_V1). Nil: such a task fails with a clear error,
+	// and the Dispatcher never accepts one (it is not offered either).
+	Diffusion *DiffusionWorker
 	// CrashHook, if non-nil, is forwarded to worker.Config and invoked at
 	// named durable-handoff points. Tests use it to simulate crashes between
 	// commits.

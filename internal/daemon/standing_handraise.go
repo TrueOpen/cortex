@@ -70,6 +70,9 @@ type StandingHandraiseConfig struct {
 	// AuditOnly is a node with no model service: its standing handraise
 	// offers no Profile and no slot to any Builder.
 	AuditOnly bool
+	// Diffusion serves image and video profiles; nil leaves every such
+	// Profile out.
+	Diffusion *DiffusionWorker
 }
 
 // StandingHandraiser keeps one current StandingHandraiseV1 per Builder and
@@ -170,7 +173,7 @@ func NewStandingHandraiser(ctx context.Context, cfg StandingHandraiseConfig) (*S
 	if err != nil {
 		return nil, err
 	}
-	gates.anchor, gates.admission = cfg.Anchor, cfg.AnchorAdmission
+	gates.anchor, gates.admission, gates.diffusion = cfg.Anchor, cfg.AnchorAdmission, cfg.Diffusion
 	h := &StandingHandraiser{
 		cfg: cfg, gates: gates, db: handraiseStore{st: cfg.Store},
 		builders: slices.Sorted(maps.Keys(cfg.Builders)), wake: make(chan struct{}, 1),
