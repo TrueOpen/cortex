@@ -119,14 +119,11 @@ func ParseCanonicalGenerationParams(raw []byte) (GenerationContext, error) {
 			},
 		},
 	}
-	switch p.TaskType {
-	case "TEXT_GENERATION":
-		g.TaskType = 1
-	case "CHAT":
-		g.TaskType = 2
-	default:
-		return GenerationContext{}, fmt.Errorf("generation_params task_type %q is not TEXT_GENERATION or CHAT", p.TaskType)
+	number, ok := generationTaskTypeNumber[p.TaskType]
+	if !ok {
+		return GenerationContext{}, fmt.Errorf("generation_params task_type %q is not TEXT_GENERATION, CHAT, IMAGE_GENERATION or VIDEO_GENERATION", p.TaskType)
 	}
+	g.TaskType = number
 	canonical, err := g.canonicalJSON()
 	if err != nil {
 		return GenerationContext{}, err
@@ -136,6 +133,24 @@ func ParseCanonicalGenerationParams(raw []byte) (GenerationContext, error) {
 	}
 	return g, nil
 }
+
+// The task types a generation params projection names, by enum number. Text
+// orders are TEXT_GENERATION or CHAT; a diffusion order (wire
+// ANCHOR_DIFFUSION_STEP_SAMPLING_V1 section 4.1) is IMAGE_GENERATION or
+// VIDEO_GENERATION and is written by the same canonical JSON rule, so a text
+// projection's bytes do not change.
+var (
+	generationTaskTypeName = map[uint32]string{
+		1: "TEXT_GENERATION", 2: "CHAT", 5: "IMAGE_GENERATION", 7: "VIDEO_GENERATION",
+	}
+	generationTaskTypeNumber = map[string]uint32{
+		"TEXT_GENERATION": 1, "CHAT": 2, "IMAGE_GENERATION": 5, "VIDEO_GENERATION": 7,
+	}
+)
+
+// IsDiffusionTaskType reports whether a task type is one a diffusion profile
+// declares: IMAGE_GENERATION (5) or VIDEO_GENERATION (7).
+func IsDiffusionTaskType(taskType uint32) bool { return taskType == 5 || taskType == 7 }
 
 // Struct declaration order is canonical UTF-8 key order, including the nested
 // object. Transport structs deliberately do not define the digest projection.
@@ -166,8 +181,9 @@ func (g GenerationContext) canonicalJSON() ([]byte, error) {
 	if !canonicalModelIDHex(g.ModelID) || g.ProfileVersion == 0 || g.OutputBudgetBucket == 0 {
 		return nil, fmt.Errorf("generation context model, profile, or output budget is invalid")
 	}
-	if g.TaskType != 1 && g.TaskType != 2 {
-		return nil, fmt.Errorf("generation context task_type must be TEXT_GENERATION or CHAT")
+	taskType, ok := generationTaskTypeName[g.TaskType]
+	if !ok {
+		return nil, fmt.Errorf("generation context task_type must be TEXT_GENERATION, CHAT, IMAGE_GENERATION or VIDEO_GENERATION")
 	}
 	if g.Params.SchemaVersion != 1 || g.Params.MaxOutputTokens == 0 || g.Params.MaxOutputDuration == 0 {
 		return nil, fmt.Errorf("generation params schema or output limits are invalid")
@@ -184,10 +200,7 @@ func (g GenerationContext) canonicalJSON() ([]byte, error) {
 	p := generationProjection{
 		SchemaVersion: g.Params.SchemaVersion, MaxOutputDuration: g.Params.MaxOutputDuration,
 		MaxOutputTokens: g.Params.MaxOutputTokens, OutputBudgetBucket: g.OutputBudgetBucket,
-		ProfileVersion: g.ProfileVersion, TaskType: "TEXT_GENERATION",
-	}
-	if g.TaskType == 2 {
-		p.TaskType = "CHAT"
+		ProfileVersion: g.ProfileVersion, TaskType: taskType,
 	}
 	p.DecodingParams.FrequencyPenaltyMilli = d.FrequencyPenaltyMilli
 	p.DecodingParams.PresencePenaltyMilli = d.PresencePenaltyMilli

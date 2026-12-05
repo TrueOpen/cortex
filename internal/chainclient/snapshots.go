@@ -237,6 +237,25 @@ type CurrentInferEvidenceRequirementSnapshot struct {
 	EvidenceKind            int32        `json:"evidence_kind"`
 	CommitmentSchemaVersion uint32       `json:"commitment_schema_version"`
 	MaxEncodedSizeBytes     Uint64String `json:"max_encoded_size_bytes"`
+	// RegistrationHash is the requirement's registration_hash, lowercase hex,
+	// empty when the chain carries none. For a diffusion profile it is the
+	// model id of the step checker registry entry the profile version is
+	// pinned to (wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1 section 3).
+	RegistrationHash string `json:"registration_hash,omitempty"`
+}
+
+// DiffusionRegistrationHash is the registration_hash of a diffusion profile's
+// single WORKER_ANCHOR_OPENING requirement, or "" when the profile is not a
+// diffusion profile or its requirement carries none.
+func (s CurrentProfileSnapshot) DiffusionRegistrationHash() string {
+	if !s.IsDiffusion() {
+		return ""
+	}
+	requirements := s.VerificationProfile.EvidenceSchema.RequiredInferEvidence
+	if len(requirements) != 1 {
+		return ""
+	}
+	return requirements[0].RegistrationHash
 }
 
 type CurrentEvidenceSchemaSnapshot struct {

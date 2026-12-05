@@ -243,6 +243,12 @@ type TaskDataMetadata struct {
 	EvidenceBundle     *EvidenceBundleSummary
 	RetainUntilHeight  uint64
 	SignedInferReceipt *SignedInferReceipt
+	// OutputConfirmation is the Builder's signed storage confirmation of the
+	// delivered file of an anchor commitment schema version 3 task, returned
+	// by UploadTaskResultObject once the Builder checked the file against the
+	// receipt and the audit path. Nil for every other upload, whose
+	// confirmations come from FinalizeTaskResult.
+	OutputConfirmation *StorageConfirmation
 }
 
 type TaskDataChunk struct {

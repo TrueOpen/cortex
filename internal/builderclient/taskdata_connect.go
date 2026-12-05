@@ -351,7 +351,25 @@ func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endp
 	if err != nil {
 		return TaskDataMetadata{}, err
 	}
-	if metadata.Key != request.Key || metadata.SizeBytes != request.SizeBytes || metadata.MediaType != request.MediaType || metadata.Readiness != TaskDataStored {
+	// A delivered file stays STORED until the chain accepts its receipt and is
+	// READY after; a retry of the same object and receipt is idempotent and
+	// may land after the acceptance. Every other upload is answered STORED.
+	readinessOK := metadata.Readiness == TaskDataStored || request.InferReceipt != nil && metadata.Readiness == TaskDataReady
+	if request.InferReceipt != nil {
+		if response.Msg.OutputConfirmation == nil {
+			return TaskDataMetadata{}, fmt.Errorf("the Builder accepted the delivered file without an output_confirmation")
+		}
+		confirmation, err := storageConfirmationFromProto(response.Msg.OutputConfirmation)
+		if err != nil {
+			return TaskDataMetadata{}, fmt.Errorf("output_confirmation: %w", err)
+		}
+		if confirmation.ChainID != request.Auth.ChainID || confirmation.BuilderOperator != request.Auth.BuilderAddress ||
+			confirmation.Key != request.Key || confirmation.SizeBytes != request.SizeBytes {
+			return TaskDataMetadata{}, fmt.Errorf("output_confirmation does not match the uploaded object")
+		}
+		metadata.OutputConfirmation = &confirmation
+	}
+	if metadata.Key != request.Key || metadata.SizeBytes != request.SizeBytes || metadata.MediaType != request.MediaType || !readinessOK {
 		return TaskDataMetadata{}, fmt.Errorf("upload response does not describe the stored object: key_match=%t size=%d/%d media=%q/%q readiness=%v (kind=%d evidence_kind=%d/%d)",
 			metadata.Key == request.Key, metadata.SizeBytes, request.SizeBytes, metadata.MediaType, request.MediaType, metadata.Readiness,
 			request.Key.Kind, metadata.Key.EvidenceKind, request.Key.EvidenceKind)

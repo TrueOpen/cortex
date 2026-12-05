@@ -1,6 +1,13 @@
 package chainclient
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
+	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
+)
 
 // A diffusion profile registers required_top_k and compared_top_k as zero,
 // because it has no token metrics. Reading it through the text rule refused
@@ -43,5 +50,26 @@ func TestDiffusionProfileNeedsNoTokenMetrics(t *testing.T) {
 	text.RequiredTopK, text.VerificationProfile.Metrics.ComparedTopK = 5, 5
 	if err := validateExecutionProjection(text); err != nil {
 		t.Errorf("a well formed text profile was refused: %v", err)
+	}
+}
+
+// The registration_hash of a diffusion profile's single requirement pins the
+// step checker registry entry; the Worker reads it from the locked profile.
+func TestDiffusionRegistrationHashIsRead(t *testing.T) {
+	profile := &hubv1.ProfileState{
+		RuntimeClass: RuntimeClassDiffusionStepSample,
+		VerificationProfile: &sharedv1.VerificationProfile{EvidenceSchema: &sharedv1.EvidenceSchemaV1{SchemaVersion: 1,
+			RequiredInferEvidence: []*sharedv1.InferEvidenceRequirementV1{{
+				EvidenceKind: sharedv1.EvidenceKind(5), CommitmentSchemaVersion: 3, MaxEncodedSizeBytes: 1 << 30,
+				RegistrationHash: bytes.Repeat([]byte{0xab}, 32),
+			}}}},
+	}
+	snapshot := currentProfileSnapshotFromWire(profile)
+	if got := snapshot.DiffusionRegistrationHash(); got != strings.Repeat("ab", 32) {
+		t.Fatalf("registration hash = %q", got)
+	}
+	snapshot.RuntimeClass = RuntimeClassCausalLMPrefillLogprobs
+	if got := snapshot.DiffusionRegistrationHash(); got != "" {
+		t.Fatalf("a text profile reported registration hash %q", got)
 	}
 }
