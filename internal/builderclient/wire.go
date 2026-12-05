@@ -128,6 +128,9 @@ func ResultReceiptProto(receipt nodewire.ResultReceiptV3) (*bustaskv1.ResultRece
 		out.ProofVerdict = &bustaskv1.ProofVerdictResultV1{
 			OpeningHash: append([]byte(nil), verdict.OpeningHash...), ProofHash: append([]byte(nil), verdict.ProofHash...),
 			Verdict: bustaskv1.AnchorVerdictV1(verdict.Verdict),
+			// An abstention (version 3) carries its reason; the chain refuses
+			// a NO_VERDICT reveal without one.
+			AbstainReason: bustaskv1.AnchorAbstainReasonV1(verdict.AbstainReason),
 		}
 		for _, p := range verdict.Verdicts {
 			out.ProofVerdict.Verdicts = append(out.ProofVerdict.Verdicts, &bustaskv1.AnchorPositionVerdictV1{
