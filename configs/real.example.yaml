@@ -48,7 +48,17 @@ node:
   #   pubkey_hash: "<64 lowercase hex>"
 keeper:
   poll_interval_ms: 1000
+  # max_lag_blocks is a block count, so it is a duration only once you know
+  # the block time: 20 blocks is ~20 s at 1 s blocks and ~10 s at 0.5 s. On a
+  # faster chain, raise it in proportion or a few seconds of catching up will
+  # take this node out of dispatch.
   max_lag_blocks: 20
+  # Keep the chain event scan this many blocks below the tip the node reports.
+  # CometBFT saves a block before it executes it and saves the results after,
+  # so the newest block's results are briefly unreadable and reading to the
+  # tip meets that window routinely. Each block costs one block time of delay
+  # before this node sees a chain event. 0 reads to the tip.
+  read_behind_blocks: 1
   # With an empty store only: start reading chain events this many blocks
   # behind the tip instead of replaying the chain from genesis. Cover a
   # task's whole life (at least artifacts.minimum_retention_blocks); 0 or

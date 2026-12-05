@@ -486,3 +486,41 @@ func openPollerTestStore(t *testing.T) *store.Store {
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
+
+// The readiness gate asks how far behind this node is, and the honest answer
+// is measured against the height the scan was allowed to read. Measured from
+// the tip instead, keeper.read_behind_blocks is charged to the node: a cursor
+// that has consumed every readable block looks stale by exactly the number of
+// blocks it was told to stay behind, and that count comes out of
+// keeper.max_lag_blocks before a single real block of lag does.
+func TestChainProgressLagIsMeasuredFromTheReadableHeight(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		progress ChainProgress
+		want     uint64
+	}{
+		{
+			name:     "caught up to the readable height is not behind",
+			progress: ChainProgress{CursorHeight: 1003, ChainHeight: 1004, ReadableHeight: 1003},
+			want:     0,
+		},
+		{
+			name:     "real lag is still counted",
+			progress: ChainProgress{CursorHeight: 700, ChainHeight: 1004, ReadableHeight: 1003},
+			want:     303,
+		},
+		{
+			// A scan that did not say falls back to the tip, which is what
+			// every caller that predates the read-behind reports.
+			name:     "no readable height falls back to the tip",
+			progress: ChainProgress{CursorHeight: 1000, ChainHeight: 1004},
+			want:     4,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.progress.Lag(); got != tt.want {
+				t.Fatalf("Lag() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

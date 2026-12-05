@@ -84,10 +84,30 @@ type KeeperPollerConfig struct {
 type ChainProgress struct {
 	CursorHeight uint64
 	ChainHeight  uint64
-	Refusal      error
+	// ReadableHeight is the highest height the scan was allowed to read, which
+	// is the tip less keeper.read_behind_blocks. Zero means the scan did not
+	// say, and the tip is used instead.
+	ReadableHeight uint64
+	Refusal        error
 }
 
-func (p ChainProgress) Lag() uint64 { return lagBehind(p.ChainHeight, p.CursorHeight) }
+// Lag is how far this node is behind the chain for the purpose of the
+// readiness gate, and it is measured against the height the scan may read,
+// not the tip.
+//
+// Those differ by keeper.read_behind_blocks, and charging that difference to
+// the node would be charging it for a rule it is obeying: a cursor that has
+// consumed everything readable is caught up, however many blocks the chain
+// has saved but not yet executed. Measured from the tip, a read-behind spends
+// that many blocks of keeper.max_lag_blocks before a single real block of
+// lag. KeeperEventsPage.Lag already measures it this way.
+func (p ChainProgress) Lag() uint64 {
+	ceiling := p.ReadableHeight
+	if ceiling == 0 {
+		ceiling = p.ChainHeight
+	}
+	return lagBehind(ceiling, p.CursorHeight)
+}
 
 type KeeperEventClient interface {
 	// FinalizedEvents returns one explicitly bounded scan. A caller may advance
@@ -186,7 +206,7 @@ func (p *KeeperPoller) RunOnce(ctx context.Context) error {
 	}
 	// The chain answered without refusing the cursor, so any reorg has settled.
 	p.repositions = 0
-	p.observeProgress(ChainProgress{CursorHeight: processedHeight, ChainHeight: page.ChainHeight})
+	p.observeProgress(ChainProgress{CursorHeight: processedHeight, ChainHeight: page.ChainHeight, ReadableHeight: page.ReadableHeight})
 
 	if page.RangeStartHeight > processedHeight+1 {
 		if err := p.recoverGap(ctx, processedHeight, page.RangeStartHeight-1); err != nil {
@@ -323,7 +343,7 @@ func (p *KeeperPoller) applyPage(ctx context.Context, page chainclient.KeeperEve
 		}
 		processedHeight = finalizedHeight
 	}
-	p.observeProgress(ChainProgress{CursorHeight: processedHeight, ChainHeight: page.ChainHeight})
+	p.observeProgress(ChainProgress{CursorHeight: processedHeight, ChainHeight: page.ChainHeight, ReadableHeight: page.ReadableHeight})
 	return nil
 }
 
