@@ -138,6 +138,31 @@ func TestCommittedHeightRereadAfterMaxAge(t *testing.T) {
 	}
 }
 
+// A caller that allows an older height keeps reusing the cached one past the
+// client's own max age; a caller without that allowance still rereads.
+func TestCommittedHeightReusedWithinTheCallersLongerMaxAge(t *testing.T) {
+	node := newFakeKeeperNode(t, 100)
+	client := NewKeeperABCIClientWithTransport("http://node", node).EnableReadCache(time.Nanosecond)
+	if height, _ := client.CommittedHeight(context.Background()); height != 100 {
+		t.Fatalf("first height = %d", height)
+	}
+	node.height.Store(101)
+	time.Sleep(time.Millisecond)
+	if height, _ := client.CommittedHeight(WithHeightMaxAge(context.Background(), time.Hour)); height != 100 {
+		t.Fatalf("height with a longer max age = %d, want the cached 100", height)
+	}
+	if got := node.infoCalls.Load(); got != 1 {
+		t.Fatalf("abci_info calls = %d, want 1", got)
+	}
+	if height, _ := client.CommittedHeight(context.Background()); height != 101 {
+		t.Fatalf("height without it = %d, want 101", height)
+	}
+	// A required minimum still wins over the allowance.
+	if height, _ := client.CommittedHeight(WithMinCommittedHeight(WithHeightMaxAge(context.Background(), time.Hour), 101)); height != 101 {
+		t.Fatalf("height with a minimum = %d, want 101", height)
+	}
+}
+
 func TestCommittedHeightRefusesLowerHeightOnlyWithinGuard(t *testing.T) {
 	node := newFakeKeeperNode(t, 101)
 	client := NewKeeperABCIClientWithTransport("http://node", node).EnableReadCache(20 * time.Millisecond)

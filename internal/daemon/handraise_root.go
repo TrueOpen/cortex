@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -32,6 +33,13 @@ type HandraiseAlert struct {
 	Root    HeldRoot
 }
 
+// rootReadMaxAge bounds how old a committed height a root notice is checked
+// at. A Builder key revoked within that window still has its roots stored for
+// that long; a root authorizes nothing by itself, and a ticket is checked
+// against the chain on its own. ReceivedHeight, which only starts the root's
+// retention, may be that much lower; RetentionBlocks is far longer.
+const rootReadMaxAge = 3 * time.Second
+
 // HandleRootNotice applies one HandraiseRootNoticeV1 from builder, the
 // stream's authenticated peer. It is idempotent per root digest, as the
 // at-least-once Handler contract requires. Failed reads and writes are
@@ -40,6 +48,13 @@ func (h *StandingHandraiser) HandleRootNotice(ctx context.Context, builder strin
 	if _, ok := h.cfg.Builders[builder]; !ok {
 		return fmt.Errorf("handraise root from unconfigured Builder %s", builder)
 	}
+	// Roots arrive every half second from every Builder, faster than blocks.
+	// Reading the newest height and the Builder's key at it for each one cost
+	// two chain round trips per root, and on a node far from the chain the
+	// roots queued behind each other and behind the dispatch offers on the same
+	// stream. A height up to rootReadMaxAge old serves both reads from cache;
+	// see rootReadMaxAge for what that leaves out.
+	ctx = chainclient.WithHeightMaxAge(ctx, rootReadMaxAge)
 	key, _, err := h.cfg.Chain.CommittedCurrentServiceKey(ctx, chainclient.ParticipantTypeBuilder, builder)
 	if err != nil {
 		return builderclient.Retryable(fmt.Errorf("Builder %s current service key: %w", builder, err))

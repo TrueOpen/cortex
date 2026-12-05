@@ -396,6 +396,39 @@ func TestSession(t *testing.T) {
 		}
 	})
 
+	// The Builder measures this node's RTT with its keepalive probe and stops
+	// admitting the node above a threshold. A probe that arrives while the
+	// loop is still in a Handler, with more business frames queued behind it,
+	// must be echoed at once, not after the queue drains.
+	t.Run("keepalive is echoed while the handler is busy", func(t *testing.T) {
+		h := startSession(t, nil)
+		release := make(chan struct{})
+		h.handler.setFail(func(ctx context.Context, call int) error {
+			if call == 1 {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return nil
+		})
+		c, nonce := h.bind(t)
+		c.send(revokeFrame(nonce, 1, revoke(t, 1, builderKeyHex)))
+		c.send(revokeFrame(nonce, 2, revoke(t, 2, builderKeyHex)))
+		c.send(keepaliveFrame(nonce, 9))
+		f := c.recv()
+		close(release)
+		if f.GetKeepalive().GetSentAtMs() != 9 {
+			t.Fatalf("want the probe echoed while the handler is busy, got %v", f)
+		}
+		// Business frames are still handled in cursor order once it frees up.
+		for want := uint64(1); want <= 2; want++ {
+			if f := c.recvSkippingKeepalive(); f.GetAck().GetAckedCursor() != want {
+				t.Fatalf("want ack %d, got %v", want, f)
+			}
+		}
+	})
+
 	t.Run("peer keepalive is echoed once", func(t *testing.T) {
 		h := startSession(t, nil)
 		c, nonce := h.bind(t)

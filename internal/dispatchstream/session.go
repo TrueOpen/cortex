@@ -338,7 +338,12 @@ func (s *Session) serve(ctx context.Context) (progressed bool, err error) {
 		return false, err
 	}
 	c := &conn{stream: s.client.CallBidiStream(ctx), nonce: nonce, seqOf: map[uint64]uint64{}}
-	frames := make(chan received)
+	// Buffered so the reader keeps receiving while the loop runs a Handler: a
+	// keepalive is answered by the reader (answerKeepalive) only once it has
+	// read it, and an unbuffered hand-off held the reader -- and every probe
+	// behind it -- until the loop took the previous frame. The Builder measured
+	// that wait as this node's RTT.
+	frames := make(chan received, receiveBuffer)
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
@@ -448,6 +453,12 @@ func (s *Session) prune(ctx context.Context) {
 	}
 	s.forgetSent(s.cfg.Now().Add(-sentMemory))
 }
+
+// receiveBuffer is how many received frames may wait for the loop. Business
+// frames are still handled one at a time and in cursor order; the buffer only
+// lets the reader go on answering keepalives meanwhile. A Builder pushes a
+// handraise root every half second, so this covers minutes of a slow loop.
+const receiveBuffer = 512
 
 // sentMemory bounds how long WasSent remembers a transmission exactly.
 // Callers ask within an accept window (seconds).
