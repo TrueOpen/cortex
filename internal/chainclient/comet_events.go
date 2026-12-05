@@ -409,10 +409,20 @@ func parseCometEvents(identifier EventIdentifier, chainID string, height uint64,
 			// on a real assignment_finalized, which Validate rejects, and the
 			// poller treats that as terminal: every node died on the block
 			// carrying the first genuine assignment.
-			Worker:         firstAttribute(attributes, "worker_operator_address", "winner_worker", "worker", "worker_address", "operator_address", "operator"),
-			Verifier:       firstAttribute(attributes, "verifier_operator_address", "verifier", "verifier_address"),
-			ChallengeID:    attributes["challenge_id"],
-			ModelID:        attributes["model_id"],
+			Worker:      firstAttribute(attributes, "worker_operator_address", "winner_worker", "worker", "worker_address", "operator_address", "operator"),
+			Verifier:    firstAttribute(attributes, "verifier_operator_address", "verifier", "verifier_address"),
+			ChallengeID: attributes["challenge_id"],
+			// model_id is a Hash32, and a typed event is a ProtoJSON fragment,
+			// so a `bytes` field arrives base64 -- the same encoding task_id
+			// and session_id arrive in, and the same reason they are converted
+			// above. Everything that consumes a model id below this line
+			// speaks canonical hex: identity.ModelIDBytes, which every Keeper
+			// model query goes through, refuses anything but 64 lowercase hex
+			// characters. The envelope path already rewrites this attribute to
+			// hex, so this is the one path that was left reading the chain's
+			// own encoding. CanonicalEventHash32 is idempotent on hex and
+			// passes anything that is neither encoding through untouched.
+			ModelID:        CanonicalEventHash32(attributes["model_id"]),
 			ProfileVersion: attributes["profile_version"],
 			Phase:          firstAttribute(attributes, "status", "phase"),
 		}

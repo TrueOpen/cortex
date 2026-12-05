@@ -235,8 +235,18 @@ func (e KeeperEvent) Validate() error {
 		}
 		return nil
 	case KeeperEventModelSupportUpdated:
-		if e.Worker == "" || e.ModelID == "" || !canonicalEventProfileVersion(e.ProfileVersion) {
-			return fmt.Errorf("%s requires operator_address, model_id, and profile_version", e.Type)
+		// No profile version is required, because neither event behind this
+		// type carries one. hub.v1.EventModelSupportUpdated has no such field
+		// at all, and hub.v1.EventModelSupportActivated names its own
+		// first_support_profile_version, which is a different fact: the
+		// profile that first activated the support, not a profile this event
+		// is about. Requiring it quarantined every support update and every
+		// activation the chain emitted. Support is keyed by operator and
+		// model, and the reconciler re-reads the row by exactly those two
+		// (daemon.Reconciler.authoritativeModelRegistryEvent), so they are
+		// what this event has to identify.
+		if e.Worker == "" || e.ModelID == "" {
+			return fmt.Errorf("%s requires operator_address and model_id", e.Type)
 		}
 		return nil
 	case KeeperEventProfileRegistered,

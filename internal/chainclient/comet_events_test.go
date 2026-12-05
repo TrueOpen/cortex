@@ -5,15 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 )
 
 func TestCometEventClientReadsFinalizedKeeperEventsWithStablePositions(t *testing.T) {
@@ -345,22 +352,94 @@ func TestParseCometEventsRecognizesCurrentAtomicModelProfileRegistration(t *test
 	}
 }
 
+// typedEventAttributes reproduces what a Cosmos SDK typed event carries on the
+// wire: the payload marshalled to ProtoJSON, then one attribute per top-level
+// field holding that field's raw JSON fragment.
+//
+// Deriving the attributes from the message is the whole point. The version of
+// this test that wrote them out by hand fed both support events a
+// `profile_version` attribute that neither message has a field for, and so
+// asserted a shape the chain cannot emit -- which is how a check requiring
+// that attribute passed its tests while quarantining 100% of both events in
+// production.
+func typedEventAttributes(t *testing.T, message proto.Message) []cometAttribute {
+	t.Helper()
+	encoded, err := protojson.MarshalOptions{UseProtoNames: true, EmitUnpopulated: true}.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	attributes := make([]cometAttribute, 0, len(names))
+	for _, name := range names {
+		attributes = append(attributes, cometAttribute{Key: name, Value: string(fields[name])})
+	}
+	return attributes
+}
+
 func TestParseCometEventsRecognizesModelSupportLifecycleEvents(t *testing.T) {
-	for _, rawType := range []string{"hub.v1.EventModelSupportUpdated", "hub.v1.EventModelSupportActivated"} {
-		events, err := parseCometEvents(MessageNameEventIdentifier(), "trueopen-devnet-1", 20, 0, "tx-1", []cometEvent{{
-			Type: rawType,
-			Attributes: []cometAttribute{
-				{Key: "operator_address", Value: "node-1"},
-				{Key: "model_id", Value: "model-a"},
-				{Key: "profile_version", Value: "1"},
-			},
-		}})
-		if err != nil {
-			t.Fatalf("parseCometEvents(%s) error = %v", rawType, err)
-		}
-		if len(events) != 1 || events[0].Type != KeeperEventModelSupportUpdated || events[0].Worker != "node-1" {
-			t.Fatalf("events for %s = %#v, want operator-scoped support update", rawType, events)
-		}
+	// A model id is 32 bytes and reaches this layer base64, because ProtoJSON
+	// encodes `bytes` that way. These bytes are deliberately not printable
+	// ASCII, so the attribute decoder leaves the base64 alone rather than
+	// reading it as text -- which is what a real hash-shaped id does.
+	modelID := make([]byte, 32)
+	for index := range modelID {
+		modelID[index] = byte(index)
+	}
+	modelIDHex := hex.EncodeToString(modelID)
+
+	for _, tt := range []struct {
+		rawType string
+		payload proto.Message
+	}{
+		{"hub.v1.EventModelSupportUpdated", &hubv1.EventModelSupportUpdated{
+			Operator: "node-1", ModelId: modelID, SupportVersion: 4,
+			OldStatus: hubv1.ModelSupportStatus_MODEL_SUPPORT_STATUS_ACTIVE,
+			NewStatus: hubv1.ModelSupportStatus_MODEL_SUPPORT_STATUS_STALE,
+		}},
+		{"hub.v1.EventModelSupportActivated", &hubv1.EventModelSupportActivated{
+			Operator: "node-1", ModelId: modelID, SupportVersion: 1,
+			FirstSupportProfileVersion: 1,
+		}},
+	} {
+		t.Run(tt.rawType, func(t *testing.T) {
+			attributes := typedEventAttributes(t, tt.payload)
+			for _, attribute := range attributes {
+				if attribute.Key == "profile_version" {
+					t.Fatalf("%s carries a profile_version field; this test's premise is stale", tt.rawType)
+				}
+			}
+			events, err := parseCometEvents(MessageNameEventIdentifier(), "trueopen-devnet-1", 20, 0, "tx-1", []cometEvent{{
+				Type: tt.rawType, Attributes: attributes,
+			}})
+			if err != nil {
+				t.Fatalf("parseCometEvents error = %v", err)
+			}
+			if len(events) != 1 {
+				t.Fatalf("events = %#v, want one", events)
+			}
+			event := events[0]
+			if event.Quarantined {
+				t.Fatalf("quarantined a support event the chain really emits: %s", event.QuarantineReason)
+			}
+			if event.Type != KeeperEventModelSupportUpdated || event.Worker != "node-1" {
+				t.Fatalf("event = %#v, want an operator-scoped support update", event)
+			}
+			// The reconciler re-reads the support row with this value, and
+			// every Keeper model query goes through identity.ModelIDBytes,
+			// which takes canonical hex only. Left base64, the event passes
+			// validation and is then dropped by the query instead.
+			if event.ModelID != modelIDHex {
+				t.Errorf("model_id = %q, want canonical hex %q", event.ModelID, modelIDHex)
+			}
+		})
 	}
 }
 

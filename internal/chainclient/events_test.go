@@ -52,7 +52,6 @@ func TestKeeperEventValidateAllowsModelLevelProjectionEventsWithoutTaskID(t *tes
 		KeeperEventEmergencyFreezeAccepted,
 		KeeperEventFreezeSignalSubmitted,
 		KeeperEventModelProfileStateChanged,
-		KeeperEventModelSupportUpdated,
 	}
 
 	for _, eventType := range types {
@@ -63,9 +62,6 @@ func TestKeeperEventValidateAllowsModelLevelProjectionEventsWithoutTaskID(t *tes
 				ModelID:        "model-a",
 				ProfileVersion: "1",
 			}
-			if eventType == KeeperEventModelSupportUpdated {
-				event.Worker = "node-1"
-			}
 
 			if err := event.Validate(); err != nil {
 				t.Fatalf("Validate returned error: %v", err)
@@ -75,9 +71,27 @@ func TestKeeperEventValidateAllowsModelLevelProjectionEventsWithoutTaskID(t *tes
 }
 
 func TestKeeperEventValidateRequiresOperatorForModelSupport(t *testing.T) {
-	event := KeeperEvent{Type: KeeperEventModelSupportUpdated, Height: 10, ModelID: "model-a", ProfileVersion: "1"}
+	event := KeeperEvent{Type: KeeperEventModelSupportUpdated, Height: 10, ModelID: "model-a"}
 	if err := event.Validate(); err == nil {
 		t.Fatal("Validate() error = nil, want operator_address requirement")
+	}
+	event.Worker = "node-1"
+	event.ModelID = ""
+	if err := event.Validate(); err == nil {
+		t.Fatal("Validate() error = nil, want model_id requirement")
+	}
+}
+
+// A support event identifies a support row, and a support row is keyed by
+// operator and model. Neither hub.v1.EventModelSupportUpdated nor
+// hub.v1.EventModelSupportActivated has a profile_version field to give, so
+// requiring one here rejected every support event the chain emits. The
+// end-to-end proof is in comet_events_test.go, which builds its attributes
+// from the real messages; this pins the rule itself.
+func TestKeeperEventValidateDoesNotRequireProfileVersionForModelSupport(t *testing.T) {
+	event := KeeperEvent{Type: KeeperEventModelSupportUpdated, Height: 10, Worker: "node-1", ModelID: "model-a"}
+	if err := event.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v, want a support event without a profile version to pass", err)
 	}
 }
 
