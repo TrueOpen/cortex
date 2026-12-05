@@ -289,6 +289,17 @@ health:
 #     # offered to any Builder and every order is refused. The node keeps its
 #     # Builder streams and raises its hand for panel rounds.
 #     only: false
+#     # The image and video step checker (ivc). With registry_file and
+#     # registry_sha256 (the manifest's ivc_registry file and hash) the node
+#     # judges a diffusion round itself; without them those rounds are left to
+#     # the spool program like every other kind.
+#     checker:
+#       program: python3
+#       args: ["-m", "ivc"]
+#       registry_dir: /etc/cortex/ivc
+#       work_dir: /var/lib/cortex/ivc-work
+#       registry_file: /etc/cortex/ivc/registry.json
+#       registry_sha256: <64 hex>
 # Display-only GPU inventory reported to the Builders (wire
 # docs/NODE_INVENTORY_REPORT.md). Off by default; never affects readiness.
 # inventory:

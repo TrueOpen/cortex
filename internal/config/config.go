@@ -199,6 +199,12 @@ type CheckerConfig struct {
 	// the material it checks. It is read during a round that may be open for
 	// many blocks, so it must not be a directory the system clears.
 	WorkDir string `yaml:"work_dir"`
+	// RegistryFile is the registry file the profile manifest pins and
+	// RegistrySHA256 its SHA-256. With both set the node judges a diffusion
+	// round itself (it builds the request from this file); without them those
+	// rounds are left to the spool program.
+	RegistryFile   string `yaml:"registry_file"`
+	RegistrySHA256 string `yaml:"registry_sha256"`
 }
 
 // Enabled reports whether the node is configured to run the step checker.
@@ -213,6 +219,12 @@ func (c CheckerConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.RegistryDir) == "" || strings.TrimSpace(c.WorkDir) == "" {
 		return fmt.Errorf("verifier.audit.checker needs registry_dir and work_dir")
+	}
+	if (strings.TrimSpace(c.RegistryFile) == "") != (strings.TrimSpace(c.RegistrySHA256) == "") {
+		return fmt.Errorf("verifier.audit.checker needs registry_file and registry_sha256 together")
+	}
+	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); digest != "" && (len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "") {
+		return fmt.Errorf("verifier.audit.checker.registry_sha256 must be 64 hex characters")
 	}
 	return nil
 }

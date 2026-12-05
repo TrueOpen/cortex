@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/auditduty"
@@ -11,6 +13,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
+	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/verifier"
@@ -48,11 +51,19 @@ func newAuditDuty(cfg config.Config, rt *daemon.Runtime, host auditduty.Host) (*
 	if err != nil {
 		return nil, err
 	}
-	runner, err := auditduty.NewRunner(auditduty.Config{
+	judge, err := newDiffusionJudge(cfg, rt)
+	if err != nil {
+		return nil, err
+	}
+	runnerCfg := auditduty.Config{
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Spool: spool,
 		Verifier:  auditVerifier(cfg, rt, keys),
 		PollEvery: time.Duration(audit.PollMS) * time.Millisecond, Logger: slog.Default(),
-	})
+	}
+	if judge != nil {
+		runnerCfg.Judge = judge
+	}
+	runner, err := auditduty.NewRunner(runnerCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -117,3 +128,40 @@ func auditVerifier(cfg config.Config, rt *daemon.Runtime, keys daemon.VerifierSt
 		return verifier.New(vcfg), nonce, nil
 	}
 }
+
+// newDiffusionJudge builds the node's own judge of diffusion panel rounds
+// from verifier.audit.checker, or nil when the checker or its pinned registry
+// is not configured (those rounds are then left to the spool program).
+func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.DiffusionJudge, error) {
+	checker := cfg.Verifier.Audit.Checker
+	if !checker.Enabled() {
+		return nil, nil
+	}
+	if strings.TrimSpace(checker.RegistryFile) == "" {
+		slog.Warn("verifier.audit.checker has no registry_file: diffusion rounds are left to the spool program")
+		return nil, nil
+	}
+	registry, err := daemon.LoadDiffusionRegistry(checker.RegistryFile, checker.RegistrySHA256)
+	if err != nil {
+		return nil, err
+	}
+	orders, ok := rt.Dependencies.Keeper.(daemon.DiffusionOrderChain)
+	if !ok {
+		return nil, fmt.Errorf("verifier.audit.checker needs a Keeper client that reads a task's order and receipt")
+	}
+	profiles, ok := rt.Dependencies.Keeper.(daemon.KeeperProfileReader)
+	if !ok {
+		return nil, fmt.Errorf("verifier.audit.checker needs a Keeper client that reads profiles")
+	}
+	return &auditduty.DiffusionJudge{
+		Order:    daemon.DiffusionPanelOrders{Chain: orders, Profiles: daemon.NewRegisteredProfileCache(profiles)},
+		Registry: registry,
+		Material: daemon.DiffusionPanelMaterial{Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints,
+			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth},
+		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material")},
+		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
+	}, nil
+}
+
+var _ daemon.DiffusionOrderChain = (*chainclient.KeeperABCIClient)(nil)
+var _ daemon.DiffusionAuditChain = (*chainclient.KeeperABCIClient)(nil)

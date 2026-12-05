@@ -64,3 +64,44 @@ func TestNewDiffusionWorker(t *testing.T) {
 		t.Errorf("off: %v, %v", worker, err)
 	}
 }
+
+type judgeKeeper struct{ diffusionKeeper }
+
+func (judgeKeeper) DiffusionOrderFacts(context.Context, string) (chainclient.DiffusionOrderFacts, error) {
+	return chainclient.DiffusionOrderFacts{}, chainclient.ErrNotFound
+}
+func (judgeKeeper) CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error) {
+	return chainclient.CurrentModelProfileSnapshot{}, chainclient.ErrNotFound
+}
+
+// verifier.audit.checker with a pinned registry makes the node judge diffusion
+// rounds itself; without the registry it leaves them to the spool program.
+func TestNewDiffusionJudge(t *testing.T) {
+	registry := `{"format":"ivc-registry-1","env_class_id":"e","env_class":{},"models":{"m":{"calls_per_step":1,"specs":[]}},"model_ids":{}}`
+	sum := sha256.Sum256([]byte(registry))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "registry.json")
+	if err := os.WriteFile(path, []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{}
+	cfg.Verifier.Audit.Checker = config.CheckerConfig{Program: "ivc", RegistryDir: dir, WorkDir: dir, RegistryFile: path, RegistrySHA256: hex.EncodeToString(sum[:])}
+	rt := &daemon.Runtime{Dependencies: daemon.Dependencies{Keeper: judgeKeeper{}}}
+	judge, err := newDiffusionJudge(cfg, rt)
+	if err != nil || judge == nil || judge.Checker == nil || judge.Order == nil || judge.Material == nil {
+		t.Fatalf("judge = %+v, %v", judge, err)
+	}
+	unpinned := cfg
+	unpinned.Verifier.Audit.Checker.RegistryFile, unpinned.Verifier.Audit.Checker.RegistrySHA256 = "", ""
+	if judge, err := newDiffusionJudge(unpinned, rt); judge != nil || err != nil {
+		t.Errorf("without a registry: %v, %v", judge, err)
+	}
+	if _, err := newDiffusionJudge(cfg, &daemon.Runtime{Dependencies: daemon.Dependencies{Keeper: diffusionKeeper{}}}); err == nil {
+		t.Error("a Keeper without the order read was accepted")
+	}
+	wrong := cfg
+	wrong.Verifier.Audit.Checker.RegistrySHA256 = strings.Repeat("00", 32)
+	if _, err := newDiffusionJudge(wrong, rt); err == nil {
+		t.Error("a registry of other bytes was accepted")
+	}
+}

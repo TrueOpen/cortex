@@ -72,3 +72,24 @@ func TestDiffusionValuesAreChecked(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckerRegistryIsPinnedAsAPair(t *testing.T) {
+	base := CheckerConfig{Program: "ivc", RegistryDir: "/r", WorkDir: "/w"}
+	if err := base.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pinned := base
+	pinned.RegistryFile, pinned.RegistrySHA256 = "/r/registry.json", strings.Repeat("ab", 32)
+	if err := pinned.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]CheckerConfig{
+		"a file without a hash": {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistryFile: "/r/registry.json"},
+		"a hash without a file": {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistrySHA256: strings.Repeat("ab", 32)},
+		"a short hash":          {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistryFile: "/r/x", RegistrySHA256: "ab"},
+	} {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

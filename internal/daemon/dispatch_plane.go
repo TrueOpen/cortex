@@ -68,7 +68,7 @@ type DispatchPlaneConfig struct {
 	// AuditOnly is a node that serves the audit capability and nothing else:
 	// it keeps its Builder streams for panel rounds, advertises no inference
 	// in its standing handraise and refuses every offer.
-AuditOnly bool
+	AuditOnly bool
 	// Diffusion serves image and video profiles (nil: not offered, refused).
 	Diffusion *DiffusionWorker
 }
