@@ -1,0 +1,554 @@
+{
+  "schema": "trueopen-task-revenue-split-v1",
+  "contract": "Fee rule 3 admission maxima and the SettlementItemV1 list of a settled task",
+  "notes": [
+    "Admission under fee rule 3: worker_max = floor(max_output_tokens * price_bid / 1000000), verify_max = floor(worker_max * verify_ratio_bps / 10000), order_value = worker_max + verify_max, routing_fee_max = floor(worker_max * routing_fee_bps / 10000), model_revenue_max = floor(worker_max * model_revenue_bps / 10000). Each product uses a 128-bit intermediate and one floor; every result must fit in u64.",
+    "The order is admitted only when order_value + routing_fee_max + model_revenue_max + tx_fee_reserve does not overflow u64 and is at most max_fee. The two maxima are reserved inside max_fee but are not part of order_value. A refused order writes nothing (ORDER_AMOUNT_INVALID). The order_value rejections and the min_order_value check of task/order_economics_v1.json apply unchanged. required_max_fee is the smallest max_fee the order is admitted with.",
+    "routing_fee_bps and model_revenue_bps are the current TaskFeeParamsV1 rates at admission. All amounts are decimal strings in the chain business_denom.",
+    "Settlement items are listed in ascending kind order; VERIFIER_FEE follows plan payout order and GAS_REIMBURSEMENT follows plan gas order. Items with a zero amount are omitted, and the amounts sum to original_reserved_amount.",
+    "Fee rule 3: WORKER_INFERENCE = (worker_gross - worker_verify_share_gross) - (worker_maintenance - worker_verify_share_maintenance), WORKER_VERIFY_SHARE = worker_verify_share_gross - worker_verify_share_maintenance, NETWORK_FEE = maintenance_fee - unpaid_seat_total, UNPAID_SEAT = unpaid_seat_total. Fee rule 2: WORKER_INFERENCE = worker_net and NETWORK_FEE = maintenance_fee, and kinds 2, 4, 5 and 8 never appear.",
+    "Worker items go to worker_operator_address and carry held_for_batch = worker_net_held_for_batch; every other item carries false. REFUND goes to the session owner. A null beneficiary is the empty beneficiary of NETWORK_FEE and UNPAID_SEAT.",
+    "A plan carries only the plan fields the items read. plan_vector names the hashed vector whose plan a case uses, and its amounts must match."
+  ],
+  "admission_cases": [
+    {
+      "name": "contract_example_exact",
+      "note": "max_fee equals order_value + routing_fee_max + model_revenue_max + tx_fee_reserve.",
+      "inputs": {
+        "max_output_tokens": "1200",
+        "price_bid": "100000000",
+        "verify_ratio_bps": 2000,
+        "routing_fee_bps": 30,
+        "model_revenue_bps": 500,
+        "tx_fee_reserve": "1000",
+        "max_fee": "151360"
+      },
+      "expect": "accept",
+      "worker_max": "120000",
+      "verify_max": "24000",
+      "order_value": "144000",
+      "routing_fee_max": "360",
+      "model_revenue_max": "6000",
+      "required_max_fee": "151360"
+    },
+    {
+      "name": "contract_example_one_below",
+      "inputs": {
+        "max_output_tokens": "1200",
+        "price_bid": "100000000",
+        "verify_ratio_bps": 2000,
+        "routing_fee_bps": 30,
+        "model_revenue_bps": 500,
+        "tx_fee_reserve": "1000",
+        "max_fee": "151359"
+      },
+      "expect": "reject",
+      "reason": "order_value plus routing_fee_max, model_revenue_max and tx_fee_reserve exceeds max_fee"
+    },
+    {
+      "name": "zero_rates",
+      "note": "With both rates zero the inequality is order_value + tx_fee_reserve \u003c= max_fee.",
+      "inputs": {
+        "max_output_tokens": "1200",
+        "price_bid": "100000000",
+        "verify_ratio_bps": 2000,
+        "routing_fee_bps": 0,
+        "model_revenue_bps": 0,
+        "tx_fee_reserve": "1000",
+        "max_fee": "145000"
+      },
+      "expect": "accept",
+      "worker_max": "120000",
+      "verify_max": "24000",
+      "order_value": "144000",
+      "routing_fee_max": "0",
+      "model_revenue_max": "0",
+      "required_max_fee": "145000"
+    },
+    {
+      "name": "maxima_floor",
+      "note": "333 x 30 / 10000 = 0.9990 floors to 0; 333 x 500 / 10000 = 16.65 floors to 16.",
+      "inputs": {
+        "max_output_tokens": "333",
+        "price_bid": "1000000",
+        "verify_ratio_bps": 1000,
+        "routing_fee_bps": 30,
+        "model_revenue_bps": 500,
+        "tx_fee_reserve": "0",
+        "max_fee": "382"
+      },
+      "expect": "accept",
+      "worker_max": "333",
+      "verify_max": "33",
+      "order_value": "366",
+      "routing_fee_max": "0",
+      "model_revenue_max": "16",
+      "required_max_fee": "382"
+    },
+    {
+      "name": "full_rates",
+      "note": "10000 bps is the largest rate a valid TaskFeeParamsV1 carries; each maximum then equals worker_max.",
+      "inputs": {
+        "max_output_tokens": "1000",
+        "price_bid": "1000000",
+        "verify_ratio_bps": 1000,
+        "routing_fee_bps": 10000,
+        "model_revenue_bps": 10000,
+        "tx_fee_reserve": "0",
+        "max_fee": "3100"
+      },
+      "expect": "accept",
+      "worker_max": "1000",
+      "verify_max": "100",
+      "order_value": "1100",
+      "routing_fee_max": "1000",
+      "model_revenue_max": "1000",
+      "required_max_fee": "3100"
+    },
+    {
+      "name": "maxima_overflow",
+      "note": "order_value fits in uint64; adding routing_fee_max does not.",
+      "inputs": {
+        "max_output_tokens": "9223372036854775807",
+        "price_bid": "1000000",
+        "verify_ratio_bps": 1,
+        "routing_fee_bps": 10000,
+        "model_revenue_bps": 0,
+        "tx_fee_reserve": "0",
+        "max_fee": "18446744073709551615"
+      },
+      "expect": "reject",
+      "reason": "order_value plus routing_fee_max, model_revenue_max and tx_fee_reserve overflows uint64"
+    }
+  ],
+  "item_cases": [
+    {
+      "name": "rule_3_anchor_only_verify_share",
+      "note": "The plan of task/round_settlement_v1.json settlement_plan_v2.",
+      "plan_vector": "task/round_settlement_v1.json#settlement_plan_v2",
+      "plan": {
+        "fee_rule_version": 3,
+        "worker_gross": "120000",
+        "worker_maintenance": "600",
+        "worker_net": "119400",
+        "worker_verify_share_gross": "20000",
+        "worker_verify_share_maintenance": "100",
+        "verifier_payouts": [],
+        "gas_reimbursements": [
+          {
+            "fee_payer": {
+              "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+              "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+            },
+            "reimbursed_amount": "20"
+          }
+        ],
+        "maintenance_fee": "600",
+        "unpaid_seat_total": "0",
+        "routing_fee_bps": 30,
+        "routing_fee_payee": {
+          "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+          "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+        },
+        "routing_fee": "300",
+        "model_revenue_bps": 500,
+        "model_revenue_payee": {
+          "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+          "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+        },
+        "model_revenue": "5000",
+        "refund_amount": "34680",
+        "original_reserved_amount": "160000"
+      },
+      "worker_operator_address": {
+        "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+        "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+      },
+      "session_owner": {
+        "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+        "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+      },
+      "worker_net_held_for_batch": false,
+      "items": [
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_WORKER_INFERENCE",
+          "beneficiary": {
+            "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+            "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+          },
+          "amount": "99500",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_WORKER_VERIFY_SHARE",
+          "beneficiary": {
+            "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+            "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+          },
+          "amount": "19900",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_ROUTING_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+            "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+          },
+          "amount": "300",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_MODEL_REVENUE",
+          "beneficiary": {
+            "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+            "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+          },
+          "amount": "5000",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_GAS_REIMBURSEMENT",
+          "beneficiary": {
+            "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+            "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+          },
+          "amount": "20",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_NETWORK_FEE",
+          "beneficiary": null,
+          "amount": "600",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_REFUND",
+          "beneficiary": {
+            "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+            "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+          },
+          "amount": "34680",
+          "held_for_batch": false
+        }
+      ]
+    },
+    {
+      "name": "rule_3_panel_batch_member",
+      "note": "A batch member with a panel round at maintenance_rate_bps 100: two of three seats voted, the third seat (6666) is in maintenance_fee and unpaid_seat_total. The Worker items are held for the batch; the routing fee and the model revenue are not.",
+      "plan": {
+        "fee_rule_version": 3,
+        "worker_gross": "100000",
+        "worker_maintenance": "1000",
+        "worker_net": "99000",
+        "worker_verify_share_gross": "0",
+        "worker_verify_share_maintenance": "0",
+        "verifier_payouts": [
+          {
+            "operator_address": {
+              "bech32": "trueopen1urs79clyuhnw068fat47em0walc0ruhn3u9y6t",
+              "hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3"
+            },
+            "selected_verifier_index": 0,
+            "gross": "6666",
+            "maintenance": "66",
+            "net": "6600"
+          },
+          {
+            "operator_address": {
+              "bech32": "trueopen1kzcm9va5kkmt0w9eh2ame0d7hlqvrskrt9tp6m",
+              "hex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3"
+            },
+            "selected_verifier_index": 1,
+            "gross": "6666",
+            "maintenance": "66",
+            "net": "6600"
+          }
+        ],
+        "gas_reimbursements": [
+          {
+            "fee_payer": {
+              "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+              "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+            },
+            "reimbursed_amount": "50"
+          }
+        ],
+        "maintenance_fee": "7798",
+        "unpaid_seat_total": "6666",
+        "routing_fee_bps": 30,
+        "routing_fee_payee": {
+          "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+          "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+        },
+        "routing_fee": "300",
+        "model_revenue_bps": 500,
+        "model_revenue_payee": {
+          "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+          "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+        },
+        "model_revenue": "5000",
+        "refund_amount": "24652",
+        "original_reserved_amount": "150000"
+      },
+      "worker_operator_address": {
+        "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+        "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+      },
+      "session_owner": {
+        "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+        "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+      },
+      "worker_net_held_for_batch": true,
+      "items": [
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_WORKER_INFERENCE",
+          "beneficiary": {
+            "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+            "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+          },
+          "amount": "99000",
+          "held_for_batch": true
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_VERIFIER_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1urs79clyuhnw068fat47em0walc0ruhn3u9y6t",
+            "hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3"
+          },
+          "amount": "6600",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_VERIFIER_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1kzcm9va5kkmt0w9eh2ame0d7hlqvrskrt9tp6m",
+            "hex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3"
+          },
+          "amount": "6600",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_ROUTING_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+            "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+          },
+          "amount": "300",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_MODEL_REVENUE",
+          "beneficiary": {
+            "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+            "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+          },
+          "amount": "5000",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_GAS_REIMBURSEMENT",
+          "beneficiary": {
+            "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+            "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+          },
+          "amount": "50",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_NETWORK_FEE",
+          "beneficiary": null,
+          "amount": "1132",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_UNPAID_SEAT",
+          "beneficiary": null,
+          "amount": "6666",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_REFUND",
+          "beneficiary": {
+            "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+            "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+          },
+          "amount": "24652",
+          "held_for_batch": false
+        }
+      ]
+    },
+    {
+      "name": "rule_3_fail_charges_nothing",
+      "note": "A FAIL verdict: the charge base is zero, so the routing fee and the model revenue are zero and omitted.",
+      "plan": {
+        "fee_rule_version": 3,
+        "worker_gross": "0",
+        "worker_maintenance": "0",
+        "worker_net": "0",
+        "worker_verify_share_gross": "0",
+        "worker_verify_share_maintenance": "0",
+        "verifier_payouts": [
+          {
+            "operator_address": {
+              "bech32": "trueopen1urs79clyuhnw068fat47em0walc0ruhn3u9y6t",
+              "hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3"
+            },
+            "selected_verifier_index": 0,
+            "gross": "5000",
+            "maintenance": "50",
+            "net": "4950"
+          }
+        ],
+        "gas_reimbursements": [],
+        "maintenance_fee": "50",
+        "unpaid_seat_total": "0",
+        "routing_fee_bps": 30,
+        "routing_fee_payee": {
+          "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+          "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+        },
+        "routing_fee": "0",
+        "model_revenue_bps": 500,
+        "model_revenue_payee": {
+          "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+          "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+        },
+        "model_revenue": "0",
+        "refund_amount": "155000",
+        "original_reserved_amount": "160000"
+      },
+      "worker_operator_address": {
+        "bech32": "trueopen16rga95756htd0kxemtdaehw7mlswrchrw4d5e0",
+        "hex": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3"
+      },
+      "session_owner": {
+        "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+        "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+      },
+      "worker_net_held_for_batch": false,
+      "items": [
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_VERIFIER_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1urs79clyuhnw068fat47em0walc0ruhn3u9y6t",
+            "hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3"
+          },
+          "amount": "4950",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_NETWORK_FEE",
+          "beneficiary": null,
+          "amount": "50",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_REFUND",
+          "beneficiary": {
+            "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+            "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+          },
+          "amount": "155000",
+          "held_for_batch": false
+        }
+      ]
+    },
+    {
+      "name": "rule_2_plan",
+      "note": "The plan of task/round_settlement_v1.json settlement_plan_v1, whose Worker is the settlement_bill_v1 Worker. Fee rule 2 lists worker_net and maintenance_fee whole.",
+      "plan_vector": "task/round_settlement_v1.json#settlement_plan_v1",
+      "plan": {
+        "fee_rule_version": 2,
+        "worker_gross": "100",
+        "worker_maintenance": "10",
+        "worker_net": "90",
+        "worker_verify_share_gross": "0",
+        "worker_verify_share_maintenance": "0",
+        "verifier_payouts": [
+          {
+            "operator_address": {
+              "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+              "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+            },
+            "selected_verifier_index": 0,
+            "gross": "12",
+            "maintenance": "2",
+            "net": "10"
+          }
+        ],
+        "gas_reimbursements": [
+          {
+            "fee_payer": {
+              "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+              "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+            },
+            "reimbursed_amount": "20"
+          }
+        ],
+        "maintenance_fee": "12",
+        "unpaid_seat_total": "0",
+        "routing_fee_bps": 0,
+        "routing_fee_payee": null,
+        "routing_fee": "0",
+        "model_revenue_bps": 0,
+        "model_revenue_payee": null,
+        "model_revenue": "0",
+        "refund_amount": "50",
+        "original_reserved_amount": "182"
+      },
+      "worker_operator_address": {
+        "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+        "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+      },
+      "session_owner": {
+        "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+        "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+      },
+      "worker_net_held_for_batch": false,
+      "items": [
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_WORKER_INFERENCE",
+          "beneficiary": {
+            "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+            "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+          },
+          "amount": "90",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_VERIFIER_FEE",
+          "beneficiary": {
+            "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+            "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1"
+          },
+          "amount": "10",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_GAS_REIMBURSEMENT",
+          "beneficiary": {
+            "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+            "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3"
+          },
+          "amount": "20",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_NETWORK_FEE",
+          "beneficiary": null,
+          "amount": "12",
+          "held_for_batch": false
+        },
+        {
+          "kind": "SETTLEMENT_ITEM_KIND_V1_REFUND",
+          "beneficiary": {
+            "bech32": "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+            "hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
+          },
+          "amount": "50",
+          "held_for_batch": false
+        }
+      ]
+    }
+  ]
+}

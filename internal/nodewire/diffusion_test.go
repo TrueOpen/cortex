@@ -15,7 +15,7 @@ import (
 // spelled IMAGE_GENERATION or VIDEO_GENERATION. Both vectors are wire's own,
 // so the digest the Worker signs into its receipt is the one the chain froze.
 func TestDiffusionGenerationParamsVectors(t *testing.T) {
-	raw, err := wirevectors.PrereleaseFile("task/anchor_diffusion_v1.json")
+	raw, err := wirevectors.File("task/anchor_diffusion_v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
