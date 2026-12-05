@@ -114,20 +114,25 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if err != nil {
 		return Vote{}, err
 	}
+	// The receipt's output_hash always goes to the checker: check 7 compares it
+	// with the file hash the opening commits, and a mismatch is a REJECT the
+	// Worker signed, whether or not any Task Builder serves the delivered file.
 	verifyTask := VerifyTask{
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
 		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
-		Steps: []uint64{sampled[0], sampled[1]}, Label: task.TaskID,
+		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
+		Steps:          []uint64{sampled[0], sampled[1]}, Label: task.TaskID,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
-	// step and frame checks have passed.
+	// step, frame and receipt hash checks have passed. Only a file matching
+	// output_hash is handed over.
 	if delivered, err := material.Delivered(ctx); err == nil && sha256.Sum256(delivered) == task.OutputHash {
 		path, err := store.Put(task.TaskID+".bin", delivered)
 		if err != nil {
 			return Vote{}, err
 		}
-		verifyTask.Delivered, verifyTask.ReceiptFileSHA = path, hex.EncodeToString(task.OutputHash[:])
+		verifyTask.Delivered = path
 	}
 	result, err := checker.Verify(ctx, request.Model, verifyTask)
 	if err != nil {

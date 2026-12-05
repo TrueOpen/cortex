@@ -289,6 +289,52 @@ echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null,"sampled":[3,
 			t.Fatalf("vote = %+v", vote)
 		}
 	})
+
+	// Check 7 compares the receipt's output_hash with the file hash the
+	// opening commits. It must run even when no Task Builder serves a
+	// matching delivered file, so the receipt hash is handed to the checker
+	// in every case and the delivered path only with a matching file.
+	for name, served := range map[string][]byte{
+		"no delivered file":                  nil,
+		"a delivered file of other bytes":    []byte("not the delivered file"),
+		"the delivered file matching output": delivered,
+	} {
+		t.Run("the receipt hash reaches the checker with "+name, func(t *testing.T) {
+			dir := t.TempDir()
+			checker := fakeChecker(t, `
+tasks=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--tasks" ]; then tasks="$arg"; fi
+  prev="$arg"
+done
+cp "$tasks" `+filepath.Join(dir, "seen.json")+`
+echo '{"request_id":"`+validRequestID+`","vote":"FAIL","kind":"file"}'
+`)
+			vote, err := Decide(context.Background(), base, registry,
+				fakeMaterial{input: input, opening: opening, delivered: served}, fileStore{dir}, checker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vote.Verdict != WorkerFailed {
+				t.Fatalf("vote = %+v", vote)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "seen.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var seen []VerifyTask
+			if err := json.Unmarshal(raw, &seen); err != nil {
+				t.Fatal(err)
+			}
+			if len(seen) != 1 || seen[0].ReceiptFileSHA != hex.EncodeToString(base.OutputHash[:]) {
+				t.Fatalf("the receipt hash was not handed to the checker: %+v", seen)
+			}
+			if wantDelivered := string(served) == string(delivered); (seen[0].Delivered != "") != wantDelivered {
+				t.Errorf("delivered = %q, want a path only for a file matching output_hash", seen[0].Delivered)
+			}
+		})
+	}
 }
 
 // Generate is pinned to wire's file path vector: the Worker's upload carries
