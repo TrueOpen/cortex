@@ -44,13 +44,24 @@ func TestPanelVoteFollowsTheRevealTable(t *testing.T) {
 			VerifyResult{Vote: "FAIL", Kind: "opening"},
 			WorkerFailed, "", []Outcome{NoConsensus, NoConsensus},
 		},
+		// Only a REJECT from the replay judges positions: a REJECT of any
+		// other kind marks both NO_VERDICT even though the replay map says
+		// both steps matched before the failing check.
 		"reject from the frames, after both steps passed": {
 			VerifyResult{Vote: "FAIL", Kind: "frames", Replay: map[string]bool{"3": true, "27": true}},
-			WorkerFailed, "", []Outcome{Passed, Passed},
+			WorkerFailed, "", []Outcome{NoConsensus, NoConsensus},
 		},
 		"reject from the delivered file": {
 			VerifyResult{Vote: "FAIL", Kind: "file", Replay: map[string]bool{"3": true, "27": true}},
-			WorkerFailed, "", []Outcome{Passed, Passed},
+			WorkerFailed, "", []Outcome{NoConsensus, NoConsensus},
+		},
+		"reject from the structure, with a replay map present": {
+			VerifyResult{Vote: "FAIL", Kind: "structure", Replay: map[string]bool{"3": true, "27": false}},
+			WorkerFailed, "", []Outcome{NoConsensus, NoConsensus},
+		},
+		"reject from the opening, with a replay map present": {
+			VerifyResult{Vote: "FAIL", Kind: "opening", Replay: map[string]bool{"3": false, "27": true}},
+			WorkerFailed, "", []Outcome{NoConsensus, NoConsensus},
 		},
 		"opening unavailable": {
 			VerifyResult{Vote: "ABSTAIN", Kind: "opening_unavailable"},
