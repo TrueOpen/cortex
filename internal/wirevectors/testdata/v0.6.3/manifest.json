@@ -35,8 +35,8 @@
       "path": "hub/hub_keeper_domains_v1.json",
       "origin": "wire",
       "contract_section": "Hub Keeper raw Hash32 model and registry commitments",
-      "bytes": 13932,
-      "sha256": "79742a74369a3bb74e1a9377575bb096b63e21b682e496d75514e4fa84675bd1"
+      "bytes": 14923,
+      "sha256": "2429d46bdcbc01a84a9fe1c58baec96e631c7070d8c3e0983eb5fe2d9a664942"
     },
     {
       "path": "hub/manifest_uri_v1.json",
@@ -58,6 +58,13 @@
       "contract_section": "Canonical ModelProfileManifestV4 framing",
       "bytes": 23370,
       "sha256": "228e00e5d5fa42463921c506f6d30d40eeedc225f93b6b60d2c346d15c1fce9a"
+    },
+    {
+      "path": "hub/model_profile_diffusion_v1.json",
+      "origin": "wire",
+      "contract_section": "Diffusion profile registration: model id, evidence schema, DiffusionModelProfileManifestV1, projection and registration digest",
+      "bytes": 30098,
+      "sha256": "a7072327d9279a47e12dc216b069c2f5f63424e99cd23cf1962363efb04c5394"
     },
     {
       "path": "hub/model_profile_canonical_v3.json",
@@ -104,15 +111,15 @@
       "path": "shared/params_v1.json",
       "origin": "wire",
       "contract_section": "Phase 1 public contract: canonical bytes, authorization and fresh-genesis dispatch; see docs/PHASE1_CONTRACT.md",
-      "bytes": 76611,
-      "sha256": "47ffa4e598b42a460c0494c9e9867a7405b82443d9889dedc2670c41c38b2460"
+      "bytes": 121367,
+      "sha256": "387830c23df8832b6721670243ce8ee3fb6f453cfa24c8c0cae321ef23e7df6d"
     },
     {
       "path": "shared/query_page_v1.json",
       "origin": "wire",
       "contract_section": "Height-pinned pagination scope for every active Hub and Task Query RPC",
-      "bytes": 51113,
-      "sha256": "e06edffe86dc9a786d41fb1ec1bf432219262c38a5e3199b78d84447c3508403"
+      "bytes": 58209,
+      "sha256": "de28a486e9a81339e5226825207935249dcc4d8b29bd36bf05a29fd7e0aef42f"
     },
     {
       "path": "shared/rest_json_shapes_v1.json",
@@ -145,8 +152,8 @@
       "path": "task/builder_sync_v1.json",
       "origin": "wire",
       "contract_section": "Typed Builder replication, canonical oneof signing and current-key transport vectors",
-      "bytes": 193834,
-      "sha256": "4baf434626a5b8694706da8647f4a0c62f78d38284fa3f3d8339dbd33211d063"
+      "bytes": 194968,
+      "sha256": "c977e35db5e3cbed8deee8eb12fd235ff95809a27a5e38a341c315a3c09348ab"
     },
     {
       "path": "task/canonical_json_v1.json",
@@ -166,8 +173,8 @@
       "path": "task/dispatch_v1.json",
       "origin": "wire",
       "contract_section": "Generation-bound dispatch proofs and attempt-bound output signatures; docs/PHASE1_CONTRACT.md",
-      "bytes": 147378,
-      "sha256": "69d123afbe7d9bbb3dd688f998ad66851717e67c03f37c7a1187b4dc2ef5ae04"
+      "bytes": 155604,
+      "sha256": "8dcac46625034a40d555d699f3ddb266fe789406e1a2c9e304b556b0e6b974ff"
     },
     {
       "path": "task/node_inventory_v1.json",
@@ -208,8 +215,8 @@
       "path": "task/order_economics_v1.json",
       "origin": "wire",
       "contract_section": "TaskOrderV3 order_value derivation",
-      "bytes": 7966,
-      "sha256": "9d07af445a928ac4e523b24c07f7a4cafbf87cc55b500409b3fde3e5628aa9dc"
+      "bytes": 8216,
+      "sha256": "3ac29f590cad56bbfa9c8041a088ec801f03da2e8bedaf3699bcf3d0c0ca85c1"
     },
     {
       "path": "task/order_lifetime_v1.json",
@@ -257,8 +264,15 @@
       "path": "task/round_settlement_v1.json",
       "origin": "wire",
       "contract_section": "Public wire conformance vectors for task/round_settlement_v1.json",
-      "bytes": 96315,
-      "sha256": "7e3d4ec85762c1cfa4f56f3af282394626d34d5d2d1c54ed7a184b251b392675"
+      "bytes": 141026,
+      "sha256": "e2848aa446c6cb56104cec59c4889f1b4655e54c90a89c6dacb493f93acc1585"
+    },
+    {
+      "path": "task/revenue_split_v1.json",
+      "origin": "wire",
+      "contract_section": "Fee rule 3 admission maxima and the SettlementItemV1 list of a settled task",
+      "bytes": 20769,
+      "sha256": "94905e6a24c1eb9516cda490530f6b0e0a7d784852036070deed08ea05117039"
     },
     {
       "path": "task/sdk_request_body_v1.json",
@@ -372,11 +386,18 @@
       "sha256": "3993b5bdfa9e3ddad6f2b87388e7e02c41ecaa29000c054e760f8b4e8a78962d"
     },
     {
+      "path": "task/anchor_diffusion_v1.json",
+      "origin": "wire",
+      "contract_section": "Diffusion step sampling: registry model ids, order input, checker request, sample positions and steps, file audit path and fixed generation params",
+      "bytes": 27965,
+      "sha256": "f324fe9c17820dc57cfe7ccf7e3c6670b349fbacf762b70ff01513b55a983f44"
+    },
+    {
       "path": "task/anchor_panel_round_v1.json",
       "origin": "wire",
-      "contract_section": "The proof verdict, result commitment, commit and reveal signing digests of a panel round",
-      "bytes": 11173,
-      "sha256": "e3ea6db4b003a0798cfdd07145a36edadde34722ed18fac997939cff01a0881f"
+      "contract_section": "The proof verdict, result commitment, commit and reveal signing digests of a panel round, and the version-3 reject and abstention proof verdicts",
+      "bytes": 15204,
+      "sha256": "b070f27d4fe77db8c51039ba1a985fa7ed64ed336ed5478b6a986f4847e6e69d"
     },
     {
       "path": "task/anchor_two_step_sampling_v1.json",

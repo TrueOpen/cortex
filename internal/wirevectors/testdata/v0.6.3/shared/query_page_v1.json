@@ -1306,6 +1306,186 @@
         }
       ],
       "variant": "/task.v1.Query/VerifierValueEvidence"
+    },
+    {
+      "contract_section": "Public QueryPageV1 selector and RPC projection",
+      "digest_hex": "eab3d09f8fb6ddeea811e65f32ffb178649a75a0b29f4d1ece12fae1ee8028ac",
+      "domain": "TRUEOPEN_QUERY_RPC_V1",
+      "fields": [
+        {
+          "name": "rpc_method",
+          "type": "string",
+          "utf8": "/hub.v1.Query/CandidateSlotWaitlist"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "name": "query_rpc_v1_hub_candidate_slot_waitlist",
+      "preimage_hex": "0000000000000015545255454f50454e5f51554552595f5250435f563100000000000000232f6875622e76312e51756572792f43616e646964617465536c6f74576169746c697374",
+      "producer": "QueryRPCDigestV1",
+      "rpc_method": "/hub.v1.Query/CandidateSlotWaitlist",
+      "tamper": [
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "24df95a3b5ccfa4b10a40eebc13cc060a93b795627363a4a64190cb726fc480d",
+          "field": 0,
+          "name": "rpc_method_first_byte"
+        }
+      ]
+    },
+    {
+      "chain_id": "trueopen-page-vector-1",
+      "contract_section": "Public QueryPageV1 selector and RPC projection",
+      "digest_hex": "74841540872dbe37d28f70adce3b416ce10b72a19c0a58f39515de7d824cfb50",
+      "domain": "TRUEOPEN_QUERY_SELECTOR_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-page-vector-1"
+        },
+        {
+          "hex": "eab3d09f8fb6ddeea811e65f32ffb178649a75a0b29f4d1ece12fae1ee8028ac",
+          "name": "rpc_method_digest",
+          "type": "bytes"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "name": "query_selector_v1_hub_candidate_slot_waitlist",
+      "preimage_hex": "000000000000001a545255454f50454e5f51554552595f53454c4543544f525f56310000000000000016747275656f70656e2d706167652d766563746f722d310000000000000020eab3d09f8fb6ddeea811e65f32ffb178649a75a0b29f4d1ece12fae1ee8028ac",
+      "producer": "QueryPageDigestsV1",
+      "reject": [
+        {
+          "name": "placeholder_selector",
+          "reason": "The contract prohibits placeholder input for an empty selector. A padded selector would let a token minted for one scope verify under another, so the producer refuses the extra field rather than framing it.",
+          "rpc_method": "/hub.v1.Query/CandidateSlotWaitlist",
+          "selector_count": 1
+        }
+      ],
+      "replay": [
+        {
+          "digest_hex": "b556cec4ac268e633ae0a92e9998ef477f65dd4147b1c6ae8760dc73d7b5a685",
+          "field": 0,
+          "name": "cross_chain",
+          "reason": "a token minted on one chain must not verify on another",
+          "value": "trueopen-page-vector-2"
+        },
+        {
+          "digest_hex": "12efd707031cfa0eca395eb5d58e2867347831f44dfbf78ee050c8f224f9f776",
+          "field": 1,
+          "name": "cross_rpc_models",
+          "reason": "Models has the same empty selector, so only the RPC digest separates the two scopes",
+          "value": "/hub.v1.Query/Models"
+        }
+      ],
+      "rpc_method": "/hub.v1.Query/CandidateSlotWaitlist",
+      "tamper": [
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "df21850974f9a25992a72c10e4850ed326fa83d8cf5fa99aea327ce02531d343",
+          "field": 0,
+          "name": "chain_id_first_byte"
+        },
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "1be1e770211181d8f7a3ec3e16d51b703146fd6eb25c449cba2be641b716ae3d",
+          "field": 1,
+          "name": "rpc_method_digest_first_byte"
+        }
+      ],
+      "variant": "/hub.v1.Query/CandidateSlotWaitlist"
+    },
+    {
+      "contract_section": "Public QueryPageV1 selector and RPC projection",
+      "digest_hex": "3d4329fdb150596a80f8030f9ca4f4d10152462fc145aa6223511cf0e72b17a8",
+      "domain": "TRUEOPEN_QUERY_RPC_V1",
+      "fields": [
+        {
+          "name": "rpc_method",
+          "type": "string",
+          "utf8": "/hub.v1.Query/PerformanceScores"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "name": "query_rpc_v1_hub_performance_scores",
+      "preimage_hex": "0000000000000015545255454f50454e5f51554552595f5250435f5631000000000000001f2f6875622e76312e51756572792f506572666f726d616e636553636f726573",
+      "producer": "QueryRPCDigestV1",
+      "rpc_method": "/hub.v1.Query/PerformanceScores",
+      "tamper": [
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "b8fffe4493836a93fc6f5ca9f8d424bbe3ef1afa61866812722a69cbcb2dc5ea",
+          "field": 0,
+          "name": "rpc_method_first_byte"
+        }
+      ]
+    },
+    {
+      "chain_id": "trueopen-page-vector-1",
+      "contract_section": "Public QueryPageV1 selector and RPC projection",
+      "digest_hex": "a9842858d671e067b832f1fed3b5ded5c08a5c6ccfe93a11be7a877b96318a45",
+      "domain": "TRUEOPEN_QUERY_SELECTOR_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-page-vector-1"
+        },
+        {
+          "hex": "3d4329fdb150596a80f8030f9ca4f4d10152462fc145aa6223511cf0e72b17a8",
+          "name": "rpc_method_digest",
+          "type": "bytes"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "name": "query_selector_v1_hub_performance_scores",
+      "preimage_hex": "000000000000001a545255454f50454e5f51554552595f53454c4543544f525f56310000000000000016747275656f70656e2d706167652d766563746f722d3100000000000000203d4329fdb150596a80f8030f9ca4f4d10152462fc145aa6223511cf0e72b17a8",
+      "producer": "QueryPageDigestsV1",
+      "reject": [
+        {
+          "name": "placeholder_selector",
+          "reason": "The contract prohibits placeholder input for an empty selector. A padded selector would let a token minted for one scope verify under another, so the producer refuses the extra field rather than framing it.",
+          "rpc_method": "/hub.v1.Query/PerformanceScores",
+          "selector_count": 1
+        }
+      ],
+      "replay": [
+        {
+          "digest_hex": "e5f0881eb56a053ac09fc6609c242e3b262010ce4877460295b99c687650305e",
+          "field": 0,
+          "name": "cross_chain",
+          "reason": "a token minted on one chain must not verify on another",
+          "value": "trueopen-page-vector-2"
+        },
+        {
+          "digest_hex": "12efd707031cfa0eca395eb5d58e2867347831f44dfbf78ee050c8f224f9f776",
+          "field": 1,
+          "name": "cross_rpc_models",
+          "reason": "Models has the same empty selector, so only the RPC digest separates the two scopes",
+          "value": "/hub.v1.Query/Models"
+        }
+      ],
+      "rpc_method": "/hub.v1.Query/PerformanceScores",
+      "tamper": [
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "837ec841a29b327681af9284d4dda0214be18cf3938036a4e0aec789f0e271aa",
+          "field": 0,
+          "name": "chain_id_first_byte"
+        },
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "274d676735dd918052c2d47aad21831b93e2c10572ca270e64a075669195ec7b",
+          "field": 1,
+          "name": "rpc_method_digest_first_byte"
+        }
+      ],
+      "variant": "/hub.v1.Query/PerformanceScores"
     }
   ]
 }
