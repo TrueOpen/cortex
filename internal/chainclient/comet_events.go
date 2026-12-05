@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -171,7 +172,7 @@ func (c *CometEventClient) FinalizedEvents(ctx context.Context, after EventPosit
 	} else {
 		finalizedHeight -= c.finalityDepth
 	}
-	page := KeeperEventsPage{ChainHeight: chainHeight, FinalizedHeight: finalizedHeight, RangeComplete: true}
+	page := KeeperEventsPage{ChainHeight: chainHeight, FinalizedHeight: finalizedHeight, ReadableHeight: finalizedHeight, RangeComplete: true}
 	if finalizedHeight == 0 || after.Height >= finalizedHeight {
 		page.RangeEndHeight = finalizedHeight
 		return page, nil
@@ -190,7 +191,24 @@ func (c *CometEventClient) FinalizedEvents(ctx context.Context, after EventPosit
 	page.RangeEndHeight = endHeight
 	blocks, err := c.readBlocks(ctx, startHeight, endHeight)
 	if err != nil {
-		return KeeperEventsPage{}, err
+		// A page that could not be read in full still answers for the blocks
+		// before the one that failed, and dropping them is what turned a
+		// single unreadable height into no progress at all: the cursor stayed
+		// where it was, the poller backed off, and the lag grew until the
+		// readiness gate stopped the node's duties. Keeping the prefix means a
+		// height that cannot be read costs one block of delay rather than the
+		// whole page.
+		//
+		// readBlocks has already cut the result back to the contiguous blocks
+		// before the failure; it never returns one past a height it did not
+		// read, because the cursor only moves forward and a committed hole is
+		// a block skipped for good.
+		if len(blocks) == 0 {
+			return KeeperEventsPage{}, err
+		}
+		endHeight = startHeight + uint64(len(blocks)) - 1
+		page.FinalizedHeight = endHeight
+		page.RangeEndHeight = endHeight
 	}
 	for i, events := range blocks {
 		page.Events = append(page.Events, events...)
@@ -205,11 +223,26 @@ func (c *CometEventClient) FinalizedEvents(ctx context.Context, after EventPosit
 // readBlocks reads the events of every block in [start, end], up to
 // fetchConcurrency at a time, and returns them in height order. The first
 // failure cancels the reads still in flight and is returned.
-func (c *CometEventClient) readBlocks(ctx context.Context, start, end uint64) ([][]KeeperEvent, error) {
-	ctx, cancel := context.WithCancel(ctx)
+//
+// With an error it also returns the blocks from start up to the first height
+// that was not read -- never past it. A read that was cancelled mid-flight
+// leaves holes above the failure, because the reads are concurrent, and a
+// forward-only cursor committed past a hole would skip that block forever.
+// An empty block and an unread block are both an empty slice, so which
+// heights were read is tracked separately rather than inferred.
+func (c *CometEventClient) readBlocks(parent context.Context, start, end uint64) ([][]KeeperEvent, error) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	blocks := make([][]KeeperEvent, end-start+1)
+	read := make([]bool, len(blocks))
 	heights := make(chan uint64)
+	// stop ends the feed on the first failure without cancelling the reads
+	// already in flight. Cancelling them is what made the salvage worthless:
+	// the feed runs in increasing height order, so when a height fails every
+	// height below it has already been handed out, and aborting those threw
+	// away precisely the blocks worth keeping. The reads left running are at
+	// most fetchConcurrency, each under the client's own timeout.
+	stop := make(chan struct{})
 	var (
 		wg       sync.WaitGroup
 		errOnce  sync.Once
@@ -222,10 +255,11 @@ func (c *CometEventClient) readBlocks(ctx context.Context, start, end uint64) ([
 			for height := range heights {
 				events, err := c.blockEvents(ctx, height)
 				if err != nil {
-					errOnce.Do(func() { firstErr = err; cancel() })
+					errOnce.Do(func() { firstErr = err; close(stop) })
 					continue
 				}
 				blocks[height-start] = events
+				read[height-start] = true
 			}
 		}()
 	}
@@ -233,17 +267,28 @@ feed:
 	for height := start; height <= end; height++ {
 		select {
 		case heights <- height:
+		case <-stop:
+			break feed
 		case <-ctx.Done():
 			break feed
 		}
 	}
 	close(heights)
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if firstErr == nil {
+		firstErr = ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if firstErr != nil {
+		// The node is shutting down, not failing to read a block. There is
+		// nothing to salvage and nothing that wants the salvage.
+		if parent.Err() != nil {
+			return nil, firstErr
+		}
+		prefix := 0
+		for prefix < len(read) && read[prefix] {
+			prefix++
+		}
+		return blocks[:prefix], firstErr
 	}
 	return blocks, nil
 }
@@ -531,7 +576,12 @@ func (c *CometEventClient) get(ctx context.Context, path string, query url.Value
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		err := fmt.Errorf("CometBFT %s returned %s", path, resp.Status)
+		// The status alone does not say why. A node that is still executing
+		// the newest block, one that has been rolled back, and one that is
+		// genuinely down all answer 5xx, and they call for different actions.
+		// The body carries that distinction and was being thrown away, so the
+		// log said only that the read failed.
+		err := fmt.Errorf("CometBFT %s returned %s%s", path, resp.Status, errorBodySuffix(resp.Body))
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			return retryableError{err: err}
 		}
@@ -541,4 +591,31 @@ func (c *CometEventClient) get(ctx context.Context, path string, query url.Value
 		return fmt.Errorf("decode CometBFT %s response: %w", path, err)
 	}
 	return nil
+}
+
+// errorBodyLimit bounds how much of a refused response reaches the log. A
+// CometBFT error body is one short JSON-RPC envelope; anything longer is a
+// proxy's HTML page, which says nothing worth filling a log line with.
+const errorBodyLimit = 512
+
+// errorBodySuffix renders a refused response's body for an error message, or
+// nothing at all when there is no body to show. It never fails: a body that
+// cannot be read leaves the status to speak for itself.
+func errorBodySuffix(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, errorBodyLimit+1))
+	if err != nil && len(raw) == 0 {
+		return ""
+	}
+	truncated := len(raw) > errorBodyLimit
+	if truncated {
+		raw = raw[:errorBodyLimit]
+	}
+	text := strings.Join(strings.Fields(string(raw)), " ")
+	if text == "" {
+		return ""
+	}
+	if truncated {
+		text += "..."
+	}
+	return ": " + text
 }
