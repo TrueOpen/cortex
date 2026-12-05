@@ -230,6 +230,10 @@ func TestChainBindingProvenanceIsRecorded(t *testing.T) {
 	for _, want := range []string{
 		"e365a4850d5276508aa3ec5cee0307b4ce5e6590",
 		"v0.5.2-0.20261105094325-e365a4850d52",
+		// The descriptor in use, and the predecessor the same toolchain
+		// reproduces, so a digest change can be told from a builder change.
+		"5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be",
+		"be633fcdb038525c985d699d6a7bef7b521e3696",
 		"bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398",
 		"proto/testdata/wire-v0.6.3.binpb",
 		"30d1b61e8c000532a02b5f48f923414c1999e4bb",

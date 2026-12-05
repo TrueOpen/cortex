@@ -79,9 +79,23 @@ type Config struct {
 	Spool    *Spool
 	// Verifier builds the signing and delivering Verifier and reports the
 	// current service_authorization_nonce.
-	Verifier  VerifierSource
+	Verifier VerifierSource
+	// Judge decides the rounds this node can judge itself. A diffusion audit
+	// is checked by `ivc`, which Cortex runs, so for those rounds Cortex is
+	// the Verifier program and writes the verdict into the spool as one would.
+	// Nil, or a round it does not handle, leaves the file to an external
+	// program exactly as before.
+	Judge     Judge
 	PollEvery time.Duration
 	Logger    *slog.Logger
+}
+
+// Judge decides one panel round locally.
+type Judge interface {
+	// Judge returns the verdict for the round. ok is false when this judge
+	// does not handle the round's kind of audit, which is not an error: the
+	// round is then left to whatever program does.
+	Judge(ctx context.Context, assignment AssignmentFile) (verdict VerdictFile, ok bool, err error)
 }
 
 // DefaultPollEvery paces the assignment poll.
@@ -338,6 +352,46 @@ func (r *Runner) Step(ctx context.Context) error {
 	return firstErr
 }
 
+// judgeRound lets this node decide a round it can check itself, by writing the
+// verdict file an external program would have written. It never replaces a
+// file already there, so a verdict is still decided once per round, and a
+// judge that fails is logged and left to the deadline rather than turned into
+// a vote: a verdict this node could not reach is its own miss, not a claim
+// about the Worker.
+func (r *Runner) judgeRound(ctx context.Context, key string, row chainclient.PanelAssignment) {
+	if r.cfg.Judge == nil {
+		return
+	}
+	if _, _, found, err := r.cfg.Spool.Verdict(key); err == nil && found {
+		return
+	}
+	assignment := AssignmentFile{
+		Version: ProtocolVersion, ChainID: r.cfg.ChainID, VerifierOperator: r.cfg.Operator,
+		TaskID: row.TaskID, PanelRound: row.PanelRound, Kind: row.Kind,
+		AssignmentHeight: row.AssignmentHeight, VoteDeadlineHeight: row.VoteDeadlineHeight,
+		ModelID: row.ModelID, ProfileVersion: row.ProfileVersion, RegistrationHash: row.RegistrationHash,
+		AuditB64: EncodeAudit(row.Audit),
+	}
+	verdict, ok, err := r.cfg.Judge.Judge(ctx, assignment)
+	if err != nil {
+		r.log.Error("this node could not judge the round itself; nothing is sent for it unless a program writes a verdict",
+			"task_id", row.TaskID, "panel_round", row.PanelRound, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	written, err := r.cfg.Spool.PutVerdict(verdict)
+	if err != nil {
+		r.log.Error("writing the verdict this node judged failed", "task_id", row.TaskID, "panel_round", row.PanelRound, "error", err)
+		return
+	}
+	if written {
+		r.log.Info("round judged by this node", "task_id", row.TaskID, "panel_round", row.PanelRound,
+			"vote", verdict.Vote, "abstain_reason", verdict.AbstainReason)
+	}
+}
+
 // stepRound advances one open round as far as it can go at this height.
 func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.PanelAssignment, height uint64) error {
 	written, err := r.cfg.Spool.PutAssignment(AssignmentFile{
@@ -354,6 +408,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 		r.log.Info("panel assignment handed to the Verifier program", "task_id", row.TaskID, "panel_round", row.PanelRound,
 			"vote_deadline_height", row.VoteDeadlineHeight)
 	}
+	r.judgeRound(ctx, key, row)
 	e, err := r.update(key, func(e *ledgerEntry) bool {
 		if e.Issued && e.AssignmentHeight == row.AssignmentHeight && e.VoteDeadlineHeight == row.VoteDeadlineHeight {
 			return false

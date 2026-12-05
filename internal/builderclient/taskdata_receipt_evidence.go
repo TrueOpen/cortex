@@ -73,6 +73,20 @@ func ValidateWorkerEvidenceRequirementsV3(requirements []InferEvidenceRequiremen
 	return nil
 }
 
+// ValidateDiffusionEvidenceRequirements requires the locked Profile's
+// required_infer_evidence to be the diffusion shape (wire
+// ANCHOR_DIFFUSION_STEP_SAMPLING_V1 section 2): exactly one requirement,
+// WORKER_ANCHOR_OPENING at commitment schema 3, with a size bound.
+func ValidateDiffusionEvidenceRequirements(requirements []InferEvidenceRequirement) error {
+	if len(requirements) != 1 || requirements[0].EvidenceKind != nodewire.EvidenceKindWorkerAnchorOpening ||
+		requirements[0].CommitmentSchemaVersion != nodewire.WorkerAnchorCommitmentSchemaVersionV3 ||
+		requirements[0].MaxEncodedSizeBytes == 0 {
+		return fmt.Errorf("a diffusion profile requires exactly the anchor opening (kind %d) at commitment schema %d with a size bound",
+			nodewire.EvidenceKindWorkerAnchorOpening, nodewire.WorkerAnchorCommitmentSchemaVersionV3)
+	}
+	return nil
+}
+
 // WorkerAnchorEvidenceRequirementV1 is the shape of the optional third
 // requirement (ADR-0040): the C-level anchor opening (kind 5, commitment
 // schema 1). As with WorkerEvidenceRequirementsV3 the size bound is the
@@ -462,7 +476,11 @@ func ValidateProfileEvidenceCommitments(requirements []InferEvidenceRequirement,
 		}
 		supported := requirement.EvidenceKind == nodewire.EvidenceKindWorkerValueOpening && requirement.CommitmentSchemaVersion == nodewire.WorkerValueCommitmentSchemaVersionV3 ||
 			requirement.EvidenceKind == nodewire.EvidenceKindWorkerTokenOpening && requirement.CommitmentSchemaVersion == nodewire.WorkerTokenCommitmentSchemaVersionV1 ||
-			requirement.EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening && nodewire.IsWorkerAnchorCommitmentSchemaVersion(requirement.CommitmentSchemaVersion)
+			requirement.EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening && nodewire.IsWorkerAnchorCommitmentSchemaVersion(requirement.CommitmentSchemaVersion) ||
+			// A diffusion profile's single requirement (schema 3); it never
+			// appears beside the text requirements.
+			len(requirements) == 1 && requirement.EvidenceKind == nodewire.EvidenceKindWorkerAnchorOpening &&
+				requirement.CommitmentSchemaVersion == nodewire.WorkerAnchorCommitmentSchemaVersionV3
 		if !supported {
 			return fmt.Errorf(
 				"required_evidence_commitments[%d] uses an unsupported commitment schema %d for evidence_kind %d: "+

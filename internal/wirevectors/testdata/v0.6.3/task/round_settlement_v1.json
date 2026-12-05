@@ -7,7 +7,8 @@
     "settlement_bill_v1 is the one domain here that does not open with chain_id; the bill is scoped by infer_receipt_ref, which already binds the chain through the receipt.",
     "Each vector carries mutations[]: one per encodable leaf plus the semantic cases this contract names. A mutation only asserts the digest moves or the input is rejected; it never introduces a domain. digest_hex is the value the mutated input produces, so an implementation that ignores a field will reproduce the positive digest and fail here.",
     "Each vector carries mutations[]: one per encodable leaf plus the semantic cases this contract names. A mutation only asserts the digest moves or the input is rejected; it never introduces a domain. digest_hex is the value the mutated input produces, so an implementation that ignores a field will reproduce the positive digest and fail here.",
-    "Each vector carries mutations[]: one per encodable leaf plus the semantic cases this contract names. A mutation only asserts the digest moves or the input is rejected; it never introduces a domain. digest_hex is the value the mutated input produces, so an implementation that ignores a field will reproduce the positive digest and fail here."
+    "Each vector carries mutations[]: one per encodable leaf plus the semantic cases this contract names. A mutation only asserts the digest moves or the input is rejected; it never introduces a domain. digest_hex is the value the mutated input produces, so an implementation that ignores a field will reproduce the positive digest and fail here.",
+    "settlement_plan_v2 is the fee rule 3 plan under TRUEOPEN_SETTLEMENT_PLAN_V2: the 19 fee rule 2 fields followed by fields 20-28. The reject rows of settlement_plan_v1 and settlement_plan_v2 carry no digest: the input itself must be refused."
   ],
   "schema": "trueopen.task.round_settlement.v1",
   "source": "Public wire conformance vectors in testdata/v1/task/round_settlement_v1.json",
@@ -2073,11 +2074,1126 @@
           "expect": "digest_changes",
           "field_path": "settlement_plan/settlement_bill_hash",
           "name": "field.settlement_plan.settlement_bill_hash"
+        },
+        {
+          "change": "SettlementPlanV1.worker_verify_share_gross (field 20) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.worker_verify_share_gross_set"
+        },
+        {
+          "change": "SettlementPlanV1.worker_verify_share_maintenance (field 21) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.worker_verify_share_maintenance_set"
+        },
+        {
+          "change": "SettlementPlanV1.unpaid_seat_total (field 22) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.unpaid_seat_total_set"
+        },
+        {
+          "change": "SettlementPlanV1.routing_fee_bps (field 23) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.routing_fee_bps_set"
+        },
+        {
+          "change": "SettlementPlanV1.routing_fee_payee (field 24) set to address 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.routing_fee_payee_set"
+        },
+        {
+          "change": "SettlementPlanV1.routing_fee (field 25) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.routing_fee_set"
+        },
+        {
+          "change": "SettlementPlanV1.model_revenue_bps (field 26) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.model_revenue_bps_set"
+        },
+        {
+          "change": "SettlementPlanV1.model_revenue_payee (field 27) set to address 2 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.model_revenue_payee_set"
+        },
+        {
+          "change": "SettlementPlanV1.model_revenue (field 28) set to 1 on this fee_rule_version 2 plan; fields 20-28 must be zero or empty under fee rule 2",
+          "expect": "reject",
+          "name": "reject.fee_rule_2.model_revenue_set"
         }
       ],
       "name": "settlement_plan_v1",
       "preimage_hex": "000000000000001b545255454f50454e5f534554544c454d454e545f504c414e5f56310000000000000011747275656f70656e2d676f6c64656e2d310000000000000020bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb000000000000032b000000000000002011111111111111111111111111111111111111111111111111111111111111110000000000000020bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb000000000000000800000000000000020000000000000004000000020000000000000008000000000000014100000000000000080000000000000141000000000000000b0000000000000003313030000000000000000a00000000000000023130000000000000000a00000000000000023930000000000000000a000000000000000231320000000000000071000000000000000400000001000000000000005d00000000000000141a642f0e3c3af545e7acbd38b07251b3990914f1000000000000000400000000000000000000000a000000000000000231320000000000000009000000000000000132000000000000000a0000000000000002313000000000000000fe00000000000000040000000100000000000000ea000000000000002011111111111111111111111111111111111111111111111111111111111111110000000000000020cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0000000000000004000000000000000000000004000000060000000000000014c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d300000000000000080000000000005208000000000000000a00000000000000023330000000000000000a00000000000000023230000000000000000a0000000000000002323000000000000000080000000000000001000000000000000800000000000004b000000000000000202b0307c665550120236cb703ef2acc083eb30573d886fed71eba267e00f5b1e3000000000000000a00000000000000023132000000000000000a00000000000000023530000000000000000b00000000000000033138320000000000000020dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000020dce75d04ddc83f79c001448876d9588dd77dd3c922d1c53b3df4af5ecaa320040000000000000020dd272ba6d02cdbcabf4e1655b8c9af03396d84603370b1d405e8f76ac5a04ce0",
       "producer": "SettlementPlanHash"
+    },
+    {
+      "contract_section": "Public wire fixture testdata/v1/task/round_settlement_v1.json",
+      "digest_hex": "5f0fe6e89249dc1508f51d689600dadddcc4154b2a07aa9c4882a7e21c406b36",
+      "domain": "TRUEOPEN_SETTLEMENT_PLAN_V2",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-golden-1"
+        },
+        {
+          "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "name": "settlement_id",
+          "type": "bytes"
+        },
+        {
+          "fields": [
+            {
+              "hex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "name": "task_id",
+              "type": "bytes"
+            },
+            {
+              "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "name": "settlement_id",
+              "type": "bytes"
+            },
+            {
+              "name": "fee_rule_version",
+              "type": "uint64",
+              "value": 3
+            },
+            {
+              "name": "effective_verify_round",
+              "type": "uint32",
+              "value": 1
+            },
+            {
+              "name": "generated_token_count",
+              "type": "uint64",
+              "value": 1000
+            },
+            {
+              "name": "work_unit",
+              "type": "uint64",
+              "value": 1000
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "120000"
+                }
+              ],
+              "name": "worker_gross",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "600"
+                }
+              ],
+              "name": "worker_maintenance",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "119400"
+                }
+              ],
+              "name": "worker_net",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "0"
+                }
+              ],
+              "name": "verifier_slot_gross",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "element_count",
+                  "type": "uint32",
+                  "value": 0
+                }
+              ],
+              "name": "verifier_payouts",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "element_count",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "fields": [
+                    {
+                      "hex": "1111111111111111111111111111111111111111111111111111111111111111",
+                      "name": "task_id",
+                      "type": "bytes"
+                    },
+                    {
+                      "hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                      "name": "tx_hash",
+                      "type": "bytes"
+                    },
+                    {
+                      "name": "item_index",
+                      "type": "uint32",
+                      "value": 0
+                    },
+                    {
+                      "enum": "TASK_REIMBURSEMENT_KIND_V1_VERIFY_RESULT",
+                      "name": "reimbursement_kind",
+                      "type": "enum",
+                      "value": 6
+                    },
+                    {
+                      "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+                      "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3",
+                      "name": "fee_payer",
+                      "type": "address"
+                    },
+                    {
+                      "name": "gas_basis",
+                      "type": "uint64",
+                      "value": 21000
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "atomic_units",
+                          "type": "string",
+                          "utf8": "30"
+                        }
+                      ],
+                      "name": "actual_fee_paid",
+                      "type": "frame"
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "atomic_units",
+                          "type": "string",
+                          "utf8": "20"
+                        }
+                      ],
+                      "name": "necessary_fee",
+                      "type": "frame"
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "atomic_units",
+                          "type": "string",
+                          "utf8": "20"
+                        }
+                      ],
+                      "name": "reimbursed_amount",
+                      "type": "frame"
+                    },
+                    {
+                      "name": "fee_policy_version",
+                      "type": "uint64",
+                      "value": 1
+                    },
+                    {
+                      "name": "accepted_height",
+                      "type": "uint64",
+                      "value": 1200
+                    }
+                  ],
+                  "name": "item_0",
+                  "type": "frame"
+                }
+              ],
+              "name": "gas_reimbursements",
+              "type": "frame"
+            },
+            {
+              "hex": "2b0307c665550120236cb703ef2acc083eb30573d886fed71eba267e00f5b1e3",
+              "name": "gas_reimbursements_hash",
+              "type": "bytes"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "600"
+                }
+              ],
+              "name": "maintenance_fee",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "34680"
+                }
+              ],
+              "name": "refund_amount",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "160000"
+                }
+              ],
+              "name": "original_reserved_amount",
+              "type": "frame"
+            },
+            {
+              "hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "name": "settlement_facts_hash",
+              "type": "bytes"
+            },
+            {
+              "hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "name": "task_round_summary_hash",
+              "type": "bytes"
+            },
+            {
+              "hex": "abababababababababababababababababababababababababababababababab",
+              "name": "settlement_bill_hash",
+              "type": "bytes"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "20000"
+                }
+              ],
+              "name": "worker_verify_share_gross",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "100"
+                }
+              ],
+              "name": "worker_verify_share_maintenance",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "0"
+                }
+              ],
+              "name": "unpaid_seat_total",
+              "type": "frame"
+            },
+            {
+              "name": "routing_fee_bps",
+              "type": "uint32",
+              "value": 30
+            },
+            {
+              "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+              "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f1",
+              "name": "routing_fee_payee",
+              "type": "address"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "300"
+                }
+              ],
+              "name": "routing_fee",
+              "type": "frame"
+            },
+            {
+              "name": "model_revenue_bps",
+              "type": "uint32",
+              "value": 500
+            },
+            {
+              "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+              "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3",
+              "name": "model_revenue_payee",
+              "type": "address"
+            },
+            {
+              "fields": [
+                {
+                  "name": "atomic_units",
+                  "type": "string",
+                  "utf8": "5000"
+                }
+              ],
+              "name": "model_revenue",
+              "type": "frame"
+            }
+          ],
+          "name": "settlement_plan",
+          "type": "frame"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "mutations": [
+        {
+          "change": "original_reserved_amount drops from 160000 to 159999 so worker_net + maintenance_fee + reimbursed + routing_fee + model_revenue + refund no longer sums to the reserve",
+          "digest_hex": "a0c0c87c86ce2f360eecd77b47ced7a2ad3eb847ee001c0f894787bb1ec0c7b2",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "159999"
+            },
+            "op": "replace",
+            "path": "settlement_plan.original_reserved_amount.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/original_reserved_amount/atomic_units",
+          "name": "conservation.short_by_one"
+        },
+        {
+          "change": "gas_reimbursements_hash no longer equals the digest of the inline gas array it is supposed to commit",
+          "digest_hex": "06f4106051f755eedc9f9eae190308d7c9f9e603fefa409064cfb372517d1d1f",
+          "edit": {
+            "field": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+              "name": "gas_reimbursements_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements_hash",
+          "name": "gas_reimbursements_hash.mismatch"
+        },
+        {
+          "change": "routing_fee computed on the whole worker_gross (120000 x 30 / 10000 = 360) instead of its inference part 100000; the verify share is not part of the charge base",
+          "digest_hex": "5bd1c384a199801d3b46c28074db6abf6383497d1fdb543ac197946d19b5e898",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "360"
+            },
+            "op": "replace",
+            "path": "settlement_plan.routing_fee.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/routing_fee/atomic_units",
+          "name": "charge_base.includes_verify_share"
+        },
+        {
+          "change": "utf8 'trueopen-golden-1' -\u003e 'trueopen-golden-0'",
+          "digest_hex": "4a4bb05db3efe3aab887d9657d2fb9a45b7be6cad8feea7d730a6e7fb774e7c2",
+          "edit": {
+            "field": {
+              "name": "chain_id",
+              "type": "string",
+              "utf8": "trueopen-golden-0"
+            },
+            "op": "replace",
+            "path": "chain_id"
+          },
+          "expect": "digest_changes",
+          "field_path": "chain_id",
+          "name": "field.chain_id"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "1a2d04ce8f034798e6ceaca24ebe92d7a8aa3487713be130c3b37c55f029d563",
+          "edit": {
+            "field": {
+              "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+              "name": "settlement_id",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_id"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_id",
+          "name": "field.settlement_id"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "9531a1fe0420bbe8a6a2658d1f350e16a61421738b2a30c256c3914bcd70733f",
+          "edit": {
+            "field": {
+              "hex": "1111111111111111111111111111111111111111111111111111111111111110",
+              "name": "task_id",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.task_id"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/task_id",
+          "name": "field.settlement_plan.task_id"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "fe22e5b46974c30bd6a4fb8456b939c6d9b8cb2a8c0f04a926a9cbf6d5136dde",
+          "edit": {
+            "field": {
+              "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+              "name": "settlement_id",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.settlement_id"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/settlement_id",
+          "name": "field.settlement_plan.settlement_id"
+        },
+        {
+          "change": "3 -\u003e 4",
+          "digest_hex": "d97d2c56fe02b0df647c24106affe858487f7b1f7d8bba2a5ed107e543e37f66",
+          "edit": {
+            "field": {
+              "name": "fee_rule_version",
+              "type": "uint64",
+              "value": 4
+            },
+            "op": "replace",
+            "path": "settlement_plan.fee_rule_version"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/fee_rule_version",
+          "name": "field.settlement_plan.fee_rule_version"
+        },
+        {
+          "change": "1 -\u003e 2",
+          "digest_hex": "e44ae97c0ef1d2b499b9a538edcfae8bd3edf000ade1d532f871c8186309aeb0",
+          "edit": {
+            "field": {
+              "name": "effective_verify_round",
+              "type": "uint32",
+              "value": 2
+            },
+            "op": "replace",
+            "path": "settlement_plan.effective_verify_round"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/effective_verify_round",
+          "name": "field.settlement_plan.effective_verify_round"
+        },
+        {
+          "change": "1000 -\u003e 1001",
+          "digest_hex": "a520121986af0da1ee31cfcb5ab3f5b3c986ea4cde0b476ea89d408fbc247a2e",
+          "edit": {
+            "field": {
+              "name": "generated_token_count",
+              "type": "uint64",
+              "value": 1001
+            },
+            "op": "replace",
+            "path": "settlement_plan.generated_token_count"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/generated_token_count",
+          "name": "field.settlement_plan.generated_token_count"
+        },
+        {
+          "change": "1000 -\u003e 1001",
+          "digest_hex": "10137b8b281ead27cd67223dfc1a14864fae7a7497e11a745d9b0368d9679e8c",
+          "edit": {
+            "field": {
+              "name": "work_unit",
+              "type": "uint64",
+              "value": 1001
+            },
+            "op": "replace",
+            "path": "settlement_plan.work_unit"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/work_unit",
+          "name": "field.settlement_plan.work_unit"
+        },
+        {
+          "change": "utf8 '120000' -\u003e '120001'",
+          "digest_hex": "e8d8e6829aa79c297ef8bbeb9305cd79ca965f1ad2ba2911edc3934e9cf8915b",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "120001"
+            },
+            "op": "replace",
+            "path": "settlement_plan.worker_gross.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/worker_gross/atomic_units",
+          "name": "field.settlement_plan.worker_gross.atomic_units"
+        },
+        {
+          "change": "utf8 '600' -\u003e '601'",
+          "digest_hex": "96baec8bc7b737d2222880e75a8bd884b5b48c828b462edf50417be816fb59d9",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "601"
+            },
+            "op": "replace",
+            "path": "settlement_plan.worker_maintenance.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/worker_maintenance/atomic_units",
+          "name": "field.settlement_plan.worker_maintenance.atomic_units"
+        },
+        {
+          "change": "utf8 '119400' -\u003e '119401'",
+          "digest_hex": "9af865abb1352b4146f7535ecaaa75257da3d29d844f1385448a7df735a3b483",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "119401"
+            },
+            "op": "replace",
+            "path": "settlement_plan.worker_net.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/worker_net/atomic_units",
+          "name": "field.settlement_plan.worker_net.atomic_units"
+        },
+        {
+          "change": "utf8 '0' -\u003e '1'",
+          "digest_hex": "3f3ed7b2f0a65d2ccb0053928f67690cb8b4b648fa51dd5b866b37fff3564740",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "1"
+            },
+            "op": "replace",
+            "path": "settlement_plan.verifier_slot_gross.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/verifier_slot_gross/atomic_units",
+          "name": "field.settlement_plan.verifier_slot_gross.atomic_units"
+        },
+        {
+          "change": "0 -\u003e 1",
+          "digest_hex": "7ffffa4f49092fdec8474e48db713b8ebc4ba95c98f8745d1edacc312c201b8f",
+          "edit": {
+            "field": {
+              "name": "element_count",
+              "type": "uint32",
+              "value": 1
+            },
+            "op": "replace",
+            "path": "settlement_plan.verifier_payouts.element_count"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/verifier_payouts/element_count",
+          "name": "field.settlement_plan.verifier_payouts.element_count"
+        },
+        {
+          "change": "1 -\u003e 2",
+          "digest_hex": "cdff647834ea727fe62bd11b56c82c170e96d250e76622b8043ba5edc68b8fd7",
+          "edit": {
+            "field": {
+              "name": "element_count",
+              "type": "uint32",
+              "value": 2
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.element_count"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/element_count",
+          "name": "field.settlement_plan.gas_reimbursements.element_count"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "42d68f49985ff1905a2e8c656d89a26567afa06419216a0d2fe81f7b0d89c0c0",
+          "edit": {
+            "field": {
+              "hex": "1111111111111111111111111111111111111111111111111111111111111110",
+              "name": "task_id",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.task_id"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/task_id",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.task_id"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "205ad1cf0935bdb4d293abfa28ada73df80207df970d2b3beafb3b593cbda166",
+          "edit": {
+            "field": {
+              "hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccd",
+              "name": "tx_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.tx_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/tx_hash",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.tx_hash"
+        },
+        {
+          "change": "0 -\u003e 1",
+          "digest_hex": "e806ae047718721f86e69024154d17c1a47d198f19ab3ec1ddb3a79d46e1422a",
+          "edit": {
+            "field": {
+              "name": "item_index",
+              "type": "uint32",
+              "value": 1
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.item_index"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/item_index",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.item_index"
+        },
+        {
+          "change": "6 -\u003e 7",
+          "digest_hex": "9f45c2bceb279076cca944f76e97e157b5a0622c4d7332b227a1bc0378f91493",
+          "edit": {
+            "field": {
+              "name": "reimbursement_kind",
+              "type": "enum",
+              "value": 7
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.reimbursement_kind"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/reimbursement_kind",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.reimbursement_kind"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "ed32c6bda795513f91d9f4ab92b61cc99c6ec6b583614d42007638feeeffd0ff",
+          "edit": {
+            "field": {
+              "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5kjpaywmt",
+              "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d2",
+              "name": "fee_payer",
+              "type": "address"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.fee_payer"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/fee_payer",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.fee_payer"
+        },
+        {
+          "change": "21000 -\u003e 21001",
+          "digest_hex": "b7f456248fc0e74fa15bb18fde0cae1b49898ffc33635c3bb4777f5658c4bf7f",
+          "edit": {
+            "field": {
+              "name": "gas_basis",
+              "type": "uint64",
+              "value": 21001
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.gas_basis"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/gas_basis",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.gas_basis"
+        },
+        {
+          "change": "utf8 '30' -\u003e '31'",
+          "digest_hex": "f3cb78a73e5311f961b3208212b58b148bf112f244de8c0008a30f3f83b239ab",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "31"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.actual_fee_paid.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/actual_fee_paid/atomic_units",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.actual_fee_paid.atomic_units"
+        },
+        {
+          "change": "utf8 '20' -\u003e '21'",
+          "digest_hex": "ac5769b8f09c07bee48ee8012c527b268cc5a71f8e864b776826f8c8ba132bfc",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "21"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.necessary_fee.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/necessary_fee/atomic_units",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.necessary_fee.atomic_units"
+        },
+        {
+          "change": "utf8 '20' -\u003e '21'",
+          "digest_hex": "0be19ff2defe80ee9fedb5177bb6e7c6f36ccb56619129ab3c67ccde3f877106",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "21"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.reimbursed_amount.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/reimbursed_amount/atomic_units",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.reimbursed_amount.atomic_units"
+        },
+        {
+          "change": "1 -\u003e 2",
+          "digest_hex": "cf9f46e6539df8c15b5fcc1f54c182868106b01bde3898c592b317996c3c37c0",
+          "edit": {
+            "field": {
+              "name": "fee_policy_version",
+              "type": "uint64",
+              "value": 2
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.fee_policy_version"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/fee_policy_version",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.fee_policy_version"
+        },
+        {
+          "change": "1200 -\u003e 1201",
+          "digest_hex": "882d7a511051e55d65e7d1393159749ca710021bfe15c98b45d1d375599225f3",
+          "edit": {
+            "field": {
+              "name": "accepted_height",
+              "type": "uint64",
+              "value": 1201
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements.item_0.accepted_height"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements/item_0/accepted_height",
+          "name": "field.settlement_plan.gas_reimbursements.item_0.accepted_height"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "fdffc27b787aead21d77421e935de8cdb1842174d3cbe3ee4ca7b88747f8666f",
+          "edit": {
+            "field": {
+              "hex": "2b0307c665550120236cb703ef2acc083eb30573d886fed71eba267e00f5b1e2",
+              "name": "gas_reimbursements_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.gas_reimbursements_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/gas_reimbursements_hash",
+          "name": "field.settlement_plan.gas_reimbursements_hash"
+        },
+        {
+          "change": "utf8 '600' -\u003e '601'",
+          "digest_hex": "c1c5be8c3dcd9d961128d6e4c078055c2ce5a66640330b03614578574f245610",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "601"
+            },
+            "op": "replace",
+            "path": "settlement_plan.maintenance_fee.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/maintenance_fee/atomic_units",
+          "name": "field.settlement_plan.maintenance_fee.atomic_units"
+        },
+        {
+          "change": "utf8 '34680' -\u003e '34681'",
+          "digest_hex": "d9c9d28e54d4bf1801c4bca4a9008232d667185b4ad54accf448d85f8fed4989",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "34681"
+            },
+            "op": "replace",
+            "path": "settlement_plan.refund_amount.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/refund_amount/atomic_units",
+          "name": "field.settlement_plan.refund_amount.atomic_units"
+        },
+        {
+          "change": "utf8 '160000' -\u003e '160001'",
+          "digest_hex": "11038a089019840d275a1c033ed680e8713c7467a9f3b191429bf2ce9baf9749",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "160001"
+            },
+            "op": "replace",
+            "path": "settlement_plan.original_reserved_amount.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/original_reserved_amount/atomic_units",
+          "name": "field.settlement_plan.original_reserved_amount.atomic_units"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "537b13a33b851b165a02ad7e30a9169b3f0d6b35a5b92f8e2bea899791cd2e34",
+          "edit": {
+            "field": {
+              "hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc",
+              "name": "settlement_facts_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.settlement_facts_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/settlement_facts_hash",
+          "name": "field.settlement_plan.settlement_facts_hash"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "ca0be98aea6fb377e5f941ada2f2bbe10a7318ccede467c19aa9adc153c4eed1",
+          "edit": {
+            "field": {
+              "hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcc",
+              "name": "task_round_summary_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.task_round_summary_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/task_round_summary_hash",
+          "name": "field.settlement_plan.task_round_summary_hash"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "e42408a4390a35100b5909cbda59705a188a6c0313ccb8d9999da4964e0f2e44",
+          "edit": {
+            "field": {
+              "hex": "abababababababababababababababababababababababababababababababaa",
+              "name": "settlement_bill_hash",
+              "type": "bytes"
+            },
+            "op": "replace",
+            "path": "settlement_plan.settlement_bill_hash"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/settlement_bill_hash",
+          "name": "field.settlement_plan.settlement_bill_hash"
+        },
+        {
+          "change": "utf8 '20000' -\u003e '20001'",
+          "digest_hex": "15d10722622d4804e144b52b94821a972412d8ea0f804f1d40cd4170d60919b4",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "20001"
+            },
+            "op": "replace",
+            "path": "settlement_plan.worker_verify_share_gross.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/worker_verify_share_gross/atomic_units",
+          "name": "field.settlement_plan.worker_verify_share_gross.atomic_units"
+        },
+        {
+          "change": "utf8 '100' -\u003e '101'",
+          "digest_hex": "e65a6758ddc5c0d37caaeea44bd4f97abd02b56d028683429dcf71b674ff6a54",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "101"
+            },
+            "op": "replace",
+            "path": "settlement_plan.worker_verify_share_maintenance.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/worker_verify_share_maintenance/atomic_units",
+          "name": "field.settlement_plan.worker_verify_share_maintenance.atomic_units"
+        },
+        {
+          "change": "utf8 '0' -\u003e '1'",
+          "digest_hex": "5b3af75355a8d4524314a5ce8d2c931417dc85b645ae932689d9f046720c8852",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "1"
+            },
+            "op": "replace",
+            "path": "settlement_plan.unpaid_seat_total.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/unpaid_seat_total/atomic_units",
+          "name": "field.settlement_plan.unpaid_seat_total.atomic_units"
+        },
+        {
+          "change": "30 -\u003e 31",
+          "digest_hex": "b30347c2e8efea77f46f0f973c3511ffffef950abc62bf275f1a7a781275b2a0",
+          "edit": {
+            "field": {
+              "name": "routing_fee_bps",
+              "type": "uint32",
+              "value": 31
+            },
+            "op": "replace",
+            "path": "settlement_plan.routing_fee_bps"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/routing_fee_bps",
+          "name": "field.settlement_plan.routing_fee_bps"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "6d0d5a0d998d8d24aedb91340abbc8dfe33d8b6980998994d4f91ab9f34c849f",
+          "edit": {
+            "field": {
+              "bech32": "trueopen1rfjz7r3u8t65teavh5utquj3kwvsj98su8xdzs",
+              "hex": "1a642f0e3c3af545e7acbd38b07251b3990914f0",
+              "name": "routing_fee_payee",
+              "type": "address"
+            },
+            "op": "replace",
+            "path": "settlement_plan.routing_fee_payee"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/routing_fee_payee",
+          "name": "field.settlement_plan.routing_fee_payee"
+        },
+        {
+          "change": "utf8 '300' -\u003e '301'",
+          "digest_hex": "6045d82474433b84e1100ff490380f18cb0beee6d8eaffa0378f823f4b01fb53",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "301"
+            },
+            "op": "replace",
+            "path": "settlement_plan.routing_fee.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/routing_fee/atomic_units",
+          "name": "field.settlement_plan.routing_fee.atomic_units"
+        },
+        {
+          "change": "500 -\u003e 501",
+          "digest_hex": "5c8f51567f7fdcf02c4f27ecf5057c8b998da313d0199faf8fca4501475705d1",
+          "edit": {
+            "field": {
+              "name": "model_revenue_bps",
+              "type": "uint32",
+              "value": 501
+            },
+            "op": "replace",
+            "path": "settlement_plan.model_revenue_bps"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/model_revenue_bps",
+          "name": "field.settlement_plan.model_revenue_bps"
+        },
+        {
+          "change": "flip the low bit of the last byte",
+          "digest_hex": "3de2c420acfcebeb411f80c288b1037b461691ff0a3f57c6ffee85a7639b4df5",
+          "edit": {
+            "field": {
+              "bech32": "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5kjpaywmt",
+              "hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d2",
+              "name": "model_revenue_payee",
+              "type": "address"
+            },
+            "op": "replace",
+            "path": "settlement_plan.model_revenue_payee"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/model_revenue_payee",
+          "name": "field.settlement_plan.model_revenue_payee"
+        },
+        {
+          "change": "utf8 '5000' -\u003e '5001'",
+          "digest_hex": "401b1eb26c3d69428416ac8e3f07a6f1e598cea6258d2d04a0b0d3d8a10cd4e2",
+          "edit": {
+            "field": {
+              "name": "atomic_units",
+              "type": "string",
+              "utf8": "5001"
+            },
+            "op": "replace",
+            "path": "settlement_plan.model_revenue.atomic_units"
+          },
+          "expect": "digest_changes",
+          "field_path": "settlement_plan/model_revenue/atomic_units",
+          "name": "field.settlement_plan.model_revenue.atomic_units"
+        },
+        {
+          "change": "routing_fee_payee is absent; both payees are required under fee rule 3",
+          "expect": "reject",
+          "field_path": "settlement_plan/routing_fee_payee",
+          "name": "reject.routing_fee_payee_absent"
+        },
+        {
+          "change": "model_revenue_payee is absent; both payees are required under fee rule 3",
+          "expect": "reject",
+          "field_path": "settlement_plan/model_revenue_payee",
+          "name": "reject.model_revenue_payee_absent"
+        },
+        {
+          "change": "fee_rule_version 2 under TRUEOPEN_SETTLEMENT_PLAN_V2; a fee rule 2 plan commits only under TRUEOPEN_SETTLEMENT_PLAN_V1",
+          "expect": "reject",
+          "field_path": "settlement_plan/fee_rule_version",
+          "name": "reject.fee_rule_2_under_v2"
+        }
+      ],
+      "name": "settlement_plan_v2",
+      "note": "The fee rule 3 plan of an anchor-only task whose verify share is paid to the Worker. canonical SettlementPlanV1 rule 3 is the required nested frame of the 19 fee rule 2 fields, framed exactly as in settlement_plan_v1, followed by fields 20-28. settlement_facts_hash, task_round_summary_hash and settlement_bill_hash are opaque Hash32 here; the gas item and its hash are those of settlement_plan_v1. charge_base = 120000 - 20000 = 100000, routing_fee = 100000 x 30 / 10000 = 300, model_revenue = 100000 x 500 / 10000 = 5000, and 119400 + 600 + 20 + 300 + 5000 + 34680 = 160000.",
+      "preimage_hex": "000000000000001b545255454f50454e5f534554544c454d454e545f504c414e5f56320000000000000011747275656f70656e2d676f6c64656e2d310000000000000020bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0000000000000384000000000000002011111111111111111111111111111111111111111111111111111111111111110000000000000020bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00000000000000080000000000000003000000000000000400000001000000000000000800000000000003e8000000000000000800000000000003e8000000000000000e0000000000000006313230303030000000000000000b0000000000000003363030000000000000000e00000000000000063131393430300000000000000009000000000000000130000000000000000c00000000000000040000000000000000000000fe00000000000000040000000100000000000000ea000000000000002011111111111111111111111111111111111111111111111111111111111111110000000000000020cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0000000000000004000000000000000000000004000000060000000000000014c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d300000000000000080000000000005208000000000000000a00000000000000023330000000000000000a00000000000000023230000000000000000a0000000000000002323000000000000000080000000000000001000000000000000800000000000004b000000000000000202b0307c665550120236cb703ef2acc083eb30573d886fed71eba267e00f5b1e3000000000000000b0000000000000003363030000000000000000d00000000000000053334363830000000000000000e00000000000000063136303030300000000000000020dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0000000000000020cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000020abababababababababababababababababababababababababababababababab000000000000000d00000000000000053230303030000000000000000b0000000000000003313030000000000000000900000000000000013000000000000000040000001e00000000000000141a642f0e3c3af545e7acbd38b07251b3990914f1000000000000000b00000000000000033330300000000000000004000001f40000000000000014c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3000000000000000c000000000000000435303030",
+      "producer": "SettlementPlanHash",
+      "replay": [
+        {
+          "digest_hex": "bebf515176778e44c2eb36919b5b54d9e760d00c5fa5057a3bac52c3eded41b4",
+          "domain": "TRUEOPEN_SETTLEMENT_PLAN_V1",
+          "name": "plan_v1_domain",
+          "reason": "the same fee rule 3 fields under the fee rule 2 domain are a different commitment"
+        }
+      ]
     },
     {
       "contract_section": "Public wire fixture testdata/v1/task/round_settlement_v1.json",

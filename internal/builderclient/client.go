@@ -243,6 +243,12 @@ type TaskDataMetadata struct {
 	EvidenceBundle     *EvidenceBundleSummary
 	RetainUntilHeight  uint64
 	SignedInferReceipt *SignedInferReceipt
+	// OutputConfirmation is the Builder's signed storage confirmation of the
+	// delivered file of an anchor commitment schema version 3 task, returned
+	// by UploadTaskResultObject once the Builder checked the file against the
+	// receipt and the audit path. Nil for every other upload, whose
+	// confirmations come from FinalizeTaskResult.
+	OutputConfirmation *StorageConfirmation
 }
 
 type TaskDataChunk struct {
@@ -282,7 +288,24 @@ type UploadTaskResultRequest struct {
 	MediaType string
 	Auth      TaskDataRequestAuth
 	Data      []byte
+	// InferReceipt and OutputFilePath are set together, and only by a task of
+	// anchor commitment schema version 3, which uploads its delivered file
+	// whole as OUTPUT through this call rather than streaming it. The Builder
+	// accepts the receipt only after the file's SHA-256 and size equal its
+	// output_hash and output_size_bytes and the path links the file to the
+	// receipt's anchor root.
+	//
+	// Both stay outside TRUEOPEN_TASK_DATA_UPLOAD_BODY_V2: the receipt carries
+	// the Worker's own signature and the path is checked against it, so
+	// neither needs the upload signature to be trusted.
+	InferReceipt *SignedInferReceipt
+	// OutputFilePath is the audit path of the delivered file's leaf: sibling
+	// hashes from the leaf up, at most MaxOutputFilePathLength.
+	OutputFilePath [][32]byte
 }
+
+// MaxOutputFilePathLength is the longest audit path the wire field carries.
+const MaxOutputFilePathLength = 64
 
 type FinalizeTaskResultRequest struct {
 	TaskHash  string

@@ -39,8 +39,25 @@ const WireVersion = "v0.6.3"
 // tagged it is the release candidate the vectors were copied from.
 const WireCommit = "30d1b61e8c000532a02b5f48f923414c1999e4bb"
 
+// PrereleaseCommit is the head of TrueOpen/wire#69, which publishes the
+// diffusion step sampling contract. Its vectors are embedded as their own set
+// rather than copied over the released ones, and go.mod still pins the
+// released commit, because #69's branch also carries wire changes this
+// repository has not adopted: between the two commits wire added a
+// reject_reason member to the dispatch messages, so the module at #69's head
+// encodes DispatchRecordV1 differently from the dispatch_v1.json vector the
+// released set pins, and internal/dispatchwire can no longer verify a
+// Builder's signature over it. Nothing the diffusion contract needs imports
+// the wire module, so the two move apart until that drift is adopted on its
+// own. When #69 is merged and v0.6.3 is tagged, delete prereleaseSet, move its
+// files into the released set and repoint the readers below.
+const PrereleaseCommit = "be633fcdb038525c985d699d6a7bef7b521e3696"
+
 //go:embed testdata/v0.6.3
 var released embed.FS
+
+//go:embed testdata/wire-pr69
+var prerelease embed.FS
 
 // vectorSet is one embedded copy of wire's testdata and the checksum of the
 // manifest it was copied with.
@@ -53,12 +70,24 @@ type vectorSet struct {
 
 var releasedSet = vectorSet{
 	fs: released, dir: "testdata/v0.6.3", version: WireVersion,
-	manifestSum: "f4d6a0c850c08ab8faa4464b01c7f61a855a7a6b00d656959f9c4915c94e30f7",
+	manifestSum: "03d04ed0145603df89e5067edba71a4270870c6f6d9ba1b07ff5f14323edaf09",
+}
+
+var prereleaseSet = vectorSet{
+	fs: prerelease, dir: "testdata/wire-pr69", version: "wire#69 " + PrereleaseCommit[:12],
+	manifestSum: "03d04ed0145603df89e5067edba71a4270870c6f6d9ba1b07ff5f14323edaf09",
 }
 
 // File returns exact released fixture bytes after checking their provenance.
 func File(path string) ([]byte, error) {
 	return releasedSet.file(path)
+}
+
+// PrereleaseFile returns exact fixture bytes from wire#69 after checking them
+// against that branch's own fixture manifest. Only the files the diffusion
+// contract adds or changes are embedded; every other path belongs to File.
+func PrereleaseFile(path string) ([]byte, error) {
+	return prereleaseSet.file(path)
 }
 
 func (set vectorSet) file(path string) ([]byte, error) {
@@ -253,6 +282,21 @@ func PanelRoundDigest(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return panelRoundDigest(data, name)
+}
+
+// PrereleasePanelRoundDigest is PanelRoundDigest over wire#69's copy of the
+// file, which adds the commitment schema version 3 reveals: a REJECT with an
+// unjudged position, and an abstention.
+func PrereleasePanelRoundDigest(name string) (string, error) {
+	data, err := PrereleaseFile(panelRoundPath)
+	if err != nil {
+		return "", err
+	}
+	return panelRoundDigest(data, name)
+}
+
+func panelRoundDigest(data []byte, name string) (string, error) {
 	var file struct {
 		Vectors []struct {
 			Name      string `json:"name"`

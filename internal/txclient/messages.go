@@ -535,6 +535,31 @@ type SubmitVerifyResultMessage struct {
 	SubmitterAddress string               `json:"submitter_address"`
 }
 
+// SubmitAnchorOpeningMessage mirrors task.v1.MsgSubmitAnchorOpening, the one
+// submission a winner Worker makes for a sampled task of anchor commitment
+// schema version 3.
+//
+// Positions are the audit's two recorded values, one by one in recorded order:
+// they are neither sorted nor required to differ, and the chain matches them
+// as they stand. The Worker serves both files itself, so a file that cannot be
+// fetched from the URIs is the Worker's own failure and the panel votes
+// UNAVAILABLE.
+type SubmitAnchorOpeningMessage struct {
+	TaskID    ProtoBytes32  `json:"task_id"`
+	Positions []ProtoUint64 `json:"positions"`
+	// OpeningHash and OpeningSizeBytes are what every panel member checks the
+	// fetched opening against.
+	OpeningHash      ProtoBytes32 `json:"opening_hash"`
+	OpeningSizeBytes ProtoUint64  `json:"opening_size_bytes"`
+	OpeningURI       string       `json:"opening_uri"`
+	SubmitterAddress string       `json:"submitter_address"`
+	// AnchorCommitURI is where the Worker serves the order's input bytes.
+	// Version 3 has no separate anchor material, so the field carries the
+	// input's location and a member checks the bytes against the order's
+	// input_hash.
+	AnchorCommitURI string `json:"anchor_commit_uri"`
+}
+
 // SettleTaskMessage mirrors task.v1.MsgSettleTask. task_id is the only
 // business locator and submitter_address exists solely for Cosmos Tx
 // authorization; verdict, cluster, receipt refs, payout, refund, fault,
@@ -604,6 +629,8 @@ func ValidateMessagePayload(kind Kind, payload []byte) error {
 		target = &SettleTaskMessage{}
 	case MsgSweepDeadline:
 		target = &SweepDeadlineMessage{}
+	case MsgSubmitAnchorOpening:
+		target = &SubmitAnchorOpeningMessage{}
 	default:
 		return fmt.Errorf("unsupported Keeper message type URL %q", kind)
 	}
@@ -633,6 +660,8 @@ func ValidateMessagePayload(kind Kind, payload []byte) error {
 	case *SettleTaskMessage:
 		return validateMessageType(kind, *value)
 	case *SweepDeadlineMessage:
+		return validateMessageType(kind, *value)
+	case *SubmitAnchorOpeningMessage:
 		return validateMessageType(kind, *value)
 	default:
 		return fmt.Errorf("unsupported Keeper message type URL %q", kind)
@@ -726,6 +755,12 @@ func validateMessageType(kind Kind, value any) error {
 			return messageTypeMismatch(kind)
 		}
 		return validateSettleTask(m)
+	case MsgSubmitAnchorOpening:
+		m, ok := value.(SubmitAnchorOpeningMessage)
+		if !ok {
+			return messageTypeMismatch(kind)
+		}
+		return validateSubmitAnchorOpening(m)
 	case MsgSweepDeadline:
 		m, ok := value.(SweepDeadlineMessage)
 		if !ok {
@@ -1037,6 +1072,33 @@ func validateSettleTask(m SettleTaskMessage) error {
 	}
 	if err := validateHashHex(m.TaskID.Hex()); err != nil {
 		return fmt.Errorf("settle task task_id: %w", err)
+	}
+	return nil
+}
+
+// validateSubmitAnchorOpening checks what the Worker can still fix. There is
+// one submission and its deadline ends the Worker's chance to open, so a
+// message the chain refuses costs the task; and a submission that names an
+// opening the Worker cannot serve at those URIs is an UNAVAILABLE vote and a
+// Worker timeout.
+func validateSubmitAnchorOpening(m SubmitAnchorOpeningMessage) error {
+	if err := requireStrings(m.SubmitterAddress, m.OpeningURI, m.AnchorCommitURI); err != nil {
+		return err
+	}
+	if err := validateHashHex(m.TaskID.Hex()); err != nil {
+		return fmt.Errorf("anchor opening task_id: %w", err)
+	}
+	if err := validateHashHex(m.OpeningHash.Hex()); err != nil {
+		return fmt.Errorf("anchor opening opening_hash: %w", err)
+	}
+	// Two values, in the order the chain recorded them. Equal values are
+	// legal and must not be collapsed, and sorting them would open positions
+	// the audit did not sample.
+	if len(m.Positions) != 2 {
+		return fmt.Errorf("an anchor opening records the audit's two positions, got %d", len(m.Positions))
+	}
+	if m.OpeningSizeBytes == 0 {
+		return fmt.Errorf("an anchor opening has a non-zero size")
 	}
 	return nil
 }

@@ -287,8 +287,11 @@ func TestCommittedServiceBindingReturnsTheServedHeightNotTheRequestExpiry(t *tes
 func TestAuthenticatorRefusesBindingRevokedAtTheServedHeight(t *testing.T) {
 	key := authObjectKey()
 
+	// A row that carries an emergency-revoke cutoff is REVOKED; the key still
+	// signs below the cutoff and is refused once the served height reaches it.
 	cfg, keys := newAuthTestConfig(t)
 	keys.served = 4321
+	keys.binding.Status = "REVOKED"
 	keys.binding.RevokedHeight = chainclient.NewUint64String(4321)
 	auth, err := New(cfg)
 	if err != nil {
@@ -301,6 +304,7 @@ func TestAuthenticatorRefusesBindingRevokedAtTheServedHeight(t *testing.T) {
 
 	cfg, keys = newAuthTestConfig(t)
 	keys.served = 4321
+	keys.binding.Status = "REVOKED"
 	keys.binding.RevokedHeight = chainclient.NewUint64String(4322)
 	auth, err = New(cfg)
 	if err != nil {
@@ -340,7 +344,7 @@ func TestAuthenticatorRejectsCurrentServiceKeyBindingMismatch(t *testing.T) {
 		},
 		"inactive": func(binding *chainclient.ServiceKeySnapshot) { binding.Status = "REVOKED" },
 		"revoked": func(binding *chainclient.ServiceKeySnapshot) {
-			binding.RevokedHeight = chainclient.NewUint64String(100)
+			binding.Status, binding.RevokedHeight = "REVOKED", chainclient.NewUint64String(100)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

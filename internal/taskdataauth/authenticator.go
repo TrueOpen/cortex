@@ -191,10 +191,14 @@ func (a *Authenticator) committedIdentity(ctx context.Context) (uint64, uint64, 
 	switch {
 	case binding.ParticipantType != chainclient.ParticipantTypeCortexNode || binding.OperatorAddress != a.cfg.OperatorAddress:
 		return 0, 0, 0, fmt.Errorf("Keeper current service key does not belong to Cortex node %s", a.cfg.OperatorAddress)
-	case !strings.EqualFold(binding.Status, "ACTIVE"):
-		return 0, 0, 0, fmt.Errorf("Keeper current Cortex service key status is %q", binding.Status)
+	// An emergency revoke records a cutoff and the key keeps signing below it,
+	// so the cutoff is read before the status: a key revoked at or before the
+	// height being served is refused by height, and one that is not ACTIVE
+	// with no cutoff recorded is refused by status.
 	case binding.RevokedHeight.Uint64() != 0 && binding.RevokedHeight.Uint64() <= height:
 		return 0, 0, 0, fmt.Errorf("Keeper current Cortex service key was revoked at height %d", binding.RevokedHeight.Uint64())
+	case binding.RevokedHeight.Uint64() == 0 && !strings.EqualFold(binding.Status, "ACTIVE"):
+		return 0, 0, 0, fmt.Errorf("Keeper current Cortex service key status is %q", binding.Status)
 	case binding.ServiceAddress != a.cfg.ServiceAddress:
 		return 0, 0, 0, fmt.Errorf("Keeper current service address %s does not match runtime service address %s", binding.ServiceAddress, a.cfg.ServiceAddress)
 	case binding.ServicePubkey != a.cfg.ServicePubkey:

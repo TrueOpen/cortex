@@ -180,7 +180,9 @@ func TestCheckKeeperIdentityRejectsMismatches(t *testing.T) {
 		{name: "pending key", mut: func(r *staticKeeperIdentityReader) { r.key.Status = "PENDING" }, want: "key status"},
 		{name: "invalid key", mut: func(r *staticKeeperIdentityReader) { r.key.ServicePubkey = "02AA" }, want: "public key"},
 		{name: "missing key nonce", mut: func(r *staticKeeperIdentityReader) { r.key.AuthorizationNonce = 0 }, want: "authorization nonce"},
-		{name: "revoked key", mut: func(r *staticKeeperIdentityReader) { r.key.RevokedHeight = chainclient.Uint64String(199) }, want: "revoked"},
+		{name: "revoked key", mut: func(r *staticKeeperIdentityReader) {
+			r.key.Status, r.key.RevokedHeight = "REVOKED", chainclient.Uint64String(199)
+		}, want: "revoked"},
 		{name: "binding mismatch", mut: func(r *staticKeeperIdentityReader) { r.node.CurrentServiceAddress = "trueopen1other" }, want: "binding disagree"},
 		{name: "capability version", mut: func(r *staticKeeperIdentityReader) { r.capability.CapabilityVersion = 0 }, want: "capability version"},
 		{name: "model support declaration", mut: func(r *staticKeeperIdentityReader) { r.support.DeclaredSupport = false }, want: "model support"},

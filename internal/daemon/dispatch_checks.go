@@ -18,6 +18,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/identity"
+	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -62,6 +63,9 @@ const (
 	classChainPaused = ChainPausedReason
 	// classAuditOnly: this node serves anchor audits only and runs no model.
 	classAuditOnly = "audit_only"
+	// classDiffusionNoRequest: an image or video order whose W names no open
+	// spec of the profile's registry entry for its task type.
+	classDiffusionNoRequest = "diffusion_no_request"
 )
 
 // AuditOnlyReason is why an audit-only node offers nothing and takes no order.
@@ -104,6 +108,11 @@ func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, 
 	taskID, _ := hash32(t.GetTaskId())
 	if v, err := d.checkProfile(ctx, modelHex, version, scope, haveScope, bond, taskID); v != nil || err != nil {
 		return v, false, err
+	}
+	if scope.Profile.Profile.IsDiffusion() {
+		if v := d.diffusionOrder(o, scope.Profile); v != nil {
+			return v, false, nil
+		}
 	}
 	anchor = profileRequiresAnchorOpening(scope.Profile)
 	if anchor {
@@ -297,6 +306,9 @@ func (d *Dispatcher) checkProfile(ctx context.Context, modelHex string, version 
 		}
 		return refuse(reasonProfile, classProfileUnavailable, "%v", err), nil
 	}
+	if err := diffusionCapabilityProblem(d.cfg.Diffusion, scope.Profile); err != nil {
+		return refuse(reasonProfile, classProfileUnavailable, "%v", err), nil
+	}
 	// The Profile itself is fine; the node cannot take on its audit
 	// obligation at this moment. The standing handraise already advertises
 	// that (the Profile left out, or no free slot), so this answers an offer
@@ -381,6 +393,26 @@ func (d *Dispatcher) anchorSequenceBound() (limit uint64, source string) {
 	return limit, source
 }
 
+// diffusionOrder is the order half of wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1
+// section 4.1 for an image or video profile: an order whose W names no open
+// spec of the profile's registry entry, or a spec of the other task type, has
+// no full request and is refused INVALID_TICKET (the dispatch Builder's
+// fault, not counted against this node); one this node cannot serve is
+// refused PROFILE_UNAVAILABLE. The input itself arrives after the accept and
+// is checked when the request is built.
+func (d *Dispatcher) diffusionOrder(o *taskv1.TaskOrderV3, profile chainclient.CurrentModelProfileSnapshot) *verdict {
+	err := d.cfg.Diffusion.CheckOrder(profile.Profile, o.GetGenerationParams().GetMaxOutputTokens(), uint32(o.GetTaskType()))
+	var noRequest *imgvid.RequestError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &noRequest):
+		return refuse(reasonInvalid, classDiffusionNoRequest, "%v", err)
+	default:
+		return refuse(reasonProfile, classProfileUnavailable, "%v", err)
+	}
+}
+
 // checkPrice is check 6's hard part: price_bid >= local min_price_bid.
 func (d *Dispatcher) checkPrice(o *taskv1.TaskOrderV3, modelHex string, version uint32) *verdict {
 	floor := d.cfg.MinPriceBid[config.MinPriceBidKey(modelHex, version)]
@@ -415,7 +447,11 @@ func (d *Dispatcher) localLimits(o *taskv1.TaskOrderV3) *verdict {
 	// context length, however short the answer would have been; an offer for
 	// one is turned down here, while the Builder can still give the order to
 	// another Worker, rather than accepted and failed.
-	if limit, budget := d.cfg.MaxOutputTokens, o.GetGenerationParams().GetMaxOutputTokens(); limit != 0 && uint64(budget) > limit {
+	// An image or video order's max_output_tokens is W, work units of the
+	// spec, not tokens: the token budget does not bound it (the spec check in
+	// diffusionOrder does).
+	if limit, budget := d.cfg.MaxOutputTokens, o.GetGenerationParams().GetMaxOutputTokens(); limit != 0 && uint64(budget) > limit &&
+		!nodewire.IsDiffusionTaskType(uint32(o.GetTaskType())) {
 		return refuse(reasonNoCapacity, classOutputBudgetTooLarge, "max_output_tokens %d exceeds the local limit %d", budget, limit)
 	}
 	return nil

@@ -1,0 +1,413 @@
+package imgvid
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// The order input of §4.2: one UTF-8 JSON object with exactly four members. The SDK, the Builders, the Worker and
+// every panel member read it by this rule, so a disagreement about whether an order is valid would split the
+// network. It is parsed, never re-encoded: whitespace, member order and string escapes are free.
+
+// TaskType selects which specs of an entry an order may name (§4.3).
+type TaskType uint8
+
+const (
+	ImageGeneration TaskType = iota + 1
+	VideoGeneration
+)
+
+func (t TaskType) String() string {
+	switch t {
+	case ImageGeneration:
+		return "IMAGE_GENERATION"
+	case VideoGeneration:
+		return "VIDEO_GENERATION"
+	}
+	return fmt.Sprintf("TaskType(%d)", uint8(t))
+}
+
+// InputError names the first rule of §4.2 the input breaks. The reason is the contract's own identifier, which the
+// dispatch Builder reports and the vectors pin, so it is matched rather than formatted.
+type InputError struct{ Reason string }
+
+func (e *InputError) Error() string { return "IVC order input is invalid: " + e.Reason }
+
+// The rejection reasons of §4.2, in the order they are checked.
+const (
+	ReasonInvalidUTF8   = "invalid_utf8"
+	ReasonNotJSON       = "not_json"
+	ReasonNotObject     = "not_object"
+	ReasonDuplicateKey  = "duplicate_key"
+	ReasonUnknownKey    = "unknown_key"
+	ReasonMissingKey    = "missing_key"
+	ReasonWrongType     = "wrong_type"
+	ReasonPromptEmpty   = "prompt_empty"
+	ReasonSeedFormat    = "seed_format"
+	ReasonSeedRange     = "seed_range"
+	ReasonGuidanceRange = "guidance_range"
+)
+
+// Input is one parsed order input.
+type Input struct {
+	Prompt         string
+	NegativePrompt string
+	Seed           uint64
+	GuidanceMilli  int64
+}
+
+var (
+	inputKeys = []string{"prompt", "negative_prompt", "seed", "guidance_milli"}
+	seedText  = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+)
+
+// ParseInput reads the order input bytes. Every failure is an *InputError naming the first rule broken, in the
+// order §4.2 fixes, because the reason is reported and must not depend on which check a reader happens to run
+// first.
+func ParseInput(raw []byte) (Input, error) {
+	if !utf8.Valid(raw) {
+		return Input{}, &InputError{ReasonInvalidUTF8}
+	}
+	// One JSON value and nothing else: a byte order mark, trailing data, a syntax error, a control character in a
+	// string, NaN or Infinity all land here.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return Input{}, &InputError{ReasonNotJSON}
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return Input{}, &InputError{ReasonNotJSON}
+	}
+	if _, ok := document.(map[string]any); !ok {
+		return Input{}, &InputError{ReasonNotObject}
+	}
+	// encoding/json keeps the last of two equal members, so the duplicate is found on the token stream. Names are
+	// compared after their escapes are decoded, which the tokeniser has already done.
+	members, err := objectMembers(raw)
+	if err != nil {
+		return Input{}, err
+	}
+	for name := range members {
+		if !slicesContains(inputKeys, name) {
+			return Input{}, &InputError{ReasonUnknownKey}
+		}
+	}
+	for _, name := range inputKeys {
+		if _, ok := members[name]; !ok {
+			return Input{}, &InputError{ReasonMissingKey}
+		}
+	}
+
+	var input Input
+	var seed string
+	texts := map[string]*string{"prompt": &input.Prompt, "negative_prompt": &input.NegativePrompt, "seed": &seed}
+	for _, name := range []string{"prompt", "negative_prompt", "seed"} {
+		// encoding/json decodes null into any type as a no-op and reports no error, so a null member would be
+		// read as an empty string rather than refused. The member is required to be a string literal.
+		if !isJSONString(members[name]) {
+			return Input{}, &InputError{ReasonWrongType}
+		}
+		if err := json.Unmarshal(members[name], texts[name]); err != nil {
+			return Input{}, &InputError{ReasonWrongType}
+		}
+	}
+	guidance := members["guidance_milli"]
+	if !looksLikeInteger(guidance) {
+		return Input{}, &InputError{ReasonWrongType}
+	}
+	// An escape that decodes to an unpaired surrogate is not UTF-8. encoding/json substitutes U+FFFD for it
+	// silently, so the escapes are checked on the member's own bytes.
+	for _, name := range []string{"prompt", "negative_prompt", "seed"} {
+		if !escapesArePaired(members[name]) {
+			return Input{}, &InputError{ReasonInvalidUTF8}
+		}
+	}
+
+	if input.Prompt == "" {
+		return Input{}, &InputError{ReasonPromptEmpty}
+	}
+	if !seedText.MatchString(seed) {
+		return Input{}, &InputError{ReasonSeedFormat}
+	}
+	value, err := strconv.ParseUint(seed, 10, 64)
+	if err != nil || value >= 1<<63 {
+		return Input{}, &InputError{ReasonSeedRange}
+	}
+	input.Seed = value
+	// A guidance beyond 64 bits is still an integer: it fails the range, not the type.
+	milli, err := strconv.ParseInt(string(bytes.TrimSpace(guidance)), 10, 64)
+	if err != nil || milli <= 1000 || milli > 20000 {
+		return Input{}, &InputError{ReasonGuidanceRange}
+	}
+	input.GuidanceMilli = milli
+	return input, nil
+}
+
+// objectMembers returns each member's raw value, refusing a duplicate name.
+func objectMembers(raw []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if _, err := decoder.Token(); err != nil { // the opening brace
+		return nil, &InputError{ReasonNotJSON}
+	}
+	members := map[string]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, &InputError{ReasonNotJSON}
+		}
+		name, ok := token.(string)
+		if !ok {
+			return nil, &InputError{ReasonNotJSON}
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, &InputError{ReasonNotJSON}
+		}
+		if _, seen := members[name]; seen {
+			return nil, &InputError{ReasonDuplicateKey}
+		}
+		members[name] = value
+	}
+	return members, nil
+}
+
+// isJSONString reports whether a member is a JSON string literal rather than null or another type.
+func isJSONString(value json.RawMessage) bool {
+	text := bytes.TrimSpace(value)
+	return len(text) >= 2 && text[0] == '"'
+}
+
+// looksLikeInteger reports whether a member is a JSON integer. null, a fraction and an exponent are not, and a
+// string is not: each is a wrong type rather than a value out of range.
+func looksLikeInteger(value json.RawMessage) bool {
+	text := string(bytes.TrimSpace(value))
+	if text == "" || strings.ContainsAny(text, ".eE") {
+		return false
+	}
+	rest := strings.TrimPrefix(text, "-")
+	if rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// escapesArePaired reports whether every \uXXXX escape of a JSON string literal that names a surrogate is part of
+// a high-then-low pair. A lone surrogate cannot be encoded as UTF-8, so the input is not UTF-8.
+func escapesArePaired(literal json.RawMessage) bool {
+	text := string(literal)
+	for i := 0; i+6 <= len(text); {
+		if text[i] == '\\' && i+1 < len(text) && text[i+1] == '\\' {
+			i += 2 // an escaped backslash is not the start of an escape
+			continue
+		}
+		if text[i] != '\\' || text[i+1] != 'u' {
+			i++
+			continue
+		}
+		value, err := strconv.ParseUint(text[i+2:i+6], 16, 32)
+		if err != nil {
+			return false
+		}
+		r := rune(value)
+		if utf16.IsSurrogate(r) {
+			if i+12 > len(text) || text[i+6] != '\\' || text[i+7] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(text[i+8:i+12], 16, 32)
+			if err != nil || utf16.DecodeRune(r, rune(low)) == 0xFFFD {
+				return false
+			}
+			i += 12
+			continue
+		}
+		i += 6
+	}
+	return true
+}
+
+// Registry is the step checker's registration file (§3). The model_ids table is not trusted: a reader recomputes
+// the model id of the entry it means to use and compares it with the profile's registration_hash.
+type Registry struct {
+	Format     string                     `json:"format"`
+	EnvClassID string                     `json:"env_class_id"`
+	EnvClass   json.RawMessage            `json:"env_class"`
+	Models     map[string]json.RawMessage `json:"models"`
+}
+
+// RegistryFormat is the only format this reader accepts.
+const RegistryFormat = "ivc-registry-1"
+
+// Entry is the part of a registry entry read outside the checker (§3).
+type Entry struct {
+	CallsPerStep uint64 `json:"calls_per_step"`
+	Specs        []Spec `json:"specs"`
+}
+
+// Spec is one registered size. A spec without work_units is not open, and frames is null for an image.
+type Spec struct {
+	Width     uint64  `json:"width"`
+	Height    uint64  `json:"height"`
+	Frames    *uint64 `json:"frames"`
+	Steps     uint64  `json:"steps"`
+	BatchCap  uint64  `json:"batch_cap"`
+	WorkUnits *uint64 `json:"work_units"`
+}
+
+// TaskType is the task type a spec serves: frames is null for an image and set for a video.
+func (s Spec) TaskType() TaskType {
+	if s.Frames == nil {
+		return ImageGeneration
+	}
+	return VideoGeneration
+}
+
+// ParseRegistry reads a registry file whose SHA-256 the caller has already checked against the manifest.
+func ParseRegistry(raw []byte) (Registry, error) {
+	var registry Registry
+	if err := json.Unmarshal(raw, &registry); err != nil {
+		return Registry{}, fmt.Errorf("decode IVC registry: %w", err)
+	}
+	if registry.Format != RegistryFormat {
+		return Registry{}, fmt.Errorf("IVC registry format is %q, want %q", registry.Format, RegistryFormat)
+	}
+	if len(registry.Models) == 0 {
+		return Registry{}, errors.New("IVC registry has no entries")
+	}
+	return registry, nil
+}
+
+// EntryForRegistration is the name of the entry whose recomputed model id is the profile's registration_hash (§3).
+// No entry, or more than one, hashing to it leaves the profile without an entry.
+func (r Registry) EntryForRegistration(registrationHash string) (string, error) {
+	want := strings.ToLower(strings.TrimPrefix(registrationHash, "0x"))
+	var hits []string
+	for name, entry := range r.Models {
+		id, err := ModelID(r.EnvClassID, entry)
+		if err != nil {
+			return "", fmt.Errorf("model id of entry %q: %w", name, err)
+		}
+		if id == want {
+			hits = append(hits, name)
+		}
+	}
+	if len(hits) != 1 {
+		return "", fmt.Errorf("the registry has %d entries whose model id is %s, want exactly one", len(hits), want)
+	}
+	return hits[0], nil
+}
+
+// Entry decodes the members of one entry read outside the checker.
+func (r Registry) Entry(name string) (Entry, error) {
+	raw, ok := r.Models[name]
+	if !ok {
+		return Entry{}, fmt.Errorf("the registry has no entry %q", name)
+	}
+	var entry Entry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return Entry{}, fmt.Errorf("decode entry %q: %w", name, err)
+	}
+	if entry.CallsPerStep == 0 {
+		return Entry{}, fmt.Errorf("entry %q registers no calls_per_step", name)
+	}
+	return entry, nil
+}
+
+// SpecForWorkUnits is the open spec of the entry whose work_units equal the order's W and that serves the order's
+// task type (§4.3). W values are unique within an entry, so a second hit is a malformed registry rather than a
+// choice.
+func (e Entry) SpecForWorkUnits(workUnits uint64, taskType TaskType) (Spec, error) {
+	var hits []Spec
+	for _, spec := range e.Specs {
+		if spec.WorkUnits != nil && *spec.WorkUnits == workUnits {
+			hits = append(hits, spec)
+		}
+	}
+	if len(hits) != 1 {
+		return Spec{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	if hits[0].TaskType() != taskType {
+		return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
+	}
+	if hits[0].Steps < 2 {
+		return Spec{}, fmt.Errorf("spec of W=%d registers %d steps, the contract requires at least 2", workUnits, hits[0].Steps)
+	}
+	return hits[0], nil
+}
+
+// RequestError names why an order has no checker request (§4.3). A task with no request is REQUEST_INVALID, the
+// dispatch Builder's fault, and never the Worker's.
+type RequestError struct{ Reason string }
+
+func (e *RequestError) Error() string { return "IVC order has no checker request: " + e.Reason }
+
+const (
+	ReasonWorkUnitsNotRegistered = "work_units_not_registered"
+	ReasonSpecTaskTypeMismatch   = "spec_does_not_match_task_type"
+)
+
+// Request is the full checker request of §4.3. Nothing of it but the four input members comes from the input, and
+// it is never hashed, so its JSON form is free; only these values matter.
+type Request struct {
+	Model          string  `json:"model"`
+	Width          uint64  `json:"width"`
+	Height         uint64  `json:"height"`
+	Frames         *uint64 `json:"frames"`
+	Steps          uint64  `json:"steps"`
+	RequestID      string  `json:"request_id"`
+	Prompt         string  `json:"prompt"`
+	NegativePrompt string  `json:"negative_prompt"`
+	Seed           uint64  `json:"seed"`
+	Guidance       float64 `json:"guidance"`
+}
+
+// AssembleRequest builds the request the SDK, the Builders, the Worker and every panel member hand to the step
+// checker, from the chain's facts and the order's input. They all build it by this rule, so a request that differs
+// anywhere would make a Worker and its Verifiers disagree about what was asked.
+func AssembleRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input Input) (Request, error) {
+	name, err := registry.EntryForRegistration(registrationHash)
+	if err != nil {
+		return Request{}, err
+	}
+	entry, err := registry.Entry(name)
+	if err != nil {
+		return Request{}, err
+	}
+	spec, err := entry.SpecForWorkUnits(workUnits, taskType)
+	if err != nil {
+		return Request{}, err
+	}
+	requestID := strings.ToLower(strings.TrimPrefix(taskID, "0x"))
+	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
+		return Request{}, fmt.Errorf("task ID must be %d hex characters, got %q", RequestIDSize, taskID)
+	}
+	return Request{
+		Model: name, Width: spec.Width, Height: spec.Height, Frames: spec.Frames, Steps: spec.Steps,
+		RequestID: requestID, Prompt: input.Prompt, NegativePrompt: input.NegativePrompt, Seed: input.Seed,
+		// guidance_milli / 1000 as an IEEE 754 binary64 number.
+		Guidance: float64(input.GuidanceMilli) / 1000,
+	}, nil
+}
+
+func slicesContains(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}

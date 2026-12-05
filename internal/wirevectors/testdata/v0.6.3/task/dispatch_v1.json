@@ -2,15 +2,15 @@
   "batch_results": [
     {
       "accept_vector": "task_v1_dispatchacceptv1",
-      "batch_digest_hex": "1ab7a87dce514a33ea67ba41fbb07878b60a7eeb1891a79d3182d3812aa87ba7",
+      "batch_digest_hex": "20bf623087813d27880584abe0ca0bb5f3b580b46e0d955e869ad6e9b52e1233",
       "dispatch_entry_vector": "dispatch_entry_linked_record_accept",
       "name": "dispatch_batch_mixed_applied_noop",
       "record_vector": "task_v1_dispatchrecordv1",
-      "response_protobuf_hex": "0a241220cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba18010a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc6088386180212201ab7a87dce514a33ea67ba41fbb07878b60a7eeb1891a79d3182d3812aa87ba7",
+      "response_protobuf_hex": "0a241220a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de018010a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc60883861802122020bf623087813d27880584abe0ca0bb5f3b580b46e0d955e869ad6e9b52e1233",
       "results": [
         {
           "item_index": 0,
-          "object_id_hex": "cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba",
+          "object_id_hex": "a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de0",
           "reject_code": 0,
           "status": 1
         },
@@ -25,15 +25,15 @@
     },
     {
       "accept_vector": "task_v1_dispatchacceptv1",
-      "batch_digest_hex": "551112d90fb6a4131481d8db430b62720b1e6a302b2d5636ce93295d2552f86f",
+      "batch_digest_hex": "f882b63dfd74096a51c65225a0b25cf03727277d000f33787c1fc375a0a04f0c",
       "dispatch_entry_vector": "dispatch_entry_linked_record_accept",
       "name": "dispatch_batch_exact_replay",
       "record_vector": "task_v1_dispatchrecordv1",
-      "response_protobuf_hex": "0a241220cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba18020a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc608838618021220551112d90fb6a4131481d8db430b62720b1e6a302b2d5636ce93295d2552f86f",
+      "response_protobuf_hex": "0a241220a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de018020a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc608838618021220f882b63dfd74096a51c65225a0b25cf03727277d000f33787c1fc375a0a04f0c",
       "results": [
         {
           "item_index": 0,
-          "object_id_hex": "cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba",
+          "object_id_hex": "a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de0",
           "reject_code": 0,
           "status": 2
         },
@@ -48,15 +48,15 @@
     },
     {
       "accept_vector": "task_v1_dispatchacceptv1",
-      "batch_digest_hex": "12b8b85017f930a28e16e3df5163d26c0e1bbda89deb5e19b01e622201d7d01d",
+      "batch_digest_hex": "d83b7ab9f4314774516682fea0b2f6dbf895edd9571b54b109cfcde2949eaf3f",
       "dispatch_entry_vector": "dispatch_entry_linked_record_accept",
       "name": "dispatch_batch_independent_rejection",
       "record_vector": "task_v1_dispatchrecordv1",
-      "response_protobuf_hex": "0a261220cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba180320190a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc60883861801122012b8b85017f930a28e16e3df5163d26c0e1bbda89deb5e19b01e622201d7d01d",
+      "response_protobuf_hex": "0a261220a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de0180320190a26080112202e928a2b21c30b256cfa22257f7238c7be4e2eb8e45ff68e4023011dc608838618011220d83b7ab9f4314774516682fea0b2f6dbf895edd9571b54b109cfcde2949eaf3f",
       "results": [
         {
           "item_index": 0,
-          "object_id_hex": "cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba",
+          "object_id_hex": "a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de0",
           "reject_code": 25,
           "status": 3
         },
@@ -96,6 +96,232 @@
       "public_key_hex": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
     }
   ],
+  "candidate_weight_v2": {
+    "cases": [
+      {
+        "active_bond": 0,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "no bond scores the floor",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 500000
+      },
+      {
+        "active_bond": 1001,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "bond below the reference floors every step",
+        "penalty_factor_ppm": 850000,
+        "performance_ppm": 777777,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 529000
+      },
+      {
+        "active_bond": 3000,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "bond equal to the reference caps the stake score",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 900000
+      },
+      {
+        "active_bond": 9000,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "bond above the reference stays capped",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 900000
+      },
+      {
+        "active_bond": 1500,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "uneven split between stake and performance",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 700000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 300000,
+        "weight": 740000
+      },
+      {
+        "active_bond": 0,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "cheat factor on the lowest scores",
+        "penalty_factor_ppm": 500000,
+        "performance_ppm": 200000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 100000
+      },
+      {
+        "active_bond": 0,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "floor times cheat at the scale gives the minimum weight of one",
+        "penalty_factor_ppm": 1000,
+        "performance_ppm": 1000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 1000,
+        "stake_weight_ppm": 500000,
+        "weight": 1
+      },
+      {
+        "active_bond": 18446744073709551615,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 9223372036854775808,
+        "name": "maximum bond with a reference above 64 bits",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 766666
+      },
+      {
+        "active_bond": 18446744073709551615,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 18446744073709551615,
+        "name": "maximum bond and minimum stake",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 633333
+      },
+      {
+        "active_bond": 18446744073709551615,
+        "error": false,
+        "maximum_ppm": 1000000,
+        "min_stake": 1,
+        "name": "maximum bond over a small reference is capped",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 900000
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "weight that rounds to zero is an error",
+        "penalty_factor_ppm": 999,
+        "performance_ppm": 1000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 1000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 3000,
+        "error": true,
+        "maximum_ppm": 899999,
+        "min_stake": 1000,
+        "name": "weight above the maximum is an error",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 0,
+        "name": "zero minimum stake is an error",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "zero performance is an error",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 0,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "zero penalty factor is an error",
+        "penalty_factor_ppm": 0,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "floor at the scale is an error",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 1000000,
+        "stake_weight_ppm": 500000,
+        "weight": 0
+      },
+      {
+        "active_bond": 0,
+        "error": true,
+        "maximum_ppm": 1000000,
+        "min_stake": 1000,
+        "name": "split not summing to the scale is an error",
+        "penalty_factor_ppm": 1000000,
+        "performance_ppm": 800000,
+        "performance_weight_ppm": 500000,
+        "score_floor_ppm": 200000,
+        "stake_weight_ppm": 500001,
+        "weight": 0
+      }
+    ],
+    "stake_cap_multiplier": 3
+  },
   "epoch_seed_derivation": {
     "alpha_hex": "b6c101e08579bf00a0b2ee31c3375cead347463bc3d323f5317ef5a35d9add50",
     "alpha_vector": "task_v1_dispatchvrfinputv1",
@@ -195,8 +421,56 @@
     "All private keys used for test signatures are public fixture keys, never operational credentials.",
     "Addresses in protobuf are canonical Bech32 strings; every canonical frame uses the decoded 20 bytes.",
     "These are byte-projection vectors, not claims of successful funded Task admission.",
-    "Availability rosters filter an immutable full-pool order and never reseed it."
+    "Availability rosters filter an immutable full-pool order and never reseed it.",
+    "candidate_weight_v2 uses uint64 bonds and minimum stakes; an error case lists weight 0.",
+    "partitioned_weighted_order draws the whole pool, then moves members with no bond (staked false) behind the bonded ones, keeping draw order in each class."
   ],
+  "partitioned_weighted_order": {
+    "chain_id": "trueopen-phase1-vector-1",
+    "max_attempts": 64,
+    "members": [
+      {
+        "slot": 2,
+        "staked": true,
+        "weight": 40
+      },
+      {
+        "slot": 5,
+        "staked": false,
+        "weight": 10
+      },
+      {
+        "slot": 9,
+        "staked": true,
+        "weight": 25
+      },
+      {
+        "slot": 11,
+        "staked": false,
+        "weight": 5
+      },
+      {
+        "slot": 14,
+        "staked": true,
+        "weight": 20
+      }
+    ],
+    "order": [
+      5,
+      9,
+      2,
+      14,
+      11
+    ],
+    "partitioned_order": [
+      9,
+      2,
+      14,
+      5,
+      11
+    ],
+    "randomness": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+  },
   "schema": "trueopen.dispatch.v1",
   "vectors": [
     {
@@ -1270,7 +1544,7 @@
     },
     {
       "contract_section": "Direct dispatch canonical signing projections",
-      "digest_hex": "93379d9d47e39c213d0c6f4d596075add267f31b8343bba376253d42671e41f6",
+      "digest_hex": "bd59143d424960f40625d87454e84f814eb973043493163ff05dd32bba197c00",
       "domain": "TRUEOPEN_DISPATCH_RECORD_V1",
       "fields": [
         {
@@ -1443,6 +1717,11 @@
                           "name": "timeout_tier_or_zero",
                           "type": "uint32",
                           "value": 1
+                        },
+                        {
+                          "name": "reject_reason",
+                          "type": "enum",
+                          "value": 0
                         }
                       ],
                       "name": "element",
@@ -1451,6 +1730,11 @@
                   ],
                   "name": "attempts",
                   "type": "frame"
+                },
+                {
+                  "name": "pass",
+                  "type": "uint32",
+                  "value": 0
                 }
               ],
               "name": "element",
@@ -1473,11 +1757,11 @@
       ],
       "message_name": "task.v1.DispatchRecordV1",
       "name": "task_v1_dispatchrecordv1",
-      "preimage_hex": "000000000000001b545255454f50454e5f44495350415443485f5245434f52445f56310000000000000004000000010000000000000018747275656f70656e2d7068617365312d766563746f722d31000000000000002014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf000000000000002033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e71143497600000000000000205c3a09bf22e12411b6af48dfe0b85c2d9d1181cd391e089574c8cf3ca1e5e4ad0000000000000008000000000000000100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f100000000000000080000000000000001000000000000002068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a0000000000000008000000000000000100000000000000200e6797a38ee44b389ab2ae6ec9f51ce733f6a877817a8c4a14c8d69aed7608e500000000000000040101010100000000000000040000000100000000000000080000000000000001000000000000000800000000000000010000000000000004000000010000000000000001010000000000000168000000000000000400000001000000000000015400000000000000040000000100000000000000203740ece5895ee82cb48b86014a34342426581d40a5cb387814a2582f3421dfde0000000000000020c153fc65b67ab290079bf413121510975bc03b69c54fa991908c9b5b6d1ea9b800000000000000f000000000000000040000000100000000000000dc00000000000000206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa60000000000000004000000010000000000000060000000000000002068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a0000000000000004000000010000000000000008000000000000000100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f1000000000000000400000001000000000000002075c4d9b253dc84b622cad25556ef21ba11070a2265dd1743bae567f2b2a7b58400000000000000040000000100000000000000206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa600000000000000080000000000000001",
-      "protobuf_hex": "08011218747275656f70656e2d7068617365312d766563746f722d311a2014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf222033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e7114349762a205c3a09bf22e12411b6af48dfe0b85c2d9d1181cd391e089574c8cf3ca1e5e4ad30013a2f747275656f70656e3172666a7a3772337538743635746561766835757471756a336b7776736a39383370336a636c7a40014a2068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a50015a200e6797a38ee44b389ab2ae6ec9f51ce733f6a877817a8c4a14c8d69aed7608e56204010101016801700178018001018801019201ec01080112203740ece5895ee82cb48b86014a34342426581d40a5cb387814a2582f3421dfde1a20c153fc65b67ab290079bf413121510975bc03b69c54fa991908c9b5b6d1ea9b822a3010a206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa610011a570a2068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a10011801222f747275656f70656e3172666a7a3772337538743635746561766835757471756a336b7776736a39383370336a636c7a20012a2075c4d9b253dc84b622cad25556ef21ba11070a2265dd1743bae567f2b2a7b58430019a01206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa6a201409cd257d6616cdf9491cf965552e417ae81aa9bd234b537e7af9d5321aaa4aacd23e6d2e32091a11443d4c40977e9843a05bba0e0930beb82c3cd0dc259149e6ab00101",
+      "preimage_hex": "000000000000001b545255454f50454e5f44495350415443485f5245434f52445f56310000000000000004000000010000000000000018747275656f70656e2d7068617365312d766563746f722d31000000000000002014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf000000000000002033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e71143497600000000000000205c3a09bf22e12411b6af48dfe0b85c2d9d1181cd391e089574c8cf3ca1e5e4ad0000000000000008000000000000000100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f100000000000000080000000000000001000000000000002068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a0000000000000008000000000000000100000000000000200e6797a38ee44b389ab2ae6ec9f51ce733f6a877817a8c4a14c8d69aed7608e500000000000000040101010100000000000000040000000100000000000000080000000000000001000000000000000800000000000000010000000000000004000000010000000000000001010000000000000180000000000000000400000001000000000000016c00000000000000040000000100000000000000203740ece5895ee82cb48b86014a34342426581d40a5cb387814a2582f3421dfde0000000000000020c153fc65b67ab290079bf413121510975bc03b69c54fa991908c9b5b6d1ea9b800000000000000fc00000000000000040000000100000000000000e800000000000000206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa60000000000000004000000010000000000000060000000000000002068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a0000000000000004000000010000000000000008000000000000000100000000000000141a642f0e3c3af545e7acbd38b07251b3990914f1000000000000000400000001000000000000002075c4d9b253dc84b622cad25556ef21ba11070a2265dd1743bae567f2b2a7b58400000000000000040000000100000000000000040000000000000000000000040000000000000000000000206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa600000000000000080000000000000001",
+      "protobuf_hex": "08011218747275656f70656e2d7068617365312d766563746f722d311a2014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf222033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e7114349762a205c3a09bf22e12411b6af48dfe0b85c2d9d1181cd391e089574c8cf3ca1e5e4ad30013a2f747275656f70656e3172666a7a3772337538743635746561766835757471756a336b7776736a39383370336a636c7a40014a2068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a50015a200e6797a38ee44b389ab2ae6ec9f51ce733f6a877817a8c4a14c8d69aed7608e56204010101016801700178018001018801019201ec01080112203740ece5895ee82cb48b86014a34342426581d40a5cb387814a2582f3421dfde1a20c153fc65b67ab290079bf413121510975bc03b69c54fa991908c9b5b6d1ea9b822a3010a206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa610011a570a2068f89adb3e96f536e4f34e8d2145381c18ffe6841d5c7a90fe372a194bed070a10011801222f747275656f70656e3172666a7a3772337538743635746561766835757471756a336b7776736a39383370336a636c7a20012a2075c4d9b253dc84b622cad25556ef21ba11070a2265dd1743bae567f2b2a7b58430019a01206c0361e96e048f4d3c0658781abd9c82f4d1f8acd1490940f5896469daebefa6a20140d2799959c7cd74002509e51905e6cba157c3c65fb91f8da075a5c11a64513c0a2f125fb51b9f66930bb0fc4218c61ff09c48707f30c1a4233314da7f9218ad39b00101",
       "public_key_hex": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
       "signature_field": 20,
-      "signature_hex": "9cd257d6616cdf9491cf965552e417ae81aa9bd234b537e7af9d5321aaa4aacd23e6d2e32091a11443d4c40977e9843a05bba0e0930beb82c3cd0dc259149e6a"
+      "signature_hex": "d2799959c7cd74002509e51905e6cba157c3c65fb91f8da075a5c11a64513c0a2f125fb51b9f66930bb0fc4218c61ff09c48707f30c1a4233314da7f9218ad39"
     },
     {
       "contract_section": "Direct dispatch canonical signing projections",
@@ -2029,7 +2313,7 @@
     },
     {
       "contract_section": "Dispatch identity isolation",
-      "digest_hex": "e802c02f9bdb020d3432b3597d1dde51f6cd207edf0782b820ebe80e59226d9e",
+      "digest_hex": "ef129be1e63ebd490f0c536d90338f6e7a3c63c4f785b5aea1d57017fb6bfb3c",
       "domain": "TRUEOPEN_DISPATCH_RECORD_ENTRY_V1",
       "fields": [
         {
@@ -2053,7 +2337,7 @@
           "type": "bytes"
         },
         {
-          "hex": "93379d9d47e39c213d0c6f4d596075add267f31b8343bba376253d42671e41f6",
+          "hex": "bd59143d424960f40625d87454e84f814eb973043493163ff05dd32bba197c00",
           "name": "dispatch_record_hash",
           "type": "bytes"
         },
@@ -2064,7 +2348,7 @@
         }
       ],
       "name": "dispatch_entry",
-      "preimage_hex": "0000000000000021545255454f50454e5f44495350415443485f5245434f52445f454e5452595f56310000000000000018747275656f70656e2d7068617365312d766563746f722d310000000000000004000000010000000000000020333333333333333333333333333333333333333333333333333333333333333300000000000000202222222222222222222222222222222222222222222222222222222222222222000000000000002093379d9d47e39c213d0c6f4d596075add267f31b8343bba376253d42671e41f600000000000000207d21bab86eafa4c52f3ea4bcfcda977c84f8b72efd7a59dd9398ed7cae8ec777"
+      "preimage_hex": "0000000000000021545255454f50454e5f44495350415443485f5245434f52445f454e5452595f56310000000000000018747275656f70656e2d7068617365312d766563746f722d3100000000000000040000000100000000000000203333333333333333333333333333333333333333333333333333333333333333000000000000002022222222222222222222222222222222222222222222222222222222222222220000000000000020bd59143d424960f40625d87454e84f814eb973043493163ff05dd32bba197c0000000000000000207d21bab86eafa4c52f3ea4bcfcda977c84f8b72efd7a59dd9398ed7cae8ec777"
     },
     {
       "contract_section": "Dispatch identity isolation",
@@ -2901,7 +3185,7 @@
     },
     {
       "contract_section": "Phase 1 consumer conformance",
-      "digest_hex": "cfe1360a39be585826eb7a00522f56fd1263f2fba1f465596e450526447620ba",
+      "digest_hex": "a44cf0ef476dc8a5f74af83a97ded2bc903b7843ec0714fb63103c7e083a2de0",
       "domain": "TRUEOPEN_DISPATCH_RECORD_ENTRY_V1",
       "fields": [
         {
@@ -2925,7 +3209,7 @@
           "type": "bytes"
         },
         {
-          "hex": "93379d9d47e39c213d0c6f4d596075add267f31b8343bba376253d42671e41f6",
+          "hex": "bd59143d424960f40625d87454e84f814eb973043493163ff05dd32bba197c00",
           "name": "dispatch_record_hash",
           "type": "bytes"
         },
@@ -2936,7 +3220,7 @@
         }
       ],
       "name": "dispatch_entry_linked_record_accept",
-      "preimage_hex": "0000000000000021545255454f50454e5f44495350415443485f5245434f52445f454e5452595f56310000000000000018747275656f70656e2d7068617365312d766563746f722d31000000000000000400000001000000000000002014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf000000000000002033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e711434976000000000000002093379d9d47e39c213d0c6f4d596075add267f31b8343bba376253d42671e41f600000000000000207d21bab86eafa4c52f3ea4bcfcda977c84f8b72efd7a59dd9398ed7cae8ec777"
+      "preimage_hex": "0000000000000021545255454f50454e5f44495350415443485f5245434f52445f454e5452595f56310000000000000018747275656f70656e2d7068617365312d766563746f722d31000000000000000400000001000000000000002014bc7aeea995cfb037517220d0e981df255def7318b07ac0cba6ad82e3ac7ccf000000000000002033f1a382569171e2074fd3d53de747784a756544636a87be94ed84e7114349760000000000000020bd59143d424960f40625d87454e84f814eb973043493163ff05dd32bba197c0000000000000000207d21bab86eafa4c52f3ea4bcfcda977c84f8b72efd7a59dd9398ed7cae8ec777"
     },
     {
       "contract_section": "Phase 1 consumer conformance",

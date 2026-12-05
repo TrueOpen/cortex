@@ -77,11 +77,12 @@ func TestDigestMatchesWireVectors(t *testing.T) {
 			t.Fatalf("%s: digest %x, want %s", row.Name, got, row.DigestHex)
 		}
 	}
-	// wire b30fba8 publishes exactly 21 message rows (19 plus two more
-	// DispatchInputResponseV1 chunks); a change in that count is a fixture
-	// change this test must be revisited for.
-	if len(rows) != 21 {
-		t.Fatalf("%d message vectors checked, want 21", len(rows))
+	// wire 30d1b61 publishes exactly 22 message rows: the 21 of b30fba8 and
+	// the node inventory report that release adds. A change in that count is a
+	// fixture change this test must be revisited for, because a row that
+	// quietly stopped being published would leave its message unchecked.
+	if len(rows) != 22 {
+		t.Fatalf("%d message vectors checked, want 22", len(rows))
 	}
 }
 

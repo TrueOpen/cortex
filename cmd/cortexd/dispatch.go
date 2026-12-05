@@ -33,7 +33,7 @@ func wireDispatchRunnerConfig(cfg *daemon.TaskRunnerConfig, rt *daemon.Runtime) 
 	return link
 }
 
-func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.TaskRunner, ev *evidence.Store) (*daemon.DispatchPlane, error) {
+func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.TaskRunner, ev *evidence.Store, diffusion *daemon.DiffusionWorker) (*daemon.DispatchPlane, error) {
 	chain, ok := rt.Dependencies.Keeper.(daemon.DispatchPlaneChain)
 	if !ok {
 		return nil, fmt.Errorf("dispatch.builders needs a Keeper client that serves the Phase 1 dispatch reads")
@@ -77,7 +77,7 @@ func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.Task
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, FeeDenom: cfg.Tx.FeeDenom,
 		Profiles: profiles, Dispatch: cfg.Dispatch, Capacity: capacity,
 		Local: rt.HandraiseLocal(), Anchor: daemon.AnchorProberOf(rt.Dependencies.Model), AnchorAdmission: rt.AnchorAdmission(), ChainPause: pause,
-		Panel: panel, AuditOnly: cfg.AuditOnly(),
+		Panel: panel, AuditOnly: cfg.AuditOnly(), Diffusion: diffusion,
 		Sign: rt.DispatchSigner(), Submitter: submitter,
 		HandraiseChain: chain, DispatchChain: chain, VerifierChain: chain, OmissionChain: chain,
 		Rosters: rt.DispatchRosters(),

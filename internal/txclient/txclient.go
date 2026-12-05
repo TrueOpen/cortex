@@ -32,6 +32,12 @@ const (
 	MsgSubmitVerifyResult Kind = "/task.v1.MsgSubmitVerifyResult"
 	MsgSettleTask         Kind = "/task.v1.MsgSettleTask"
 	MsgSweepDeadline      Kind = "/task.v1.MsgSweepDeadline"
+	// MsgSubmitAnchorOpening is the winner Worker's one submission for a
+	// sampled task of anchor commitment schema version 3. It records the
+	// opening's hash, size and location and where the order input is served,
+	// and the chain writes the proof members from it, so the panel starts.
+	// MsgSubmitAnchorProof is refused for version 3.
+	MsgSubmitAnchorOpening Kind = "/task.v1.MsgSubmitAnchorOpening"
 )
 
 // PhaseOneMsgKinds are the Msgs Phase 1 dispatch submits under this node's
@@ -102,7 +108,8 @@ func (k Kind) Valid() bool {
 		MsgSubmitVerifyResult,
 		MsgReportDataUnavailable,
 		MsgSettleTask,
-		MsgSweepDeadline:
+		MsgSweepDeadline,
+		MsgSubmitAnchorOpening:
 		return true
 	default:
 		return isDispatchKind(k)
