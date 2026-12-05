@@ -114,20 +114,25 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if err != nil {
 		return Vote{}, err
 	}
+	// The receipt's output_hash always goes to the checker: check 7 compares it
+	// with the file hash the opening commits, and a mismatch is a REJECT the
+	// Worker signed, whether or not any Task Builder serves the delivered file.
 	verifyTask := VerifyTask{
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
 		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
-		Steps: []uint64{sampled[0], sampled[1]}, Label: task.TaskID,
+		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
+		Steps:          []uint64{sampled[0], sampled[1]}, Label: task.TaskID,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
-	// step and frame checks have passed.
+	// step, frame and receipt hash checks have passed. Only a file matching
+	// output_hash is handed over.
 	if delivered, err := material.Delivered(ctx); err == nil && sha256.Sum256(delivered) == task.OutputHash {
 		path, err := store.Put(task.TaskID+".bin", delivered)
 		if err != nil {
 			return Vote{}, err
 		}
-		verifyTask.Delivered, verifyTask.ReceiptFileSHA = path, hex.EncodeToString(task.OutputHash[:])
+		verifyTask.Delivered = path
 	}
 	result, err := checker.Verify(ctx, request.Model, verifyTask)
 	if err != nil {
@@ -138,10 +143,10 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 
 // PanelVote turns the checker's verdict into the reveal of §7.
 //
-// A REJECT from the replay marks the differing position REJECT, a checked
-// equal one PASS and one the member never reached NO_VERDICT; a REJECT from
-// any other check marks both positions NO_VERDICT, because neither was
-// judged. A PASS has reached both, so both are PASS.
+// A REJECT from the replay (checker kind "steps") marks the differing
+// position REJECT, a checked equal one PASS and one the member never reached
+// NO_VERDICT; a REJECT from any other check marks both positions NO_VERDICT,
+// because neither was judged by it, whatever the replay map says. A PASS has reached both, so both are PASS.
 //
 // VERIFIER_FAIL is the member's own failure: it must not reveal at all, and
 // stays out of the round rather than voting that the Worker was fine or not.
@@ -169,7 +174,14 @@ func PanelVote(result VerifyResult, positions [2]uint64, steps uint64) (Vote, er
 	vote := Vote{Verdict: outcome, Positions: make([]PositionVerdict, 0, 2)}
 	for i, position := range positions {
 		verdict := Passed
-		if outcome == WorkerFailed {
+		switch {
+		case outcome == WorkerFailed && result.Kind != replayKind:
+			// A REJECT decided by any check other than the replay (the
+			// opening, its structure, the frames or the delivered file)
+			// judged neither position, even when the replay ran and matched
+			// before it: both are NO_VERDICT (§7).
+			verdict = NoConsensus
+		case outcome == WorkerFailed:
 			// Absent is not false: a step the member never reached is
 			// unjudged, and claiming it passed or failed would be a claim the
 			// member cannot back.
@@ -195,6 +207,10 @@ func abstain(kind string) (Vote, error) {
 	}
 	return Vote{Verdict: NoConsensus, AbstainReason: reason}, nil
 }
+
+// replayKind is the checker kind of a REJECT decided by the two sampled
+// steps, the only REJECT whose positions are judged one by one (§7 check 5).
+const replayKind = "steps"
 
 // ReasonRequestInvalid is the checker kind whose abstain reason is
 // REQUEST_INVALID, reused for the two refusals a member makes before the

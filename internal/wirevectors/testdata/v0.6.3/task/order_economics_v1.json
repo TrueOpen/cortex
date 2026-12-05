@@ -6,7 +6,8 @@
     "verify_ratio_bps is the model profile PricingProfile.verify_ratio_bps (1..10000 on a registered profile). max_output_tokens is TaskOrderV3.generation_params.max_output_tokens. All amounts are canonical unsigned decimal strings: no sign, no leading zero, at most u64.",
     "The order is rejected when price_bid is not canonical or is zero, when either step overflows u64, when order_value is zero, or when order_value + tx_fee_reserve overflows u64 or exceeds max_fee. After this derivation the Keeper also rejects an order_value below the profile PricingProfile.min_order_value; that check needs profile state and is not part of these cases.",
     "max_output_tokens and every amount are written as decimal strings because several cases exceed 2^53. All amounts are in the chain business_denom (hub.v1 Params phase0.business_denom); the order carries no denomination.",
-    "reason is the Node error text at the time the vector was produced. It is informative: match on expect, not on the text."
+    "reason is the Node error text at the time the vector was produced. It is informative: match on expect, not on the text.",
+    "Under fee rule 3 max_fee must also cover routing_fee_max and model_revenue_max. These cases hold both rates at zero, so both maxima are zero and the inequality is the one stated above; non-zero rates are covered by task/revenue_split_v1.json."
   ],
   "cases": [
     {

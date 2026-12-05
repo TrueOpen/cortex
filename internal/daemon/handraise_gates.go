@@ -137,6 +137,9 @@ type handraiseGates struct {
 	// drain it is local and read every pass, and only when an otherwise
 	// eligible Profile requires kind 5.
 	admission *AnchorAdmission
+	// diffusion serves image and video profiles (nil: every such Profile is
+	// left out).
+	diffusion *DiffusionWorker
 
 	// Only the evaluating goroutine touches these.
 	facts        *chainFacts
@@ -415,6 +418,11 @@ func (g *handraiseGates) support(ctx context.Context, height uint64, bond chainc
 	// so the Profile is left out (and logged by logEligible) rather than kept.
 	// A probe the engine did not answer (ErrAnchorCommitProbeFailed) is a
 	// failed read, and readProfiles keeps the Profile as it was offered.
+	// A diffusion Profile is served by the step checker: it is left out
+	// unless this node is configured for its registry entry.
+	if err := diffusionCapabilityProblem(g.diffusion, scope.Profile); err != nil {
+		return false, err
+	}
 	return profileRequiresAnchorOpening(scope.Profile), anchorCapabilityProblem(ctx, g.anchor, scope.Profile)
 }
 

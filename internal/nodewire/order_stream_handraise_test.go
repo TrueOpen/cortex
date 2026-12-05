@@ -351,3 +351,37 @@ func TestTaskOrderV3RefusesNonPlaintextOrders(t *testing.T) {
 		}
 	}
 }
+
+// VIDEO_GENERATION (7) is a task type a diffusion profile declares (wire
+// ANCHOR_DIFFUSION_STEP_SAMPLING_V1): an order for it hashes like any other,
+// and a task type past the enum is still refused.
+func TestTaskOrderV3AcceptsTheVideoTaskType(t *testing.T) {
+	data, err := wirevectors.File("task/task_order_v3.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []orderVector `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	order := parseTaskOrderV3(t, file.Vectors[0])
+	text, err := nodewire.TaskOrderV3Hash(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, taskType := range []uint32{5, 7} {
+		o := order
+		o.TaskType = taskType
+		digest, err := nodewire.TaskOrderV3Hash(o)
+		if err != nil || digest == text {
+			t.Errorf("task type %d: digest %s, %v", taskType, digest, err)
+		}
+	}
+	o := order
+	o.TaskType = 8
+	if _, err := nodewire.TaskOrderV3Hash(o); err == nil {
+		t.Error("task type 8 was hashed")
+	}
+}

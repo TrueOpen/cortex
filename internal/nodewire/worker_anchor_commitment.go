@@ -23,6 +23,13 @@ const (
 	// such a Profile is the V1 commitment, schema_version 1 in the preimage
 	// (node x/shared/types/evidence.go).
 	WorkerAnchorCommitmentSchemaVersionV2 uint32 = 2
+	// WorkerAnchorCommitmentSchemaVersionV3 is the diffusion step sampling
+	// audit (wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1): the only requirement of a
+	// DIFFUSION_STEP_SAMPLE_V1 Profile, whose receipt commitment is the step
+	// checker's Merkle root over the denoiser outputs and the delivered file.
+	// It is deliberately not an IsWorkerAnchorCommitmentSchemaVersion value:
+	// the text anchor path (sidecar, commitment V1) never serves it.
+	WorkerAnchorCommitmentSchemaVersionV3 uint32 = 3
 )
 
 // IsWorkerAnchorCommitmentSchemaVersion reports whether version is an anchor

@@ -289,6 +289,17 @@ health:
 #     # offered to any Builder and every order is refused. The node keeps its
 #     # Builder streams and raises its hand for panel rounds.
 #     only: false
+#     # The image and video step checker (ivc). With registry_file and
+#     # registry_sha256 (the manifest's ivc_registry file and hash) the node
+#     # judges a diffusion round itself; without them those rounds are left to
+#     # the spool program like every other kind.
+#     checker:
+#       program: python3
+#       args: ["-m", "ivc"]
+#       registry_dir: /etc/cortex/ivc
+#       work_dir: /var/lib/cortex/ivc-work
+#       registry_file: /etc/cortex/ivc/registry.json
+#       registry_sha256: <64 hex>
 # Display-only GPU inventory reported to the Builders (wire
 # docs/NODE_INVENTORY_REPORT.md). Off by default; never affects readiness.
 # inventory:
@@ -298,3 +309,27 @@ health:
 #   region: ""                   # upper-case ISO 3166-1 alpha-2, e.g. SG
 #   refresh_interval_ms: 3600000 # how often the GPUs are read again
 #   validity_blocks: 1800        # 2..14400; re-signed at half of it
+# Image and video orders (runtime class DIFFUSION_STEP_SAMPLE_V1, anchor
+# commitment schema version 3; wire docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md).
+# The node generates through the step checker's worker service
+#   python -m ivc.service --role worker --reg <dir> --model <entry> --store <dir> --listen 127.0.0.1:8090
+# uploads the delivered file with its signed receipt to the Task Builders and,
+# when the task is sampled, records the opening on chain and serves the opening
+# file and the order input itself at
+#   <data_public_base_url>/opening/<task id>   opening_uri
+#   <data_public_base_url>/input/<task id>     anchor_commit_uri
+# A sampled task whose files cannot be fetched is the Worker's timeout, so the
+# data endpoint must be reachable by every panel member until the audit is
+# final. When the service descriptor publishes an ANCHOR_DA endpoint the chain
+# freezes it as the audit's da_uri_prefix, and data_public_base_url must start
+# with it. The profile must also be in local_identity.supported_model_profiles.
+# Off by default.
+# diffusion:
+#   service_url: http://127.0.0.1:8090
+#   registry_path: /etc/cortex/ivc/registry.json   # the manifest's ivc_registry file
+#   registry_sha256: <64 hex>                       # the manifest's registry_sha256
+#   state_dir: /var/lib/cortex/diffusion            # survives restarts
+#   data_listen: 0.0.0.0:8095
+#   data_public_base_url: https://worker.example.org/ivc
+#   generate_timeout_ms: 1800000
+#   opening_poll_ms: 5000

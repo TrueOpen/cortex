@@ -19,6 +19,7 @@ func currentProfileSnapshotFromWire(profile *hubv1.ProfileState) CurrentProfileS
 			EvidenceKind:            int32(requirement.GetEvidenceKind()),
 			CommitmentSchemaVersion: requirement.GetCommitmentSchemaVersion(),
 			MaxEncodedSizeBytes:     NewUint64String(requirement.GetMaxEncodedSizeBytes()),
+			RegistrationHash:        hex.EncodeToString(requirement.GetRegistrationHash()),
 		}
 	}
 	verification := profile.GetVerificationProfile()

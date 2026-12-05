@@ -70,7 +70,7 @@ type vectorSet struct {
 
 var releasedSet = vectorSet{
 	fs: released, dir: "testdata/v0.6.3", version: WireVersion,
-	manifestSum: "f4d6a0c850c08ab8faa4464b01c7f61a855a7a6b00d656959f9c4915c94e30f7",
+	manifestSum: "03d04ed0145603df89e5067edba71a4270870c6f6d9ba1b07ff5f14323edaf09",
 }
 
 var prereleaseSet = vectorSet{

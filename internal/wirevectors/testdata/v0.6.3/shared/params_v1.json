@@ -1,6 +1,7 @@
 {
   "notes": [
     "HubParamsV2 includes the ModelParamsV1 parser allowlists and hard caps.",
+    "HubParamsV2 includes DispatchWeightParamsV1: candidate weight rule, performance scoring, per-duty penalty factors and admission without a bond. Field 17 is framed for every body, so this addition changes the TRUEOPEN_HUB_PARAMS_V2 commitment. Its values are the starting values an upgrade writes and conformance examples, not calibrated network defaults; the group has no unset state.",
     "TaskParamsV1 reserves encryption and Verifier value-evidence limits while enforcing a 256-byte output frame minimum.",
     "The H_FIELDS parameter commitments include every nested field and retain cross-chain and version replay separation.",
     "leaf_accounting counts the params message tree, the vector's params frame: a non-frame field is a scalar; a frame whose first child is element_count is one repeated field, and that element_count is not a scalar; any other frame below the root is a submessage.",
@@ -9,7 +10,8 @@
     "Dispatch field 23 freezes the governed order lifetime. It changes TaskParamsV1 commitments; all coordinated fresh-genesis consumers must regenerate.",
     "VerificationParamsV1 fields 7-13 are the anchor audit parameters (ADR-0040). The values are conformance examples, not network defaults; a zero is framed as a value. This addition changes TRUEOPEN_TASK_PARAMS_V1 commitments.",
     "VerificationParamsV1 fields 18-41 (Verifier-panel audit, late submission, batch settlement, brake, logprob variant, input token tolerance) and ServiceParamsV1 fields 23-28 (Worker bond floor, order quota, unbonding conditions, validator separation) are framed like every other field: a zero is framed as a value. The values are conformance examples, not network defaults. This addition changes TRUEOPEN_TASK_PARAMS_V1 and TRUEOPEN_HUB_PARAMS_V2 commitments.",
-    "VerificationParamsV1 fields 42-43 (two-step anchor sampling: list window and the number of block beacons aggregated for the position draw) are framed like every other field: a zero is framed as a value. The values are conformance examples, not network defaults. This addition changes TRUEOPEN_TASK_PARAMS_V1 commitments."
+    "VerificationParamsV1 fields 42-43 (two-step anchor sampling: list window and the number of block beacons aggregated for the position draw) are framed like every other field: a zero is framed as a value. The values are conformance examples, not network defaults. This addition changes TRUEOPEN_TASK_PARAMS_V1 commitments.",
+    "TaskFeeParamsV1 fields 8-9 (routing_fee_bps, model_revenue_bps) are framed only when the body's own fee_rule_version is 3. task_params_v1 is a version 3 body. task_params_v1_fee_rule_2 is the version 2 body of a historical parameter row: its fee frame holds fields 1-7, and its preimage and digest are the ones the version 2 body was published with before the two fields existed. The rates are conformance examples, not network defaults. This addition changes the task_params_v1 commitment."
   ],
   "schema": "trueopen-params-domains-v1",
   "source": "Hub and Task parameter commitment wire contract",
@@ -17,7 +19,7 @@
     {
       "chain_id": "trueopen-hub-params-v2-vector-1",
       "contract_section": "Public wire fixture testdata/v1/shared/params_v1.json",
-      "digest_hex": "61be4bcf1edfe1211378a927b018b6c55a55cbd5f10eb823fc1a9b9e0c3d3542",
+      "digest_hex": "146d5e9ddcad18b7739243b13010a5e613c11062be1067ab22baa32de8b7f3cd",
       "domain": "TRUEOPEN_HUB_PARAMS_V2",
       "fields": [
         {
@@ -995,6 +997,192 @@
               ],
               "name": "model",
               "type": "frame"
+            },
+            {
+              "name": "dispatch_weight",
+              "type": "frame",
+              "fields": [
+                {
+                  "name": "weight_rule_version",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "stakeless_admission",
+                  "type": "bool",
+                  "bool": false
+                },
+                {
+                  "name": "score_floor_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "worker_reject_weight_ppm",
+                  "type": "uint32",
+                  "value": 400000
+                },
+                {
+                  "name": "worker_speed_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "worker_volume_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "worker_seniority_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "verifier_reliability_weight_ppm",
+                  "type": "uint32",
+                  "value": 400000
+                },
+                {
+                  "name": "verifier_response_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "verifier_audited_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "verifier_seniority_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "performance_day_blocks",
+                  "type": "uint64",
+                  "value": 86400
+                },
+                {
+                  "name": "rate_smoothing_count",
+                  "type": "uint32",
+                  "value": 20
+                },
+                {
+                  "name": "speed_smoothing_orders",
+                  "type": "uint32",
+                  "value": 100
+                },
+                {
+                  "name": "effective_week_min_settled",
+                  "type": "uint32",
+                  "value": 20
+                },
+                {
+                  "name": "anchor_verifier_effective_week_min_settled",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "seniority_full_weeks",
+                  "type": "uint32",
+                  "value": 12
+                },
+                {
+                  "name": "newbie_full_count",
+                  "type": "uint32",
+                  "value": 1000
+                },
+                {
+                  "name": "newbie_ramp_count",
+                  "type": "uint32",
+                  "value": 1000
+                },
+                {
+                  "name": "anchor_verifier_newbie_full_count",
+                  "type": "uint32",
+                  "value": 50
+                },
+                {
+                  "name": "anchor_verifier_newbie_ramp_count",
+                  "type": "uint32",
+                  "value": 50
+                },
+                {
+                  "name": "penalty_cheat_ppm",
+                  "type": "uint32",
+                  "value": 500000
+                },
+                {
+                  "name": "penalty_jail_tier1_ppm",
+                  "type": "uint32",
+                  "value": 850000
+                },
+                {
+                  "name": "penalty_jail_tier2_ppm",
+                  "type": "uint32",
+                  "value": 700000
+                },
+                {
+                  "name": "penalty_jail_tier3_ppm",
+                  "type": "uint32",
+                  "value": 550000
+                },
+                {
+                  "name": "recovery_jail_units",
+                  "type": "uint32",
+                  "value": 1000
+                },
+                {
+                  "name": "recovery_cheat_units",
+                  "type": "uint32",
+                  "value": 10000
+                },
+                {
+                  "name": "anchor_verifier_recovery_unit",
+                  "type": "uint32",
+                  "value": 20
+                },
+                {
+                  "name": "collision_window_blocks",
+                  "type": "uint64",
+                  "value": 10
+                },
+                {
+                  "name": "unstaked_inflight_cap",
+                  "type": "uint32",
+                  "value": 300
+                },
+                {
+                  "name": "unstaked_slot_share_ppm",
+                  "type": "uint32",
+                  "value": 250000
+                },
+                {
+                  "name": "max_candidate_slot_waitlist_scan_per_release",
+                  "type": "uint32",
+                  "value": 32
+                },
+                {
+                  "name": "max_jail_migration_items_per_block",
+                  "type": "uint32",
+                  "value": 64
+                },
+                {
+                  "name": "unstaked_slot_idle_blocks",
+                  "type": "uint64",
+                  "value": 604800
+                },
+                {
+                  "name": "unstaked_idle_exit_blocks",
+                  "type": "uint64",
+                  "value": 2592000
+                },
+                {
+                  "name": "max_idle_exit_items_per_block",
+                  "type": "uint32",
+                  "value": 64
+                }
+              ]
             }
           ],
           "name": "params",
@@ -1003,27 +1191,27 @@
       ],
       "framing": "H_FIELDS_V1",
       "leaf_accounting": {
+        "submessages": 35,
         "repeated": 5,
-        "scalars": 141,
-        "submessages": 34
+        "scalars": 177
       },
       "name": "hub_params_v2",
       "params_version": 7,
-      "preimage_hex": "0000000000000016545255454f50454e5f4855425f504152414d535f5632000000000000001f747275656f70656e2d6875622d706172616d732d76322d766563746f722d310000000000000008000000000000000700000000000008d20000000000000004000000020000000000000030000000000000000800000000039ada00000000000000000800000000000000050000000000000008000000000000006400000000000000ac0000000000000004000000020000000000000004000000020000000000000004000000020000000000000004000000030000000000000004000001000000000000000004000001000000000000000004000001000000000000000008000000000010000000000000000000040000001e00000000000000040000001e000000000000000400000020000000000000000400000020000000000000000400000100000000000000000400000020000000000000007c0000000000000004000010000000000000000004000002000000000000000008000000000000006400000000000000040000040000000000000000040000002000000000000000040000001e00000000000000040000001e0000000000000004000000200000000000000004000000640000000000000004000003e800000000000001aa00000000000000080000000000049d40000000000000000800000000000000640000000000000004000000100000000000000008000000000000ec4000000000000000040000002000000000000000040000000100000000000000040000000300000000000000040000001000000000000000080000000000004000000000000000000400000200000000000000000400000040000000000000000f00000000000000073130303030303000000000000000080000000000093a8000000000000000040000001000000000000000040000040000000000000000080000000000093a8000000000000000040000010000000000000000040000012c000000000000000d000000000000000531353030300000000000000004000004000000000000000004000027100000000000000008000000000000006400000000000000040000000700000000000000040000059400000000000000010100000000000000010100000000000000010100000000000000370000000000000004000000010000000000000023000000000000000400000002000000000000000f000000000000000731303030303030000000000000008800000000000000040000000f00000000000000080000000000000064000000000000000800000000000000050000000000000008000000000000000200000000000000040000001e00000000000000040000001e00000000000000040000002000000000000000080000000000093a8000000000000000040000010000000000000000040000008000000000000000c4000000000000000400000100000000000000006a000000000000000400000004000000000000000f000000000000000731303030303030000000000000000f000000000000000735303030303030000000000000001000000000000000083130303030303030000000000000001000000000000000083530303030303030000000000000000900000000000000013100000000000000040000001e00000000000000040000040000000000000000040000001e0000000000000009000000000000000131000000000000009800000000000000080000000000000064000000000000000400000001000000000000000800000000000000640000000000000008000000000000ec400000000000000008000000000000ec4000000000000000080000000000093a8000000000000000040000040000000000000000040000040000000000000000040000040000000000000000040000040000000000000000040000002000000000000000980000000000000008000000000000ec40000000000000000400000020000000000000000f000000000000000731303030303030000000000000000f0000000000000007313030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a313030303030303030300000000000000038000000000000000400000400000000000000000800000000001000000000000000000008000000000000ec4000000000000000040000002000000000000000400000000000000004000004000000000000000004000003e80000000000000008000000000040000000000000000000040001000000000000000000040000271000000000000000440000000000000004000f424000000000000000040000000a0000000000000004000003e8000000000000000800000000000000010000000000000008ffffffffffffffff00000000000000540000000000000008000000000000ec40000000000000000800000000000004000000000000000004000001000000000000000008000000000000000000000000000000040000040000000000000000040000001e000000000000009b000000000000000975747275656f70656e000000000000000575626f6e640000000000000007313030303030300000000000000001000000000000000009000000000000000130000000000000000800000000000000010000000000000008000000000000000100000000000000080000000000000001000000000000000c0000000000000004000000000000000000000008000000000098968000000000000000850000000000000015000000000000000d313030303030303030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a3130303030303030303000000000000000040000001e0000000000000004000001000000000000000004000027100000000000000008000000000098968000000000000000a0000000000000000c000000000000000400000000000000000000000c0000000000000004000000000000000000000004000000800000000000000004000000800000000000000004000000400000000000000004000000200000000000000004000008000000000000000004000000800000000000000004000000400000000000000004000000ff000000000000000400000020000000000000000400000800",
-      "preimage_size_bytes": 2351,
+      "preimage_hex": "0000000000000016545255454f50454e5f4855425f504152414d535f5632000000000000001f747275656f70656e2d6875622d706172616d732d76322d766563746f722d31000000000000000800000000000000070000000000000a970000000000000004000000020000000000000030000000000000000800000000039ada00000000000000000800000000000000050000000000000008000000000000006400000000000000ac0000000000000004000000020000000000000004000000020000000000000004000000020000000000000004000000030000000000000004000001000000000000000004000001000000000000000004000001000000000000000008000000000010000000000000000000040000001e00000000000000040000001e000000000000000400000020000000000000000400000020000000000000000400000100000000000000000400000020000000000000007c0000000000000004000010000000000000000004000002000000000000000008000000000000006400000000000000040000040000000000000000040000002000000000000000040000001e00000000000000040000001e0000000000000004000000200000000000000004000000640000000000000004000003e800000000000001aa00000000000000080000000000049d40000000000000000800000000000000640000000000000004000000100000000000000008000000000000ec4000000000000000040000002000000000000000040000000100000000000000040000000300000000000000040000001000000000000000080000000000004000000000000000000400000200000000000000000400000040000000000000000f00000000000000073130303030303000000000000000080000000000093a8000000000000000040000001000000000000000040000040000000000000000080000000000093a8000000000000000040000010000000000000000040000012c000000000000000d000000000000000531353030300000000000000004000004000000000000000004000027100000000000000008000000000000006400000000000000040000000700000000000000040000059400000000000000010100000000000000010100000000000000010100000000000000370000000000000004000000010000000000000023000000000000000400000002000000000000000f000000000000000731303030303030000000000000008800000000000000040000000f00000000000000080000000000000064000000000000000800000000000000050000000000000008000000000000000200000000000000040000001e00000000000000040000001e00000000000000040000002000000000000000080000000000093a8000000000000000040000010000000000000000040000008000000000000000c4000000000000000400000100000000000000006a000000000000000400000004000000000000000f000000000000000731303030303030000000000000000f000000000000000735303030303030000000000000001000000000000000083130303030303030000000000000001000000000000000083530303030303030000000000000000900000000000000013100000000000000040000001e00000000000000040000040000000000000000040000001e0000000000000009000000000000000131000000000000009800000000000000080000000000000064000000000000000400000001000000000000000800000000000000640000000000000008000000000000ec400000000000000008000000000000ec4000000000000000080000000000093a8000000000000000040000040000000000000000040000040000000000000000040000040000000000000000040000040000000000000000040000002000000000000000980000000000000008000000000000ec40000000000000000400000020000000000000000f000000000000000731303030303030000000000000000f0000000000000007313030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a313030303030303030300000000000000038000000000000000400000400000000000000000800000000001000000000000000000008000000000000ec4000000000000000040000002000000000000000400000000000000004000004000000000000000004000003e80000000000000008000000000040000000000000000000040001000000000000000000040000271000000000000000440000000000000004000f424000000000000000040000000a0000000000000004000003e8000000000000000800000000000000010000000000000008ffffffffffffffff00000000000000540000000000000008000000000000ec40000000000000000800000000000004000000000000000004000001000000000000000008000000000000000000000000000000040000040000000000000000040000001e000000000000009b000000000000000975747275656f70656e000000000000000575626f6e640000000000000007313030303030300000000000000001000000000000000009000000000000000130000000000000000800000000000000010000000000000008000000000000000100000000000000080000000000000001000000000000000c0000000000000004000000000000000000000008000000000098968000000000000000850000000000000015000000000000000d313030303030303030303030300000000000000012000000000000000a313030303030303030300000000000000012000000000000000a3130303030303030303000000000000000040000001e0000000000000004000001000000000000000004000027100000000000000008000000000098968000000000000000a0000000000000000c000000000000000400000000000000000000000c0000000000000004000000000000000000000004000000800000000000000004000000800000000000000004000000400000000000000004000000200000000000000004000008000000000000000004000000800000000000000004000000400000000000000004000000ff00000000000000040000002000000000000000040000080000000000000001bd000000000000000400000001000000000000000100000000000000000400030d40000000000000000400061a80000000000000000400030d40000000000000000400030d40000000000000000400030d40000000000000000400061a80000000000000000400030d40000000000000000400030d40000000000000000400030d400000000000000008000000000001518000000000000000040000001400000000000000040000006400000000000000040000001400000000000000040000000100000000000000040000000c0000000000000004000003e80000000000000004000003e800000000000000040000003200000000000000040000003200000000000000040007a1200000000000000004000cf8500000000000000004000aae600000000000000004000864700000000000000004000003e80000000000000004000027100000000000000004000000140000000000000008000000000000000a00000000000000040000012c00000000000000040003d09000000000000000040000002000000000000000040000004000000000000000080000000000093a8000000000000000080000000000278d00000000000000000400000040",
+      "preimage_size_bytes": 2804,
       "producer": "HubParamsHashV2",
       "proto_message": "hub.v1.HubParamsV2",
       "replay": [
         {
           "chain_id": "trueopen-hub-params-v2-vector-2",
-          "digest_hex": "66765f2a8e4e7b772208cd47fb52680571faf58a9463e34bfbff43f16698d864",
+          "digest_hex": "6b6fe6807b1e20632eff9c663fc67247bed24567718336e62620b0a5fe1b5dac",
           "name": "cross_chain",
           "params_version": 7,
           "reason": "the same parameter body is scoped to one chain"
         },
         {
           "chain_id": "trueopen-hub-params-v2-vector-1",
-          "digest_hex": "f3a754e0e1f2f6704ccaced575f5e24887475c27f14000e5081645d65645233f",
+          "digest_hex": "b08d697ac27daed955896e11935d6ce70a0817d02320cfdecc84aa0518b42b75",
           "name": "stale_params_version",
           "params_version": 6,
           "reason": "the same parameter body at another version is a different commitment"
@@ -1033,21 +1221,1038 @@
         {
           "bit": 0,
           "byte": 0,
-          "digest_hex": "099bf4904852d80df779a198e7c9cc0628fc4499f9736ee4cb1d23d51cb01f49",
+          "digest_hex": "0bc4a87c711cf2ed6364c3b735628d4ec5022f65a1d731ca3f5e1d77be18ea00",
           "field": 0,
           "name": "chain_id_first_byte"
         },
         {
           "bit": 0,
           "byte": 0,
-          "digest_hex": "bed80262a1ad3d4970ba3e6c28647c21af58380ecd58e9f8a985d78489b3e8fd",
+          "digest_hex": "6d4dc9caec4a4735ea1e3d60fd03423d78e56627065ff802cfb7301e75e5de59",
           "field": 1,
           "name": "params_version_first_byte"
         },
         {
           "bit": 0,
           "byte": 0,
-          "digest_hex": "67d74ce79aa142a0da359a31c9055eeb0cfc3efba56b637cb2de6300cbea2f16",
+          "digest_hex": "6d4b605b263cfdf5b38adc6fce5bb8c7630f1ad4b06adf375ff9e442edb55e44",
+          "field": 2,
+          "name": "params_frame_first_byte"
+        }
+      ]
+    },
+    {
+      "chain_id": "trueopen-task-params-v1-vector-1",
+      "contract_section": "Public wire fixture testdata/v1/shared/params_v1.json",
+      "digest_hex": "82fd6b19accebb1d654cbc9e8355c1efae5616c2e91ebb8fcfa2ac596221af18",
+      "domain": "TRUEOPEN_TASK_PARAMS_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-task-params-v1-vector-1"
+        },
+        {
+          "name": "params_version",
+          "type": "uint64",
+          "value": 7
+        },
+        {
+          "fields": [
+            {
+              "name": "schema_version",
+              "type": "uint32",
+              "value": 1
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_order_sequences_per_active_session",
+                  "type": "uint32",
+                  "value": 4096
+                },
+                {
+                  "name": "session_idle_ttl_blocks",
+                  "type": "uint64",
+                  "value": 100
+                },
+                {
+                  "name": "session_close_ttl_blocks",
+                  "type": "uint64",
+                  "value": 400000
+                },
+                {
+                  "name": "session_order_retention_blocks",
+                  "type": "uint64",
+                  "value": 60480
+                },
+                {
+                  "name": "max_session_history_prune_items_per_block",
+                  "type": "uint32",
+                  "value": 256
+                },
+                {
+                  "name": "session_terminal_summary_retention_blocks",
+                  "type": "uint64",
+                  "value": 60480
+                },
+                {
+                  "name": "max_session_terminal_summary_prune_items_per_block",
+                  "type": "uint32",
+                  "value": 256
+                },
+                {
+                  "name": "max_session_sweep_per_block",
+                  "type": "uint32",
+                  "value": 1024
+                },
+                {
+                  "name": "cancel_order_min_gas",
+                  "type": "uint64",
+                  "value": 50000
+                },
+                {
+                  "name": "max_session_key_blocks",
+                  "type": "uint64",
+                  "value": 604800
+                },
+                {
+                  "name": "session_withdraw_delay_blocks",
+                  "type": "uint64",
+                  "value": 6
+                },
+                {
+                  "name": "session_change_delay_blocks",
+                  "type": "uint64",
+                  "value": 6
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "atomic_units",
+                      "type": "string",
+                      "utf8": "100"
+                    }
+                  ],
+                  "name": "session_min_prefund",
+                  "type": "frame"
+                },
+                {
+                  "name": "max_active_sessions_per_account",
+                  "type": "uint32",
+                  "value": 1
+                }
+              ],
+              "name": "session",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "verify_open_deadline_blocks",
+                  "type": "uint64",
+                  "value": 150000
+                },
+                {
+                  "name": "commit_window_blocks",
+                  "type": "uint64",
+                  "value": 100000
+                },
+                {
+                  "name": "reveal_window_blocks",
+                  "type": "uint64",
+                  "value": 120
+                },
+                {
+                  "name": "collection_window_blocks",
+                  "type": "uint64",
+                  "value": 100200
+                },
+                {
+                  "name": "settle_margin_blocks",
+                  "type": "uint64",
+                  "value": 20
+                },
+                {
+                  "name": "self_rescue_margin_blocks",
+                  "type": "uint64",
+                  "value": 10
+                },
+                {
+                  "name": "max_deadline_sweep_per_block",
+                  "type": "uint32",
+                  "value": 1024
+                }
+              ],
+              "name": "deadlines",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_candidate_handraises_per_proposal",
+                  "type": "uint32",
+                  "value": 210
+                },
+                {
+                  "name": "max_candidate_proposal_bytes",
+                  "type": "uint64",
+                  "value": 524288
+                },
+                {
+                  "name": "max_candidate_accepted_proposals_per_stage",
+                  "type": "uint32",
+                  "value": 16
+                },
+                {
+                  "name": "max_candidate_union_members_per_stage",
+                  "type": "uint32",
+                  "value": 4096
+                },
+                {
+                  "name": "max_candidate_stage_finalize_tasks_per_block",
+                  "type": "uint32",
+                  "value": 16
+                },
+                {
+                  "name": "max_candidate_stage_finalize_members_per_block",
+                  "type": "uint32",
+                  "value": 4096
+                }
+              ],
+              "name": "proposals",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "worker_stake_weight_ppm",
+                  "type": "uint32",
+                  "value": 300000
+                },
+                {
+                  "name": "worker_performance_weight_ppm",
+                  "type": "uint32",
+                  "value": 700000
+                },
+                {
+                  "name": "verifier_stake_weight_ppm",
+                  "type": "uint32",
+                  "value": 200000
+                },
+                {
+                  "name": "verifier_performance_weight_ppm",
+                  "type": "uint32",
+                  "value": 800000
+                },
+                {
+                  "name": "verifier_candidate_ratio_ppm",
+                  "type": "uint32",
+                  "value": 100000
+                },
+                {
+                  "name": "verifier_candidate_window_min",
+                  "type": "uint32",
+                  "value": 4
+                },
+                {
+                  "name": "verifier_candidate_window_max",
+                  "type": "uint32",
+                  "value": 21
+                },
+                {
+                  "name": "selected_verifier_count",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "k_stake",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "candidate_weight_ppm_max",
+                  "type": "uint32",
+                  "value": 1000000
+                },
+                {
+                  "name": "max_weighted_draw_attempts_per_selection",
+                  "type": "uint32",
+                  "value": 64
+                }
+              ],
+              "name": "weights",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "worker_infer_timeout_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "result_reveal_missing_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "builder_fault_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "anchor_reject_slash_bps",
+                  "type": "uint32",
+                  "value": 2500
+                },
+                {
+                  "name": "anchor_verdict_window_blocks",
+                  "type": "uint64",
+                  "value": 1800
+                },
+                {
+                  "name": "anchor_audit_min_rate_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "anchor_audit_risk_margin_bps",
+                  "type": "uint32",
+                  "value": 10000
+                },
+                {
+                  "name": "anchor_open_window_blocks",
+                  "type": "uint64",
+                  "value": 1800
+                },
+                {
+                  "name": "anchor_proof_window_blocks",
+                  "type": "uint64",
+                  "value": 7200
+                },
+                {
+                  "name": "anchor_timeout_slash_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "anchor_audit_mode",
+                  "type": "uint32",
+                  "value": 2
+                },
+                {
+                  "name": "anchor_panel_size",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "anchor_panel_threshold",
+                  "type": "uint32",
+                  "value": 2
+                },
+                {
+                  "name": "anchor_panel_vote_window_blocks",
+                  "type": "uint64",
+                  "value": 7200
+                },
+                {
+                  "name": "anchor_publication_window_blocks",
+                  "type": "uint64",
+                  "value": 172800
+                },
+                {
+                  "name": "anchor_late_window_blocks",
+                  "type": "uint64",
+                  "value": 518400
+                },
+                {
+                  "name": "anchor_timeout_free_count",
+                  "type": "uint32",
+                  "value": 2
+                },
+                {
+                  "name": "anchor_timeout_rolling_window_blocks",
+                  "type": "uint64",
+                  "value": 1209600
+                },
+                {
+                  "name": "anchor_reaudit_reward_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "anchor_verifier_wrong_vote_slash_bps",
+                  "type": "uint32",
+                  "value": 2500
+                },
+                {
+                  "name": "anchor_verifier_miss_trigger_count",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "anchor_verifier_miss_window_blocks",
+                  "type": "uint64",
+                  "value": 5184000
+                },
+                {
+                  "name": "anchor_verifier_miss_slash_from_trigger",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "anchor_verifier_miss_slash_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "anchor_verifier_bond_multiple",
+                  "type": "uint32",
+                  "value": 7
+                },
+                {
+                  "name": "anchor_verifier_allowance_window_blocks",
+                  "type": "uint64",
+                  "value": 1209600
+                },
+                {
+                  "name": "anchor_brake_min_cases",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "name": "anchor_brake_multiple_x1000",
+                  "type": "uint32",
+                  "value": 3000
+                },
+                {
+                  "name": "anchor_brake_baseline_periods",
+                  "type": "uint32",
+                  "value": 7
+                },
+                {
+                  "name": "batch_settlement_period_blocks",
+                  "type": "uint64",
+                  "value": 172800
+                },
+                {
+                  "name": "batch_settlement_max_workers_per_block",
+                  "type": "uint32",
+                  "value": 20
+                },
+                {
+                  "name": "logprob_reject_slash_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "logprob_verifier_wrong_vote_slash_bps",
+                  "type": "uint32",
+                  "value": 500
+                },
+                {
+                  "name": "input_token_tolerance",
+                  "type": "uint64",
+                  "value": 8
+                },
+                {
+                  "name": "anchor_list_window_blocks",
+                  "type": "uint64",
+                  "value": 1800
+                },
+                {
+                  "name": "anchor_position_beacon_blocks",
+                  "type": "uint32",
+                  "value": 8
+                }
+              ],
+              "name": "verification",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_evidence_retention_blocks",
+                  "type": "uint64",
+                  "value": 1000
+                },
+                {
+                  "name": "max_infer_evidence_commitments_per_receipt",
+                  "type": "uint32",
+                  "value": 32
+                },
+                {
+                  "name": "max_infer_receipt_commitment_bytes",
+                  "type": "uint64",
+                  "value": 8192
+                },
+                {
+                  "name": "max_supported_evidence_schema_versions",
+                  "type": "uint32",
+                  "value": 16
+                },
+                {
+                  "name": "max_supported_leaf_ordering_versions",
+                  "type": "uint32",
+                  "value": 16
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "element_count",
+                      "type": "uint32",
+                      "value": 0
+                    }
+                  ],
+                  "name": "evidence_schema_version_supported",
+                  "type": "frame"
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "element_count",
+                      "type": "uint32",
+                      "value": 0
+                    }
+                  ],
+                  "name": "leaf_ordering_version_supported",
+                  "type": "frame"
+                },
+                {
+                  "name": "max_output_mmr_leaves",
+                  "type": "uint64",
+                  "value": 65536
+                },
+                {
+                  "name": "min_output_stream_frame_bytes",
+                  "type": "uint32",
+                  "value": 256
+                },
+                {
+                  "name": "max_worker_evidence_bytes_v1",
+                  "type": "uint64",
+                  "value": 1048576
+                },
+                {
+                  "name": "encryption_activation_height",
+                  "type": "uint64",
+                  "value": 0
+                },
+                {
+                  "name": "verifier_value_evidence_window_blocks",
+                  "type": "uint64",
+                  "value": 0
+                },
+                {
+                  "name": "max_verifier_value_evidence_positions",
+                  "type": "uint32",
+                  "value": 8
+                },
+                {
+                  "name": "max_verifier_value_evidence_bytes",
+                  "type": "uint64",
+                  "value": 262144
+                }
+              ],
+              "name": "evidence",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_task_cleanup_items_per_block",
+                  "type": "uint32",
+                  "value": 1024
+                },
+                {
+                  "name": "task_terminal_summary_retention_blocks",
+                  "type": "uint64",
+                  "value": 60480
+                },
+                {
+                  "name": "max_task_terminal_summary_prune_items_per_block",
+                  "type": "uint32",
+                  "value": 256
+                },
+                {
+                  "name": "max_epoch_task_summary_items_per_block",
+                  "type": "uint32",
+                  "value": 1024
+                },
+                {
+                  "name": "max_epoch_task_summary_support_candidates",
+                  "type": "uint32",
+                  "value": 1024
+                },
+                {
+                  "name": "max_epoch_task_summary_bytes",
+                  "type": "uint64",
+                  "value": 1048576
+                },
+                {
+                  "name": "max_task_failure_class_prune_items_per_block",
+                  "type": "uint32",
+                  "value": 256
+                }
+              ],
+              "name": "cleanup",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_batch_commit_items",
+                  "type": "uint32",
+                  "value": 512
+                },
+                {
+                  "name": "max_batch_result_items",
+                  "type": "uint32",
+                  "value": 512
+                },
+                {
+                  "name": "max_batch_commit_bytes",
+                  "type": "uint64",
+                  "value": 524288
+                },
+                {
+                  "name": "max_batch_result_bytes",
+                  "type": "uint64",
+                  "value": 524288
+                }
+              ],
+              "name": "batch",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "stop_sequence_max_items",
+                  "type": "uint32",
+                  "value": 16
+                },
+                {
+                  "name": "stop_sequence_max_bytes_each",
+                  "type": "uint32",
+                  "value": 128
+                },
+                {
+                  "name": "stop_sequence_max_total_bytes",
+                  "type": "uint32",
+                  "value": 1024
+                },
+                {
+                  "name": "stop_token_max_items",
+                  "type": "uint32",
+                  "value": 64
+                },
+                {
+                  "name": "top_k_max",
+                  "type": "uint32",
+                  "value": 1000
+                },
+                {
+                  "name": "max_output_tokens",
+                  "type": "uint64",
+                  "value": 131072
+                }
+              ],
+              "name": "generation",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "fee_rule_version",
+                  "type": "uint64",
+                  "value": 3
+                },
+                {
+                  "name": "maintenance_rate_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "fee_policy_version",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "name": "max_reimbursable_fee_per_gas_numerator",
+                  "type": "uint64",
+                  "value": 0
+                },
+                {
+                  "name": "max_reimbursable_fee_per_gas_denominator",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "atomic_units",
+                      "type": "string",
+                      "utf8": "0"
+                    }
+                  ],
+                  "name": "max_reimbursement_per_tx",
+                  "type": "frame"
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "atomic_units",
+                      "type": "string",
+                      "utf8": "0"
+                    }
+                  ],
+                  "name": "max_reimbursement_per_task",
+                  "type": "frame"
+                },
+                {
+                  "name": "routing_fee_bps",
+                  "type": "uint32",
+                  "value": 30
+                },
+                {
+                  "name": "model_revenue_bps",
+                  "type": "uint32",
+                  "value": 500
+                }
+              ],
+              "name": "fee",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "max_verify_round",
+                  "type": "uint32",
+                  "value": 2
+                },
+                {
+                  "name": "max_open_round_per_task",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "challenge_verifier_count",
+                  "type": "uint32",
+                  "value": 3
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "atomic_units",
+                      "type": "string",
+                      "utf8": "0"
+                    }
+                  ],
+                  "name": "challenge_open_bond",
+                  "type": "frame"
+                },
+                {
+                  "name": "challenge_inconclusive_bond_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "challenge_fault_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "candidate_window_delay_blocks",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "name": "handraise_window_blocks",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "name": "assignment_delay_blocks",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "name": "commit_window_blocks",
+                  "type": "uint64",
+                  "value": 20
+                },
+                {
+                  "name": "reveal_window_blocks",
+                  "type": "uint64",
+                  "value": 10
+                },
+                {
+                  "name": "max_round_effect_items_per_block",
+                  "type": "uint32",
+                  "value": 1024
+                }
+              ],
+              "name": "challenge",
+              "type": "frame"
+            },
+            {
+              "fields": [
+                {
+                  "name": "record_deadline_blocks",
+                  "type": "uint64",
+                  "value": 4
+                },
+                {
+                  "name": "max_dispatch_entries_per_record",
+                  "type": "uint32",
+                  "value": 32
+                },
+                {
+                  "name": "max_dispatch_record_bytes",
+                  "type": "uint64",
+                  "value": 1048576
+                },
+                {
+                  "name": "max_skips",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "sticky_window_blocks",
+                  "type": "uint64",
+                  "value": 1
+                },
+                {
+                  "name": "sticky_max_orders",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "dispatch_compensation_claim_window_blocks",
+                  "type": "uint64",
+                  "value": 64
+                },
+                {
+                  "name": "dispatch_compensation_rebuttal_blocks",
+                  "type": "uint64",
+                  "value": 8
+                },
+                {
+                  "name": "dispatch_challenge_window_blocks",
+                  "type": "uint64",
+                  "value": 32
+                },
+                {
+                  "name": "dispatch_challenge_response_blocks",
+                  "type": "uint64",
+                  "value": 8
+                },
+                {
+                  "name": "dispatch_record_retention_blocks",
+                  "type": "uint64",
+                  "value": 128
+                },
+                {
+                  "name": "max_dispatch_roster_bytes",
+                  "type": "uint64",
+                  "value": 1048576
+                },
+                {
+                  "name": "max_pending_per_session",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "builder_max_inflight_per_session",
+                  "type": "uint32",
+                  "value": 1
+                },
+                {
+                  "name": "order_freshness_margin_blocks",
+                  "type": "uint64",
+                  "value": 2
+                },
+                {
+                  "name": "max_prerecord_output_tokens",
+                  "type": "uint64",
+                  "value": 1024
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "element_count",
+                      "type": "uint32",
+                      "value": 1
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "resource_tier",
+                          "type": "uint32",
+                          "value": 1
+                        },
+                        {
+                          "fields": [
+                            {
+                              "name": "atomic_units",
+                              "type": "string",
+                              "utf8": "100"
+                            }
+                          ],
+                          "name": "amount",
+                          "type": "frame"
+                        }
+                      ],
+                      "name": "element",
+                      "type": "frame"
+                    }
+                  ],
+                  "name": "prefill_compensation_by_model_tier",
+                  "type": "frame"
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "element_count",
+                      "type": "uint32",
+                      "value": 1
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "kind",
+                          "type": "enum",
+                          "value": 1
+                        },
+                        {
+                          "fields": [
+                            {
+                              "name": "atomic_units",
+                              "type": "string",
+                              "utf8": "100"
+                            }
+                          ],
+                          "name": "amount",
+                          "type": "frame"
+                        }
+                      ],
+                      "name": "element",
+                      "type": "frame"
+                    }
+                  ],
+                  "name": "dispatch_fault_penalty_by_kind",
+                  "type": "frame"
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "element_count",
+                      "type": "uint32",
+                      "value": 1
+                    },
+                    {
+                      "fields": [
+                        {
+                          "name": "kind",
+                          "type": "enum",
+                          "value": 1
+                        },
+                        {
+                          "name": "gas_cap",
+                          "type": "uint64",
+                          "value": 1
+                        }
+                      ],
+                      "name": "element",
+                      "type": "frame"
+                    }
+                  ],
+                  "name": "dispatch_challenge_gas_cap_by_kind",
+                  "type": "frame"
+                },
+                {
+                  "fields": [
+                    {
+                      "name": "atomic_units",
+                      "type": "string",
+                      "utf8": "100"
+                    }
+                  ],
+                  "name": "builder_compensation_account_min_balance",
+                  "type": "frame"
+                },
+                {
+                  "name": "dispatch_evidence_retention_blocks",
+                  "type": "uint64",
+                  "value": 128
+                },
+                {
+                  "name": "worker_dispatch_contradiction_slash_bps",
+                  "type": "uint32",
+                  "value": 0
+                },
+                {
+                  "name": "max_order_lifetime_blocks",
+                  "type": "uint64",
+                  "value": 120
+                }
+              ],
+              "name": "dispatch",
+              "type": "frame"
+            }
+          ],
+          "name": "params",
+          "type": "frame"
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "leaf_accounting": {
+        "repeated": 5,
+        "scalars": 151,
+        "submessages": 22
+      },
+      "name": "task_params_v1",
+      "params_version": 7,
+      "preimage_hex": "0000000000000017545255454f50454e5f5441534b5f504152414d535f56310000000000000020747275656f70656e2d7461736b2d706172616d732d76312d766563746f722d3100000000000000080000000000000007000000000000091300000000000000040000000100000000000000cf0000000000000004000010000000000000000008000000000000006400000000000000080000000000061a800000000000000008000000000000ec400000000000000004000001000000000000000008000000000000ec400000000000000004000001000000000000000004000004000000000000000008000000000000c35000000000000000080000000000093a800000000000000008000000000000000600000000000000080000000000000006000000000000000b0000000000000003313030000000000000000400000001000000000000006c000000000000000800000000000249f0000000000000000800000000000186a00000000000000008000000000000007800000000000000080000000000018768000000000000000800000000000000140000000000000008000000000000000a000000000000000400000400000000000000004c0000000000000004000000d20000000000000008000000000008000000000000000000040000001000000000000000040000100000000000000000040000001000000000000000040000100000000000000000840000000000000004000493e00000000000000004000aae60000000000000000400030d400000000000000004000c35000000000000000004000186a00000000000000004000000040000000000000004000000150000000000000004000000030000000000000004000000030000000000000004000f424000000000000000040000004000000000000001e00000000000000004000000000000000000000004000000000000000000000004000000000000000000000004000009c4000000000000000800000000000007080000000000000004000001f40000000000000004000027100000000000000008000000000000070800000000000000080000000000001c200000000000000004000001f400000000000000040000000200000000000000040000000300000000000000040000000200000000000000080000000000001c200000000000000008000000000002a3000000000000000008000000000007e900000000000000000400000002000000000000000800000000001275000000000000000004000001f40000000000000004000009c4000000000000000400000003000000000000000800000000004f1a000000000000000004000000030000000000000004000001f400000000000000040000000700000000000000080000000000127500000000000000000400000003000000000000000400000bb80000000000000004000000070000000000000008000000000002a3000000000000000004000000140000000000000004000001f40000000000000004000001f4000000000000000800000000000000080000000000000008000000000000070800000000000000040000000800000000000000d4000000000000000800000000000003e800000000000000040000002000000000000000080000000000002000000000000000000400000010000000000000000400000010000000000000000c000000000000000400000000000000000000000c0000000000000004000000000000000000000008000000000001000000000000000000040000010000000000000000080000000000100000000000000000000800000000000000000000000000000008000000000000000000000000000000040000000800000000000000080000000000040000000000000000005c0000000000000004000004000000000000000008000000000000ec400000000000000004000001000000000000000004000004000000000000000004000004000000000000000008000000000010000000000000000000040000010000000000000000380000000000000004000002000000000000000004000002000000000000000008000000000008000000000000000000080000000000080000000000000000004c0000000000000004000000100000000000000004000000800000000000000004000004000000000000000004000000400000000000000004000003e8000000000000000800000000000200000000000000000086000000000000000800000000000000030000000000000004000000000000000000000008000000000000000100000000000000080000000000000000000000000000000800000000000000010000000000000009000000000000000130000000000000000900000000000000013000000000000000040000001e0000000000000004000001f400000000000000a90000000000000004000000020000000000000004000000010000000000000004000000030000000000000009000000000000000130000000000000000400000000000000000000000400000000000000000000000800000000000000010000000000000008000000000000000100000000000000080000000000000001000000000000000800000000000000140000000000000008000000000000000a00000000000000040000040000000000000001d900000000000000080000000000000004000000000000000400000020000000000000000800000000001000000000000000000004000000010000000000000008000000000000000100000000000000040000000100000000000000080000000000000040000000000000000800000000000000080000000000000008000000000000002000000000000000080000000000000008000000000000000800000000000000800000000000000008000000000010000000000000000000040000000100000000000000040000000100000000000000080000000000000002000000000000000800000000000004000000000000000033000000000000000400000001000000000000001f000000000000000400000001000000000000000b00000000000000033130300000000000000033000000000000000400000001000000000000001f000000000000000400000001000000000000000b00000000000000033130300000000000000030000000000000000400000001000000000000001c00000000000000040000000100000000000000080000000000000001000000000000000b00000000000000033130300000000000000008000000000000008000000000000000040000000000000000000000080000000000000078",
+      "preimage_size_bytes": 2418,
+      "producer": "TaskParamsHashV1",
+      "proto_message": "task.v1.TaskParamsV1",
+      "replay": [
+        {
+          "chain_id": "trueopen-task-params-v1-vector-2",
+          "digest_hex": "1fb7222ec692779da950831f6ab8a3a11a77bd3b4758da2039ec1195b73c00cc",
+          "name": "cross_chain",
+          "params_version": 7,
+          "reason": "the same parameter body is scoped to one chain"
+        },
+        {
+          "chain_id": "trueopen-task-params-v1-vector-1",
+          "digest_hex": "37e34149c34a267def836fe45d9978f5db8b340acf392af61ba401fb7616ccfd",
+          "name": "stale_params_version",
+          "params_version": 6,
+          "reason": "the same parameter body at another version is a different commitment"
+        }
+      ],
+      "tamper": [
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "38bfb5bfa6ee3e6c4da82e7fa3e2d8215ccd589981e9f1d79d1de37ab5249e36",
+          "field": 0,
+          "name": "chain_id_first_byte"
+        },
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "fe14d45987e7c866a5bd12734e003728a6cb57a53475773eddea713adc535052",
+          "field": 1,
+          "name": "params_version_first_byte"
+        },
+        {
+          "bit": 0,
+          "byte": 0,
+          "digest_hex": "2985f92ae620c850c600d22b33a04654a7e7861a9a5c1399c53d8ecaad3e7fc5",
           "field": 2,
           "name": "params_frame_first_byte"
         }
@@ -2014,7 +3219,7 @@
         "scalars": 149,
         "submessages": 22
       },
-      "name": "task_params_v1",
+      "name": "task_params_v1_fee_rule_2",
       "params_version": 7,
       "preimage_hex": "0000000000000017545255454f50454e5f5441534b5f504152414d535f56310000000000000020747275656f70656e2d7461736b2d706172616d732d76312d766563746f722d310000000000000008000000000000000700000000000008fb00000000000000040000000100000000000000cf0000000000000004000010000000000000000008000000000000006400000000000000080000000000061a800000000000000008000000000000ec400000000000000004000001000000000000000008000000000000ec400000000000000004000001000000000000000004000004000000000000000008000000000000c35000000000000000080000000000093a800000000000000008000000000000000600000000000000080000000000000006000000000000000b0000000000000003313030000000000000000400000001000000000000006c000000000000000800000000000249f0000000000000000800000000000186a00000000000000008000000000000007800000000000000080000000000018768000000000000000800000000000000140000000000000008000000000000000a000000000000000400000400000000000000004c0000000000000004000000d20000000000000008000000000008000000000000000000040000001000000000000000040000100000000000000000040000001000000000000000040000100000000000000000840000000000000004000493e00000000000000004000aae60000000000000000400030d400000000000000004000c35000000000000000004000186a00000000000000004000000040000000000000004000000150000000000000004000000030000000000000004000000030000000000000004000f424000000000000000040000004000000000000001e00000000000000004000000000000000000000004000000000000000000000004000000000000000000000004000009c4000000000000000800000000000007080000000000000004000001f40000000000000004000027100000000000000008000000000000070800000000000000080000000000001c200000000000000004000001f400000000000000040000000200000000000000040000000300000000000000040000000200000000000000080000000000001c200000000000000008000000000002a3000000000000000008000000000007e900000000000000000400000002000000000000000800000000001275000000000000000004000001f40000000000000004000009c4000000000000000400000003000000000000000800000000004f1a000000000000000004000000030000000000000004000001f400000000000000040000000700000000000000080000000000127500000000000000000400000003000000000000000400000bb80000000000000004000000070000000000000008000000000002a3000000000000000004000000140000000000000004000001f40000000000000004000001f4000000000000000800000000000000080000000000000008000000000000070800000000000000040000000800000000000000d4000000000000000800000000000003e800000000000000040000002000000000000000080000000000002000000000000000000400000010000000000000000400000010000000000000000c000000000000000400000000000000000000000c0000000000000004000000000000000000000008000000000001000000000000000000040000010000000000000000080000000000100000000000000000000800000000000000000000000000000008000000000000000000000000000000040000000800000000000000080000000000040000000000000000005c0000000000000004000004000000000000000008000000000000ec400000000000000004000001000000000000000004000004000000000000000004000004000000000000000008000000000010000000000000000000040000010000000000000000380000000000000004000002000000000000000004000002000000000000000008000000000008000000000000000000080000000000080000000000000000004c0000000000000004000000100000000000000004000000800000000000000004000004000000000000000004000000400000000000000004000003e800000000000000080000000000020000000000000000006e000000000000000800000000000000020000000000000004000000000000000000000008000000000000000100000000000000080000000000000000000000000000000800000000000000010000000000000009000000000000000130000000000000000900000000000000013000000000000000a90000000000000004000000020000000000000004000000010000000000000004000000030000000000000009000000000000000130000000000000000400000000000000000000000400000000000000000000000800000000000000010000000000000008000000000000000100000000000000080000000000000001000000000000000800000000000000140000000000000008000000000000000a00000000000000040000040000000000000001d900000000000000080000000000000004000000000000000400000020000000000000000800000000001000000000000000000004000000010000000000000008000000000000000100000000000000040000000100000000000000080000000000000040000000000000000800000000000000080000000000000008000000000000002000000000000000080000000000000008000000000000000800000000000000800000000000000008000000000010000000000000000000040000000100000000000000040000000100000000000000080000000000000002000000000000000800000000000004000000000000000033000000000000000400000001000000000000001f000000000000000400000001000000000000000b00000000000000033130300000000000000033000000000000000400000001000000000000001f000000000000000400000001000000000000000b00000000000000033130300000000000000030000000000000000400000001000000000000001c00000000000000040000000100000000000000080000000000000001000000000000000b00000000000000033130300000000000000008000000000000008000000000000000040000000000000000000000080000000000000078",
       "preimage_size_bytes": 2394,

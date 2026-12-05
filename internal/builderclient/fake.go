@@ -169,6 +169,16 @@ func (f *FakeClient) UploadTaskResultObject(_ context.Context, _ string, req Upl
 		return TaskDataMetadata{}, fmt.Errorf("task object conflict")
 	}
 	metadata := TaskDataMetadata{Key: req.Key, SizeBytes: req.SizeBytes, MediaType: req.MediaType, Readiness: TaskDataStored}
+	if req.InferReceipt != nil {
+		// The delivered file of a version 3 task: one leaf, answered with the
+		// Builder's output_confirmation. The signature is a placeholder, as
+		// for every confirmation this fake returns.
+		metadata.OutputLeafCount = 1
+		metadata.SignedInferReceipt = req.InferReceipt
+		metadata.OutputConfirmation = &StorageConfirmation{SchemaVersion: 1, ChainID: req.Auth.ChainID, BuilderOperator: req.Auth.BuilderAddress,
+			ServiceAuthorizationNonce: 1, Key: req.Key, SizeBytes: req.SizeBytes, RetentionUntilHeight: req.Auth.ExpiresAtHeight,
+			Signature: bytes.Repeat([]byte{1}, 64)}
+	}
 	f.TaskData[req.Key] = append([]byte(nil), req.Data...)
 	if existing, ok := f.TaskDataMetadata[req.Key]; !ok || existing.Readiness != TaskDataReady {
 		f.TaskDataMetadata[req.Key] = metadata

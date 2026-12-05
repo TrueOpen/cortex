@@ -64,6 +64,78 @@ type Config struct {
 	Dispatch          DispatchConfig          `yaml:"dispatch"`
 	Verifier          VerifierConfig          `yaml:"verifier"`
 	Inventory         InventoryConfig         `yaml:"inventory"`
+	Diffusion         DiffusionConfig         `yaml:"diffusion"`
+}
+
+// DiffusionConfig lets the node work orders of an image or video profile
+// (runtime class DIFFUSION_STEP_SAMPLE_V1, anchor commitment schema version 3;
+// wire docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md) through the step checker's
+// long-running worker service (python -m ivc.service --role worker). Empty
+// service_url leaves it off, and such a profile is then neither offered nor
+// accepted.
+type DiffusionConfig struct {
+	// ServiceURL is the ivc worker service, for example http://127.0.0.1:8090.
+	ServiceURL string `yaml:"service_url"`
+	// RegistryPath is the step checker's registry.json, the file whose SHA-256
+	// the profile manifest's ivc_registry block pins, and RegistrySHA256 that
+	// SHA-256 (64 hex). The node refuses a file with another hash, and uses an
+	// entry only when its recomputed model id is the profile's
+	// registration_hash.
+	RegistryPath   string `yaml:"registry_path"`
+	RegistrySHA256 string `yaml:"registry_sha256"`
+	// StateDir keeps one record per delivered task and the openings fetched
+	// from the service for sampled ones, until their audits are final. It must
+	// survive restarts: the Worker serves the opening and the input itself.
+	StateDir string `yaml:"state_dir"`
+	// DataListen is the address the Worker's data endpoint listens on, and
+	// DataPublicBaseURL the http or https address panel members reach it at.
+	// opening_uri and anchor_commit_uri are <base>/opening/<task id> and
+	// <base>/input/<task id>. When the chain froze a da_uri_prefix for the
+	// audit (the ANCHOR_DA endpoint of the service descriptor), the base must
+	// start with it.
+	DataListen        string `yaml:"data_listen"`
+	DataPublicBaseURL string `yaml:"data_public_base_url"`
+	// GenerateTimeoutMS bounds one generate call to the service; 0 means 30
+	// minutes. The inference deadline still bounds the task.
+	GenerateTimeoutMS uint64 `yaml:"generate_timeout_ms"`
+	// OpeningPollMS is how often the audits of delivered tasks are read for
+	// sampled positions; 0 means 5000.
+	OpeningPollMS uint64 `yaml:"opening_poll_ms"`
+}
+
+// Enabled reports whether the node is configured to work diffusion orders.
+func (c DiffusionConfig) Enabled() bool { return strings.TrimSpace(c.ServiceURL) != "" }
+
+// Validate refuses a half-configured diffusion Worker: a node that offered an
+// image profile and could not serve the opening of a sampled task would be
+// timed out and slashed for it.
+func (c DiffusionConfig) Validate() error {
+	if !c.Enabled() {
+		return nil
+	}
+	var missing []string
+	for name, value := range map[string]string{
+		"registry_path": c.RegistryPath, "registry_sha256": c.RegistrySHA256, "state_dir": c.StateDir,
+		"data_listen": c.DataListen, "data_public_base_url": c.DataPublicBaseURL,
+	} {
+		if strings.TrimSpace(value) == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("diffusion needs %s", strings.Join(missing, ", "))
+	}
+	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "" {
+		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
+	}
+	for name, value := range map[string]string{"service_url": c.ServiceURL, "data_public_base_url": c.DataPublicBaseURL} {
+		parsed, err := url.Parse(value)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("diffusion.%s must be an http or https address, got %q", name, value)
+		}
+	}
+	return nil
 }
 
 // InventoryConfig is the display-only GPU inventory this node reports to its
@@ -127,6 +199,12 @@ type CheckerConfig struct {
 	// the material it checks. It is read during a round that may be open for
 	// many blocks, so it must not be a directory the system clears.
 	WorkDir string `yaml:"work_dir"`
+	// RegistryFile is the registry file the profile manifest pins and
+	// RegistrySHA256 its SHA-256. With both set the node judges a diffusion
+	// round itself (it builds the request from this file); without them those
+	// rounds are left to the spool program.
+	RegistryFile   string `yaml:"registry_file"`
+	RegistrySHA256 string `yaml:"registry_sha256"`
 }
 
 // Enabled reports whether the node is configured to run the step checker.
@@ -141,6 +219,12 @@ func (c CheckerConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.RegistryDir) == "" || strings.TrimSpace(c.WorkDir) == "" {
 		return fmt.Errorf("verifier.audit.checker needs registry_dir and work_dir")
+	}
+	if (strings.TrimSpace(c.RegistryFile) == "") != (strings.TrimSpace(c.RegistrySHA256) == "") {
+		return fmt.Errorf("verifier.audit.checker needs registry_file and registry_sha256 together")
+	}
+	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); digest != "" && (len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "") {
+		return fmt.Errorf("verifier.audit.checker.registry_sha256 must be 64 hex characters")
 	}
 	return nil
 }
@@ -1429,6 +1513,15 @@ func (c *Config) Validate() error {
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
 		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")
+	}
+	if err := c.Diffusion.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {
+		problems = append(problems, "diffusion needs tx.enabled: this node records a sampled task's opening on chain itself")
+	}
+	if c.Diffusion.Enabled() && c.Verifier.Audit.Only {
+		problems = append(problems, "diffusion configures a Worker and verifier.audit.only runs no Worker")
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Only {
 		problems = append(problems, "verifier.audit.only needs verifier.audit.enabled")

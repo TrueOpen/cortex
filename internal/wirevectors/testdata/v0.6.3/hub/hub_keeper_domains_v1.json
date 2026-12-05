@@ -348,6 +348,33 @@
       "name": "treasury_spend_v1",
       "preimage_hex": "000000000000001a545255454f50454e5f54524541535552595f5350454e445f56310000000000000012747275656f70656e2d666978747572652d310000000000000008000000000001606200000000000000040000000200000000000000142d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d00000000000000110000000000000009313233343536373839000000000000000400000003000000000000000800000000000aaec4000000000000000800000000000ab1e4",
       "producer": "treasurySpendActionDigest"
+    },
+    {
+      "contract_section": "Public wire fixture testdata/v1/hub/hub_keeper_domains_v1.json",
+      "digest_hex": "e6122e05048d72b705853731c69e40b6dbad9575d3c34cf14c3ad2bc119e288a",
+      "domain": "TRUEOPEN_PERF_BUCKET_V1",
+      "fields": [
+        {
+          "hex": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+          "name": "model_id",
+          "type": "bytes"
+        },
+        {
+          "name": "resource_tier",
+          "type": "uint32",
+          "value": 2
+        },
+        {
+          "name": "verification_mode",
+          "type": "uint32",
+          "value": 2
+        }
+      ],
+      "framing": "H_FIELDS_V1",
+      "name": "perf_bucket_v1",
+      "preimage_hex": "0000000000000017545255454f50454e5f504552465f4255434b45545f563100000000000000204d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d000000000000000400000002000000000000000400000002",
+      "preimage_size_bytes": 95,
+      "producer": "PerformanceBucketID"
     }
   ]
 }

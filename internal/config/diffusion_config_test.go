@@ -1,0 +1,95 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func validWithDiffusion(t *testing.T, block string) string {
+	t.Helper()
+	body, err := os.ReadFile("testdata/valid.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, append(body, []byte("\ndiffusion:\n"+block)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const diffusionBlock = `  service_url: http://127.0.0.1:8090
+  registry_path: /etc/cortex/ivc/registry.json
+  registry_sha256: ` + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `
+  state_dir: /var/lib/cortex/diffusion
+  data_listen: 0.0.0.0:8095
+  data_public_base_url: https://worker.example/ivc
+  generate_timeout_ms: 600000
+  opening_poll_ms: 3000
+`
+
+func TestDiffusionIsOffByDefault(t *testing.T) {
+	cfg, err := LoadFileWithOverrides("testdata/valid.yaml", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Diffusion != (DiffusionConfig{}) || cfg.Diffusion.Enabled() {
+		t.Fatalf("diffusion %+v", cfg.Diffusion)
+	}
+}
+
+func TestDiffusionFromYAML(t *testing.T) {
+	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, diffusionBlock), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := cfg.Diffusion
+	if !d.Enabled() || d.ServiceURL != "http://127.0.0.1:8090" || d.RegistryPath != "/etc/cortex/ivc/registry.json" ||
+		d.StateDir != "/var/lib/cortex/diffusion" || d.DataListen != "0.0.0.0:8095" || d.DataPublicBaseURL != "https://worker.example/ivc" ||
+		d.GenerateTimeoutMS != 600000 || d.OpeningPollMS != 3000 {
+		t.Fatalf("diffusion %+v", d)
+	}
+}
+
+// A half-configured diffusion Worker is refused at start-up: it would offer
+// an image profile and then be unable to serve a sampled task's opening.
+func TestDiffusionValuesAreChecked(t *testing.T) {
+	for name, c := range map[string]struct{ from, to, want string }{
+		"no registry":          {"  registry_path: /etc/cortex/ivc/registry.json\n", "", "registry_path"},
+		"no registry hash":     {"  registry_sha256: " + strings.Repeat("a", 64) + "\n", "", "registry_sha256"},
+		"a short hash":         {strings.Repeat("a", 64), strings.Repeat("a", 63), "registry_sha256"},
+		"no state dir":         {"  state_dir: /var/lib/cortex/diffusion\n", "", "state_dir"},
+		"no listen address":    {"  data_listen: 0.0.0.0:8095\n", "", "data_listen"},
+		"no public base":       {"  data_public_base_url: https://worker.example/ivc\n", "", "data_public_base_url"},
+		"a public base no URL": {"https://worker.example/ivc", "worker.example/ivc", "data_public_base_url"},
+		"a service not http":   {"http://127.0.0.1:8090", "unix:///run/ivc.sock", "service_url"},
+	} {
+		block := strings.Replace(diffusionBlock, c.from, c.to, 1)
+		if _, err := LoadFileWithOverrides(validWithDiffusion(t, block), nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+}
+
+func TestCheckerRegistryIsPinnedAsAPair(t *testing.T) {
+	base := CheckerConfig{Program: "ivc", RegistryDir: "/r", WorkDir: "/w"}
+	if err := base.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pinned := base
+	pinned.RegistryFile, pinned.RegistrySHA256 = "/r/registry.json", strings.Repeat("ab", 32)
+	if err := pinned.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]CheckerConfig{
+		"a file without a hash": {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistryFile: "/r/registry.json"},
+		"a hash without a file": {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistrySHA256: strings.Repeat("ab", 32)},
+		"a short hash":          {Program: "ivc", RegistryDir: "/r", WorkDir: "/w", RegistryFile: "/r/x", RegistrySHA256: "ab"},
+	} {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

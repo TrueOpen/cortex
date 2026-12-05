@@ -278,11 +278,21 @@ read stale it resubmits the same confirmation every
 
 ## Reproduction
 
-The descriptor is committed as `proto/testdata/wire-pr69.binpb`.
-Its SHA-256 is
-`12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18`.
+The descriptor in use is the `wire.binpb` asset of the wire `v0.6.3` release,
+committed as `proto/testdata/wire-v0.6.3.binpb`. Its SHA-256 is
+`5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be` (the
+release's `wire.binpb.sha256`). Regenerating from it with the toolchain below
+changes the content of three files against the wire#69 bindings:
+`task/v1/anchor.pb.go` and `shared/v1/model_profile.pb.go` (comments only) and
+`hub/v1/event.pb.go` (`CANDIDATE_SLOT_EVICT_REASON_BOND_LOST`, wire#70); every
+other file generates the same content and keeps its header. go.mod pins
+`github.com/TrueOpen/wire v0.6.3`, whose dispatch package encodes the
+`DispatchRecordV1` round `pass` and attempt `reject_reason`, and the vendored
+fixtures in `internal/wirevectors/testdata/v0.6.3` are the release's.
 
-It is `buf build` of the candidate tree with the buf version wire's
+The previous descriptor, `proto/testdata/wire-pr69.binpb` (SHA-256
+`12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18`), was a
+`buf build` of the wire#69 candidate tree with the buf version wire's
 `contract.yml` pins:
 
 ```sh

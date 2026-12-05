@@ -1,0 +1,700 @@
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/TrueOpen/cortex/internal/builderclient"
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/worker"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+)
+
+// DiffusionWorker is this node's ability to work orders of an image or video
+// profile (runtime class DIFFUSION_STEP_SAMPLE_V1, anchor commitment schema
+// version 3; wire docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md). It holds the
+// step checker registry the operator pinned, talks to the ivc worker service,
+// keeps one record per delivered task on disk, and owns the Worker's two
+// remaining obligations once a task is delivered:
+//
+//   - when the chain samples the task, record the opening with
+//     MsgSubmitAnchorOpening before opening_deadline_height (section 6);
+//   - serve the opening file and the order input behind opening_uri and
+//     anchor_commit_uri until the audit is final. No Builder serves either,
+//     so a member that cannot fetch one votes UNAVAILABLE and the Worker is
+//     timed out.
+//
+// The chain is polled for the audits of the recorded tasks (Run); nothing in
+// the text flow watches anchor audits, since the text anchor sidecar records
+// its own openings.
+type DiffusionWorker struct {
+	cfg   DiffusionWorkerConfig
+	tasks diffusionTaskStore
+	files *imgvid.FileServer
+	log   *slog.Logger
+	// warned keeps one log line per task and reason for a condition that
+	// repeats every poll.
+	mu     sync.Mutex
+	warned map[string]bool
+}
+
+// DiffusionAuditChain is the chain read the opening watcher needs.
+type DiffusionAuditChain interface {
+	AnchorAudit(ctx context.Context, taskID string) (*taskv1.AnchorAuditState, error)
+	CommittedHeight(ctx context.Context) (uint64, error)
+}
+
+// DiffusionWorkerConfig configures a DiffusionWorker.
+type DiffusionWorkerConfig struct {
+	Service  *imgvid.Service
+	Registry imgvid.Registry
+	// StateDir keeps the task records and the openings fetched for sampled
+	// tasks. It must survive restarts.
+	StateDir string
+	// PublicBaseURL is where panel members reach the data endpoint.
+	PublicBaseURL string
+	// Operator is this Worker's operator address; an audit of another
+	// Worker's task is not this node's to open.
+	Operator string
+	Chain    DiffusionAuditChain
+	// Submitter returns the transaction client and the service address it
+	// signs as; nil, or a nil client, means the node cannot record openings.
+	Submitter func() (txclient.Client, string)
+	// FeeCap is the most the node pays for one opening transaction (tx.max_fee_amount in
+	// tx.fee_denom). The broadcaster refuses a request without one.
+	FeeCap txclient.Coin
+	// PollEvery paces the audit reads; zero means 5 s.
+	PollEvery time.Duration
+	// RecordTTL drops the record of a task the chain never audited (its
+	// receipt never landed, or the audit was cleaned up before this node read
+	// it); zero means 14 days.
+	RecordTTL time.Duration
+	Now       func() time.Time
+	Logger    *slog.Logger
+}
+
+const (
+	defaultDiffusionPoll      = 5 * time.Second
+	defaultDiffusionRecordTTL = 14 * 24 * time.Hour
+	// diffusionResubmitBlocks is how long a submitted opening is given to be
+	// included before it is sent again.
+	diffusionResubmitBlocks = 20
+)
+
+// LoadDiffusionRegistry reads the step checker registry the operator pinned
+// and checks the SHA-256 of its exact bytes, the value the profile manifest's
+// ivc_registry block names. An entry is used only when its recomputed model id
+// is a profile's registration_hash (imgvid.AssembleRequest checks that on
+// every use), so a registry with the right hash but the wrong entry cannot
+// serve a profile it was not registered for.
+func LoadDiffusionRegistry(path, wantSHA256 string) (imgvid.Registry, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return imgvid.Registry{}, fmt.Errorf("read the step checker registry: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	if got, want := hex.EncodeToString(sum[:]), strings.ToLower(strings.TrimPrefix(wantSHA256, "0x")); got != want {
+		return imgvid.Registry{}, fmt.Errorf("the step checker registry %s hashes to %s, diffusion.registry_sha256 pins %s", path, got, want)
+	}
+	return imgvid.ParseRegistry(raw)
+}
+
+// NewDiffusionWorker builds the Worker's diffusion side.
+func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
+	if cfg.Service == nil {
+		return nil, errors.New("diffusion needs the ivc worker service")
+	}
+	if strings.TrimSpace(cfg.StateDir) == "" {
+		return nil, errors.New("diffusion needs a state directory")
+	}
+	files, err := imgvid.NewFileServer(cfg.PublicBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{cfg.StateDir, filepath.Join(cfg.StateDir, "tasks"), filepath.Join(cfg.StateDir, "openings")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("diffusion state directory: %w", err)
+		}
+	}
+	if cfg.PollEvery <= 0 {
+		cfg.PollEvery = defaultDiffusionPoll
+	}
+	if cfg.RecordTTL <= 0 {
+		cfg.RecordTTL = defaultDiffusionRecordTTL
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &DiffusionWorker{cfg: cfg, tasks: diffusionTaskStore{dir: filepath.Join(cfg.StateDir, "tasks")}, files: files,
+		log: cfg.Logger.With("component", "diffusion"), warned: map[string]bool{}}, nil
+}
+
+// --- offers -----------------------------------------------------------------
+
+// ServesProfile is nil when this node can serve a diffusion profile: the
+// pinned registry has exactly one entry whose model id is the profile's
+// registration_hash.
+func (d *DiffusionWorker) ServesProfile(profile chainclient.CurrentProfileSnapshot) error {
+	if d == nil {
+		return errors.New("this node is not configured for diffusion profiles (diffusion.service_url)")
+	}
+	registration := profile.DiffusionRegistrationHash()
+	if registration == "" {
+		return errors.New("the diffusion profile's anchor requirement carries no registration_hash")
+	}
+	name, err := d.cfg.Registry.EntryForRegistration(registration)
+	if err != nil {
+		return fmt.Errorf("the pinned step checker registry cannot serve this profile: %w", err)
+	}
+	if _, err := d.cfg.Registry.Entry(name); err != nil {
+		return err
+	}
+	return nil
+}
+
+// CheckOrder is the order half of section 4.1: W must name an open spec of
+// the profile's entry that serves the task type. A *imgvid.RequestError means
+// the order has no full request, which the Worker rejects INVALID_TICKET; any
+// other error is the node's own inability to serve the profile.
+func (d *DiffusionWorker) CheckOrder(profile chainclient.CurrentProfileSnapshot, workUnits uint64, taskType uint32) error {
+	if err := d.ServesProfile(profile); err != nil {
+		return err
+	}
+	kind, ok := diffusionTaskType(taskType)
+	if !ok {
+		return &imgvid.RequestError{Reason: imgvid.ReasonSpecTaskTypeMismatch}
+	}
+	name, _ := d.cfg.Registry.EntryForRegistration(profile.DiffusionRegistrationHash())
+	entry, err := d.cfg.Registry.Entry(name)
+	if err != nil {
+		return err
+	}
+	_, err = entry.SpecForWorkUnits(workUnits, kind)
+	return err
+}
+
+func diffusionTaskType(taskType uint32) (imgvid.TaskType, bool) {
+	switch taskType {
+	case 5:
+		return imgvid.ImageGeneration, true
+	case 7:
+		return imgvid.VideoGeneration, true
+	}
+	return 0, false
+}
+
+// --- generation ---------------------------------------------------------------
+
+// Generator returns the step checker generator for a profile pinned to
+// registrationHash.
+func (d *DiffusionWorker) Generator(registrationHash string) worker.DiffusionGenerator {
+	return diffusionGenerator{d: d, registration: registrationHash}
+}
+
+type diffusionGenerator struct {
+	d            *DiffusionWorker
+	registration string
+}
+
+// GenerateDiffusion builds the full request (section 4.3) from the pinned
+// registry entry and the order, hands it with the exact input bytes to the
+// service, reads the delivered file back and checks the commitment, and
+// records the task so its audit is watched. The service is idempotent for a
+// committed request, so a restart asks again.
+//
+// An input that does not parse or an order that names no spec is the dispatch
+// Builder's fault and permanent; a refusal by the service is permanent; a
+// transport failure or a 5xx may pass and is retried.
+func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.DiffusionTask) (worker.DiffusionDelivery, error) {
+	kind, ok := diffusionTaskType(task.Generation.TaskType)
+	if !ok {
+		return worker.DiffusionDelivery{}, fmt.Errorf("task type %d is not a diffusion task type", task.Generation.TaskType)
+	}
+	input, err := imgvid.ParseInput(task.Input)
+	if err != nil {
+		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
+	}
+	request, err := imgvid.AssembleRequest(g.d.cfg.Registry, g.registration, task.WorkUnits(), kind, task.TaskID, input)
+	if err != nil {
+		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
+	}
+	commitment, err := g.d.cfg.Service.Generate(ctx, request, task.Input)
+	if err != nil {
+		if imgvid.IsServiceRefusal(err) {
+			return worker.DiffusionDelivery{}, err
+		}
+		return worker.DiffusionDelivery{}, builderclient.Retryable(err)
+	}
+	file, err := g.d.cfg.Service.File(ctx, task.TaskID)
+	if err != nil {
+		return worker.DiffusionDelivery{}, builderclient.Retryable(err)
+	}
+	generated, err := commitment.Delivery(g.d.cfg.Registry, request, kind, file)
+	if err != nil {
+		return worker.DiffusionDelivery{}, fmt.Errorf("the step checker's commitment does not hold: %w", err)
+	}
+	inputHash := sha256.Sum256(task.Input)
+	record := diffusionTaskRecord{
+		TaskID: request.RequestID, SessionID: task.SessionID, Model: request.Model,
+		InputHash: hex.EncodeToString(inputHash[:]), Root: hex.EncodeToString(generated.AnchorRoot[:]),
+		OpeningSHA256: hex.EncodeToString(generated.OpeningHash[:]), OpeningBytes: generated.OpeningSizeBytes,
+		OutputHash: hex.EncodeToString(generated.OutputHash[:]), RecordedAt: g.d.cfg.Now().UTC(),
+	}
+	if err := g.d.tasks.putIfAbsent(record); err != nil {
+		return worker.DiffusionDelivery{}, builderclient.Retryable(fmt.Errorf("record the diffusion task: %w", err))
+	}
+	return worker.DiffusionDelivery{
+		File: generated.File, MediaType: generated.MediaType, AnchorRoot: generated.AnchorRoot, FilePath: generated.FilePath,
+		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
+	}, nil
+}
+
+// --- task records ---------------------------------------------------------------
+
+// diffusionTaskRecord is what the Worker keeps for one delivered task until
+// its audit is final: enough to fetch and check the opening and the input from
+// the service and to record the opening on chain.
+type diffusionTaskRecord struct {
+	TaskID        string    `json:"task_id"`
+	SessionID     string    `json:"session_id"`
+	Model         string    `json:"model"`
+	InputHash     string    `json:"input_hash"`
+	Root          string    `json:"root"`
+	OpeningSHA256 string    `json:"opening_sha256"`
+	OpeningBytes  uint64    `json:"opening_bytes"`
+	OutputHash    string    `json:"output_hash"`
+	RecordedAt    time.Time `json:"recorded_at"`
+	// OpeningSubmittedHeight and OpeningTx are the last opening submission.
+	OpeningSubmittedHeight uint64 `json:"opening_submitted_height,omitempty"`
+	OpeningTx              string `json:"opening_tx,omitempty"`
+}
+
+// diffusionTaskStore keeps one JSON file per task, written atomically.
+type diffusionTaskStore struct {
+	dir string
+	mu  sync.Mutex
+}
+
+func (s *diffusionTaskStore) path(taskID string) (string, error) {
+	if len(taskID) != imgvid.RequestIDSize || strings.Trim(taskID, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("task ID %q is not 64 lowercase hex characters", taskID)
+	}
+	return filepath.Join(s.dir, taskID+".json"), nil
+}
+
+// putIfAbsent writes a record unless one exists. A record already there
+// carries the opening submission state, which a regeneration must not erase;
+// one that names another commitment is an error, since the service is
+// idempotent and two commitments for one task would be two receipts.
+func (s *diffusionTaskStore) putIfAbsent(record diffusionTaskRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, err := s.path(record.TaskID)
+	if err != nil {
+		return err
+	}
+	if existing, err := readDiffusionRecord(path); err == nil {
+		if existing.Root != record.Root || existing.OpeningSHA256 != record.OpeningSHA256 || existing.OutputHash != record.OutputHash {
+			return fmt.Errorf("task %s is recorded with another commitment", record.TaskID)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeDiffusionRecord(path, record)
+}
+
+func (s *diffusionTaskStore) update(record diffusionTaskRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, err := s.path(record.TaskID)
+	if err != nil {
+		return err
+	}
+	return writeDiffusionRecord(path, record)
+}
+
+func (s *diffusionTaskStore) remove(taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, err := s.path(taskID)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *diffusionTaskStore) list() ([]diffusionTaskRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var records []diffusionTaskRecord
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		record, err := readDiffusionRecord(filepath.Join(s.dir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].TaskID < records[j].TaskID })
+	return records, nil
+}
+
+func readDiffusionRecord(path string) (diffusionTaskRecord, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return diffusionTaskRecord{}, err
+	}
+	var record diffusionTaskRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return diffusionTaskRecord{}, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return record, nil
+}
+
+func writeDiffusionRecord(path string, record diffusionTaskRecord) error {
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw)
+}
+
+func writeFileAtomic(path string, raw []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// --- the data endpoint ---------------------------------------------------------
+
+// Handler is the Worker's data endpoint: GET .../opening/<task id> and
+// .../input/<task id>, whatever path prefix the public address carries. The
+// prefix is dropped rather than matched, so the endpoint answers under the
+// configured base and under a frozen da_uri_prefix alike; the task id is still
+// a map key, never a path element.
+func (d *DiffusionWorker) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		for _, route := range []string{"/opening/", "/input/"} {
+			if i := strings.LastIndex(path, route); i >= 0 {
+				clone := r.Clone(r.Context())
+				clone.URL.Path = path[i:]
+				d.files.ServeHTTP(w, clone)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	})
+}
+
+// ServeData runs the data endpoint on listen until ctx ends.
+func (d *DiffusionWorker) ServeData(ctx context.Context, listen string) error {
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return fmt.Errorf("diffusion data endpoint: %w", err)
+	}
+	server := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	d.log.Info("diffusion data endpoint listening", "listen", listener.Addr().String(), "public_base_url", d.cfg.PublicBaseURL)
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+		<-done
+		return nil
+	case err := <-done:
+		return fmt.Errorf("diffusion data endpoint stopped: %w", err)
+	}
+}
+
+// --- openings ----------------------------------------------------------------
+
+// Run watches the audits of the recorded tasks until ctx ends.
+func (d *DiffusionWorker) Run(ctx context.Context) error {
+	ticker := time.NewTicker(d.cfg.PollEvery)
+	defer ticker.Stop()
+	for {
+		if err := d.Step(ctx); err != nil && ctx.Err() == nil {
+			d.log.Warn("diffusion audit pass failed; retrying next pass", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// Step reads the audit of every recorded task once and acts on it.
+func (d *DiffusionWorker) Step(ctx context.Context) error {
+	if d.cfg.Chain == nil {
+		return errors.New("diffusion needs a Keeper client that reads anchor audits")
+	}
+	records, err := d.tasks.list()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, record := range records {
+		if err := d.stepTask(ctx, record); err != nil {
+			errs = append(errs, fmt.Errorf("task %s: %w", record.TaskID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskRecord) error {
+	audit, err := d.cfg.Chain.AnchorAudit(ctx, record.TaskID)
+	if errors.Is(err, chainclient.ErrNotFound) {
+		// No audit yet (the receipt is not accepted, or the coin is not
+		// drawn), or none any more. A task whose receipt never landed keeps
+		// its record until the TTL.
+		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL {
+			return d.forget(record, "no audit within the record TTL")
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case audit.GetWinnerWorker() != "" && audit.GetWinnerWorker() != d.cfg.Operator:
+		return d.forget(record, "the audit names another Worker")
+	case audit.GetFinalHeight() != 0:
+		return d.forget(record, "the audit is final")
+	case !audit.GetSelected():
+		if audit.GetSampleHeight() != 0 {
+			return d.forget(record, "the task was not selected for an audit")
+		}
+		return nil
+	}
+	positions := audit.GetPositions()
+	if len(positions) != 2 {
+		return nil // selected, positions not drawn yet
+	}
+	if err := d.ensureServed(ctx, record); err != nil {
+		return err
+	}
+	if audit.GetOpeningHeight() != 0 {
+		if hex.EncodeToString(audit.GetOpeningHash()) != record.OpeningSHA256 {
+			d.warnOnce(record.TaskID, "opening-hash", "the chain recorded an opening this node did not commit to",
+				"recorded", hex.EncodeToString(audit.GetOpeningHash()), "committed", record.OpeningSHA256)
+		}
+		return nil // recorded; keep serving until final
+	}
+	return d.submitOpening(ctx, record, audit)
+}
+
+// ensureServed registers the task's opening and input with the data
+// endpoint, fetching the opening from the service to the state directory once
+// and checking both files against what the chain will check them against.
+func (d *DiffusionWorker) ensureServed(ctx context.Context, record diffusionTaskRecord) error {
+	if d.files.Registered(record.TaskID) {
+		return nil
+	}
+	openingHash, err := decodeHash32(record.OpeningSHA256)
+	if err != nil {
+		return fmt.Errorf("recorded opening hash: %w", err)
+	}
+	inputHash, err := decodeHash32(record.InputHash)
+	if err != nil {
+		return fmt.Errorf("recorded input hash: %w", err)
+	}
+	path := filepath.Join(d.cfg.StateDir, "openings", record.TaskID+".ivo")
+	if !fileMatches(path, openingHash, record.OpeningBytes) {
+		opening, err := d.cfg.Service.Opening(ctx, record.TaskID)
+		if err != nil {
+			return fmt.Errorf("fetch the opening from the step checker service: %w", err)
+		}
+		if uint64(len(opening)) != record.OpeningBytes || sha256.Sum256(opening) != openingHash {
+			return errors.New("the step checker service serves an opening other than the committed one")
+		}
+		if err := writeFileAtomic(path, opening); err != nil {
+			return fmt.Errorf("keep the opening: %w", err)
+		}
+	}
+	input, err := d.cfg.Service.Input(ctx, record.TaskID)
+	if err != nil {
+		return fmt.Errorf("fetch the order input from the step checker service: %w", err)
+	}
+	generated := imgvid.Generated{RequestID: record.TaskID, OpeningPath: path, OpeningHash: openingHash, OpeningSizeBytes: record.OpeningBytes}
+	if _, _, err := d.files.Serve(record.TaskID, generated, input, inputHash); err != nil {
+		return err
+	}
+	d.log.Info("serving the opening and input of a sampled diffusion task", "task_id", record.TaskID)
+	return nil
+}
+
+func fileMatches(path string, want [32]byte, size uint64) bool {
+	raw, err := os.ReadFile(path)
+	return err == nil && uint64(len(raw)) == size && sha256.Sum256(raw) == want
+}
+
+func decodeHash32(text string) ([32]byte, error) {
+	var out [32]byte
+	raw, err := hex.DecodeString(text)
+	if err != nil || len(raw) != 32 {
+		return out, fmt.Errorf("%q is not 32 bytes of hex", text)
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
+// submitOpening records the opening (section 6): the two positions as the
+// chain recorded them, the opening's hash and size, and the two URIs under the
+// audit's da_uri_prefix when one was frozen. A submission waiting for
+// inclusion is not sent again for diffusionResubmitBlocks blocks.
+func (d *DiffusionWorker) submitOpening(ctx context.Context, record diffusionTaskRecord, audit *taskv1.AnchorAuditState) error {
+	height, err := d.cfg.Chain.CommittedHeight(ctx)
+	if err != nil {
+		return err
+	}
+	deadline := audit.GetOpeningDeadlineHeight()
+	if audit.GetTimeoutRecordedHeight() != 0 && audit.GetLateDeadlineHeight() > deadline {
+		// After a Worker timeout a Worker that never recorded an opening may
+		// still record one within the late window, which opens the late round.
+		deadline = audit.GetLateDeadlineHeight()
+	}
+	if deadline != 0 && height > deadline {
+		d.warnOnce(record.TaskID, "deadline", "the opening deadline of a sampled diffusion task passed before it was recorded",
+			"height", height, "deadline", deadline)
+		return nil
+	}
+	if record.OpeningSubmittedHeight != 0 && height < record.OpeningSubmittedHeight+diffusionResubmitBlocks {
+		return nil
+	}
+	if d.cfg.Submitter == nil {
+		d.warnOnce(record.TaskID, "tx", "a sampled diffusion task cannot be opened: this node has no transaction path (tx.enabled)")
+		return nil
+	}
+	tx, submitter := d.cfg.Submitter()
+	if tx == nil || submitter == "" {
+		return errors.New("the transaction client is not ready")
+	}
+	openingURI, inputURI, err := d.uris(record.TaskID, audit.GetDaUriPrefix())
+	if err != nil {
+		d.warnOnce(record.TaskID, "uri", "a sampled diffusion task cannot be opened", "error", err)
+		return nil
+	}
+	positions := audit.GetPositions()
+	message := txclient.SubmitAnchorOpeningMessage{
+		TaskID:           txclient.ProtoBytes32(record.TaskID),
+		Positions:        []txclient.ProtoUint64{txclient.ProtoUint64(positions[0]), txclient.ProtoUint64(positions[1])},
+		OpeningHash:      txclient.ProtoBytes32(record.OpeningSHA256),
+		OpeningSizeBytes: txclient.ProtoUint64(record.OpeningBytes),
+		OpeningURI:       openingURI,
+		SubmitterAddress: submitter,
+		AnchorCommitURI:  inputURI,
+	}
+	payload, err := txclient.MarshalMessage(txclient.MsgSubmitAnchorOpening, message)
+	if err != nil {
+		return err
+	}
+	observation, err := tx.Submit(ctx, txclient.Request{
+		TaskID: record.TaskID, SessionID: record.SessionID, Kind: txclient.MsgSubmitAnchorOpening, Payload: payload,
+		GasPayer: submitter, FeeCap: d.cfg.FeeCap, DeadlineHeight: deadline,
+		MaterialDigest: codec.HashWithDomain("TRUEOPEN_DIFFUSION_ANCHOR_OPENING_V1", []byte(record.TaskID), payload),
+	})
+	if err != nil {
+		return fmt.Errorf("submit the anchor opening: %w", err)
+	}
+	if observation.Rejected {
+		return fmt.Errorf("the anchor opening was refused: %s", observation.RejectReason)
+	}
+	record.OpeningSubmittedHeight, record.OpeningTx = height, observation.TxHash
+	if record.OpeningTx == "" {
+		record.OpeningTx = "submitted"
+	}
+	if err := d.tasks.update(record); err != nil {
+		return err
+	}
+	d.log.Info("anchor opening submitted for a sampled diffusion task", "task_id", record.TaskID,
+		"positions", fmt.Sprint(positions), "opening_uri", openingURI, "anchor_commit_uri", inputURI,
+		"deadline", deadline, "tx", record.OpeningTx)
+	return nil
+}
+
+// uris are the opening and input locations. With a frozen da_uri_prefix every
+// location must start with it: the configured base is used when it does, and
+// otherwise the prefix itself is the base (it is this Worker's own published
+// data location, and the endpoint answers under any path prefix).
+func (d *DiffusionWorker) uris(taskID, prefix string) (opening, input string, err error) {
+	base := strings.TrimRight(d.cfg.PublicBaseURL, "/")
+	if prefix != "" && !strings.HasPrefix(base+"/", prefix) && !strings.HasPrefix(base, prefix) {
+		if !strings.HasPrefix(prefix, "http://") && !strings.HasPrefix(prefix, "https://") {
+			return "", "", fmt.Errorf("the audit's da_uri_prefix %q is not an http or https address", prefix)
+		}
+		d.warnOnce(taskID, "prefix", "diffusion.data_public_base_url is not under the audit's da_uri_prefix; the prefix is used as the base",
+			"public_base_url", d.cfg.PublicBaseURL, "da_uri_prefix", prefix)
+		base = strings.TrimRight(prefix, "/")
+	}
+	return base + "/opening/" + taskID, base + "/input/" + taskID, nil
+}
+
+func (d *DiffusionWorker) forget(record diffusionTaskRecord, why string) error {
+	d.files.Forget(record.TaskID)
+	if err := os.Remove(filepath.Join(d.cfg.StateDir, "openings", record.TaskID+".ivo")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := d.tasks.remove(record.TaskID); err != nil {
+		return err
+	}
+	d.log.Info("diffusion task record dropped", "task_id", record.TaskID, "why", why)
+	return nil
+}
+
+func (d *DiffusionWorker) warnOnce(taskID, reason, message string, args ...any) {
+	d.mu.Lock()
+	key := taskID + "\x00" + reason
+	seen := d.warned[key]
+	d.warned[key] = true
+	d.mu.Unlock()
+	if !seen {
+		d.log.Error(message, append([]any{"task_id", taskID}, args...)...)
+	}
+}

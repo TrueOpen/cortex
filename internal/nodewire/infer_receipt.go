@@ -64,6 +64,29 @@ func RequireWorkerEvidenceCommitmentsV3(items []EvidenceCommitmentV1) error {
 	return nil
 }
 
+// RequireDiffusionEvidenceCommitmentsV3 checks that a V3 receipt of a
+// diffusion profile carries exactly one commitment, the step checker's anchor
+// root as WORKER_ANCHOR_OPENING (wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1
+// section 4.4).
+func RequireDiffusionEvidenceCommitmentsV3(items []EvidenceCommitmentV1) error {
+	if len(items) != 1 || items[0].EvidenceKind != EvidenceKindWorkerAnchorOpening {
+		return fmt.Errorf("a diffusion receipt carries exactly one commitment, WORKER_ANCHOR_OPENING")
+	}
+	return nil
+}
+
+// requireReceiptEvidenceShapeV3 accepts the two receipt shapes the frozen
+// preimage frames: the text shape, or the single anchor commitment of a
+// diffusion receipt. The shapes cannot be confused (no text receipt carries
+// one commitment), and the list enters the preimage through its hash either
+// way, so a text receipt's bytes are unchanged.
+func requireReceiptEvidenceShapeV3(items []EvidenceCommitmentV1) error {
+	if len(items) == 1 {
+		return RequireDiffusionEvidenceCommitmentsV3(items)
+	}
+	return RequireWorkerEvidenceCommitmentsV3(items)
+}
+
 // InferReceiptSigningPreimage frames the eighteen signed fields in schema
 // order; the evidence list enters through its hash.
 func InferReceiptSigningPreimage(receipt InferReceiptV3) ([]byte, error) {
@@ -106,7 +129,7 @@ func InferReceiptSigningPreimage(receipt InferReceiptV3) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if err := RequireWorkerEvidenceCommitmentsV3(receipt.RequiredEvidenceCommitments); err != nil {
+	if err := requireReceiptEvidenceShapeV3(receipt.RequiredEvidenceCommitments); err != nil {
 		return nil, err
 	}
 	evidenceCommitmentsHash, err := EvidenceCommitmentsHash(receipt.RequiredEvidenceCommitments)

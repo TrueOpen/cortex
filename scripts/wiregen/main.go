@@ -28,10 +28,10 @@ import (
 // re-encodes DispatchRecordV1, which the pinned dispatch vectors still sign
 // without. Re-check this digest against the release asset when v0.6.3 and #69
 // are tagged.
-const descriptorSHA256 = "12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18"
+const descriptorSHA256 = "5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be"
 
 func main() {
-	descriptor := flag.String("descriptor", "proto/testdata/wire-pr69.binpb", "pinned wire descriptor")
+	descriptor := flag.String("descriptor", "proto/testdata/wire-v0.6.3.binpb", "pinned wire descriptor")
 	out := flag.String("out", "bin/.chain-bindings", "empty scratch output directory")
 	flag.Parse()
 	data, err := os.ReadFile(*descriptor)

@@ -198,6 +198,9 @@ type DispatcherConfig struct {
 	ChainPause *ChainPause
 	// AuditOnly is a node with no model service: every offer is refused.
 	AuditOnly bool
+	// Diffusion serves image and video profiles (nil: an offer for one is
+	// refused PROFILE_UNAVAILABLE).
+	Diffusion *DiffusionWorker
 }
 
 // Dispatcher answers DispatchOfferV1, DispatchRevokeV1 and

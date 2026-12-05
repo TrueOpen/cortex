@@ -29,7 +29,16 @@ func AnchorProberOf(model modelservice.Client) modelservice.AnchorCommitProber {
 
 // profileRequiresAnchorOpening reports whether the locked Profile's evidence
 // schema lists WORKER_ANCHOR_OPENING.
+//
+// A diffusion profile (DIFFUSION_STEP_SAMPLE_V1) also lists kind 5, at
+// commitment schema 3, but its obligation is carried by the step checker and
+// DiffusionWorker, not by the text anchor sidecar: it is not reported here, so
+// the sidecar probe, its admission slots and the token sequence limit never
+// apply to it.
 func profileRequiresAnchorOpening(profile chainclient.CurrentModelProfileSnapshot) bool {
+	if profile.Profile.IsDiffusion() {
+		return false
+	}
 	for _, requirement := range profile.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence {
 		if nodewire.EvidenceKind(requirement.EvidenceKind) == nodewire.EvidenceKindWorkerAnchorOpening {
 			return true
@@ -53,4 +62,13 @@ func anchorCapabilityProblem(ctx context.Context, probe modelservice.AnchorCommi
 		return fmt.Errorf("profile requires WORKER_ANCHOR_OPENING but the local engine does not serve anchor commitments: %w", err)
 	}
 	return nil
+}
+
+// diffusionCapabilityProblem is nil for a text profile, and for a diffusion
+// profile only when this node is configured to serve it (d may be nil).
+func diffusionCapabilityProblem(d *DiffusionWorker, profile chainclient.CurrentModelProfileSnapshot) error {
+	if !profile.Profile.IsDiffusion() {
+		return nil
+	}
+	return d.ServesProfile(profile.Profile)
 }
