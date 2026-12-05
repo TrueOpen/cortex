@@ -76,6 +76,9 @@ type DiffusionWorkerConfig struct {
 	// Submitter returns the transaction client and the service address it
 	// signs as; nil, or a nil client, means the node cannot record openings.
 	Submitter func() (txclient.Client, string)
+	// FeeCap is the most the node pays for one opening transaction (tx.max_fee_amount in
+	// tx.fee_denom). The broadcaster refuses a request without one.
+	FeeCap txclient.Coin
 	// PollEvery paces the audit reads; zero means 5 s.
 	PollEvery time.Duration
 	// RecordTTL drops the record of a task the chain never audited (its
@@ -634,7 +637,7 @@ func (d *DiffusionWorker) submitOpening(ctx context.Context, record diffusionTas
 	}
 	observation, err := tx.Submit(ctx, txclient.Request{
 		TaskID: record.TaskID, SessionID: record.SessionID, Kind: txclient.MsgSubmitAnchorOpening, Payload: payload,
-		DeadlineHeight: deadline,
+		GasPayer: submitter, FeeCap: d.cfg.FeeCap, DeadlineHeight: deadline,
 		MaterialDigest: codec.HashWithDomain("TRUEOPEN_DIFFUSION_ANCHOR_OPENING_V1", []byte(record.TaskID), payload),
 	})
 	if err != nil {

@@ -37,6 +37,7 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	worker, err := daemon.NewDiffusionWorker(daemon.DiffusionWorkerConfig{
 		Service: service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter,
+		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond, Logger: slog.Default(),
 	})
 	if err != nil {
