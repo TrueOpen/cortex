@@ -146,6 +146,13 @@ func (c keeperConfirmer) Confirm(ctx context.Context, req Request, included Incl
 		// per-verifier public read.
 		return true, nil
 
+	case MsgSubmitAnchorOpening:
+		// The chain records a version-3 opening only when its positions match
+		// the audit's and its deadline holds, and refuses the message
+		// otherwise, so a code-0 inclusion is the recorded opening. This
+		// confirmer has no anchor audit read to compare the row with.
+		return true, nil
+
 	case MsgSettleTask:
 		var msg SettleTaskMessage
 		if err := json.Unmarshal(req.Payload, &msg); err != nil {
