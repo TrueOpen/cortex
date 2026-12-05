@@ -279,7 +279,8 @@ read stale it resubmits the same confirmation every
 ## Reproduction
 
 The descriptor in use is the `wire.binpb` asset of the wire `v0.6.3` release,
-committed as `proto/testdata/wire-v0.6.3.binpb`. Its SHA-256 is
+commit `603bb7e860428fac7707841019ac61476c012d93`, committed as
+`proto/testdata/wire-v0.6.3.binpb`. Its SHA-256 is
 `5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be` (the
 release's `wire.binpb.sha256`). Regenerating from it with the toolchain below
 changes the content of three files against the wire#69 bindings:
@@ -305,17 +306,17 @@ shasum -a 256 build/wire.binpb
 The buf version is part of the pin. A different one may lay the same contract
 out differently, and the checksum is then the only thing that would notice.
 
-The descriptor moved here from wire commit
+Before the release the descriptor came from wire commit
 `30d1b61e8c000532a02b5f48f923414c1999e4bb`, the v0.6.3 release candidate, which
 built to
-`bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398`. The same
-buf reproduces that image byte for byte, so the digest change above is the
-contract's and not the builder's. The bindings are taken from TrueOpen/wire#69
-while `go.mod` stays on the release candidate: the diffusion contract's
-members are in the descriptor, and #69's branch also re-encodes
-`DispatchRecordV1`, which the dispatch vectors `internal/wirevectors` pins
-still sign without. When #69 is merged and v0.6.3 is tagged, both move to the
-release together.
+`bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398`, and then
+from the head of TrueOpen/wire#69. The same buf reproduces each of those images
+byte for byte, so a digest change between them is the contract's and not the
+builder's. While #69 was unmerged the bindings came from its branch and
+`go.mod` stayed on the release candidate, because that branch re-encodes
+`DispatchRecordV1` and the dispatch vectors then pinned still signed it
+without. v0.6.3 carries #69, so the descriptor, `go.mod` and the vendored
+fixtures are now all the release's and that split is over.
 
 Generation uses `protoc v6.33.2`, `protoc-gen-go v1.36.11`,
 `protoc-gen-connect-go v1.18.1` and `protoc-gen-go-grpc v1.6.2`. Install these

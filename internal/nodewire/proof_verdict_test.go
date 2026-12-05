@@ -113,7 +113,7 @@ func TestProofVerdictResultDigestMatchesTheVersion3Vectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := wirevectors.PrereleasePanelRoundDigest(c.vector)
+			want, err := wirevectors.PanelRoundDigest(c.vector)
 			if err != nil {
 				t.Fatal(err)
 			}
