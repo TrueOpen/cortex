@@ -68,8 +68,8 @@ func TestDependencyReadinessReportsTheProbeError(t *testing.T) {
 // whole-node dependency. Nexus relays every other duty message as its own
 // transaction -- worker handraise, infer receipt, verifier handraise, and the
 // Verifier result receipt -- so a node whose signer cannot produce Cosmos
-// transactions (a file:// keystore: signer.LocalSigner.CanSignCosmosTx is
-// false) can serve a full Worker round. Gating readiness on the broadcaster
+// transactions (before this repository's in-process signer could, every
+// file:// keystore node) can serve a full Worker round. Gating readiness on the broadcaster
 // turned "cannot commit" into "does nothing", and the commit exit already
 // refuses per round, before the commit is signed
 // (productionVerifyExecutor.commitSubmitter).

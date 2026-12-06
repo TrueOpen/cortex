@@ -244,8 +244,8 @@ func (s *stubVerifyResultRelay) RelayVerifyResult(context.Context, store.VerifyT
 	return builderclient.VerifyRelayAck{}, s.err
 }
 
-// The reveal's result exit on a node with no workload tx client (a file://
-// keystore): it used to refuse with "verifier commit exit requires a workload
+// The reveal's result exit on a node with no workload tx client (tx.enabled
+// off, or a signer that cannot build Cosmos transactions): it used to refuse with "verifier commit exit requires a workload
 // tx client" on every retry until the reveal deadline. With the result relay
 // wired it is a complete configuration; without it the refusal names the
 // result, not the commit. A deterministic refusal maps onto the self-submit

@@ -11,11 +11,10 @@ import (
 	"github.com/TrueOpen/cortex/internal/codec"
 )
 
-// ErrCosmosTxUnsupported is returned by the in-process signer for chain
-// transaction signing. Producing a valid TxRaw needs the chain's protobuf Msg
-// definitions and an agreed SIGN_MODE; emitting a guess would create
-// transactions the chain rejects, so this fails closed instead.
-var ErrCosmosTxUnsupported = fmt.Errorf("%w: in-process signer cannot build Cosmos transactions", ErrRejected)
+// ErrCosmosTxUnsupported is the refusal of a signer that cannot build Cosmos
+// transactions. Both production signers (Client and LocalSigner) can; a signer
+// that cannot must also report CanSignCosmosTx() == false.
+var ErrCosmosTxUnsupported = fmt.Errorf("%w: signer cannot build Cosmos transactions", ErrRejected)
 
 // KeyRef names one configured key. The ref is a keystore file name relative to
 // the signer directory, or an absolute path.
@@ -136,29 +135,54 @@ func (s *LocalSigner) SignDigest(_ context.Context, req DigestRequest) ([]byte, 
 	if req.Digest == (codec.Hash{}) {
 		return nil, fmt.Errorf("digest is required")
 	}
-	key, ok := s.keys[req.KeyRef]
-	if !ok {
-		return nil, fmt.Errorf("%w: no key for %s", ErrRejected, req.KeyRef)
-	}
-	identity, err := identityFor(key.private.PubKey(), s.hrp)
+	key, _, err := s.keyFor(req.KeyRef, req.ExpectedSignerAddress)
 	if err != nil {
 		return nil, err
-	}
-	// The caller states which identity it believes it signs as. A mismatch has
-	// to fail rather than produce a valid signature by the wrong key.
-	if identity.Address != req.ExpectedSignerAddress {
-		return nil, fmt.Errorf("%w: signer address mismatch", ErrRejected)
 	}
 	return signCompact(key.private, req.Digest)
 }
 
-// CanSignCosmosTx is false until SignDoc assembly is implemented. Reporting
-// this honestly is what stops the daemon from activating a workload that
-// cannot submit commit or result transactions.
-func (s *LocalSigner) CanSignCosmosTx() bool { return false }
+// keyFor resolves a loaded key and checks it signs as the address the caller
+// expects. The caller states which identity it believes it signs as; a
+// mismatch has to fail rather than produce a valid signature by the wrong key.
+func (s *LocalSigner) keyFor(keyRef string, expectedAddress string) (*Key, identity, error) {
+	if s == nil {
+		return nil, identity{}, fmt.Errorf("%w: no key for %s", ErrRejected, keyRef)
+	}
+	key, ok := s.keys[keyRef]
+	if !ok {
+		return nil, identity{}, fmt.Errorf("%w: no key for %s", ErrRejected, keyRef)
+	}
+	id, err := identityFor(key.private.PubKey(), s.hrp)
+	if err != nil {
+		return nil, identity{}, err
+	}
+	if id.Address != expectedAddress {
+		return nil, identity{}, fmt.Errorf("%w: signer address mismatch", ErrRejected)
+	}
+	return key, id, nil
+}
 
-func (s *LocalSigner) SignCosmosTx(context.Context, CosmosTxRequest) ([]byte, error) {
-	return nil, ErrCosmosTxUnsupported
+// CanSignCosmosTx is true: SignCosmosTx assembles the transaction in process.
+func (s *LocalSigner) CanSignCosmosTx() bool { return true }
+
+// SignCosmosTx returns signed TxRaw bytes, exactly what Client.SignCosmosTx
+// returns after decoding the remote service's tx_raw: a SIGN_MODE_DIRECT
+// transaction with this key as its only signer (see buildCosmosTx).
+func (s *LocalSigner) SignCosmosTx(ctx context.Context, req CosmosTxRequest) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateCosmosTxRequest(req); err != nil {
+		return nil, err
+	}
+	key, id, err := s.keyFor(req.KeyRef, req.ExpectedSignerAddress)
+	if err != nil {
+		return nil, err
+	}
+	return buildCosmosTx(req, key.private.PubKey().SerializeCompressed(), id.Address, func(digest []byte) ([]byte, error) {
+		return signCompact(key.private, codec.Hash(digest))
+	})
 }
 
 // zero wipes secret bytes once they are no longer needed. Go's GC can still

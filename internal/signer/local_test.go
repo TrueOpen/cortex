@@ -215,19 +215,6 @@ func TestNewLocalSignerFailsClosed(t *testing.T) {
 	}
 }
 
-// Chain writes must fail loudly rather than emit a transaction the chain will
-// reject.
-func TestLocalSignerRefusesCosmosTx(t *testing.T) {
-	dir := keystoreDir(t, "operator.json")
-	local, err := NewLocalSigner(dir, []byte(web3Password), "trueopen", []KeyRef{{Ref: "operator.json"}})
-	if err != nil {
-		t.Fatalf("NewLocalSigner: %v", err)
-	}
-	if _, err := local.SignCosmosTx(context.Background(), CosmosTxRequest{}); !errors.Is(err, ErrCosmosTxUnsupported) {
-		t.Fatalf("SignCosmosTx error = %v, want ErrCosmosTxUnsupported", err)
-	}
-}
-
 func TestOpenDispatchesOnScheme(t *testing.T) {
 	dir := keystoreDir(t, "operator.json")
 	opts := OpenOptions{HRP: "trueopen", KeyRefs: []KeyRef{{Ref: "operator.json"}}}
@@ -327,16 +314,16 @@ func TestOpenRejectsFileURIWithHost(t *testing.T) {
 	}
 }
 
-// The in-process signer must say plainly that it cannot build chain
-// transactions, so the daemon does not advertise a ready tx broadcaster.
-func TestLocalSignerReportsNoCosmosTxCapability(t *testing.T) {
+// The in-process signer now assembles chain transactions itself, so it must
+// report the capability: the daemon wires its tx broadcaster on it.
+func TestLocalSignerReportsCosmosTxCapability(t *testing.T) {
 	dir := keystoreDir(t, "operator.json")
 	local, err := NewLocalSigner(dir, []byte(web3Password), "trueopen", []KeyRef{{Ref: "operator.json"}})
 	if err != nil {
 		t.Fatalf("NewLocalSigner: %v", err)
 	}
-	if local.CanSignCosmosTx() {
-		t.Fatalf("CanSignCosmosTx() = true for a signer whose SignCosmosTx always fails")
+	if !local.CanSignCosmosTx() {
+		t.Fatalf("CanSignCosmosTx() = false for a signer that builds Cosmos transactions")
 	}
 	if !NewClient(ClientConfig{Endpoint: "http://127.0.0.1:9080"}).CanSignCosmosTx() {
 		t.Fatalf("CanSignCosmosTx() = false for the remote signing client")

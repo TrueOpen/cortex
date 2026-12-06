@@ -42,12 +42,13 @@ nexus:
   builder_operator_address: "@@NEXUS_BUILDER_OPERATOR@@"
   allow_insecure_descriptor: @@NEXUS_ALLOW_INSECURE_DESCRIPTOR@@
 tx:
-  # Required on every non-fake node. A selected Verifier's commit has no relay
-  # to travel on -- the bus registers no VERIFY_COMMIT kind and Nexus's ingress
-  # refuses to relay verify submissions -- so the node submits its own
-  # MsgSubmitVerifyCommit and needs a Cosmos-capable service signer to do it.
-  # Without this the workload stays down rather than verifying and losing the
-  # commit.
+  # The node's own transaction path, signed with the service key: daily model
+  # support renewal, the anchor opening, compensation claims, receipt
+  # self-rescue, omission challenges, data-unavailable reports, and the
+  # self-submit fallback of the verify commit/result relay. The file://
+  # keystore signer and a remote signer both sign these, so the service
+  # address pays the fees and must hold a fee_denom balance. The workload
+  # waits for it only when self_rescue or challenge_verifier is enabled.
   enabled: true
   max_fee_amount: 1000000
   fee_denom: uusdc

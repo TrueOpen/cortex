@@ -98,9 +98,10 @@ func countTxKind(requests []txclient.Request, kind txclient.Kind) int {
 	return n
 }
 
-// A file:// keystore node has no workload tx client, so its only result exit
-// is the Builder relay. It used to have none: the reveal refused before
-// signing and every selected round ended in a Verifier timeout fault.
+// A node with no workload tx client (tx.enabled off, or a signer that cannot
+// build Cosmos transactions) has the Builder relay as its only result exit.
+// It used to have none: the reveal refused before signing and every selected
+// round ended in a Verifier timeout fault.
 func TestRevealRelaysTheResultWithoutADirectSubmitter(t *testing.T) {
 	h := newHarness(t)
 	relay := &recordingResultRelay{}
