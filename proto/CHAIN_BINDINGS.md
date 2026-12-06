@@ -267,7 +267,8 @@ existing `hub.v1.ModelSupportConfirmationV1`; the Builder batches it into
 `MsgBatchConfirmModelSupport` and pays the fee.
 
 Cortex submits the daily support confirmation with its own transaction when
-its signer can build Cosmos transactions. Otherwise (a `file://` keystore) it
+its signer can build Cosmos transactions (the remote service and the in-process
+`file://` keystore signer both can). Otherwise it
 relays the same signed confirmation to the first Builder in
 `dispatch.builders` that accepts it, and checks the echoed
 `confirmation_signing_digest`. Within an epoch every retry resends the

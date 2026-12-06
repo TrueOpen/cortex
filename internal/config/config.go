@@ -600,9 +600,9 @@ func (c *Config) dispatchProblems() []string {
 	if c.ModelManagement.MaxConcurrency == 0 && !c.AuditOnly() {
 		problems = append(problems, "model_management.max_concurrency must be greater than zero when dispatch.builders is set: it is the standing handraise capacity")
 	}
-	// Without tx.enabled the node has no direct transaction path (a file://
-	// signer cannot produce one): claims, receipt rescues and omission
-	// challenges are not submitted, and the rest of dispatch still runs
+	// Without tx.enabled the node has no direct transaction path: claims,
+	// receipt rescues and omission challenges are not submitted, and the rest
+	// of dispatch still runs
 	// (TestValidateAcceptsARealModeNodeWithoutADirectTransactionPath).
 	if c.Tx.Enabled {
 		if d.ReceiptRescueMarginBlocks == 0 {

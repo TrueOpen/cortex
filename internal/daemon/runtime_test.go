@@ -476,8 +476,9 @@ func TestRuntimeReadinessTracksTxBroadcasterLoss(t *testing.T) {
 // changed is the blast radius: holding readiness down for it also refused the
 // Worker duty, which owes no transaction at all -- nexus relays worker
 // handraise, infer receipt, verifier handraise and the Verifier result receipt
-// as its own. So a file:// keystore node (LocalSigner.CanSignCosmosTx is false)
-// now runs and reports tx_broadcaster's real reason as an optional dependency.
+// as its own. So a node whose signer cannot build Cosmos transactions (an
+// injected incapable signer here; every file:// keystore node before
+// LocalSigner learned to) now runs and reports tx_broadcaster's real reason as an optional dependency.
 // Its verify rounds take the nexus#70 Builder relay; only a round with no relay
 // either fails, at commitSubmitter, before the commit is signed.
 func TestBuildRuntimeStartsWorkloadWithoutCosmosTxSigner(t *testing.T) {

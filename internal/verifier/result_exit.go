@@ -27,8 +27,8 @@ const verifierResultDeliveryEvidenceKind = "verifier-result-delivery"
 // with the same refusal contract as CommitRelay: a deterministic refusal
 // (ErrResultRelayNotOffered) sends the result to the ResultSubmitter, anything
 // else is retried. A nil relay means this round has no relay channel; a nil
-// ResultSubmitter beside a live relay is the file:// keystore node, which
-// cannot assemble a Cosmos transaction. What is refused is having neither.
+// ResultSubmitter beside a live relay is a node with no direct transaction
+// path (tx.enabled off, or a signer that cannot build Cosmos transactions). What is refused is having neither.
 type ResultRelay interface {
 	RelayVerifyResult(context.Context, ResultRelayRequest) error
 }

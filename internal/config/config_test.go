@@ -540,9 +540,9 @@ func TestValidateDefaultsEmptyModeToFake(t *testing.T) {
 // The commit exit is unchanged. What the old rule got wrong is that it made a
 // per-round exit a precondition for the whole node: nexus relays worker
 // handraise, infer receipt, verifier handraise and the Verifier result receipt
-// as its own transaction, so a node with no direct transaction path -- a
-// file:// keystore signer cannot produce one at all -- still serves a full
-// Worker round. Refusing the configuration bought nothing and cost every duty.
+// as its own transaction, so a node with no direct transaction path -- no
+// tx.enabled, or a signer that cannot build Cosmos transactions -- still serves
+// a full Worker round. Refusing the configuration bought nothing and cost every duty.
 func TestValidateAcceptsARealModeNodeWithoutADirectTransactionPath(t *testing.T) {
 	cfg := validRealConfig()
 	cfg.Tx.Enabled = false

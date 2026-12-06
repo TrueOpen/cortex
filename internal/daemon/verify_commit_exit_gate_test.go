@@ -19,8 +19,8 @@ import (
 // assertions pin is which of the two routes this executor is willing to start a
 // round with.
 func TestCommitSubmitterYieldsToTheRelayWhenTheNodeCannotSelfSubmit(t *testing.T) {
-	// A file:// keystore node: signer.LocalSigner.CanSignCosmosTx is false, so
-	// BuildRuntimeWithOptions wires no workload tx client at all.
+	// A node whose signer cannot build Cosmos transactions, or with tx.enabled
+	// off: BuildRuntimeWithOptions wires no workload tx client at all.
 	relayOnly := &productionVerifyExecutor{cfg: TaskRunnerConfig{LocalVerifierAddress: "trueopen1verifier"}}
 
 	submitter, err := relayOnly.commitSubmitter("trueopen1service", true)

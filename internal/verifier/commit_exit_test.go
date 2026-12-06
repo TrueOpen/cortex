@@ -344,8 +344,8 @@ func TestSignedCommitWithNoExitFailsClosed(t *testing.T) {
 }
 
 // TestRelayOnlyNodeReachesTheChainThroughTheRelay is the configuration devnet
-// actually runs: a file:// keystore signer cannot assemble a Cosmos transaction
-// (signer.LocalSigner.CanSignCosmosTx is false), so the node has no direct
+// ran while the file:// keystore signer could not assemble a Cosmos transaction
+// (and a node with tx.enabled off still runs): the node has no direct
 // submitter at all, and nexus#70's Builder relay is its only route. Having both
 // is the ideal, having only the relay is legal, and the exit must not refuse the
 // second case -- refusing it is what left three selected Verifiers retrying

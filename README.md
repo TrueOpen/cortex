@@ -869,8 +869,9 @@ Model registry support and daily-support generate exact signed Keeper messages,
 submit Cosmos transactions, persist confirmed support rows, and reconcile
 accepted Keeper model profile/support events into local projections.
 
-The txclient uses Cosmos Auth and Tx REST, an external HTTP signer returning
-signed `TxRaw`, and message-specific Keeper queries. It persists `BROADCAST`,
+The txclient uses Cosmos Auth and Tx REST, a signer returning signed `TxRaw`
+(the external HTTP service, or the in-process `file://` keystore signer, which
+assembles the same SIGN_MODE_DIRECT transaction), and message-specific Keeper queries. It persists `BROADCAST`,
 `INCLUDED`, `KEEPER_CONFIRMED`, and `REJECTED` separately, and never treats a
 successful mempool response as protocol completion. Operator lifecycle actions
 are offline; cortexd uses the current service key for task material and for

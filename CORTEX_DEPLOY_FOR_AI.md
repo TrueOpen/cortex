@@ -419,18 +419,21 @@ deployment.
 | `model_support` | model support not declared on chain, or not yet active | **no**, chain-side; ask a human. Check with `cortexctl model available` on the node (`supported` / `support_active`) |
 | `dispatch_stream:<builder>` | that Builder's stream is not bound (descriptor, TLS pin, keepalive) | usually peer-side; `/readyz` needs at least one bound |
 | `builder_descriptor` | only when `CORTEX_NEXUS_BUILDER_OPERATOR` is set: descriptor missing or not committing this ingress | peer-side |
-| `tx_broadcaster` | signer cannot sign Cosmos transactions | **optional**, ignore |
+| `tx_broadcaster` | the node cannot submit its own transactions (account query failing, or an injected signer without Cosmos tx support) | **optional** unless `self_rescue` / `challenge_verifier` is on |
 
-`tx_broadcaster` is red on every `file://` keystore node and does not block
-readiness: `LocalSigner.CanSignCosmosTx()` returns false by construction, and the
-workload only requires it when `self_rescue` or `challenge_verifier` is enabled
-(`Config.RequiresWorkloadTx`). The comment above `tx:` in the template saying
-the workload stays down without it is stale.
-
-The consequence for dispatch is that a `file://` keystore node cannot submit
-dispatch compensation claims, receipt rescues or omission challenges, even
-though the template sets `tx.enabled: true`. The node still works; it just has
-no direct transaction path. Report this. Do not try to fix it on the machine.
+Both signer kinds sign Cosmos transactions: the remote service over
+`/v1/sign/cosmos-tx`, and the in-process `file://` keystore signer, which
+assembles the same SIGN_MODE_DIRECT `TxRaw` (eth_secp256k1 key, signature over
+keccak256(SignDoc)). So `tx_broadcaster` turns green on a `file://` node too,
+and the node submits its own transactions: daily model support renewal, the
+anchor opening (`MsgSubmitAnchorOpening`), compensation claims, receipt rescues,
+omission challenges, data-unavailable reports, and the self-submit fallback of
+the verify commit/result relay. These are paid by the **service address**, so
+it needs a `fee_denom` balance. A service address that was never funded has no
+chain account, which keeps `tx_broadcaster` red; one with too little balance
+shows up as rejected transactions in the log. The workload only
+waits for `tx_broadcaster` when `self_rescue` or `challenge_verifier` is enabled
+(`Config.RequiresWorkloadTx`).
 
 ### 4.6 Diagnose the chain before the node
 

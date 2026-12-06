@@ -54,8 +54,8 @@ import (
 // plane is configured. A nil relay is still a legal configuration rather than a
 // gap -- it means this round structurally has no relay channel, which is one of
 // the two ways the self-submission exit is reached -- and so is a nil
-// CommitSubmitter beside a live relay: a file:// keystore node cannot assemble a
-// Cosmos transaction at all. What is refused is having neither.
+// CommitSubmitter beside a live relay: a node with no direct transaction path
+// (tx.enabled off, or a signer that cannot build Cosmos transactions). What is refused is having neither.
 type CommitRelay interface {
 	RelayVerifyCommit(context.Context, CommitRelayRequest) error
 }

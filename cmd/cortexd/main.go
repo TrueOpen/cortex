@@ -1144,7 +1144,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 			Workload: rt.WorkloadSubmitter,
 			TxUnavailable: func() string {
 				if !canSubmit {
-					return "the configured signer cannot sign Cosmos transactions (a file:// keystore); daily model support renewal needs a Cosmos-capable service signer"
+					return "the configured signer cannot sign Cosmos transactions; daily model support renewal needs a Cosmos-capable service signer"
 				}
 				return ""
 			},
@@ -1180,7 +1180,9 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 
 // cosmosTxCapable reports whether this runtime can put its own transaction on
 // chain at all: an injected tx client, or a signer that assembles Cosmos
-// transactions. A file:// keystore signer cannot (signer.LocalSigner).
+// transactions. Both production signers can (signer.Client over
+// /v1/sign/cosmos-tx, signer.LocalSigner in process); the check stays for
+// injected signers that cannot.
 func cosmosTxCapable(rt *daemon.Runtime, signingClient signer.Signer) bool {
 	return rt.Dependencies.Tx != nil || (signingClient != nil && signingClient.CanSignCosmosTx())
 }
@@ -1198,7 +1200,7 @@ func warnSignerCannotSubmitTx(cfg config.Config, rt *daemon.Runtime) {
 	if rt.ModelSupportRelay == nil {
 		renewal = "daily model support renewal has no route (no dispatch Builder relay -- support freshness will lapse)"
 	}
-	slog.Warn("tx.enabled is true but the configured signer cannot sign Cosmos transactions (e.g. a file:// keystore); "+
+	slog.Warn("tx.enabled is true but the configured signer cannot sign Cosmos transactions; "+
 		"this node cannot submit any transaction of its own; "+renewal+". Disabled: compensation claims, "+
 		"receipt self-rescue, omission challenges, data-unavailable reports, settlement, and the self-submit "+
 		"fallback of the verify commit/result relay. Configure a Cosmos-capable service signer to enable them.",

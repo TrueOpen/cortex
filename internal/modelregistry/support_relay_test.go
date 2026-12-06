@@ -41,8 +41,9 @@ func (r *recordingSupportRelay) RelaySupportConfirmation(_ context.Context, epoc
 	return r.err
 }
 
-// relayOnlyConfirmer is a file:// keystore node: no tx client ever, a relay, and
-// an activated service address.
+// relayOnlyConfirmer is a node with no direct transaction path (tx.enabled off,
+// or a signer that cannot build Cosmos transactions): no tx client ever, a
+// relay, and an activated service address.
 func relayOnlyConfirmer(relay SupportRelay, digestSigner signer.DigestSigner, address func() string) SupportConfirmer {
 	return NewTxSupportConfirmer(nil, TxSupportConfirmerOptions{
 		ChainID: "chain-1", OperatorAddress: relayOperator,

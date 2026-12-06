@@ -190,8 +190,8 @@ func (r taskResultRelay) RelayVerifyResult(ctx context.Context, req verifier.Res
 
 // NexusVerifyResultRelay relays over IngressAPI SubmitVerifyResult to the
 // task's receiving Builder, over the same dialBuilder path as the commit relay.
-// Without it a node whose signer cannot build Cosmos transactions (a file://
-// keystore) signed every result and then had no way to put it on chain, and
+// Without it a node with no direct transaction path (tx.enabled off, or a
+// signer that cannot build Cosmos transactions) signed every result and then had no way to put it on chain, and
 // each selected round ended in a Verifier timeout fault.
 type NexusVerifyResultRelay struct {
 	cfg NexusVerifyCommitRelayConfig
