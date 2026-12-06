@@ -274,13 +274,49 @@ metadata addresses, follow at most three redirects and stop at 4 MiB.
 `ipfs://` URIs are fetched only through `--ipfs-gateway`; there is no default
 public gateway.
 
-cortexd applies the same fetch and verification before it serves a profile
-that another operator registered: until that profile's manifest is verified,
-`model_service` readiness stays red with the reason. Profiles you registered
-yourself are exempt. Verified manifests are cached in
+cortexd applies the same fetch and verification to a profile another operator
+registered; profiles you registered yourself are exempt. It does not currently
+hold the node back: a manifest that cannot be verified is reported at debug
+level and serving continues, because the manifests this testnet publishes do
+not satisfy the schema this build validates. A diffusion profile's manifest is
+never fetched at all — it is a `DiffusionModelProfileManifestV1` under
+`TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1`, and this build implements
+`TRUEOPEN_MODEL_MANIFEST_V4` only. Verified manifests are cached in
 `model_manifest.cache_dir` (default: `manifests` beside `store.path`), so a
 restart does not fetch them again; `model_manifest.mirrors` and
 `model_manifest.ipfs_gateway` configure the other sources.
+
+### Image and video profiles
+
+A node works image and video orders (runtime class `DIFFUSION_STEP_SAMPLE_V1`)
+through the step checker, configured under `diffusion:`. Empty
+`diffusion.service_url` leaves it off, and such a profile is then neither
+offered nor accepted.
+
+`cortexctl diffusion preflight` checks what can be checked before the node
+takes an order:
+
+```sh
+bin/cortexctl diffusion preflight --config /etc/cortexd/config.yaml [--format json]
+```
+
+It verifies that the registry file is the one the profile pins
+(`diffusion.registry_sha256`), prints the `env_class_id`, entry model ids and
+open specs **recomputed from that file** rather than read from its own table —
+which is how the node matches a profile's `registration_hash` to an entry —
+checks that `diffusion.state_dir` is writable, dials
+`diffusion.service_url`, and probes `diffusion.data_public_base_url`.
+
+That last one is the check worth running. It is the address panel members
+fetch a sampled task's opening from; being sampled and unable to serve it is
+an `UNAVAILABLE` vote and a Worker timeout, discovered at that moment and not
+before. Preflight binds `diffusion.data_listen` and serves a nonce, so a
+matching answer proves the public address routes back to this process — run it
+with cortexd stopped for that proof. With cortexd running the address is taken
+and the check falls back to plain reachability, which cannot tell this host
+from anything else that answers, and says so. A host behind NAT may fail to
+reach its own public address even when panel members can, so probe from
+outside as well.
 
 ### Committed output and the trailing EOS
 

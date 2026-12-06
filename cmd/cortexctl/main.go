@@ -95,8 +95,10 @@ func newRootCommand(stdout io.Writer) *cobra.Command {
 		newEarningsCommand(stdout),
 		newEvidenceCommand(client, stdout),
 		newTaskCommand(client, stdout),
-		// onboard runs before cortexd exists, so it takes no admin client.
+		// onboard and diffusion run before cortexd exists, or with it stopped,
+		// so they take no admin client.
 		newOnboardCommand(stdout),
+		newDiffusionCommand(stdout),
 	)
 	return root
 }
