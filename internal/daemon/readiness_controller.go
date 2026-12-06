@@ -31,7 +31,11 @@ type WorkloadReadiness struct {
 	// downtime is not ready to take new work, but it must keep consuming events
 	// so it can catch up -- so staleness gates activation here rather than
 	// stopping the poller.
-	ChainSync         diagnostics.DependencyStatus
+	ChainSync diagnostics.DependencyStatus
+	// DiffusionService is the ivc worker service (DependencyDiffusionService),
+	// probed on every pass for a node with a diffusion block; unnamed, and not
+	// reported, on a node without one.
+	DiffusionService  diagnostics.DependencyStatus
 	DependenciesReady bool
 	// Streams are the DispatchStream rows (S9). Reported, never gating
 	// Ready(): the streams run inside the workload (S9 Q4).
@@ -48,7 +52,7 @@ func (r WorkloadReadiness) Ready() bool {
 // one: a dependency added to the struct and forgotten in one of those callers
 // is exactly how a boundary stops being reported without anyone noticing.
 func (r WorkloadReadiness) DependencyStatuses() []diagnostics.DependencyStatus {
-	return append([]diagnostics.DependencyStatus{
+	statuses := []diagnostics.DependencyStatus{
 		r.Identity,
 		r.ModelSupport,
 		r.ModelService,
@@ -58,7 +62,11 @@ func (r WorkloadReadiness) DependencyStatuses() []diagnostics.DependencyStatus {
 		r.Keeper,
 		r.Store,
 		r.ChainSync,
-	}, r.Streams...)
+	}
+	if r.DiffusionService.Name != "" {
+		statuses = append(statuses, r.DiffusionService)
+	}
+	return append(statuses, r.Streams...)
 }
 
 type ReadinessControllerConfig struct {

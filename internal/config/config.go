@@ -72,7 +72,9 @@ type Config struct {
 // wire docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md) through the step checker's
 // long-running worker service (python -m ivc.service --role worker). Empty
 // service_url leaves it off, and such a profile is then neither offered nor
-// accepted.
+// accepted. With model_management.transport left empty as well the node is
+// diffusion-only (Config.DiffusionOnly), and model_management.max_concurrency
+// is then the worker service's handraise capacity.
 type DiffusionConfig struct {
 	// ServiceURL is the ivc worker service, for example http://127.0.0.1:8090.
 	ServiceURL string `yaml:"service_url"`
@@ -169,6 +171,18 @@ var inventoryRegion = regexp.MustCompile(`^[A-Z]{2}$`)
 // AuditOnly reports a node that serves the audit capability and nothing else:
 // no model service, no inference, no logprob verification.
 func (c *Config) AuditOnly() bool { return c.Verifier.Audit.Enabled && c.Verifier.Audit.Only }
+
+// DiffusionOnly reports a Worker of image and video profiles only: the
+// diffusion block is on and no text model service is configured
+// (model_management.transport is empty). Such a node builds no model service
+// client and declares no logprob verification capability; the ivc worker
+// service, not model_service, gates its workload, and a text profile is
+// neither offered nor accepted. A node with both a diffusion block and a
+// model_management transport is a mixed node and keeps the text node's
+// readiness unchanged.
+func (c *Config) DiffusionOnly() bool {
+	return c.Diffusion.Enabled() && strings.TrimSpace(c.ModelManagement.Transport) == ""
+}
 
 // VerifierConfig groups the Verifier duties that need no model service.
 type VerifierConfig struct {
@@ -1474,15 +1488,21 @@ func (c *Config) collectRequiredFields(modelTransport, inputResolver string) []r
 	required := []requiredField{
 		{field: "chain_id", value: c.ChainID, consumer: "cmd/cortexd"},
 		{field: "admin.uds_path", value: c.Admin.UDSPath, consumer: "adminapi"},
-		{field: "model_management.transport", value: c.ModelManagement.Transport, consumer: "modelservice"},
-		{field: "node.rpc_endpoint", value: c.Node.RPCEndpoint, consumer: "chainclient"},
-		{field: "artifacts.root", value: c.Artifacts.Root, consumer: "evidence"},
-		{field: "artifacts.retention_policy_version", value: c.Artifacts.RetentionPolicyVersion, consumer: "evidence"},
-		{field: "store.path", value: c.Store.Path, consumer: "store"},
-		{field: "signer.uri", value: c.Signer.URI, consumer: "signer"},
 	}
+	// A diffusion-only node has no text model service: an empty transport is
+	// how it says so (DiffusionOnly), and it then needs no endpoint either.
+	if !c.DiffusionOnly() {
+		required = append(required, requiredField{field: "model_management.transport", value: c.ModelManagement.Transport, consumer: "modelservice"})
+	}
+	required = append(required,
+		requiredField{field: "node.rpc_endpoint", value: c.Node.RPCEndpoint, consumer: "chainclient"},
+		requiredField{field: "artifacts.root", value: c.Artifacts.Root, consumer: "evidence"},
+		requiredField{field: "artifacts.retention_policy_version", value: c.Artifacts.RetentionPolicyVersion, consumer: "evidence"},
+		requiredField{field: "store.path", value: c.Store.Path, consumer: "store"},
+		requiredField{field: "signer.uri", value: c.Signer.URI, consumer: "signer"},
+	)
 
-	if modelTransport != "local" && modelTransport != "fake" {
+	if modelTransport != "local" && modelTransport != "fake" && !c.DiffusionOnly() {
 		required = append(required, requiredField{field: "model_management.endpoint", value: c.ModelManagement.Endpoint, consumer: "modelservice"})
 	}
 	if inputResolver == InputResolverFixture {
@@ -1601,6 +1621,9 @@ func (c *Config) Validate() error {
 	required := c.collectRequiredFields(modelTransport, inputResolver)
 	if modelTransport != "fake" && modelTransport != "local" && modelTransport != "grpc" && modelTransport != "" {
 		problems = append(problems, "model_management.transport must be fake, local, or grpc")
+	}
+	if c.DiffusionOnly() && strings.TrimSpace(c.ModelManagement.Endpoint) != "" {
+		problems = append(problems, "model_management.endpoint is set without model_management.transport: set the transport for a text model service, or leave both empty for a diffusion-only node")
 	}
 	if err := c.ModelManagement.TLS.validate("model_management.tls"); err != nil {
 		problems = append(problems, err.Error())

@@ -89,8 +89,8 @@ func TestTxBroadcasterDoesNotGateARealNodeWithoutADirectPath(t *testing.T) {
 	if !status.Optional {
 		t.Fatalf("tx_broadcaster = %#v, want optional: nexus relays every duty message this node owes", status)
 	}
-	if workloadDependenciesReady(deps.Diagnostics, cfg.RequiresWorkloadTx(),
-		notReadyTxStatus()) != workloadDependenciesReady(deps.Diagnostics, cfg.RequiresWorkloadTx()) {
+	if workloadDependenciesReady(deps.Diagnostics, workloadDependencyNames(cfg),
+		notReadyTxStatus()) != workloadDependenciesReady(deps.Diagnostics, workloadDependencyNames(cfg)) {
 		t.Fatal("an unready tx_broadcaster changed the workload gate for a node with no direct path")
 	}
 

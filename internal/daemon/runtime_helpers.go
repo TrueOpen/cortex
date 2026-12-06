@@ -101,7 +101,9 @@ func setDependencyStatus(deps *Dependencies, status diagnostics.DependencyStatus
 	deps.Diagnostics.Dependencies = append(deps.Diagnostics.Dependencies, status)
 }
 
-func workloadDependenciesReady(report diagnostics.Diagnostics, requireTxBroadcaster bool, dynamic ...diagnostics.DependencyStatus) bool {
+// workloadDependenciesReady reports whether every named boundary
+// (workloadDependencyNames) is ready.
+func workloadDependenciesReady(report diagnostics.Diagnostics, names []string, dynamic ...diagnostics.DependencyStatus) bool {
 	// The live status wins over the boot report: a dependency probed on this
 	// pass describes the node now, the report describes it at startup.
 	lookup := func(name string) (diagnostics.DependencyStatus, bool) {
@@ -111,10 +113,6 @@ func workloadDependenciesReady(report diagnostics.Diagnostics, requireTxBroadcas
 			}
 		}
 		return report.Dependency(name)
-	}
-	names := []string{"chain", "model_service", "store", "keeper", "builder_descriptor"}
-	if requireTxBroadcaster {
-		names = append(names, "tx_broadcaster")
 	}
 	for _, name := range names {
 		status, ok := lookup(name)

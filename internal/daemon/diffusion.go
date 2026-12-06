@@ -79,6 +79,9 @@ type DiffusionWorkerConfig struct {
 	// FeeCap is the most the node pays for one opening transaction (tx.max_fee_amount in
 	// tx.fee_denom). The broadcaster refuses a request without one.
 	FeeCap txclient.Coin
+	// DiffusionOnly is a node with no text model service (config.DiffusionOnly):
+	// a text profile is neither offered nor accepted.
+	DiffusionOnly bool
 	// PollEvery paces the audit reads; zero means 5 s.
 	PollEvery time.Duration
 	// RecordTTL drops the record of a task the chain never audited (its

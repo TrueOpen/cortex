@@ -117,7 +117,7 @@ func (r *Runtime) ensureWorkloadSignerProof(ctx context.Context, binding chaincl
 func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness {
 	identityStatus := unprobed("keeper_identity", r.cfg.LocalIdentity.OperatorAddress)
 	modelStatus := unprobed("model_support", strings.Join(r.cfg.LocalIdentity.SupportedModelProfiles, ","))
-	modelServiceStatus, txStatus, descriptorStatus := r.checkRuntimeDependencyReadiness(ctx)
+	modelServiceStatus, txStatus, descriptorStatus, diffusionStatus := r.checkRuntimeDependencyReadiness(ctx)
 	keeperStatus := r.checkKeeperReadiness(ctx)
 	storeStatus := r.checkStoreReadiness(ctx)
 	// The chain is probed once here and reused: the chain dependency, workload
@@ -134,12 +134,13 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 		Keeper:            keeperStatus,
 		Store:             storeStatus,
 		ChainSync:         r.chainSyncStatus(),
+		DiffusionService:  diffusionStatus,
 		// chain, keeper and store are passed as live results. They are no longer
 		// startup constants, so reading them from the boot report would gate the
 		// workload on a value that is never refreshed.
-		DependenciesReady: workloadDependenciesReady(r.Dependencies.Diagnostics, r.cfg.RequiresWorkloadTx(),
+		DependenciesReady: workloadDependenciesReady(r.Dependencies.Diagnostics, workloadDependencyNames(r.cfg),
 			modelServiceStatus, txStatus, descriptorStatus,
-			chainStatus, keeperStatus, storeStatus),
+			chainStatus, keeperStatus, storeStatus, diffusionStatus),
 	}
 	if r.Dispatch != nil {
 		readiness.Streams = r.Dispatch.Statuses()
@@ -168,7 +169,7 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 			readiness.ServicePubkey = binding.ServicePubkey
 		}
 	}
-	if err := checkKeeperModelReadinessFor(ctx, r.cfg.LocalIdentity, identityReader, r.cfg.AuditOnly()); err != nil {
+	if err := checkKeeperModelReadinessForRole(ctx, r.cfg.LocalIdentity, identityReader, modelReadinessRoleOf(r.cfg)); err != nil {
 		readiness.ModelSupport.Error = err.Error()
 	} else {
 		markReady(&readiness.ModelSupport)
@@ -211,12 +212,12 @@ func markReady(status *diagnostics.DependencyStatus) {
 	status.Error = ""
 }
 
-func (r *Runtime) checkRuntimeDependencyReadiness(ctx context.Context) (diagnostics.DependencyStatus, diagnostics.DependencyStatus, diagnostics.DependencyStatus) {
+func (r *Runtime) checkRuntimeDependencyReadiness(ctx context.Context) (diagnostics.DependencyStatus, diagnostics.DependencyStatus, diagnostics.DependencyStatus, diagnostics.DependencyStatus) {
 	type result struct {
 		name   string
 		status diagnostics.DependencyStatus
 	}
-	results := make(chan result, 3)
+	results := make(chan result, 4)
 	go func() { results <- result{name: "model_service", status: r.checkModelServiceReadiness(ctx)} }()
 	go func() {
 		results <- result{name: "tx_broadcaster", status: r.checkDependencyReadiness(ctx, "tx_broadcaster", r.txProbe)}
@@ -224,11 +225,15 @@ func (r *Runtime) checkRuntimeDependencyReadiness(ctx context.Context) (diagnost
 	go func() {
 		results <- result{name: "builder_descriptor", status: r.checkBuilderDescriptorReadiness(ctx)}
 	}()
+	go func() {
+		results <- result{name: DependencyDiffusionService, status: r.checkDiffusionServiceReadiness(ctx)}
+	}()
 
 	var modelService diagnostics.DependencyStatus
 	var txBroadcaster diagnostics.DependencyStatus
 	var builderDescriptor diagnostics.DependencyStatus
-	for range 3 {
+	var diffusionService diagnostics.DependencyStatus
+	for range 4 {
 		probeResult := <-results
 		switch probeResult.name {
 		case "model_service":
@@ -237,9 +242,11 @@ func (r *Runtime) checkRuntimeDependencyReadiness(ctx context.Context) (diagnost
 			txBroadcaster = probeResult.status
 		case "builder_descriptor":
 			builderDescriptor = probeResult.status
+		case DependencyDiffusionService:
+			diffusionService = probeResult.status
 		}
 	}
-	return modelService, txBroadcaster, builderDescriptor
+	return modelService, txBroadcaster, builderDescriptor, diffusionService
 }
 
 // checkBuilderDescriptorReadiness cross-checks the configured Nexus ingress
@@ -365,6 +372,7 @@ func (r *Runtime) publishReadiness(readiness WorkloadReadiness) {
 	setDiagnosticDependencyStatus(&report, readiness.Chain)
 	setDiagnosticDependencyStatus(&report, readiness.Keeper)
 	setDiagnosticDependencyStatus(&report, readiness.Store)
+	setDiagnosticDependencyStatus(&report, readiness.DiffusionService)
 	for _, s := range readiness.Streams {
 		setDiagnosticDependencyStatus(&report, s)
 	}
@@ -396,6 +404,10 @@ func (r *Runtime) checkModelServiceReadiness(ctx context.Context) diagnostics.De
 	if r != nil && r.cfg.AuditOnly() && r.Dependencies.Model == nil {
 		// Not a dependency of an audit-only node.
 		return realStatus("model_service", "", true, "")
+	}
+	if r != nil && r.cfg.DiffusionOnly() && r.Dependencies.Model == nil {
+		// Nor of a diffusion-only node: diffusion_service gates it instead.
+		return noTextModelServiceStatus()
 	}
 	if r == nil || r.Dependencies.Model == nil {
 		return status

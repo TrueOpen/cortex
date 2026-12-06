@@ -64,10 +64,15 @@ func anchorCapabilityProblem(ctx context.Context, probe modelservice.AnchorCommi
 	return nil
 }
 
-// diffusionCapabilityProblem is nil for a text profile, and for a diffusion
-// profile only when this node is configured to serve it (d may be nil).
+// diffusionCapabilityProblem is nil for a diffusion profile only when this
+// node is configured to serve it (d may be nil), and for a text profile unless
+// this node is diffusion-only: such a node runs no text model service, so a
+// text profile is neither offered nor accepted.
 func diffusionCapabilityProblem(d *DiffusionWorker, profile chainclient.CurrentModelProfileSnapshot) error {
 	if !profile.Profile.IsDiffusion() {
+		if d != nil && d.cfg.DiffusionOnly {
+			return fmt.Errorf("this node is diffusion-only and runs no text model service (model_management.transport is empty)")
+		}
 		return nil
 	}
 	return d.ServesProfile(profile.Profile)

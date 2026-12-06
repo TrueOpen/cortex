@@ -23,7 +23,8 @@ import (
 //
 // The local GPUs are reported only when they are the engine's: a fake model
 // transport has none worth reporting, an audit-only node has no engine, and a
-// model service on another host serves from GPUs this node cannot see.
+// model service on another host (the ivc worker service, for a diffusion-only
+// node) serves from GPUs this node cannot see.
 func newNodeInventoryReporter(cfg config.Config, rt *daemon.Runtime) (*daemon.NodeInventoryReporter, string) {
 	inv := cfg.Inventory
 	switch {
@@ -35,9 +36,11 @@ func newNodeInventoryReporter(cfg config.Config, rt *daemon.Runtime) (*daemon.No
 		return nil, "the node does not run against a chain"
 	case cfg.AuditOnly():
 		return nil, "an audit-only node has no inference engine"
-	case cfg.ModelManagement.Transport == "fake":
+	case cfg.DiffusionOnly() && !loopbackEndpoint(cfg.Diffusion.ServiceURL):
+		return nil, fmt.Sprintf("the ivc worker service %q is not on this host, so its GPUs are not the ones this node can read", cfg.Diffusion.ServiceURL)
+	case !cfg.DiffusionOnly() && cfg.ModelManagement.Transport == "fake":
 		return nil, "the model transport is fake"
-	case !loopbackEndpoint(cfg.ModelManagement.Endpoint):
+	case !cfg.DiffusionOnly() && !loopbackEndpoint(cfg.ModelManagement.Endpoint):
 		return nil, fmt.Sprintf("the model service %q is not on this host, so its GPUs are not the ones this node can read", cfg.ModelManagement.Endpoint)
 	case rt.BuilderEndpoints == nil || len(cfg.Dispatch.Builders) == 0:
 		return nil, "no Builder is configured"

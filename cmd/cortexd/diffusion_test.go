@@ -105,3 +105,31 @@ func TestNewDiffusionJudge(t *testing.T) {
 		t.Error("a registry of other bytes was accepted")
 	}
 }
+
+// /readyz follows the workload gate: diffusion_service blocks a diffusion-only
+// node and is only reported on a mixed one; a text node has no such row.
+func TestDiffusionHealthRowFollowsTheRole(t *testing.T) {
+	block := config.DiffusionConfig{ServiceURL: "http://127.0.0.1:8090"}
+	for name, c := range map[string]struct {
+		cfg       config.Config
+		row, gate bool
+	}{
+		"text":           {cfg: config.Config{Mode: config.ModeReal, ModelManagement: config.ModelManagementConfig{Transport: "grpc"}}},
+		"mixed":          {cfg: config.Config{Mode: config.ModeReal, ModelManagement: config.ModelManagementConfig{Transport: "grpc"}, Diffusion: block}, row: true},
+		"diffusion-only": {cfg: config.Config{Mode: config.ModeReal, Diffusion: block}, row: true, gate: true},
+	} {
+		health := newRuntimeHealth(c.cfg)
+		registerDiffusionHealth(health, c.cfg)
+		_, deps := health.Readiness()
+		if _, ok := deps[daemon.DependencyDiffusionService]; ok != c.row {
+			t.Fatalf("%s: diffusion_service row present = %v, want %v", name, ok, c.row)
+		}
+		for dep := range deps {
+			_ = health.SetDependency(dep, true)
+		}
+		_ = health.SetDependency(daemon.DependencyDiffusionService, false)
+		if ready, _ := health.Readiness(); ready == c.gate {
+			t.Fatalf("%s: /readyz ready = %v with the ivc worker service down", name, ready)
+		}
+	}
+}

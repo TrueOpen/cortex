@@ -151,13 +151,21 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 	modelReady := opts.ModelClient != nil || opts.ModelTransport != nil || isLocalModelTransport(cfg) || isFakeModelTransport(cfg)
 	// chain, keeper and store start unprobed: the readiness controller replaces
 	// them with live results.
+	model := modelStatus(modelEndpoint(cfg), isLocalModelTransport(cfg) || isFakeModelTransport(cfg), modelReady, "model transport is required")
+	if cfg.DiffusionOnly() && opts.ModelClient == nil && opts.ModelTransport == nil {
+		model = noTextModelServiceStatus()
+	}
 	deps.Diagnostics.Dependencies = []diagnostics.DependencyStatus{
 		unprobed("chain", cfg.Node.RPCEndpoint),
-		modelStatus(modelEndpoint(cfg), isLocalModelTransport(cfg) || isFakeModelTransport(cfg), modelReady, "model transport is required"),
+		model,
 		unprobed("store", cfg.Store.Path),
 		unprobed("keeper", cfg.Node.RPCEndpoint),
 		builderDescriptorStatus(cfg, false, "Builder service descriptor has not been verified yet"),
 		txBroadcasterStatus(cfg, opts.TxClient != nil),
+	}
+	if cfg.Diffusion.Enabled() {
+		deps.Diagnostics.Dependencies = append(deps.Diagnostics.Dependencies,
+			diffusionServiceStatus(cfg, false, "readiness probe has not completed yet"))
 	}
 	switch {
 	case opts.ModelClient != nil:
@@ -167,6 +175,10 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 	case cfg.AuditOnly():
 		// An audit-only node has no model service: no client is built, and the
 		// workload that needs one (inference, logprob verification) never runs.
+	case cfg.DiffusionOnly():
+		// Nor has a diffusion-only node: it generates through the ivc worker
+		// service (DiffusionWorker), refuses text profiles, and declares no
+		// logprob verification capability.
 	case isLocalModelTransport(cfg):
 		// Only models bound to their chain repo_id are advertised or served.
 		// The binding needs a chain read, so it happens in the model-service

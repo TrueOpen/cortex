@@ -9,6 +9,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/txclient"
 )
 
@@ -36,13 +37,17 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	service := &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
 	worker, err := daemon.NewDiffusionWorker(daemon.DiffusionWorkerConfig{
 		Service: service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
-		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter,
+		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
 		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond, Logger: slog.Default(),
 	})
 	if err != nil {
 		return nil, err
 	}
+	// From here the readiness pass reads the service's health every pass:
+	// diffusion_service gates a diffusion-only node's workload, and is
+	// reported on a mixed node.
+	rt.SetDiffusionProbe(worker)
 	// The service may still be loading its model; its absence is reported,
 	// and a task that reaches it before it answers is retried.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -53,6 +58,17 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		slog.Info("ivc worker service ready", "model", health.Model, "model_id", health.ModelID, "env_class_id", health.EnvClassID)
 	}
 	return worker, nil
+}
+
+// registerDiffusionHealth adds the diffusion_service row before any readiness
+// lands: it gates /readyz on a diffusion-only node and is optional on a mixed
+// one, matching the workload gate (daemon.DependencyDiffusionService). Fake
+// mode runs no readiness pass, so nothing would ever probe the row there.
+func registerDiffusionHealth(health *observability.Health, cfg config.Config) {
+	if health == nil || !cfg.Diffusion.Enabled() || !cfg.UsesRealDependencies() {
+		return
+	}
+	health.RegisterDependency(daemon.DependencyDiffusionService, cfg.DiffusionOnly())
 }
 
 // diffusionRunners are the data endpoint and the opening watcher.
