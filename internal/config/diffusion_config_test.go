@@ -141,3 +141,43 @@ func TestDiffusionOnlyNeedsNoTextModelService(t *testing.T) {
 		t.Fatalf("a text node without a model transport: error %v", err)
 	}
 }
+
+// The documented diffusion-only configuration leaves model_management.transport
+// out. Written that way in YAML it must not pick up the text nodes' built-in
+// default transport ("fake"); written explicitly, the transport still wins.
+func TestDiffusionOnlyFromYAMLWithoutTransport(t *testing.T) {
+	body, err := os.ReadFile("testdata/valid.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(transportLine string) string {
+		text := strings.Replace(string(body), "  transport: fake\n", transportLine, 1)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(text+"\ndiffusion:\n"+diffusionBlock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for name, c := range map[string]struct {
+		line          string
+		transport     string
+		diffusionOnly bool
+	}{
+		"omitted":        {"  max_concurrency: 1\n", "", true},
+		"explicit empty": {"  transport: \"\"\n", "", true},
+		"explicit fake":  {"  transport: fake\n", "fake", false},
+	} {
+		cfg, err := LoadFileWithOverrides(write(c.line), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if cfg.ModelManagement.Transport != c.transport || cfg.DiffusionOnly() != c.diffusionOnly {
+			t.Fatalf("%s: transport %q diffusion-only %v", name, cfg.ModelManagement.Transport, cfg.DiffusionOnly())
+		}
+	}
+	// Without a diffusion block the default is unchanged.
+	cfg, err := LoadFileWithOverrides("testdata/valid.yaml", nil)
+	if err != nil || cfg.ModelManagement.Transport != "fake" {
+		t.Fatalf("text node: transport %q err %v", cfg.ModelManagement.Transport, err)
+	}
+}

@@ -1127,6 +1127,14 @@ func LoadFileWithOverrides(path string, overrides map[string]string) (Config, er
 		}
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
+	// A diffusion block with no model_management.transport written is a
+	// diffusion-only node (DiffusionOnly): the built-in default transport
+	// ("fake") belongs to text nodes and would otherwise turn such a node into
+	// a mixed one with a fake text model service. An explicit transport, the
+	// environment and flags still decide as before.
+	if cfg.Diffusion.Enabled() && !transportWritten(data) {
+		cfg.ModelManagement.Transport = ""
+	}
 	if err := applyEnv(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -1794,6 +1802,20 @@ func validSignerURI(value string) bool {
 		return false
 	}
 	return parsed.Path != "" || parsed.Opaque != ""
+}
+
+// transportWritten reports whether the YAML document sets
+// model_management.transport, an empty string included.
+func transportWritten(data []byte) bool {
+	var probe struct {
+		ModelManagement struct {
+			Transport *string `yaml:"transport"`
+		} `yaml:"model_management"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return true // the strict decode above already accepted it; keep the old behaviour
+	}
+	return probe.ModelManagement.Transport != nil
 }
 
 func defaults() Config {
