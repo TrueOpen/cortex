@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/store/layout"
 
@@ -193,5 +194,22 @@ func TestDispatchWarmDoesNotRejectAnUnverifiedTicketEarly(t *testing.T) {
 		if _, ok := m.(*taskv1.DispatchRejectV1); ok {
 			t.Fatal("a reject was signed for a ticket that fails check 1")
 		}
+	}
+}
+
+// An order offered again at the next dispatch epoch (600 blocks, over ten
+// minutes) still finds its Session read ahead.
+func TestDispatchWarmKeepsASessionAcrossADispatchEpoch(t *testing.T) {
+	x, _ := newWarmHarness(t)
+	sid := make([]byte, 32)
+	sid[0] = 7
+	x.d.noteSession(sid)
+	x.now = x.now.Add(11 * time.Minute)
+	if got := x.d.recentSessions(); len(got) != 1 || got[0][0] != 7 {
+		t.Fatalf("the Session of an offer 11 minutes ago is not read ahead: %v", got)
+	}
+	x.now = x.now.Add(recentSessionTTL)
+	if got := x.d.recentSessions(); len(got) != 0 {
+		t.Fatalf("a Session past recentSessionTTL is still read ahead: %v", got)
 	}
 }
