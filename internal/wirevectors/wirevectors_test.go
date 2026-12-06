@@ -121,20 +121,18 @@ func TestParseDispatchVectorsRefusesHalfPopulatedRows(t *testing.T) {
 	}
 }
 
-// The wire#69 vectors are served only after the same provenance check the
-// released set gets: a fixture edited to agree with whatever this repository
-// computes is exactly what a cross-implementation vector exists to catch.
-func TestPrereleaseVectorsAreWireVerbatim(t *testing.T) {
+// The diffusion contract's vectors are served from the released set like every
+// other one, after the same provenance check: a fixture edited to agree with
+// whatever this repository computes is exactly what a cross-implementation
+// vector exists to catch.
+func TestDiffusionVectorsAreWireVerbatim(t *testing.T) {
 	for _, path := range []string{
 		"task/anchor_diffusion_v1.json",
 		"task/anchor_panel_round_v1.json",
 		"hub/model_profile_diffusion_v1.json",
 	} {
-		if _, err := PrereleaseFile(path); err != nil {
-			t.Errorf("PrereleaseFile(%s): %v", path, err)
+		if _, err := File(path); err != nil {
+			t.Errorf("File(%s): %v", path, err)
 		}
-	}
-	if _, err := PrereleaseFile("task/dispatch_v1.json"); err == nil {
-		t.Error("a path outside the diffusion contract must not be served from the prerelease set")
 	}
 }

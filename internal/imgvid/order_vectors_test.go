@@ -62,7 +62,7 @@ type diffusionVectors struct {
 
 func loadDiffusionVectors(t *testing.T) diffusionVectors {
 	t.Helper()
-	raw, err := wirevectors.PrereleaseFile(diffusionVectorPath)
+	raw, err := wirevectors.File(diffusionVectorPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/TrueOpen/cortex/internal/chainclient"
 )
 
 // TestKeeperMessageKindsUseCanonicalTypeURLs pins every type URL Cortex can emit
@@ -140,6 +142,49 @@ func TestValidateModelProfileProjectionDoesNotRequireTransactionSignature(t *tes
 	message.Profile.RequiredTopK++
 	if err := ValidateModelProfileProjection(message.Profile); err == nil {
 		t.Fatal("ValidateModelProfileProjection error = nil, want projection rejection")
+	}
+}
+
+// Registering a diffusion profile is not this node's job, so the only
+// requirement on the refusal is that an operator can act on it. The earlier
+// message said "unsupported model profile runtime_class" with no value, which
+// reads as a build that has never heard of the class rather than one that
+// reads and serves it but leaves registration elsewhere. The test pins the
+// difference between the two refusals, not their wording: a diffusion profile
+// must not fall into the unknown-class branch, and an unknown class must not
+// be mistaken for the diffusion one.
+func TestDiffusionProfileRegistrationIsRefusedOnItsOwnTerms(t *testing.T) {
+	diffusion := validRegisterModelProfileMessage()
+	diffusion.Profile.RuntimeClass = chainclient.RuntimeClassDiffusionStepSample
+	err := ValidateModelProfileProjection(diffusion.Profile)
+	if err == nil {
+		t.Fatal("ValidateModelProfileProjection error = nil, want a refusal")
+	}
+	// The refusal must name the class and say where registration happens. It
+	// must not blame task_types: the valid message carries TASK_TYPE_CHAT,
+	// which a diffusion profile would never carry, and reporting that first
+	// would send the operator to fix the wrong field.
+	if !strings.Contains(err.Error(), chainclient.RuntimeClassDiffusionStepSample) ||
+		!strings.Contains(err.Error(), "outside Cortex") {
+		t.Errorf("refusal = %v, want it to name the runtime class and where it is registered", err)
+	}
+	if strings.Contains(err.Error(), "task_types") {
+		t.Errorf("refusal = %v, want the runtime class to decide before task_types", err)
+	}
+
+	unknown := validRegisterModelProfileMessage()
+	unknown.Profile.RuntimeClass = "SOMETHING_ELSE_V1"
+	err = ValidateModelProfileProjection(unknown.Profile)
+	if err == nil {
+		t.Fatal("ValidateModelProfileProjection error = nil, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "SOMETHING_ELSE_V1") || strings.Contains(err.Error(), "outside Cortex") {
+		t.Errorf("refusal = %v, want the unknown class named and no claim about where it is registered", err)
+	}
+
+	// The text class still registers; the switch did not narrow what passes.
+	if err := ValidateModelProfileProjection(validRegisterModelProfileMessage().Profile); err != nil {
+		t.Fatalf("the text runtime class no longer registers: %v", err)
 	}
 }
 

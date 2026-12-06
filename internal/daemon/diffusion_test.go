@@ -47,7 +47,7 @@ type diffusionFixture struct {
 
 func loadDiffusionFixture(t *testing.T) diffusionFixture {
 	t.Helper()
-	raw, err := wirevectors.PrereleaseFile("task/anchor_diffusion_v1.json")
+	raw, err := wirevectors.File("task/anchor_diffusion_v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}

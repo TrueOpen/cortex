@@ -233,6 +233,7 @@ func TestChainBindingProvenanceIsRecorded(t *testing.T) {
 		// The descriptor in use, and the predecessor the same toolchain
 		// reproduces, so a digest change can be told from a builder change.
 		"5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be",
+		"603bb7e860428fac7707841019ac61476c012d93",
 		"be633fcdb038525c985d699d6a7bef7b521e3696",
 		"bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398",
 		"proto/testdata/wire-v0.6.3.binpb",

@@ -10,6 +10,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/TrueOpen/cortex/internal/chainclient"
 )
 
 type ProtoUint64 uint64
@@ -1191,8 +1193,22 @@ func ValidateModelProfileProjection(profile ModelProfileProjectionMessage) error
 			return err
 		}
 	}
-	if profile.RuntimeClass != "CAUSAL_LM_PREFILL_LOGPROBS_V1" {
-		return fmt.Errorf("unsupported model profile runtime_class")
+	// Registration here covers the text runtime class only. A diffusion profile
+	// is registered outside Cortex: the step sampling contract derives its
+	// model_id from the checker's registry file, which this repository neither
+	// authors nor publishes. Everything below -- the task type numbers, the
+	// top-k identity already checked above, the verification wire identifiers,
+	// the evidence schema -- states the text contract, so a correct diffusion
+	// profile would be refused here for a reason that names the wrong field.
+	// Saying so plainly is the whole of the handling: reading and serving a
+	// diffusion profile the chain already carries is a separate path and is
+	// supported; see chainclient.CurrentProfileSnapshot.IsDiffusion.
+	switch profile.RuntimeClass {
+	case chainclient.RuntimeClassCausalLMPrefillLogprobs:
+	case chainclient.RuntimeClassDiffusionStepSample:
+		return fmt.Errorf("model profile runtime_class %s is registered outside Cortex; this node serves diffusion profiles but does not register them", profile.RuntimeClass)
+	default:
+		return fmt.Errorf("unsupported model profile runtime_class %q", profile.RuntimeClass)
 	}
 	if len(profile.TaskTypes) == 0 {
 		return fmt.Errorf("model profile task_types are required")

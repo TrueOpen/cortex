@@ -35,7 +35,7 @@ type samplingVectors struct {
 
 func loadVectors(t *testing.T) samplingVectors {
 	t.Helper()
-	raw, err := wirevectors.PrereleaseFile(diffusionVectorPath)
+	raw, err := wirevectors.File(diffusionVectorPath)
 	if err != nil {
 		t.Fatal(err)
 	}

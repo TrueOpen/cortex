@@ -19,15 +19,16 @@ import (
 // descriptorSHA256 pins the exact bytes the bindings were generated from.
 //
 // It is `buf build` (buf v1.71.0, the version wire's contract workflow pins)
-// of wire commit be633fcdb038, the head of TrueOpen/wire#69, which publishes
-// the diffusion step sampling contract: the bindings need its abstain reason,
-// its video task type and the receipt and audit path members of the upload
-// header. The v0.6.3 release candidate 30d1b61e8c00 built to
-// bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398 with the
-// same toolchain. go.mod stays on the release candidate: #69's branch also
-// re-encodes DispatchRecordV1, which the pinned dispatch vectors still sign
-// without. Re-check this digest against the release asset when v0.6.3 and #69
-// are tagged.
+// of the v0.6.3 release, commit 603bb7e86042, which carries the diffusion step
+// sampling contract: the bindings need its abstain reason, its video task type
+// and the receipt and audit path members of the upload header. go.mod and
+// internal/wirevectors are on the same release.
+//
+// Two predecessors built with the same toolchain, which is how a digest change
+// can be told from a builder change: the release candidate 30d1b61e8c00 built
+// to bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398, and the
+// head of TrueOpen/wire#69, be633fcdb038, to
+// 12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18.
 const descriptorSHA256 = "5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be"
 
 func main() {
