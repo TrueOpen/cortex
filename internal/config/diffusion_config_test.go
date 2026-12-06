@@ -93,3 +93,51 @@ func TestCheckerRegistryIsPinnedAsAPair(t *testing.T) {
 		}
 	}
 }
+
+func withDiffusionBlock(cfg Config) Config {
+	cfg.Diffusion = DiffusionConfig{
+		ServiceURL: "http://127.0.0.1:8090", RegistryPath: "/etc/cortex/ivc/registry.json",
+		RegistrySHA256: strings.Repeat("a", 64), StateDir: "/var/lib/cortex/diffusion",
+		DataListen: "0.0.0.0:8095", DataPublicBaseURL: "https://worker.example/ivc",
+	}
+	return cfg
+}
+
+// A node that serves only image and video profiles says so by leaving the
+// text model service out: no transport, no endpoint. A diffusion block next
+// to a transport is a mixed node, and a node with neither is still refused.
+func TestDiffusionOnlyNeedsNoTextModelService(t *testing.T) {
+	text := validRealConfig()
+	if text.DiffusionOnly() {
+		t.Fatal("a text node is diffusion-only")
+	}
+	mixed := withDiffusionBlock(validRealConfig())
+	mixed.ModelManagement.Endpoint = "127.0.0.1:9090"
+	if mixed.DiffusionOnly() {
+		t.Fatal("a node with a diffusion block and a model transport is diffusion-only")
+	}
+	if err := mixed.Validate(); err != nil {
+		t.Fatalf("mixed node: %v", err)
+	}
+
+	only := withDiffusionBlock(validRealConfig())
+	only.ModelManagement.Transport, only.ModelManagement.Endpoint = "", ""
+	if !only.DiffusionOnly() {
+		t.Fatal("a diffusion block without a model transport is not diffusion-only")
+	}
+	if err := only.Validate(); err != nil {
+		t.Fatalf("diffusion-only node refused: %v", err)
+	}
+
+	halfText := only
+	halfText.ModelManagement.Endpoint = "127.0.0.1:9090"
+	if err := halfText.Validate(); err == nil || !strings.Contains(err.Error(), "model_management.endpoint is set without model_management.transport") {
+		t.Fatalf("an endpoint without a transport: error %v", err)
+	}
+
+	neither := validRealConfig()
+	neither.ModelManagement.Transport, neither.ModelManagement.Endpoint = "", ""
+	if err := neither.Validate(); err == nil || !strings.Contains(err.Error(), "model_management.transport") {
+		t.Fatalf("a text node without a model transport: error %v", err)
+	}
+}

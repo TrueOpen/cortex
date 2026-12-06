@@ -414,9 +414,10 @@ deployment.
 |---|---|---|
 | `chain_sync` | replaying blocks toward the tip | no, wait |
 | `chain` / `keeper` | RPC/REST/Keeper unreachable; the poller retries forever with backoff | usually no; check §4.6 |
-| `model_service` | vLLM not answering, wrong transport, or the model id is not bound (§5.3) | yes, §1.2 and §5 |
+| `model_service` | vLLM not answering, wrong transport, or the model id is not bound (§5.3). Always green on a diffusion-only or audit-only node, which runs no text model service | yes, §1.2 and §5 |
+| `diffusion_service` | only with a `diffusion:` block: the ivc worker service (`diffusion.service_url`) does not answer `/v1/health` or reports not ok. Probed on every readiness pass. Gates a **diffusion-only** node (diffusion block, `model_management.transport` empty) in place of `model_service`; optional on a mixed node | yes, start or fix the ivc worker service |
 | `keeper_identity` | operator bond is not ACTIVE / is JAILED, or the service key does not match | **no**, chain-side; ask a human |
-| `model_support` | model support not declared on chain, or not yet active | **no**, chain-side; ask a human. Check with `cortexctl model available` on the node (`supported` / `support_active`) |
+| `model_support` | model support not declared on chain, or not yet active. A text or mixed node needs inference and verification capability; a diffusion-only node needs inference capability only, and every configured profile must be a diffusion profile | **no**, chain-side; ask a human. Check with `cortexctl model available` on the node (`supported` / `support_active`) |
 | `dispatch_stream:<builder>` | that Builder's stream is not bound (descriptor, TLS pin, keepalive) | usually peer-side; `/readyz` needs at least one bound |
 | `builder_descriptor` | only when `CORTEX_NEXUS_BUILDER_OPERATOR` is set: descriptor missing or not committing this ingress | peer-side |
 | `tx_broadcaster` | the node cannot submit its own transactions (account query failing, or an injected signer without Cosmos tx support) | **optional** unless `self_rescue` / `challenge_verifier` is on |

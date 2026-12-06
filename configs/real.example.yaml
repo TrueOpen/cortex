@@ -333,6 +333,14 @@ health:
 # final. When the service descriptor publishes an ANCHOR_DA endpoint the chain
 # freezes it as the audit's da_uri_prefix, and data_public_base_url must start
 # with it. The profile must also be in local_identity.supported_model_profiles.
+# A node that serves only image and video profiles leaves model_management's
+# transport and endpoint empty (keep max_concurrency: it is the handraise
+# capacity, here the worker service's): it is then diffusion-only, builds no
+# text model service client, declares inference capability alone, refuses text
+# profiles, and its workload waits on the worker service's health
+# (diffusion_service) instead of model_service. With a transport set the node is
+# mixed and gates exactly as a text node; diffusion_service is then reported but
+# optional.
 # Off by default.
 # diffusion:
 #   service_url: http://127.0.0.1:8090

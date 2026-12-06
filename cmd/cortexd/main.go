@@ -337,6 +337,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		health.SetWarning(daemon.UnsafeDescriptorTLSDowngradeMarker)
 	}
 	registerDispatchHealth(health, runtime)
+	registerDiffusionHealth(health, cfg)
 	if err := health.Apply(dependencies.Diagnostics.Dependencies); err != nil {
 		return err
 	}
@@ -850,8 +851,10 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 	// An audit-only node has no model service, and still needs the runner's
 	// Builder streams: panel rounds arrive on them. It is never offered or
 	// assigned work that needs a model (its handraise offers nothing, every
-	// offer is refused, and round 1 OPEN_VERIFY is dropped).
-	noModel := rt != nil && rt.Dependencies.Model == nil && !cfg.AuditOnly()
+	// offer is refused, and round 1 OPEN_VERIFY is dropped). A diffusion-only
+	// node has none either and runs its image and video tasks through the
+	// DiffusionWorker; text profiles are neither offered nor accepted.
+	noModel := rt != nil && rt.Dependencies.Model == nil && !cfg.AuditOnly() && !cfg.DiffusionOnly()
 	if !cfg.UsesRealDependencies() || rt == nil || rt.Store == nil || noModel || rt.Dependencies.Builder == nil {
 		return nil, nil
 	}
@@ -1090,9 +1093,11 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 		MinGasGrant:      1,
 		SupporterAddress: cfg.LocalIdentity.OperatorAddress,
 		// Duty selection is retired: a node declares every profile it supports
-		// for both responsibilities, because it can be drawn for either.
+		// for both responsibilities, because it can be drawn for either. A
+		// diffusion-only node declares inference alone: its profiles are
+		// audited by anchor only and draw no logprob Verifier.
 		InferenceCapability:        !cfg.AuditOnly(),
-		VerificationCapability:     !cfg.AuditOnly(),
+		VerificationCapability:     !cfg.AuditOnly() && !cfg.DiffusionOnly(),
 		AuditCapability:            cfg.Verifier.Audit.Enabled,
 		RequireSupportConfirmation: cfg.UsesRealDependencies(),
 	}

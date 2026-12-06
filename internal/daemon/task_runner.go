@@ -316,7 +316,9 @@ func NewTaskRunner(cfg TaskRunnerConfig) *TaskRunner {
 		recoveryChecked: make(map[codec.Hash]struct{}),
 		chainWaits:      make(map[string]uint64),
 	}
-	if runner.cfg.InferExecutor == nil && cfg.Model != nil && cfg.LocalWorkerAddress != "" {
+	// A diffusion-only node has no model service and still works the tasks of
+	// its image and video profiles, through the DiffusionWorker.
+	if runner.cfg.InferExecutor == nil && (cfg.Model != nil || cfg.Diffusion != nil) && cfg.LocalWorkerAddress != "" {
 		runner.cfg.InferExecutor = &productionInferExecutor{cfg: cfg, persist: runner.persistInferCheckpoint}
 	}
 	return runner

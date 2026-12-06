@@ -120,6 +120,11 @@ type Runtime struct {
 	// anchorAdmission is the ADR-0040 admission gate, built on first use.
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
+
+	// diffusionProbe is the ivc worker service's health check
+	// (SetDiffusionProbe); nil until the DiffusionWorker is built.
+	diffusionProbeMu sync.RWMutex
+	diffusionProbe   ReadinessProbe
 }
 
 // ObserveChainProgress records what the last Keeper poll saw. The poller calls
@@ -205,6 +210,9 @@ type RuntimeOptions struct {
 	// tests can supply their own HTTP client. Production callers leave it nil.
 	BuilderDirectory *builderdirectory.Resolver
 	TxReadinessProbe ReadinessProbe
+	// DiffusionProbe stands in for the ivc worker service's health check in
+	// tests; cortexd attaches the real one with SetDiffusionProbe.
+	DiffusionProbe ReadinessProbe
 	// TaskTraceObserver receives the per-task protocol trace lines, digests
 	// included (see TaskTrace). cortexd supplies the one that logs; nil is
 	// silent. The runtime hands the same trace to the output confirmer it
@@ -609,6 +617,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
 		txProbe:                     firstReadinessProbe(opts.TxReadinessProbe, cosmosTxCapableProbe(signingClient, readinessProbeFrom(deps.Tx))),
+		diffusionProbe:              opts.DiffusionProbe,
 		closers:                     runtimeClosers(constructed...),
 		builderDirectory:            builderDirectory,
 		builderMembers:              builderMembers,

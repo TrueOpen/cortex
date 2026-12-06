@@ -99,11 +99,54 @@ func checkKeeperModelReadiness(ctx context.Context, identity config.LocalIdentit
 	return checkKeeperModelReadinessFor(ctx, identity, reader, false)
 }
 
+// modelReadinessRole is which capability declaration this node's role makes,
+// and so what its chain record must enable for each configured profile.
+type modelReadinessRole int
+
+const (
+	// roleWorkerVerifier declares inference and logprob verification: a text
+	// node, or a mixed text and diffusion node.
+	roleWorkerVerifier modelReadinessRole = iota
+	// roleAuditOnly declares the audit capability alone (config.AuditOnly).
+	roleAuditOnly
+	// roleDiffusionOnly declares inference alone (config.DiffusionOnly): every
+	// task of a diffusion profile is audited by anchor only, and round 1 draws
+	// no logprob Verifier (wire ANCHOR_DIFFUSION_STEP_SAMPLING_V1 section 1), so
+	// verification capability means nothing for its profiles, and requiring it
+	// was an artefact of the text-only design.
+	roleDiffusionOnly
+)
+
+func modelReadinessRoleOf(cfg config.Config) modelReadinessRole {
+	switch {
+	case cfg.AuditOnly():
+		return roleAuditOnly
+	case cfg.DiffusionOnly():
+		return roleDiffusionOnly
+	}
+	return roleWorkerVerifier
+}
+
 // checkKeeperModelReadinessFor is checkKeeperModelReadiness for a node that may
 // be audit-only: such a node declares the audit capability alone, so its chain
 // record enables neither inference nor verification, and only the declaration
 // itself is required.
 func checkKeeperModelReadinessFor(ctx context.Context, identity config.LocalIdentityConfig, reader KeeperIdentityReader, auditOnly bool) error {
+	role := roleWorkerVerifier
+	if auditOnly {
+		role = roleAuditOnly
+	}
+	return checkKeeperModelReadinessForRole(ctx, identity, reader, role)
+}
+
+// diffusionProfileReader is the chain read a diffusion-only node needs to
+// confirm each configured profile is one it can serve without a text model
+// service.
+type diffusionProfileReader interface {
+	CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error)
+}
+
+func checkKeeperModelReadinessForRole(ctx context.Context, identity config.LocalIdentityConfig, reader KeeperIdentityReader, role modelReadinessRole) error {
 	if reader == nil {
 		return fmt.Errorf("Keeper identity query client is required")
 	}
@@ -114,6 +157,23 @@ func checkKeeperModelReadinessFor(ctx context.Context, identity config.LocalIden
 	}
 	for _, profile := range profiles {
 		profileVersion := fmt.Sprintf("%d", profile.ProfileVersion)
+		if role == roleDiffusionOnly {
+			// A text profile on a node with no text model service is never
+			// offered (diffusionCapabilityProblem); listing one is a
+			// configuration mistake, and saying so here is clearer than a
+			// node that is ready and never works.
+			profileReader, ok := reader.(diffusionProfileReader)
+			if !ok {
+				return fmt.Errorf("a diffusion-only node needs a Keeper client that reads model profiles")
+			}
+			current, err := profileReader.CurrentModelProfile(ctx, profile.ModelID, profileVersion)
+			if err != nil {
+				return fmt.Errorf("query Keeper model profile %s@%s: %w", profile.ModelID, profileVersion, err)
+			}
+			if !current.Profile.IsDiffusion() {
+				return fmt.Errorf("%s@%s is not a diffusion profile, and this node runs no text model service (model_management.transport is empty: diffusion-only)", profile.ModelID, profileVersion)
+			}
+		}
 		capability, err := reader.ModelCapability(ctx, operator, profile.ModelID)
 		if err != nil {
 			return fmt.Errorf("query Keeper model capability %s@%s: %w", profile.ModelID, profileVersion, err)
@@ -124,17 +184,19 @@ func checkKeeperModelReadinessFor(ctx context.Context, identity config.LocalIden
 		if capability.OperatorAddress != operator || capability.ModelID != profile.ModelID {
 			return fmt.Errorf("Keeper model capability identity does not match %s@%s", profile.ModelID, profileVersion)
 		}
-		// Both capabilities are required now that duty selection is retired: a
-		// node declares support for a profile as a Worker and as a Verifier, so
-		// a Keeper record that enables only one of them describes a declaration
-		// this binary can no longer make.
-		if auditOnly && !capability.AuditCapability {
+		// Both capabilities are required of a text node now that duty
+		// selection is retired: it declares support for a profile as a Worker
+		// and as a Verifier, so a Keeper record that enables only one of them
+		// describes a declaration this binary can no longer make. An
+		// audit-only node declares the audit capability alone, and a
+		// diffusion-only node inference alone.
+		if role == roleAuditOnly && !capability.AuditCapability {
 			return fmt.Errorf("Keeper model capability does not enable the audit capability for %s@%s: declare it (audit_capability) and wait for the next epoch", profile.ModelID, profileVersion)
 		}
-		if !auditOnly && !capability.InferenceCapability {
+		if role != roleAuditOnly && !capability.InferenceCapability {
 			return fmt.Errorf("Keeper model capability does not enable WORKER inference for %s@%s", profile.ModelID, profileVersion)
 		}
-		if !auditOnly && !capability.VerificationCapability {
+		if role == roleWorkerVerifier && !capability.VerificationCapability {
 			return fmt.Errorf("Keeper model capability does not enable VERIFIER verification for %s@%s", profile.ModelID, profileVersion)
 		}
 		support, err := reader.ModelSupport(ctx, operator, profile.ModelID)
