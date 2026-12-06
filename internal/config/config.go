@@ -692,6 +692,13 @@ type ModelManagementConfig struct {
 	// ProbeTimeoutMs bounds /health, /v1/models, and /metrics probes. It should
 	// stay short so readiness decisions do not stall on a stuck vLLM.
 	ProbeTimeoutMs uint32 `yaml:"probe_timeout_ms"`
+	// APIKeyFile names a file holding the bearer key the local transport sends
+	// to the engine (vLLM --api-key), for an engine that is shared with other
+	// clients and so requires one. The file is read once at startup and its
+	// surrounding whitespace is dropped; empty means the engine needs no key
+	// and the placeholder "EMPTY" is sent. The key itself never goes in this
+	// file, so it can stay with whoever rotates it.
+	APIKeyFile string `yaml:"api_key_file"`
 	// AnchorCommitTimeoutMs bounds how long a Worker waits, after the
 	// generation has ended, for the engine's anchor sidecar to serve the
 	// ADR-0040 AnchorCommitV1 of a task whose Profile requires
@@ -1267,6 +1274,7 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_TASK_MAX_OUTPUT_BYTES":              "task_max_output_bytes",
 	"CORTEX_NEXUS_INGRESS":                      "nexus_ingress",
 	"CORTEX_NEXUS_AUTH_TOKEN_FILE":              "nexus_auth_token_file",
+	"CORTEX_MODEL_API_KEY_FILE":                 "model_api_key_file",
 	"CORTEX_MODEL_SERVICE_TLS_CA_FILE":          "model_service_tls_ca_file",
 	"CORTEX_MODEL_SERVICE_TLS_PUBKEY_HASH":      "model_service_tls_pubkey_hash",
 	"CORTEX_NODE_TLS_CA_FILE":                   "node_tls_ca_file",
@@ -1410,6 +1418,8 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 		cfg.Nexus.IngressURL = value
 	case "nexus_auth_token_file":
 		cfg.Nexus.AuthTokenFile = value
+	case "model_api_key_file":
+		cfg.ModelManagement.APIKeyFile = value
 	case "model_service_tls_ca_file":
 		cfg.ModelManagement.TLS.CAFile = value
 	case "model_service_tls_pubkey_hash":

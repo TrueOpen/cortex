@@ -130,6 +130,7 @@ type daemonFlags struct {
 	nexusBuilderOperator         string
 	nexusAllowInsecureDescriptor bool
 	nexusDowngradeDescriptorTLS  bool
+	modelAPIKeyFile              string
 	modelServiceTLSCAFile        string
 	modelServiceTLSPubkeyHash    string
 	nodeTLSCAFile                string
@@ -179,6 +180,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"nexus-builder-operator-address":  "nexus_builder_operator_address",
 				"nexus-allow-insecure-descriptor": "nexus_allow_insecure_descriptor",
 				"nexus-downgrade-descriptor-tls":  "nexus_downgrade_descriptor_tls",
+				"model-api-key-file":              "model_api_key_file",
 				"model-service-tls-ca-file":       "model_service_tls_ca_file",
 				"model-service-tls-pubkey-hash":   "model_service_tls_pubkey_hash",
 				"node-tls-ca-file":                "node_tls_ca_file",
@@ -245,6 +247,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.nexusBuilderOperator, "nexus-builder-operator-address", "", "Builder operator address that owns the configured Nexus ingress")
 	flags.BoolVar(&values.nexusAllowInsecureDescriptor, "nexus-allow-insecure-descriptor", false, "allow a plaintext http:// Builder endpoint from the on-chain service descriptor (devnet only)")
 	flags.BoolVar(&values.nexusDowngradeDescriptorTLS, "nexus-downgrade-descriptor-tls", false, "dial an https:// Builder endpoint from the on-chain service descriptor in plaintext; requires --nexus-allow-insecure-descriptor (devnet only)")
+	flags.StringVar(&values.modelAPIKeyFile, "model-api-key-file", "", "file holding the bearer key for a local engine started with --api-key (model_management.api_key_file)")
 	flags.StringVar(&values.modelServiceTLSCAFile, "model-service-tls-ca-file", "", "model service certificate / CA PEM for the grpc transport")
 	flags.StringVar(&values.modelServiceTLSPubkeyHash, "model-service-tls-pubkey-hash", "", "sha256 of the model service certificate SubjectPublicKeyInfo (64 lowercase hex)")
 	flags.StringVar(&values.nodeTLSCAFile, "node-tls-ca-file", "", "chain node certificate / CA PEM for the https node endpoints")
