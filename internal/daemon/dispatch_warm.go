@@ -18,9 +18,13 @@ const maxWarmLagBlocks = 2
 
 // recentSessionTTL is how long RunWarm keeps reading ahead the Session of an
 // offer; users send a Session's orders one after another, so all but the
-// first are answered without a Session read. maxRecentSessions bounds it.
+// first are answered without a Session read. It must also outlive a dispatch
+// epoch: an order whose offer timed out or was refused is offered again only
+// at the next epoch (600 blocks, 10-11 minutes at about one block a second),
+// and with a shorter TTL that second offer always took the cold path, which
+// on a slow link outlasts the accept window again. maxRecentSessions bounds it.
 const (
-	recentSessionTTL  = 10 * time.Minute
+	recentSessionTTL  = 30 * time.Minute
 	maxRecentSessions = 256
 )
 
