@@ -111,6 +111,14 @@ type KeeperEvent struct {
 type KeeperEventsPage struct {
 	ChainHeight     uint64 `json:"chain_height"`
 	FinalizedHeight uint64 `json:"finalized_height"`
+	// ReadableHeight is the highest height this scan was permitted to read:
+	// the tip less the configured read-behind. It is not bounded by the page
+	// size, so it says how far there is to go, while FinalizedHeight says how
+	// far this page answered for. A caller measuring how far behind the node
+	// is wants this one; charging the read-behind to the node would make a
+	// fully caught-up cursor look stale by exactly the number of blocks it was
+	// told not to read.
+	ReadableHeight uint64 `json:"readable_height"`
 	// RangeStartHeight and RangeEndHeight identify the inclusive block range
 	// actually scanned for this response. RangeComplete is true only when every
 	// block in that range was read and no continuation page remains.

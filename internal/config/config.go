@@ -786,6 +786,21 @@ type KeeperConfig struct {
 	// knob that matters there.
 	EventPageBlocks       uint64 `yaml:"event_page_blocks"`
 	EventFetchConcurrency int    `yaml:"event_fetch_concurrency"`
+	// ReadBehindBlocks keeps the event scan this many blocks below the tip
+	// the node reports.
+	//
+	// CometBFT saves a block before it executes it and saves the execution
+	// results after, so /status reports a height whose /block_results is not
+	// readable yet for as long as that block takes to execute. Reading to the
+	// tip walks into that window routinely, and more often when blocks are
+	// heavy. One block is enough to step over it.
+	//
+	// Each block costs one block time of delay before this node sees a chain
+	// event, so raise it only for a node that is slow to make results
+	// readable. Zero reads to the tip. The lag the readiness gate measures is
+	// counted from the height the scan may read, so this does not consume
+	// keeper.max_lag_blocks.
+	ReadBehindBlocks uint64 `yaml:"read_behind_blocks"`
 	// FastJoinLookbackBlocks, when non-zero, lets a node whose store is empty
 	// start reading chain events this many blocks behind the tip instead of
 	// replaying the chain from genesis. A store that holds anything keeps its
@@ -1215,6 +1230,7 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_KEEPER_API":                         "keeper_api",
 	"CORTEX_KEEPER_POLL_INTERVAL_MS":            "keeper_poll_interval_ms",
 	"CORTEX_KEEPER_MAX_LAG_BLOCKS":              "keeper_max_lag_blocks",
+	"CORTEX_KEEPER_READ_BEHIND_BLOCKS":          "keeper_read_behind_blocks",
 	"CORTEX_KEEPER_FAST_JOIN_LOOKBACK_BLOCKS":   "keeper_fast_join_lookback_blocks",
 	"CORTEX_INVENTORY_ENABLED":                  "inventory_enabled",
 	"CORTEX_INVENTORY_SOURCE":                   "inventory_source",
@@ -1293,6 +1309,12 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Keeper.MaxLagBlocks = parsed
+	case "keeper_read_behind_blocks":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Keeper.ReadBehindBlocks = parsed
 	case "keeper_fast_join_lookback_blocks":
 		parsed, err := parseEnvUint(value)
 		if err != nil {
@@ -1763,6 +1785,10 @@ func defaults() Config {
 		Keeper: KeeperConfig{
 			PollIntervalMS: 1000,
 			MaxLagBlocks:   20,
+			// One block, not zero: the newest block is routinely unreadable
+			// while the node is still executing it, and a scan that reads to
+			// the tip turns that into a failed poll.
+			ReadBehindBlocks: 1,
 		},
 		TaskExecution: TaskExecutionConfig{
 			RetryDelayMS: 30000,

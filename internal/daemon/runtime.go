@@ -354,6 +354,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			Transport:        nodeTransport,
 			MaxBlocksPerPage: cfg.Keeper.EventPageBlocks,
 			FetchConcurrency: cfg.Keeper.EventFetchConcurrency,
+			FinalityDepth:    cfg.Keeper.ReadBehindBlocks,
 		})
 	}
 	chainStatus := opts.ChainStatus

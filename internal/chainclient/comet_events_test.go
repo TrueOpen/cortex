@@ -737,16 +737,50 @@ func TestCometEventClientReadsAPageConcurrentlyInOrder(t *testing.T) {
 	}
 }
 
-// One failed block read fails the page rather than returning a page with a
-// hole in it, and it stays retryable so the poller backs off and tries again.
-func TestCometEventClientFailsThePageOnOneFailedBlock(t *testing.T) {
+// One failed block read never returns a page with a hole in it. It used to
+// fail the whole page, which is a stronger rule than that and is what made a
+// single unreadable height cost every height below it; the page now stops at
+// the failure and keeps what it read.
+func TestCometEventClientStopsAPageAtTheFirstFailedBlock(t *testing.T) {
 	server := cometChainServer(t, 100, 37, nil)
 	defer server.Close()
 	client := NewCometEventClient(CometEventClientConfig{RPCURL: server.URL, ChainID: "trueopen-devnet-1"})
 
 	page, err := client.FinalizedEvents(context.Background(), EventPosition{})
+	if err != nil {
+		t.Fatalf("FinalizedEvents returned error: %v", err)
+	}
+	if page.RangeStartHeight != 1 || page.RangeEndHeight != 36 || page.FinalizedHeight != 36 {
+		t.Fatalf("page = %d-%d finalized %d, want 1-36 finalized 36", page.RangeStartHeight, page.RangeEndHeight, page.FinalizedHeight)
+	}
+	// Reads above 37 run concurrently with it and mostly succeed. None of them
+	// may appear: the cursor moves forward only, so a committed hole is a
+	// block skipped for good.
+	for _, event := range page.Events {
+		if event.Height >= 37 {
+			t.Fatalf("page carries height %d, past the block it could not read", event.Height)
+		}
+	}
+	if len(page.Events) != 36 {
+		t.Fatalf("read %d events, want the 36 blocks below the failure", len(page.Events))
+	}
+	// The scan has not reached the tip, so the gate must still see the lag.
+	if page.ReadableHeight != 100 || page.Lag() != 64 {
+		t.Fatalf("readable %d lag %d, want 100 and 64 blocks still to go", page.ReadableHeight, page.Lag())
+	}
+}
+
+// With the first height of the range unreadable there is no progress to
+// report, so the read fails and stays retryable: the poller backs off and
+// tries again rather than committing a cursor it cannot justify.
+func TestCometEventClientFailsAPageWithNothingReadable(t *testing.T) {
+	server := cometChainServer(t, 100, 1, nil)
+	defer server.Close()
+	client := NewCometEventClient(CometEventClientConfig{RPCURL: server.URL, ChainID: "trueopen-devnet-1"})
+
+	page, err := client.FinalizedEvents(context.Background(), EventPosition{})
 	if err == nil {
-		t.Fatalf("page = %d events through %d, want the failed block to fail the page", len(page.Events), page.RangeEndHeight)
+		t.Fatalf("page = %d events through %d, want no page at all", len(page.Events), page.RangeEndHeight)
 	}
 	if !IsRetryable(err) {
 		t.Fatalf("error = %v, want retryable", err)
@@ -796,5 +830,105 @@ func TestCometEventClientReadsTheBlockOnlyForSuccessfulTransactions(t *testing.T
 	}
 	if len(page.Events) != 2 || page.Events[0].Height != 1 || page.Events[1].Height != 3 || page.Events[1].TxHash == "" {
 		t.Fatalf("events = %+v, want the finalize-block event of 1 and the hashed transaction event of 3", page.Events)
+	}
+}
+
+// cometNodeStub answers /status, /block_results and /block for a chain at the
+// given tip, refusing the heights in `refuse` with a 500 that carries a body,
+// the way a node answers for a block it has saved but not finished executing.
+func cometNodeStub(tip uint64, refuse map[uint64]bool) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"node_info":{"network":"trueopen-devnet-1"},"sync_info":{"latest_block_height":"%d"}}}`, tip)
+			return
+		}
+		height, err := strconv.ParseUint(r.URL.Query().Get("height"), 10, 64)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if refuse[height] {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"error":"could not find results for height #%d"}`, height)
+			return
+		}
+		switch r.URL.Path {
+		case "/block_results":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"height":"%d","txs_results":[],"finalize_block_events":[]}}`, height)
+		case "/block":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"block":{"header":{"chain_id":"trueopen-devnet-1","height":"%d"},"data":{"txs":[]}}}}`, height)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+// One unreadable height used to discard every height below it: the page was
+// dropped whole, the cursor did not move, and the poller backed off. The
+// blocks that were read are an answer, so the page reports them and stops
+// short of the failure.
+func TestFinalizedEventsKeepsTheBlocksItReadBeforeAFailure(t *testing.T) {
+	server := cometNodeStub(15, map[uint64]bool{12: true})
+	defer server.Close()
+	client := NewCometEventClient(CometEventClientConfig{RPCURL: server.URL, ChainID: "trueopen-devnet-1"})
+
+	page, err := client.FinalizedEvents(context.Background(), EventPosition{Height: 9})
+	if err != nil {
+		t.Fatalf("FinalizedEvents returned error: %v", err)
+	}
+	// 10 and 11 were read; 12 was not, so the page ends at 11 even though the
+	// concurrent reads very likely did fetch 13, 14 and 15. Committing past a
+	// height that was never read would skip it for good.
+	if page.RangeStartHeight != 10 || page.RangeEndHeight != 11 || page.FinalizedHeight != 11 {
+		t.Fatalf("page range = %d-%d finalized %d, want 10-11 finalized 11", page.RangeStartHeight, page.RangeEndHeight, page.FinalizedHeight)
+	}
+	if !page.RangeComplete {
+		t.Error("a short page must still be complete for the range it claims")
+	}
+	if page.LastPosition != BlockEndPosition(11) {
+		t.Errorf("last position = %v, want the end of block 11", page.LastPosition)
+	}
+	// ReadableHeight is not shortened: the caller still has to be told how far
+	// there is to go, or a node behind by five blocks would look caught up.
+	if page.ReadableHeight != 15 || page.ChainHeight != 15 {
+		t.Errorf("readable %d chain %d, want 15/15", page.ReadableHeight, page.ChainHeight)
+	}
+}
+
+// With nothing readable there is no progress to report, so the failure is
+// returned -- and it has to say why the node refused, which is what the
+// response body carries.
+func TestFinalizedEventsReportsTheNodeRefusalBody(t *testing.T) {
+	server := cometNodeStub(15, map[uint64]bool{10: true})
+	defer server.Close()
+	client := NewCometEventClient(CometEventClientConfig{RPCURL: server.URL, ChainID: "trueopen-devnet-1"})
+
+	_, err := client.FinalizedEvents(context.Background(), EventPosition{Height: 9})
+	if err == nil {
+		t.Fatal("FinalizedEvents error = nil, want the unreadable first height to fail the page")
+	}
+	if !IsRetryable(err) {
+		t.Errorf("error = %v, want it retryable", err)
+	}
+	if !strings.Contains(err.Error(), "could not find results for height #10") {
+		t.Errorf("error = %v, want the node's own reason in it", err)
+	}
+}
+
+// read_behind_blocks is the point of FinalityDepth: a scan that stops below
+// the tip never asks for the block the node is still executing.
+func TestFinalizedEventsStopsBelowTheTipByTheReadBehind(t *testing.T) {
+	server := cometNodeStub(15, map[uint64]bool{15: true})
+	defer server.Close()
+	client := NewCometEventClient(CometEventClientConfig{
+		RPCURL: server.URL, ChainID: "trueopen-devnet-1", FinalityDepth: 1,
+	})
+
+	page, err := client.FinalizedEvents(context.Background(), EventPosition{Height: 9})
+	if err != nil {
+		t.Fatalf("FinalizedEvents returned error: %v", err)
+	}
+	if page.RangeEndHeight != 14 || page.ReadableHeight != 14 || page.ChainHeight != 15 {
+		t.Fatalf("page = range to %d readable %d chain %d, want 14/14/15", page.RangeEndHeight, page.ReadableHeight, page.ChainHeight)
 	}
 }

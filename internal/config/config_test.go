@@ -1755,3 +1755,29 @@ nexus:
 		}
 	}
 }
+
+// A node that reads to the tip asks for the block the chain has saved and is
+// still executing, and gets a 5xx for it. That is a routine answer, not an
+// outage, so the default keeps the scan one block below the tip; an operator
+// who wants the old behaviour sets zero and gets it.
+func TestKeeperReadBehindBlocksDefaultsToOneAndIsConfigurable(t *testing.T) {
+	if got := defaults().Keeper.ReadBehindBlocks; got != 1 {
+		t.Fatalf("default read_behind_blocks = %d, want 1", got)
+	}
+
+	cfg := defaults()
+	if err := setDeploymentValue(&cfg, "keeper_read_behind_blocks", "4"); err != nil {
+		t.Fatalf("setDeploymentValue returned error: %v", err)
+	}
+	if cfg.Keeper.ReadBehindBlocks != 4 {
+		t.Fatalf("read_behind_blocks = %d, want 4", cfg.Keeper.ReadBehindBlocks)
+	}
+
+	cfg = defaults()
+	if err := setDeploymentValue(&cfg, "keeper_read_behind_blocks", "0"); err != nil {
+		t.Fatalf("setDeploymentValue returned error: %v", err)
+	}
+	if cfg.Keeper.ReadBehindBlocks != 0 {
+		t.Fatalf("read_behind_blocks = %d, want an explicit 0 to reach the tip", cfg.Keeper.ReadBehindBlocks)
+	}
+}

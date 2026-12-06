@@ -100,6 +100,7 @@ type daemonFlags struct {
 	keeperAPI                    string
 	keeperPollInterval           string
 	keeperMaxLagBlocks           string
+	keeperReadBehindBlocks       string
 	keeperFastJoinLookback       string
 	inventoryEnabled             string
 	inventorySource              string
@@ -156,6 +157,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"model-max-concurrency": "model_max_concurrency",
 				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
+				"keeper-read-behind-blocks":        "keeper_read_behind_blocks",
 				"keeper-fast-join-lookback-blocks": "keeper_fast_join_lookback_blocks", "task-retry-delay-ms": "task_retry_delay_ms",
 				"inventory-enabled": "inventory_enabled", "inventory-source": "inventory_source", "inventory-nvidia-smi-path": "inventory_nvidia_smi_path",
 				"inventory-region": "inventory_region", "inventory-refresh-interval-ms": "inventory_refresh_interval_ms", "inventory-validity-blocks": "inventory_validity_blocks",
@@ -213,6 +215,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.keeperAPI, "keeper-api", "", "deprecated Keeper REST endpoint (ignored for reads)")
 	flags.StringVar(&values.keeperPollInterval, "keeper-poll-interval-ms", "", "Keeper polling interval in milliseconds")
 	flags.StringVar(&values.keeperMaxLagBlocks, "keeper-max-lag-blocks", "", "maximum allowed Keeper lag in blocks")
+	flags.StringVar(&values.keeperReadBehindBlocks, "keeper-read-behind-blocks", "", "keep the chain event scan this many blocks below the reported tip (0: read to the tip)")
 	flags.StringVar(&values.keeperFastJoinLookback, "keeper-fast-join-lookback-blocks", "", "with an empty store, start reading chain events this many blocks behind the tip instead of at genesis (0: replay from genesis)")
 	flags.StringVar(&values.inventoryEnabled, "inventory-enabled", "", "report this host's GPUs to the Builders (display only)")
 	flags.StringVar(&values.inventorySource, "inventory-source", "", "where the GPUs are read from: nvidia_smi or none")
