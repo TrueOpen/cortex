@@ -247,6 +247,19 @@ func (s *LocalService) withProbeTimeout(ctx context.Context) (context.Context, c
 	return context.WithTimeout(ctx, s.probeTimeout)
 }
 
+// SetAPIKey sets the bearer key sent on every engine request, for an engine
+// started with --api-key. An empty key restores the "EMPTY" placeholder an
+// unauthenticated vLLM accepts.
+func (s *LocalService) SetAPIKey(key string) {
+	if s == nil {
+		return
+	}
+	if key = strings.TrimSpace(key); key == "" {
+		key = defaultVLLMAPIKey
+	}
+	s.apiKey = key
+}
+
 func (s *LocalService) SetProfileResolver(resolver LocalProfileResolver) {
 	s.mu.Lock()
 	s.profileResolver = resolver

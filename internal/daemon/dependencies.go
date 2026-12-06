@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 
@@ -185,6 +186,16 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// readiness check (bindLocalModels), which keeps the node unready
 		// until every configured model is bound and served.
 		local := modelservice.NewLocalService(cfg.ModelManagement.Endpoint, cfg.LocalIdentity.ModelServiceID, cfg.ModelManagement.MaxConcurrency, cfg.ModelManagement.InferTimeout(), cfg.ModelManagement.ProbeTimeout())
+		// An engine shared with other clients may require a bearer key. A
+		// configured file that cannot be read, or holds no key, stops startup:
+		// running on would only show every request refused with 401.
+		if path := strings.TrimSpace(cfg.ModelManagement.APIKeyFile); path != "" {
+			key, err := readModelAPIKey(path)
+			if err != nil {
+				return Dependencies{}, fmt.Errorf("model_management.api_key_file: %w", err)
+			}
+			local.SetAPIKey(key)
+		}
 		// Each chain-registered profile's output_decoding.eos_token_ids decide
 		// which generated tokens the committed output covers. They are read
 		// from the profile manifest through the same cache, manifest_uri and
@@ -416,4 +427,22 @@ func modelEndpoint(cfg config.Config) string {
 		return cfg.TaskExecution.FixtureRoot
 	}
 	return cfg.ModelManagement.Endpoint
+}
+
+// readModelAPIKey reads the engine's bearer key from path, without the
+// surrounding whitespace an editor or `echo` leaves. The error never carries
+// the file's content.
+func readModelAPIKey(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(raw))
+	if key == "" {
+		return "", fmt.Errorf("%s holds no key", path)
+	}
+	if strings.ContainsAny(key, " \t\r\n") {
+		return "", fmt.Errorf("%s holds more than one line or word; it must hold only the key", path)
+	}
+	return key, nil
 }
