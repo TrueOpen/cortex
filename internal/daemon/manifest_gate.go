@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -16,6 +17,13 @@ import (
 // manifestRetryInterval spaces out fetch attempts for a manifest that could
 // not be verified, so a readiness poll does not start a download every time.
 const manifestRetryInterval = time.Minute
+
+// errDiffusionManifestUnsupported says that this build cannot verify the
+// profile's manifest, not that the manifest is wrong. Nothing is gated on it:
+// Check reports and continues either way.
+var errDiffusionManifestUnsupported = errors.New(
+	"a diffusion profile's manifest is not verified by this build: it is a DiffusionModelProfileManifestV1 under " +
+		"TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1, and internal/modelmanifest implements TRUEOPEN_MODEL_MANIFEST_V4 only")
 
 // manifestFetcher is the part of modelmanifest.Fetcher the gate uses.
 type manifestFetcher interface {
@@ -98,6 +106,16 @@ func (g *manifestGate) checkProfile(ctx context.Context, profile config.ModelPro
 	chain, err := g.reader.CurrentModelProfile(ctx, profile.ModelID, version)
 	if err != nil {
 		return fmt.Errorf("query profile: %w", err)
+	}
+	// A diffusion profile's manifest is a DiffusionModelProfileManifestV1
+	// hashed under TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1, and
+	// internal/modelmanifest implements TRUEOPEN_MODEL_MANIFEST_V4 only. The
+	// fetch would download the manifest and then refuse it as
+	// "manifest_version 1 is not 4" -- a reading that blames the manifest for
+	// a schema this build does not know, once a minute, forever. Saying so
+	// here also stops the pointless download.
+	if chain.Profile.IsDiffusion() {
+		return errDiffusionManifestUnsupported
 	}
 	if g.operator == "" || chain.Profile.ProposerAddress != g.operator {
 		g.mu.Lock()

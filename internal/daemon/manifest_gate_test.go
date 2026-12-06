@@ -18,15 +18,20 @@ import (
 const gateOperator = "trueopen1operator"
 
 type gateProfileReader struct {
-	proposer string
-	err      error
+	proposer  string
+	err       error
+	diffusion bool
 }
 
 func (r gateProfileReader) CurrentModelProfile(_ context.Context, modelID, _ string) (chainclient.CurrentModelProfileSnapshot, error) {
 	if r.err != nil {
 		return chainclient.CurrentModelProfileSnapshot{}, r.err
 	}
-	return chainclient.CurrentModelProfileSnapshot{Profile: chainclient.CurrentProfileSnapshot{ModelID: modelID, ProposerAddress: r.proposer}}, nil
+	profile := chainclient.CurrentProfileSnapshot{ModelID: modelID, ProposerAddress: r.proposer}
+	if r.diffusion {
+		profile.RuntimeClass = chainclient.RuntimeClassDiffusionStepSample
+	}
+	return chainclient.CurrentModelProfileSnapshot{Profile: profile}, nil
 }
 
 type gateFetcher struct {
@@ -219,5 +224,36 @@ func TestManifestGateSkipIsNotLoggedAtInfo(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("skip was logged at Info: %q", buf.String())
+	}
+}
+
+// A diffusion profile's manifest cannot be verified by this build at all, and
+// the gate has to say that rather than download the manifest and report
+// "manifest_version 1 is not 4" -- which reads as a malformed manifest instead
+// of a schema this build does not implement, and which it would repeat every
+// readiness poll. Nothing is gated either way; the log is the whole output, so
+// the log is what the test reads.
+func TestManifestGateNamesTheUnsupportedDiffusionSchema(t *testing.T) {
+	logs := captureManifestWarnings(t)
+	fetcher := &gateFetcher{}
+	gate := &manifestGate{
+		operator: gateOperator,
+		reader:   gateProfileReader{proposer: "trueopen1someoneelse", diffusion: true},
+		fetcher:  fetcher,
+	}
+	if err := gate.Check(context.Background(), gateProfiles()); err != nil {
+		t.Fatalf("Check returned error: %v", err)
+	}
+	// Downloading a manifest this build is going to refuse on sight is work
+	// for nothing, once a minute for the life of the process.
+	if fetcher.calls != 0 {
+		t.Errorf("fetched a diffusion manifest %d times, want none", fetcher.calls)
+	}
+	text := logs.String()
+	if !strings.Contains(text, "TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1") {
+		t.Errorf("log = %q, want it to name the schema this build does not implement", text)
+	}
+	if strings.Contains(text, "is not 4") {
+		t.Errorf("log = %q, want no version mismatch blamed on the manifest", text)
 	}
 }
