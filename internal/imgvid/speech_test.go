@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,13 @@ func TestDecideSpeechOrder(t *testing.T) {
 	} {
 		task, served := withInput(input)
 		rows[name] = row{task, served, NoConsensus, "REQUEST_INVALID"}
+	}
+	// A registry that does not hold the profile's registration is the member's own configuration: no vote, and
+	// in particular no REQUEST_INVALID abstention blaming the dispatch Builder.
+	unheld := base
+	unheld.RegistrationHash = strings.Repeat("ab", 32)
+	if vote, err := Decide(context.Background(), unheld, f.registry, material, fileStore{t.TempDir()}, never); !errors.Is(err, ErrRegistrationNotHeld) {
+		t.Fatalf("Decide with an unheld registration = %+v, %v; want ErrRegistrationNotHeld", vote, err)
 	}
 	for name, c := range rows {
 		t.Run(name, func(t *testing.T) {

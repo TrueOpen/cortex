@@ -179,6 +179,16 @@ echo '{"request_id":"` + taskID + `","vote":"PASS","kind":null}'`
 		t.Fatalf("Judge with the speech registration second = %+v, %v, %v", verdict, ok, err)
 	}
 
+	// A node none of whose registrations holds the profile's (a stale registry
+	// file, more_checkers pointed at the wrong one) casts no vote: neither a
+	// REQUEST_INVALID abstention nor anything else, and no checker runs.
+	unheld, _ := judgeWith(`echo "the checker must not run" >&2; exit 3`, order)
+	unheld.Registry = other
+	unheld.More = []DiffusionChecker{{Registry: other, Checker: imgvid.NewChecker(fakeIVC(t, "exit 3"), nil, t.TempDir(), t.TempDir())}}
+	if verdict, ok, err := unheld.Judge(context.Background(), assignment); err == nil || ok {
+		t.Fatalf("Judge with no registration holding the profile = %+v, %v, %v; want an error and no vote", verdict, ok, err)
+	}
+
 	// REJECT, whichever check decided it: both positions NO_VERDICT.
 	for _, kind := range []string{"audio", "codes", "structure", "file"} {
 		judge, _ := judgeWith(`echo '{"request_id":"`+taskID+`","vote":"FAIL","kind":"`+kind+`"}'`, order)

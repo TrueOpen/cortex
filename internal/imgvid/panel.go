@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 )
 
 // The panel member's side of §7. A member reads the order input, the opening
@@ -73,10 +74,24 @@ type Store interface {
 	Put(name string, content []byte) (path string, err error)
 }
 
+// ErrRegistrationNotHeld is Decide's refusal to judge a task whose profile
+// registration the registry it was handed does not hold. It is the member's
+// own configuration (a stale registry file, a checker pointed at the wrong
+// one), never a verdict on the order: no vote is cast.
+var ErrRegistrationNotHeld = errors.New("the registry this node judges with does not hold the profile's registration")
+
 // Decide runs §7 for one task and returns the reveal. It never returns an
 // outcome it did not reach: an error here means the member could not vote at
 // all, which is its own miss and not a verdict.
 func Decide(ctx context.Context, task PanelTask, registry Registry, material Material, store Store, checker *Checker) (Vote, error) {
+	// 0. A registry that does not hold the profile's registration is this
+	// node's configuration, not the order: the member cannot judge the round
+	// and must not vote on it, so the round is left without its vote rather
+	// than turned into a REQUEST_INVALID abstention that would blame the
+	// dispatch Builder and hide the member's own miss.
+	if _, err := registry.EntryForRegistration(task.RegistrationHash); err != nil {
+		return Vote{}, fmt.Errorf("%w: %v", ErrRegistrationNotHeld, err)
+	}
 	// 1. The input decides what was asked. Without it the member cannot build
 	// the request, and the input is the Worker's own material too, so a member
 	// that cannot get it from either source votes UNAVAILABLE.

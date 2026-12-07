@@ -268,6 +268,8 @@ type Entry struct {
 	// OrderInput is the order_input block of an entry whose orders carry reference images
 	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
 	OrderInput *OrderInputSpec `json:"order_input"`
+	// SamplesPerFrame is, for a text-form speech entry, the number of sample frames one model frame decodes to.
+	SamplesPerFrame uint64 `json:"samples_per_frame"`
 }
 
 // IsSpeech reports whether the entry is a speech entry.
@@ -285,6 +287,8 @@ type Spec struct {
 	MaxUnits uint64 `json:"max_units"`
 	// References is how many reference images an order for this spec takes (order_input entries only).
 	References uint64 `json:"references"`
+	// MaxFrames is the frame cap of a text-form speech spec: the delivered file holds at most that many model frames.
+	MaxFrames uint64 `json:"max_frames"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.

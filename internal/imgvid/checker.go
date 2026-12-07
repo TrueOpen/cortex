@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // Checker runs the step checker, `ivc`, as a child process. Cortex never
@@ -47,11 +48,31 @@ func NewChecker(program string, prefix []string, registryDir, workDir string) *C
 	return &Checker{Program: program, Prefix: prefix, RegistryDir: registryDir, WorkDir: workDir, Run: runProcess}
 }
 
+// DeadlineEnv is the environment variable a checker run is given when its
+// context has a deadline: the Unix time in seconds by which it is killed. A
+// wrapper that waits for a shared GPU lock can bound its wait with it (flock
+// -w) and exit instead of starting work that cannot finish in time.
+const DeadlineEnv = "CORTEX_CHECKER_DEADLINE_UNIX"
+
+// checkerWaitDelay bounds how long Wait keeps reading the output of a
+// checker whose process group was killed.
+const checkerWaitDelay = 10 * time.Second
+
 func runProcess(ctx context.Context, program string, args []string) ([]byte, int, error) {
 	cmd := exec.CommandContext(ctx, program, args...)
+	killProcessGroup(cmd)
+	cmd.WaitDelay = checkerWaitDelay
+	if deadline, ok := ctx.Deadline(); ok {
+		cmd.Env = append(os.Environ(), DeadlineEnv+"="+strconv.FormatInt(deadline.Unix(), 10))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		// Killed for the deadline or a shutdown: whatever it printed is not a
+		// verdict, whatever its exit status.
+		return nil, -1, fmt.Errorf("run %s: %w (stderr: %s)", program, ctxErr, trim(stderr.String()))
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		// A non-zero exit is part of the protocol, not a failure to run: the
