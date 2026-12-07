@@ -206,6 +206,11 @@ dispatch:
   # 4096-token context and a 2048-token output budget, about 8192) keeps
   # nearly every prompt the engine would refuse from being accepted.
   # max_input_bytes: 8192
+  # Image, video and speech offers: the order's input is read from the Builder
+  # and checked (this node's input rules, then the ivc service's /v1/assemble)
+  # before the accept; an input that fails is refused INVALID_TICKET. true
+  # accepts first and checks after, as before.
+  # offer_input_check_off: false
   # For Profiles that require the anchor commitment only: the longest
   # sequence (prompt plus generated tokens) of an order this node takes. An
   # audit opening grows with the sequence and is bounded by the chain and the

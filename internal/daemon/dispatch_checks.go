@@ -89,9 +89,19 @@ func refuse(reason taskv1.DispatchRejectReasonV1, class, format string, args ...
 // lease. A nil verdict and nil error means accept; an error is a failed read
 // (retryable). anchor reports that the Profile requires
 // WORKER_ANCHOR_OPENING, so accepting takes on an audit obligation.
-func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, err error) {
+func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, diffusion string, err error) {
+	v, anchor, diffusion, err = d.prechecksAt(ctx, t, so, oraw, session, height)
+	if v != nil || err != nil {
+		diffusion = ""
+	}
+	return v, anchor, diffusion, err
+}
+
+// prechecksAt is prechecks; diffusion is the registration_hash of an image,
+// video or speech order's profile, whose input is checked before the accept.
+func (d *Dispatcher) prechecksAt(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, diffusion string, err error) {
 	if v, err := d.checkOrder(ctx, t, so, oraw, session, height); v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	o := so.GetOrder()
 	modelHex := hex.EncodeToString(o.GetModelId())
@@ -99,31 +109,32 @@ func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, 
 	scope, err := d.chain.ModelSupportScopeAt(ctx, d.cfg.Operator, modelHex, strconv.FormatUint(uint64(version), 10), height)
 	haveScope := err == nil
 	if err != nil && !errors.Is(err, chainclient.ErrNotFound) {
-		return nil, false, builderclient.Retryable(fmt.Errorf("support scope: %w", err))
+		return nil, false, "", builderclient.Retryable(fmt.Errorf("support scope: %w", err))
 	}
 	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height)
 	if v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	taskID, _ := hash32(t.GetTaskId())
 	if v, err := d.checkProfile(ctx, modelHex, version, scope, haveScope, bond, taskID); v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	if scope.Profile.Profile.IsDiffusion() {
 		if v := d.diffusionOrder(o, scope.Profile); v != nil {
-			return v, false, nil
+			return v, false, "", nil
 		}
+		diffusion = scope.Profile.Profile.DiffusionRegistrationHash()
 	}
 	anchor = profileRequiresAnchorOpening(scope.Profile)
 	if anchor {
 		if v := d.anchorSequenceLimit(o); v != nil {
-			return v, anchor, nil
+			return v, anchor, "", nil
 		}
 	}
 	if v := d.checkPrice(o, modelHex, version); v != nil {
-		return v, anchor, nil
+		return v, anchor, "", nil
 	}
-	return d.checkInput(t, o), anchor, nil
+	return d.checkInput(t, o), anchor, diffusion, nil
 }
 
 // checkOrder is check 2 (order structure, user signature, task identity,
@@ -398,8 +409,8 @@ func (d *Dispatcher) anchorSequenceBound() (limit uint64, source string) {
 // spec of the profile's registry entry, or a spec of the other task type, has
 // no full request and is refused INVALID_TICKET (the dispatch Builder's
 // fault, not counted against this node); one this node cannot serve is
-// refused PROFILE_UNAVAILABLE. The input itself arrives after the accept and
-// is checked when the request is built.
+// refused PROFILE_UNAVAILABLE. The input itself is read and checked before the
+// accept (offerInputCheck), and again when the request is built.
 func (d *Dispatcher) diffusionOrder(o *taskv1.TaskOrderV3, profile chainclient.CurrentModelProfileSnapshot) *verdict {
 	err := d.cfg.Diffusion.CheckOrder(profile.Profile, o.GetGenerationParams().GetMaxOutputTokens(), uint32(o.GetTaskType()))
 	var noRequest *imgvid.RequestError
