@@ -228,6 +228,21 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 	return Request{Model: name, RequestID: requestID, Seed: input.Seed, Speech: speech}, nil
 }
 
+// BuildSpeechRequest parses a speech order's input by the input form of the entry the registration names and
+// assembles its request. A registration that names no entry of the registry has no request
+// (work_units_not_registered) before the input is read; an entry of another kind reads the input by the phonemes
+// form and is refused for its kind.
+func BuildSpeechRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
+	if _, err := registry.EntryForRegistration(registrationHash); err != nil {
+		return Request{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	parsed, err := ParseSpeechInputForm(input, speechInputForm(registry, registrationHash))
+	if err != nil {
+		return Request{}, err
+	}
+	return AssembleSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+}
+
 // speechInputForm is the input form of the speech entry a profile's registration_hash names, or "" when there is
 // none: an order then has no request for the reason AssembleSpeechRequest finds, and its input is read by the
 // phonemes form as before.
@@ -247,11 +262,7 @@ func speechInputForm(registry Registry, registrationHash string) string {
 // *RequestError means the order has no request, which is the dispatch Builder's fault.
 func BuildRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
 	if taskType == SpeechGeneration {
-		parsed, err := ParseSpeechInputForm(input, speechInputForm(registry, registrationHash))
-		if err != nil {
-			return Request{}, err
-		}
-		return AssembleSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+		return BuildSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, input)
 	}
 	if name, err := registry.EntryForRegistration(registrationHash); err == nil {
 		if entry, err := registry.Entry(name); err == nil && entry.OrderInput != nil {

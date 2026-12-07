@@ -11,7 +11,7 @@ import (
 
 // anchor_speech_qwen_v1.json holds the text input forms of the speech contract (wire ANCHOR_SPEECH_GENERATION_V1
 // §2 to §4): the input of each form, the request and every refusal in the contract's order, and the weighted length.
-const speechQwenVectorPath = "testdata/anchor_speech_qwen_v1.json"
+const speechQwenVectorPath = "testdata/anchor_speech_qwen3tts_v1.json"
 
 type speechQwenVectors struct {
 	RegistryFileUTF8 string `json:"registry_file_utf8"`
@@ -36,7 +36,7 @@ type speechQwenVectors struct {
 	UnitCases []struct {
 		Text  string `json:"text"`
 		Units uint64 `json:"units"`
-	} `json:"unit_cases"`
+	} `json:"units_cases"`
 }
 
 func loadSpeechQwenVectors(t *testing.T) (speechQwenVectors, Registry) {
@@ -101,13 +101,7 @@ func TestSpeechQwenRequestVectors(t *testing.T) {
 				t.Fatalf("no input case %q", c.InputCase)
 			}
 			// The input is read by the form of the entry the registration names, whatever the task type.
-			got, err := func() (Request, error) {
-				input, err := ParseSpeechInputForm(raw, speechInputForm(registry, c.RegistrationHashHex))
-				if err != nil {
-					return Request{}, err
-				}
-				return AssembleSpeechRequest(registry, c.RegistrationHashHex, c.MaxOutputTokens, taskTypes[c.TaskType], c.TaskIDHex, input)
-			}()
+			got, err := BuildSpeechRequest(registry, c.RegistrationHashHex, c.MaxOutputTokens, taskTypes[c.TaskType], c.TaskIDHex, raw)
 			if c.RequestJSON == nil {
 				var refused *RequestError
 				var invalid *InputError
