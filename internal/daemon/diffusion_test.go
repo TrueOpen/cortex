@@ -130,6 +130,11 @@ type diffusionService struct {
 	generated int
 	openings  int
 	refuse    bool
+	// assembleReason, when set, is the reason /v1/assemble refuses every
+	// input with; assembleDown makes it answer 500; assembled counts calls.
+	assembleReason string
+	assembleDown   bool
+	assembled      int
 }
 
 func (s *diffusionService) commitment() imgvid.ServiceCommitment {
@@ -158,6 +163,16 @@ func (s *diffusionService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(s.commitment())
+	case r.URL.Path == "/v1/assemble":
+		s.assembled++
+		switch {
+		case s.assembleDown:
+			w.WriteHeader(http.StatusInternalServerError)
+		case s.assembleReason != "":
+			_ = json.NewEncoder(w).Encode(map[string]any{"request": nil, "reason": s.assembleReason})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"request": map[string]any{"model": "image-a"}})
+		}
 	case r.URL.Path == "/v1/file/"+s.f.taskID:
 		_, _ = w.Write(s.f.file)
 	case r.URL.Path == "/v1/opening/"+s.f.taskID:

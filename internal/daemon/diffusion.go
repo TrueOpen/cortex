@@ -195,6 +195,47 @@ func (d *DiffusionWorker) CheckOrder(profile chainclient.CurrentProfileSnapshot,
 	return err
 }
 
+// InputRefusal is the step checker service refusing an order's input: its own
+// input rules or request check give no full request. Like *imgvid.InputError
+// and *imgvid.RequestError it is the dispatch Builder's fault.
+type InputRefusal struct{ Reason string }
+
+func (e *InputRefusal) Error() string { return "the ivc service refuses the order input: " + e.Reason }
+
+// IsInputRefusal reports an error of CheckInput that refuses the input (an
+// *imgvid.InputError, an *imgvid.RequestError or an *InputRefusal), as
+// opposed to a check that could not run.
+func IsInputRefusal(err error) bool {
+	var input *imgvid.InputError
+	var request *imgvid.RequestError
+	var service *InputRefusal
+	return errors.As(err, &input) || errors.As(err, &request) || errors.As(err, &service)
+}
+
+// CheckInput is sections 4.2-4.3 on an order's input before the accept (wire
+// PHASE1_CONTRACT "Offer-stage input read"): the full request this node would
+// build, then the step checker service's own rules on the same bytes (POST
+// /v1/assemble), the rules generation will apply. An error IsInputRefusal
+// accepts is a refusal; any other error means the service could not answer,
+// which says nothing about the input.
+func (d *DiffusionWorker) CheckInput(ctx context.Context, registration string, workUnits uint64, taskType uint32, taskID string, input []byte) error {
+	kind, ok := diffusionTaskType(taskType)
+	if !ok {
+		return &imgvid.RequestError{Reason: imgvid.ReasonSpecTaskTypeMismatch}
+	}
+	if _, err := imgvid.BuildRequest(d.cfg.Registry, registration, workUnits, kind, taskID, input); err != nil {
+		return err
+	}
+	reason, err := d.cfg.Service.Assemble(ctx, registration, workUnits, taskType, taskID, input)
+	if err != nil {
+		return fmt.Errorf("the ivc service could not check the order input: %w", err)
+	}
+	if reason != "" {
+		return &InputRefusal{Reason: reason}
+	}
+	return nil
+}
+
 func diffusionTaskType(taskType uint32) (imgvid.TaskType, bool) {
 	switch taskType {
 	case 5:
