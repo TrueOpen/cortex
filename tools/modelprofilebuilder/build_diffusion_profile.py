@@ -218,8 +218,15 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         raise SystemExit("the entry has no open spec (no work_units)")
     if speech:
         block = sec.get("speech") or {}
-        if block.get("input") != "phonemes" or not block.get("voices") or not block.get("alphabet"):
-            raise SystemExit("the speech entry lacks its speech block (input, voices, alphabet)")
+        form = block.get("input")
+        if form == "phonemes":
+            if not block.get("voices") or not block.get("alphabet"):
+                raise SystemExit("the speech entry lacks its speech block (input, voices, alphabet)")
+        elif form in ("qwen-custom", "qwen-design", "qwen-clone"):
+            if not block.get("languages") or (form == "qwen-custom" and not block.get("voices")):
+                raise SystemExit(f"the {form} speech entry lacks its languages (and, for qwen-custom, voices)")
+        else:
+            raise SystemExit(f"the speech entry's input form {form!r} is not one of phonemes, qwen-custom, qwen-design, qwen-clone")
         if any("max_units" not in s for s in sec["specs"]) or "calls_per_step" in sec:
             raise SystemExit("a speech entry's specs carry max_units and the entry no calls_per_step")
         task_types = ["SPEECH_GENERATION"]
