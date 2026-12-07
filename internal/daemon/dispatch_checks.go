@@ -30,6 +30,7 @@ const (
 	reasonProfile    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_PROFILE_UNAVAILABLE
 	reasonExpired    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_EXPIRED
 	reasonInvalid    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_INVALID_TICKET
+	reasonLiability  = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_LIABILITY_EXHAUSTED
 )
 
 // Local reject classes (CD §5.1 "可审计的 reason 类别"; Q2).
@@ -53,7 +54,11 @@ const (
 	// be opened for is known to this node.
 	classAnchorSequenceLimitUnknown = "anchor_sequence_limit_unknown"
 	classNoFreeSlot                 = "no_free_slot"
-	classBuilderRetiring            = "builder_retiring"
+	// classBondBelowOrderMultiple: this node's bond is below
+	// worker_bond_order_value_multiple times the order's value; the chain
+	// would refuse the record, and it confirms a LIABILITY_EXHAUSTED reject.
+	classBondBelowOrderMultiple = "bond_below_order_value_multiple"
+	classBuilderRetiring        = "builder_retiring"
 	// classAnchorAdmission: the anchor sidecar admits no new audit obligation
 	// right now (ADR-0040); a moment, like no_free_slot.
 	classAnchorAdmission = "anchor_admission"
@@ -263,15 +268,22 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 	if need.Cmp(new(big.Int).SetUint64(available)) > 0 {
 		return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d is below required_task_liability %s", available, need), nil
 	}
+	if k := lp.WorkerBondOrderValueMultiple; k != 0 {
+		value, err := orderValue(o.GetGenerationParams().GetMaxOutputTokens(), o.GetPriceBid().GetAtomicUnits(), scope.Profile.Profile.PricingProfile.VerifyRatioBPS)
+		if err != nil {
+			return bond, refuse(reasonInvalid, classOrderInvalid, "order value: %v", err), nil
+		}
+		if required := value.Mul(value, big.NewInt(int64(k))); required.Cmp(new(big.Int).SetUint64(active)) > 0 {
+			return bond, refuse(reasonLiability, classBondBelowOrderMultiple, "bond %d is below worker_bond_order_value_multiple %d x the order's value (%s)", active, k, required), nil
+		}
+	}
 	return bond, nil, nil
 }
 
-// requiredTaskLiability is KC §4.1: max(min_task_liability,
-// ceil(order_value*coverage_bps/10000), floor(active_bond*slash_bps/10000))
-// with order_value = worker_max + verify_max, worker_max =
+// orderValue is worker_max + verify_max: worker_max =
 // floor(max_output_tokens*price_bid/1e6), verify_max =
 // floor(worker_max*verify_ratio_bps/10000).
-func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32, activeBond uint64, p chainclient.WorkerLiabilityParamsSnapshot) (*big.Int, error) {
+func orderValue(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32) (*big.Int, error) {
 	price, ok := new(big.Int).SetString(priceBid, 10)
 	if !ok || price.Sign() < 0 {
 		return nil, fmt.Errorf("price_bid %q is not a decimal amount", priceBid)
@@ -280,7 +292,19 @@ func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioB
 	workerMax.Quo(workerMax, big.NewInt(1_000_000))
 	verifyMax := new(big.Int).Mul(workerMax, big.NewInt(int64(verifyRatioBps)))
 	verifyMax.Quo(verifyMax, big.NewInt(10_000))
-	orderValue := new(big.Int).Add(workerMax, verifyMax)
+	return workerMax.Add(workerMax, verifyMax), nil
+}
+
+// requiredTaskLiability is KC §4.1: max(min_task_liability,
+// ceil(order_value*coverage_bps/10000), floor(active_bond*slash_bps/10000))
+// with order_value = worker_max + verify_max, worker_max =
+// floor(max_output_tokens*price_bid/1e6), verify_max =
+// floor(worker_max*verify_ratio_bps/10000).
+func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32, activeBond uint64, p chainclient.WorkerLiabilityParamsSnapshot) (*big.Int, error) {
+	orderValue, err := orderValue(maxOutputTokens, priceBid, verifyRatioBps)
+	if err != nil {
+		return nil, err
+	}
 	coverage := new(big.Int).Mul(orderValue, big.NewInt(int64(p.OrderCoverageBps)))
 	coverage.Add(coverage, big.NewInt(9_999)).Quo(coverage, big.NewInt(10_000))
 	slash := new(big.Int).Mul(new(big.Int).SetUint64(activeBond), big.NewInt(int64(p.ObjectiveForgerySlashBps)))
