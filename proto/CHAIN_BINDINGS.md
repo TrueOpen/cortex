@@ -2,8 +2,8 @@
 
 ## Speech generation candidate (not a release)
 
-go.mod pins `github.com/TrueOpen/wire v0.6.4-0.20261207034304-12ca85c92afb`,
-the pseudo-version of commit `12ca85c92afb45a30f559c9297ed504b844005c1`
+go.mod pins `github.com/TrueOpen/wire v0.6.4-0.20261207075707-00c40512c069`,
+the pseudo-version of commit `00c40512c069a47dbfbdfb830dd0564c81328064`
 (branch `feat/speech-generation`, the wire pull request that adds
 `TASK_TYPE_SPEECH_GENERATION = 8`, reserves `TASK_TYPE_AUDIO_GENERATION = 9`
 and publishes `docs/ANCHOR_SPEECH_GENERATION_V1.md`). There is no `replace`
@@ -22,9 +22,15 @@ signs or hashes, so the only visible effect is that the generated
 released descriptor. The released vectors in
 `internal/wirevectors/testdata/v0.6.3` are unchanged; the candidate's one new
 vector file, `task/anchor_speech_v1.json`, is vendored under
-`internal/wirevectors/testdata/candidate-12ca85c` with its SHA-256 pinned in
+`internal/wirevectors/testdata/candidate-00c4051` with its SHA-256 pinned in
 `internal/wirevectors/candidate.go`, and moves into the release fixture
 directory with the tag.
+
+The Qwen3-TTS vectors in `internal/imgvid/testdata/anchor_speech_qwen3tts_v1.json`
+are the audio checker's own file (imgvid-check `tests/audio/vectors/`, pull
+request #2). They differ from wire `00c4051`'s copy in the `notes` string only:
+the checker moved `voice_prompt_malformed` to where every implementation
+checks it. The cases are byte-for-byte the same.
 
 ## Released contract
 
