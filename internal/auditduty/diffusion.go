@@ -44,19 +44,21 @@ type DiffusionChecker struct {
 	Checker  *imgvid.Checker
 }
 
-// checkerFor picks the registration that holds registrationHash. A round whose
-// hash no registration holds is judged against the first one, which refuses it
-// with the reason the contract gives.
-func (j *DiffusionJudge) checkerFor(registrationHash string) (imgvid.Registry, *imgvid.Checker) {
+// checkerFor picks the registration that holds registrationHash: Registry
+// and Checker first, then More in order. ok is false when none holds it; the
+// round is then not this node's to judge with any of them, and it casts no
+// vote rather than refuse the order for a reason that is its own
+// configuration.
+func (j *DiffusionJudge) checkerFor(registrationHash string) (registry imgvid.Registry, checker *imgvid.Checker, ok bool) {
+	if _, err := j.Registry.EntryForRegistration(registrationHash); err == nil {
+		return j.Registry, j.Checker, true
+	}
 	for _, more := range j.More {
-		if _, err := j.Registry.EntryForRegistration(registrationHash); err == nil {
-			break
-		}
 		if _, err := more.Registry.EntryForRegistration(registrationHash); err == nil {
-			return more.Registry, more.Checker
+			return more.Registry, more.Checker, true
 		}
 	}
-	return j.Registry, j.Checker
+	return imgvid.Registry{}, nil, false
 }
 
 // DiffusionOrder is the part of an audited task that does not come from the
@@ -134,13 +136,23 @@ func (j *DiffusionJudge) Judge(ctx context.Context, assignment AssignmentFile) (
 		AnchorRoot:       order.AnchorRoot,
 	}
 	material := j.Material.Material(assignment.TaskID, audit.GetOpeningUri(), audit.GetAnchorCommitUri())
-	registry, checker := j.checkerFor(task.RegistrationHash)
+	registry, checker, held := j.checkerFor(task.RegistrationHash)
+	if !held {
+		// No configured registration holds the profile: this node cannot
+		// check the model at all, like an environment mismatch. It should not
+		// have raised its hand, and it must not vote.
+		return VerdictFile{}, false, fmt.Errorf("no configured checker registry (verifier.audit.checker or more_checkers) holds registration %s of %s: "+
+			"the round is left without a vote from this node", task.RegistrationHash, assignment.ModelID)
+	}
 	vote, err := imgvid.Decide(ctx, task, registry, material, j.Store, checker)
 	if err != nil {
 		// An environment mismatch means this node cannot check the model at
 		// all. It should not have raised its hand, and it must not vote.
 		if errors.Is(err, imgvid.ErrEnvMismatch) {
 			return VerdictFile{}, false, fmt.Errorf("this node is not in the registered environment for %s: %w", assignment.ModelID, err)
+		}
+		if errors.Is(err, imgvid.ErrRegistrationNotHeld) {
+			return VerdictFile{}, false, fmt.Errorf("this node cannot judge %s: %w", assignment.ModelID, err)
 		}
 		return VerdictFile{}, false, err
 	}
