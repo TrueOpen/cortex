@@ -267,6 +267,11 @@ type AuditDutyConfig struct {
 	// 10000. Keep it well below the reveal window of a panel round times the
 	// block time.
 	PollMS uint64 `yaml:"poll_ms"`
+	// BlockIntervalMS is the expected block time. The node judges the rounds
+	// it checks itself (checker, more_checkers) under a deadline a few blocks
+	// before each round's commit deadline, and this turns those heights into
+	// wall-clock time. 0 measures it from the chain heights the node reads.
+	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.
@@ -1599,8 +1604,10 @@ func (c *Config) Validate() error {
 			problems = append(problems, fmt.Sprintf("verifier.audit.more_checkers[%d] needs program, registry_dir, work_dir, registry_file and registry_sha256", i))
 		}
 	}
-	if len(c.Verifier.Audit.MoreCheckers) > 0 && strings.TrimSpace(c.Verifier.Audit.Checker.RegistryFile) == "" {
-		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its registry_file")
+	if len(c.Verifier.Audit.MoreCheckers) > 0 && (!c.Verifier.Audit.Checker.Enabled() || strings.TrimSpace(c.Verifier.Audit.Checker.RegistryFile) == "") {
+		// Without checker.program the node builds no judge at all, and every
+		// more_checkers entry would be ignored without a word.
+		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its program and registry_file")
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
 		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")

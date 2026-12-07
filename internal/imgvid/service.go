@@ -330,6 +330,17 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	if err != nil {
 		return Generated{}, err
 	}
+	if entry.IsSpeech() {
+		// The Task Builder refuses a text-form WAV that is not whole frames within the spec's cap (§5); catching it
+		// here keeps the Worker from signing a receipt for a file no Builder takes.
+		frames, err := CanonicalWAVFrames(file, entry.Speech.Channels, entry.Speech.SampleRate)
+		if err != nil {
+			return Generated{}, err
+		}
+		if err := entry.CheckSpeechSampleCount(request, frames); err != nil {
+			return Generated{}, err
+		}
+	}
 	if c.NLeaves != leaves {
 		return Generated{}, fmt.Errorf("the commitment has %d leaves, the registry places %d", c.NLeaves, leaves)
 	}
