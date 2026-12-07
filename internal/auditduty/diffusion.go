@@ -61,6 +61,20 @@ func (j *DiffusionJudge) checkerFor(registrationHash string) (registry imgvid.Re
 	return imgvid.Registry{}, nil, false
 }
 
+// Lane names the checker program that judges a round, so the Runner judges
+// the rounds of one program one at a time (each recomputes on the same GPU)
+// and the rounds of different programs side by side. A round no registration
+// holds gets a lane of its own: it fails at once and must not wait.
+func (j *DiffusionJudge) Lane(assignment AssignmentFile) string {
+	_, checker, held := j.checkerFor(assignment.RegistrationHash)
+	if !held || checker == nil {
+		return "unheld\x00" + assignment.RegistrationHash
+	}
+	return "checker\x00" + checker.Program + "\x00" + checker.RegistryDir + "\x00" + checker.WorkDir
+}
+
+var _ JudgeLanes = (*DiffusionJudge)(nil)
+
 // DiffusionOrder is the part of an audited task that does not come from the
 // audit row: the order's facts and the receipt's.
 type DiffusionOrder struct {

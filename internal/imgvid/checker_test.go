@@ -9,7 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 // fakeChecker writes a shell script that answers like `ivc` and returns a
@@ -187,4 +190,43 @@ func TestDecodeVerdictReadsALineOrAnArray(t *testing.T) {
 			t.Fatalf("%q decoded to %+v", bad, got)
 		}
 	}
+}
+
+// A checker run under a deadline is told the deadline (CORTEX_CHECKER_DEADLINE_UNIX) and, when it passes, killed
+// with its whole process group: a wrapper waiting on a GPU lock, or the checker it started, must not outlive the
+// round, keep the lock or hold Cortex in Wait on its output pipe. A killed run is an error, never a verdict.
+func TestCheckerDeadlineKillsTheProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	envFile := filepath.Join(t.TempDir(), "deadline")
+	checker := fakeChecker(t, `echo "$CORTEX_CHECKER_DEADLINE_UNIX" > `+envFile+`
+sleep 60 &
+echo $! > `+pidFile+`
+wait
+echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null}'`)
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := checker.Verify(ctx, "image-a", VerifyTask{Request: Request{RequestID: validRequestID}})
+	if err == nil {
+		t.Fatal("a killed checker run returned a verdict")
+	}
+	if took := time.Since(started); took > 8*time.Second {
+		t.Fatalf("the run outlived its deadline by %v: the process group was not killed", took)
+	}
+	deadline, _ := ctx.Deadline()
+	if raw, rerr := os.ReadFile(envFile); rerr != nil || strings.TrimSpace(string(raw)) != strconv.FormatInt(deadline.Unix(), 10) {
+		t.Fatalf("the checker saw deadline %q (%v), want %d", raw, rerr, deadline.Unix())
+	}
+	raw, rerr := os.ReadFile(pidFile)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	for i := 0; i < 50; i++ {
+		if !processAlive(pid) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("the checker's child %d survived the deadline", pid)
 }
