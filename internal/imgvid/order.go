@@ -265,6 +265,9 @@ type Entry struct {
 	Specs        []Spec `json:"specs"`
 	// Speech is the speech block of a speech entry, which has no calls_per_step.
 	Speech *SpeechEntry `json:"speech"`
+	// OrderInput is the order_input block of an entry whose orders carry reference images
+	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
+	OrderInput *OrderInputSpec `json:"order_input"`
 }
 
 // IsSpeech reports whether the entry is a speech entry.
@@ -280,6 +283,8 @@ type Spec struct {
 	WorkUnits *uint64 `json:"work_units"`
 	// MaxUnits is the input length tier of a speech spec, which has no width, height, frames or steps.
 	MaxUnits uint64 `json:"max_units"`
+	// References is how many reference images an order for this spec takes (order_input entries only).
+	References uint64 `json:"references"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -344,6 +349,11 @@ func (r Registry) Entry(name string) (Entry, error) {
 	if entry.CallsPerStep == 0 {
 		return Entry{}, fmt.Errorf("entry %q registers no calls_per_step", name)
 	}
+	if entry.OrderInput != nil {
+		if err := entry.OrderInput.validate(); err != nil {
+			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
+		}
+	}
 	return entry, nil
 }
 
@@ -407,6 +417,9 @@ type Request struct {
 	Seed           uint64
 	Guidance       float64
 	Speech         *SpeechRequest
+	// ReferenceImages are the input's base64 reference images, in order; non-nil exactly for an entry with an
+	// order_input block (the request then carries the member, also when it is empty).
+	ReferenceImages []string
 }
 
 // AssembleRequest builds the request the SDK, the Builders, the Worker and every panel member hand to the step
