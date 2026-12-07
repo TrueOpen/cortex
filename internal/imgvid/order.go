@@ -23,6 +23,8 @@ type TaskType uint8
 const (
 	ImageGeneration TaskType = iota + 1
 	VideoGeneration
+	// SpeechGeneration is served by a registry entry of kind "speech" (wire ANCHOR_SPEECH_GENERATION_V1).
+	SpeechGeneration
 )
 
 func (t TaskType) String() string {
@@ -31,6 +33,8 @@ func (t TaskType) String() string {
 		return "IMAGE_GENERATION"
 	case VideoGeneration:
 		return "VIDEO_GENERATION"
+	case SpeechGeneration:
+		return "SPEECH_GENERATION"
 	}
 	return fmt.Sprintf("TaskType(%d)", uint8(t))
 }
@@ -254,9 +258,17 @@ const RegistryFormat = "ivc-registry-1"
 
 // Entry is the part of a registry entry read outside the checker (§3).
 type Entry struct {
+	// Kind is "image", "video" or "speech". An entry without one is an image or video entry, told apart by its
+	// specs' frames, as before the member existed.
+	Kind         string `json:"kind"`
 	CallsPerStep uint64 `json:"calls_per_step"`
 	Specs        []Spec `json:"specs"`
+	// Speech is the speech block of a speech entry, which has no calls_per_step.
+	Speech *SpeechEntry `json:"speech"`
 }
+
+// IsSpeech reports whether the entry is a speech entry.
+func (e Entry) IsSpeech() bool { return e.Kind == KindSpeech }
 
 // Spec is one registered size. A spec without work_units is not open, and frames is null for an image.
 type Spec struct {
@@ -266,6 +278,8 @@ type Spec struct {
 	Steps     uint64  `json:"steps"`
 	BatchCap  uint64  `json:"batch_cap"`
 	WorkUnits *uint64 `json:"work_units"`
+	// MaxUnits is the input length tier of a speech spec, which has no width, height, frames or steps.
+	MaxUnits uint64 `json:"max_units"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -321,6 +335,12 @@ func (r Registry) Entry(name string) (Entry, error) {
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return Entry{}, fmt.Errorf("decode entry %q: %w", name, err)
 	}
+	if entry.IsSpeech() {
+		if err := entry.Speech.validate(); err != nil {
+			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
+		}
+		return entry, nil
+	}
 	if entry.CallsPerStep == 0 {
 		return Entry{}, fmt.Errorf("entry %q registers no calls_per_step", name)
 	}
@@ -339,6 +359,16 @@ func (e Entry) SpecForWorkUnits(workUnits uint64, taskType TaskType) (Spec, erro
 	}
 	if len(hits) != 1 {
 		return Spec{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	if e.IsSpeech() || taskType == SpeechGeneration {
+		// A speech order is served by a speech entry and by nothing else.
+		if !e.IsSpeech() || taskType != SpeechGeneration {
+			return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
+		}
+		if hits[0].MaxUnits == 0 {
+			return Spec{}, fmt.Errorf("speech spec of W=%d registers no max_units", workUnits)
+		}
+		return hits[0], nil
 	}
 	if hits[0].TaskType() != taskType {
 		return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
@@ -362,17 +392,21 @@ const (
 
 // Request is the full checker request of §4.3. Nothing of it but the four input members comes from the input, and
 // it is never hashed, so its JSON form is free; only these values matter.
+//
+// A speech request (wire ANCHOR_SPEECH_GENERATION_V1 §4) has Speech set and carries model, max_units, request_id,
+// phonemes, voice and seed instead; MarshalJSON writes the shape of the request's kind.
 type Request struct {
-	Model          string  `json:"model"`
-	Width          uint64  `json:"width"`
-	Height         uint64  `json:"height"`
-	Frames         *uint64 `json:"frames"`
-	Steps          uint64  `json:"steps"`
-	RequestID      string  `json:"request_id"`
-	Prompt         string  `json:"prompt"`
-	NegativePrompt string  `json:"negative_prompt"`
-	Seed           uint64  `json:"seed"`
-	Guidance       float64 `json:"guidance"`
+	Model          string
+	Width          uint64
+	Height         uint64
+	Frames         *uint64
+	Steps          uint64
+	RequestID      string
+	Prompt         string
+	NegativePrompt string
+	Seed           uint64
+	Guidance       float64
+	Speech         *SpeechRequest
 }
 
 // AssembleRequest builds the request the SDK, the Builders, the Worker and every panel member hand to the step

@@ -279,8 +279,8 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	if err != nil {
 		return Generated{}, err
 	}
-	if (request.Frames == nil) != (taskType == ImageGeneration) {
-		return Generated{}, fmt.Errorf("a %s request has frames=%v", taskType, request.Frames)
+	if err := entry.checkRequestKind(request, taskType); err != nil {
+		return Generated{}, err
 	}
 	if c.MediaType != mediaType {
 		return Generated{}, fmt.Errorf("the service delivered %q for a %s task, want %q", c.MediaType, taskType, mediaType)
@@ -292,13 +292,6 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	}
 	if len(file) == 0 {
 		return Generated{}, errors.New("the delivered file is empty")
-	}
-	leaves, err := LeafCount(request.Steps, entry.CallsPerStep)
-	if err != nil {
-		return Generated{}, err
-	}
-	if c.NLeaves != leaves {
-		return Generated{}, fmt.Errorf("the commitment has %d leaves, the registry places %d", c.NLeaves, leaves)
 	}
 	root, err := hash32(c.Root)
 	if err != nil {
@@ -325,9 +318,12 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 		}
 		path = append(path, node)
 	}
-	rebuilt, err := RootFromFilePath(request.RequestID, file, request.Steps, entry.CallsPerStep, path)
+	rebuilt, leaves, err := entry.FileRoot(request, file, path)
 	if err != nil {
 		return Generated{}, err
+	}
+	if c.NLeaves != leaves {
+		return Generated{}, fmt.Errorf("the commitment has %d leaves, the registry places %d", c.NLeaves, leaves)
 	}
 	if rebuilt != root {
 		return Generated{}, fmt.Errorf("the audit path rebuilds %x, not the committed root %s", rebuilt, c.Root)

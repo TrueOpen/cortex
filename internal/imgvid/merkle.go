@@ -2,7 +2,6 @@ package imgvid
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 )
@@ -49,21 +48,7 @@ func FileLeafIndex(steps, callsPerStep uint64) (uint64, error) {
 
 // FileLeafHash is the leaf the delivered file's bytes hash to.
 func FileLeafHash(requestID string, file []byte) ([32]byte, error) {
-	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
-		return [32]byte{}, fmt.Errorf("IVC request ID must be %d lowercase hex characters", RequestIDSize)
-	}
-	fileSum := sha256.Sum256(file)
-	hasher := sha256.New()
-	hasher.Write([]byte{leafPrefix})
-	hasher.Write([]byte("IVC1"))
-	hasher.Write([]byte{leafTypeFile})
-	hasher.Write(binary.BigEndian.AppendUint32(nil, uint32(len(requestID))))
-	hasher.Write([]byte(requestID))
-	hasher.Write(binary.BigEndian.AppendUint32(nil, 0)) // the file leaf's index within its type
-	hasher.Write(fileSum[:])
-	var leaf [32]byte
-	copy(leaf[:], hasher.Sum(nil))
-	return leaf, nil
+	return fileLeafHash("IVC1", requestID, file)
 }
 
 func nodeHash(left, right [32]byte) [32]byte {

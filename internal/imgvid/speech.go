@@ -1,0 +1,394 @@
+package imgvid
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Speech generation (wire docs/ANCHOR_SPEECH_GENERATION_V1.md): a text-to-speech order is served and audited as an
+// image or video order is, by the same checker program, registry file, receipt, opening and panel. What differs is
+// here: the order input, the registry entry and its specs, the request, the delivered WAV and the tree its file
+// leaf sits in. A speech checker recomputes the whole order, so the two recorded sample values map to no step.
+
+// KindSpeech is the `kind` of a speech registry entry (§2).
+const KindSpeech = "speech"
+
+// SpeechInputPhonemes is the only input form a speech entry may register (§2).
+const SpeechInputPhonemes = "phonemes"
+
+// MediaTypeWAV is the media type a speech order's delivered file is uploaded with (§5).
+const MediaTypeWAV = "audio/wav"
+
+// SpeechEntry is the `speech` block of a speech registry entry (§2).
+type SpeechEntry struct {
+	Input        string   `json:"input"`
+	SampleRate   uint64   `json:"sample_rate"`
+	Channels     uint64   `json:"channels"`
+	ChunkSamples uint64   `json:"chunk_samples"`
+	Voices       []string `json:"voices"`
+	Alphabet     string   `json:"alphabet"`
+}
+
+func (s *SpeechEntry) validate() error {
+	switch {
+	case s == nil:
+		return errors.New("a speech entry registers no speech block")
+	case s.Input != SpeechInputPhonemes:
+		return fmt.Errorf("speech input form %q is not supported, want %q", s.Input, SpeechInputPhonemes)
+	case s.SampleRate == 0 || s.SampleRate > 1<<31 || s.Channels == 0 || s.Channels > 255 || s.ChunkSamples == 0:
+		return errors.New("speech sample_rate, channels and chunk_samples must be positive")
+	case len(s.Voices) == 0 || s.Alphabet == "":
+		return errors.New("a speech entry registers at least one voice and a non-empty alphabet")
+	}
+	seen := map[string]bool{}
+	for _, voice := range s.Voices {
+		if voice == "" || seen[voice] {
+			return errors.New("speech voices must be distinct and non-empty")
+		}
+		seen[voice] = true
+	}
+	return nil
+}
+
+// The rejection reasons of the speech order input (§3), after the structural ones it shares with the image input.
+const (
+	ReasonPhonemesEmpty = "phonemes_empty"
+	ReasonVoiceEmpty    = "voice_empty"
+)
+
+// The refusals of a speech request that need the registry (§4), after the two every order shares.
+const (
+	ReasonVoiceNotRegistered   = "voice_not_registered"
+	ReasonPhonemeNotInAlphabet = "phoneme_not_in_alphabet"
+	ReasonLengthNotInSpec      = "length_not_in_spec"
+)
+
+// SpeechInput is one parsed speech order input.
+type SpeechInput struct {
+	Phonemes string
+	Voice    string
+	Seed     uint64
+}
+
+var speechInputKeys = []string{"phonemes", "voice", "seed"}
+
+// ParseSpeechInput reads the order input bytes of a speech order (§3). Every failure is an *InputError naming the
+// first rule broken, in the contract's order. The rules that need the registry (the voice list, the alphabet, the
+// length tier) are AssembleSpeechRequest's.
+func ParseSpeechInput(raw []byte) (SpeechInput, error) {
+	if !utf8.Valid(raw) {
+		return SpeechInput{}, &InputError{ReasonInvalidUTF8}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return SpeechInput{}, &InputError{ReasonNotJSON}
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return SpeechInput{}, &InputError{ReasonNotJSON}
+	}
+	if _, ok := document.(map[string]any); !ok {
+		return SpeechInput{}, &InputError{ReasonNotObject}
+	}
+	members, err := objectMembers(raw)
+	if err != nil {
+		return SpeechInput{}, err
+	}
+	for name := range members {
+		if !slicesContains(speechInputKeys, name) {
+			return SpeechInput{}, &InputError{ReasonUnknownKey}
+		}
+	}
+	for _, name := range speechInputKeys {
+		if _, ok := members[name]; !ok {
+			return SpeechInput{}, &InputError{ReasonMissingKey}
+		}
+	}
+	var input SpeechInput
+	var seed string
+	texts := map[string]*string{"phonemes": &input.Phonemes, "voice": &input.Voice, "seed": &seed}
+	for _, name := range speechInputKeys {
+		if !isJSONString(members[name]) {
+			return SpeechInput{}, &InputError{ReasonWrongType}
+		}
+	}
+	for _, name := range speechInputKeys {
+		if !escapesArePaired(members[name]) {
+			return SpeechInput{}, &InputError{ReasonInvalidUTF8}
+		}
+		if err := json.Unmarshal(members[name], texts[name]); err != nil {
+			return SpeechInput{}, &InputError{ReasonWrongType}
+		}
+	}
+	if input.Phonemes == "" {
+		return SpeechInput{}, &InputError{ReasonPhonemesEmpty}
+	}
+	if input.Voice == "" {
+		return SpeechInput{}, &InputError{ReasonVoiceEmpty}
+	}
+	if !seedText.MatchString(seed) {
+		return SpeechInput{}, &InputError{ReasonSeedFormat}
+	}
+	value, err := strconv.ParseUint(seed, 10, 64)
+	if err != nil || value >= 1<<63 {
+		return SpeechInput{}, &InputError{ReasonSeedRange}
+	}
+	input.Seed = value
+	return input, nil
+}
+
+// SpeechUnits is the length of a phoneme input in units: its number of Unicode code points (§2).
+func SpeechUnits(phonemes string) uint64 { return uint64(utf8.RuneCountInString(phonemes)) }
+
+// AssembleSpeechRequest builds the checker request of a speech order (§4). A *RequestError names the first refusal,
+// in the contract's order: W, the entry's kind against the task type, the voice, the alphabet, the length tier.
+func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input SpeechInput) (Request, error) {
+	name, err := registry.EntryForRegistration(registrationHash)
+	if err != nil {
+		return Request{}, err
+	}
+	entry, err := registry.Entry(name)
+	if err != nil {
+		return Request{}, err
+	}
+	spec, err := entry.SpecForWorkUnits(workUnits, taskType)
+	if err != nil {
+		return Request{}, err
+	}
+	if !entry.IsSpeech() {
+		// SpecForWorkUnits matched a speech task type to this entry only if it is a speech entry.
+		return Request{}, &RequestError{ReasonSpecTaskTypeMismatch}
+	}
+	if !slicesContains(entry.Speech.Voices, input.Voice) {
+		return Request{}, &RequestError{ReasonVoiceNotRegistered}
+	}
+	for _, r := range input.Phonemes {
+		if !strings.ContainsRune(entry.Speech.Alphabet, r) {
+			return Request{}, &RequestError{ReasonPhonemeNotInAlphabet}
+		}
+	}
+	units := SpeechUnits(input.Phonemes)
+	if units > spec.MaxUnits {
+		return Request{}, &RequestError{ReasonLengthNotInSpec}
+	}
+	for _, other := range entry.Specs {
+		// An order names the smallest open spec that fits its input.
+		if other.WorkUnits != nil && other.MaxUnits < spec.MaxUnits && other.MaxUnits >= units {
+			return Request{}, &RequestError{ReasonLengthNotInSpec}
+		}
+	}
+	requestID := strings.ToLower(strings.TrimPrefix(taskID, "0x"))
+	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
+		return Request{}, fmt.Errorf("task ID must be %d hex characters, got %q", RequestIDSize, taskID)
+	}
+	return Request{Model: name, RequestID: requestID, Seed: input.Seed,
+		Speech: &SpeechRequest{MaxUnits: spec.MaxUnits, Phonemes: input.Phonemes, Voice: input.Voice}}, nil
+}
+
+// BuildRequest parses an order's input by its task type and assembles the checker request. An *InputError or a
+// *RequestError means the order has no request, which is the dispatch Builder's fault.
+func BuildRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
+	if taskType == SpeechGeneration {
+		parsed, err := ParseSpeechInput(input)
+		if err != nil {
+			return Request{}, err
+		}
+		return AssembleSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+	}
+	parsed, err := ParseInput(input)
+	if err != nil {
+		return Request{}, err
+	}
+	return AssembleRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+}
+
+// SpeechRequest holds the members of a speech request that an image or video request does not have (§4).
+type SpeechRequest struct {
+	MaxUnits uint64
+	Phonemes string
+	Voice    string
+}
+
+type speechRequestJSON struct {
+	Model     string `json:"model"`
+	MaxUnits  uint64 `json:"max_units"`
+	RequestID string `json:"request_id"`
+	Phonemes  string `json:"phonemes"`
+	Voice     string `json:"voice"`
+	Seed      uint64 `json:"seed"`
+}
+
+type diffusionRequestJSON struct {
+	Model          string  `json:"model"`
+	Width          uint64  `json:"width"`
+	Height         uint64  `json:"height"`
+	Frames         *uint64 `json:"frames"`
+	Steps          uint64  `json:"steps"`
+	RequestID      string  `json:"request_id"`
+	Prompt         string  `json:"prompt"`
+	NegativePrompt string  `json:"negative_prompt"`
+	Seed           uint64  `json:"seed"`
+	Guidance       float64 `json:"guidance"`
+}
+
+// MarshalJSON writes the request in the shape of its kind: the six members of a speech request (§4), or the ten of
+// an image or video request, exactly as before.
+func (r Request) MarshalJSON() ([]byte, error) {
+	if r.Speech != nil {
+		return json.Marshal(speechRequestJSON{Model: r.Model, MaxUnits: r.Speech.MaxUnits, RequestID: r.RequestID,
+			Phonemes: r.Speech.Phonemes, Voice: r.Speech.Voice, Seed: r.Seed})
+	}
+	return json.Marshal(diffusionRequestJSON{Model: r.Model, Width: r.Width, Height: r.Height, Frames: r.Frames, Steps: r.Steps,
+		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: r.NegativePrompt, Seed: r.Seed, Guidance: r.Guidance})
+}
+
+// UnmarshalJSON reads either shape; a request with a phonemes member is a speech request.
+func (r *Request) UnmarshalJSON(raw []byte) error {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return err
+	}
+	if _, speech := probe["phonemes"]; speech {
+		var s speechRequestJSON
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return err
+		}
+		*r = Request{Model: s.Model, RequestID: s.RequestID, Seed: s.Seed,
+			Speech: &SpeechRequest{MaxUnits: s.MaxUnits, Phonemes: s.Phonemes, Voice: s.Voice}}
+		return nil
+	}
+	var d diffusionRequestJSON
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return err
+	}
+	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, RequestID: d.RequestID,
+		Prompt: d.Prompt, NegativePrompt: d.NegativePrompt, Seed: d.Seed, Guidance: d.Guidance}
+	return nil
+}
+
+// --- the delivered WAV and its leaf ---------------------------------------------
+
+const wavHeaderSize = 44
+
+// CanonicalWAVFrames checks that file is the canonical WAV of §5 for the entry's channels and sample rate, and
+// returns its number of sample frames: a 44-byte header followed by 16-bit little-endian PCM and nothing else, so
+// that the file's bytes are fixed by its samples.
+func CanonicalWAVFrames(file []byte, channels, sampleRate uint64) (uint64, error) {
+	if channels == 0 || channels > 255 || sampleRate == 0 || sampleRate > 1<<31 {
+		return 0, errors.New("the registered channels or sample rate cannot be written in a WAV header")
+	}
+	if len(file) <= wavHeaderSize {
+		return 0, fmt.Errorf("a delivered WAV is at least %d bytes, got %d", wavHeaderSize+1, len(file))
+	}
+	data := uint64(len(file) - wavHeaderSize)
+	if data%(channels*2) != 0 || data > 1<<32-37 {
+		return 0, fmt.Errorf("the WAV carries %d bytes of samples, not a positive multiple of %d that fits the header", data, channels*2)
+	}
+	header := make([]byte, 0, wavHeaderSize)
+	header = append(header, "RIFF"...)
+	header = binary.LittleEndian.AppendUint32(header, uint32(36+data))
+	header = append(header, "WAVEfmt "...)
+	header = binary.LittleEndian.AppendUint32(header, 16)
+	header = binary.LittleEndian.AppendUint16(header, 1)
+	header = binary.LittleEndian.AppendUint16(header, uint16(channels))
+	header = binary.LittleEndian.AppendUint32(header, uint32(sampleRate))
+	header = binary.LittleEndian.AppendUint32(header, uint32(sampleRate*channels*2))
+	header = binary.LittleEndian.AppendUint16(header, uint16(channels*2))
+	header = binary.LittleEndian.AppendUint16(header, 16)
+	header = append(header, "data"...)
+	header = binary.LittleEndian.AppendUint32(header, uint32(data))
+	if !bytes.Equal(file[:wavHeaderSize], header) {
+		return 0, errors.New("the file does not start with the canonical WAV header of the registered channels and sample rate")
+	}
+	return data / (channels * 2), nil
+}
+
+// SpeechLeafCount is the number of leaves in the commitment tree of a speech request (§5): the head leaf, one leaf
+// per PCM chunk and the file leaf, which is the last.
+func SpeechLeafCount(sampleFrames, chunkSamples uint64) (uint64, error) {
+	if sampleFrames == 0 || chunkSamples == 0 {
+		return 0, errors.New("a speech file has at least one sample frame and a positive chunk size")
+	}
+	return (sampleFrames-1)/chunkSamples + 1 + 2, nil
+}
+
+// SpeechFileLeafHash is the leaf a delivered WAV hashes to: the file leaf of the image contract under the AUD1
+// prefix.
+func SpeechFileLeafHash(requestID string, file []byte) ([32]byte, error) {
+	return fileLeafHash("AUD1", requestID, file)
+}
+
+func fileLeafHash(prefix, requestID string, file []byte) ([32]byte, error) {
+	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
+		return [32]byte{}, fmt.Errorf("IVC request ID must be %d lowercase hex characters", RequestIDSize)
+	}
+	fileSum := sha256.Sum256(file)
+	hasher := sha256.New()
+	hasher.Write([]byte{leafPrefix})
+	hasher.Write([]byte(prefix))
+	hasher.Write([]byte{leafTypeFile})
+	hasher.Write(binary.BigEndian.AppendUint32(nil, uint32(len(requestID))))
+	hasher.Write([]byte(requestID))
+	hasher.Write(binary.BigEndian.AppendUint32(nil, 0)) // the file leaf's index within its type
+	hasher.Write(fileSum[:])
+	var leaf [32]byte
+	copy(leaf[:], hasher.Sum(nil))
+	return leaf, nil
+}
+
+// SpeechRootFromFilePath recomputes the anchor root from a delivered WAV and its audit path, the check a Task
+// Builder makes for a speech order (§5). The tree's size comes from the file's own sample count.
+func SpeechRootFromFilePath(requestID string, file []byte, speech SpeechEntry, path [][32]byte) (root [32]byte, leaves uint64, err error) {
+	frames, err := CanonicalWAVFrames(file, speech.Channels, speech.SampleRate)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	leaves, err = SpeechLeafCount(frames, speech.ChunkSamples)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	leaf, err := SpeechFileLeafHash(requestID, file)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	if len(path) > MaxFilePathLength {
+		return [32]byte{}, 0, fmt.Errorf("audit path has %d siblings, at most %d are accepted", len(path), MaxFilePathLength)
+	}
+	root, err = rootFromPath(leaf, leaves-1, leaves, path)
+	return root, leaves, err
+}
+
+// FileRoot recomputes the anchor root from the delivered file and its audit path by the entry's kind, and returns
+// the number of leaves the tree has: fixed by the spec for an image or video entry, by the file's sample count for
+// a speech entry.
+func (e Entry) FileRoot(request Request, file []byte, path [][32]byte) (root [32]byte, leaves uint64, err error) {
+	if e.IsSpeech() {
+		return SpeechRootFromFilePath(request.RequestID, file, *e.Speech, path)
+	}
+	leaves, err = LeafCount(request.Steps, e.CallsPerStep)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	root, err = RootFromFilePath(request.RequestID, file, request.Steps, e.CallsPerStep, path)
+	return root, leaves, err
+}
+
+// checkRequestKind refuses a request whose shape is not the one its task type and entry take.
+func (e Entry) checkRequestKind(request Request, taskType TaskType) error {
+	if e.IsSpeech() != (taskType == SpeechGeneration) || e.IsSpeech() != (request.Speech != nil) {
+		return fmt.Errorf("a %s request does not match its registry entry's kind", taskType)
+	}
+	if !e.IsSpeech() && (request.Frames == nil) != (taskType == ImageGeneration) {
+		return fmt.Errorf("a %s request has frames=%v", taskType, request.Frames)
+	}
+	return nil
+}

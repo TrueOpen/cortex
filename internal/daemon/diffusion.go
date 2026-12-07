@@ -201,6 +201,8 @@ func diffusionTaskType(taskType uint32) (imgvid.TaskType, bool) {
 		return imgvid.ImageGeneration, true
 	case 7:
 		return imgvid.VideoGeneration, true
+	case 8:
+		return imgvid.SpeechGeneration, true
 	}
 	return 0, false
 }
@@ -232,11 +234,7 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if !ok {
 		return worker.DiffusionDelivery{}, fmt.Errorf("task type %d is not a diffusion task type", task.Generation.TaskType)
 	}
-	input, err := imgvid.ParseInput(task.Input)
-	if err != nil {
-		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
-	}
-	request, err := imgvid.AssembleRequest(g.d.cfg.Registry, g.registration, task.WorkUnits(), kind, task.TaskID, input)
+	request, err := imgvid.BuildRequest(g.d.cfg.Registry, g.registration, task.WorkUnits(), kind, task.TaskID, task.Input)
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}

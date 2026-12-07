@@ -131,7 +131,7 @@ func (c *Checker) Generate(ctx context.Context, model string, requests []Request
 // root (§4.4). The path is checked against the root here rather than trusted:
 // a Builder that refuses it fails the whole delivery, so it is better caught
 // before the upload.
-func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []byte, steps, callsPerStep uint64) ([][32]byte, error) {
+func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []byte, entry Entry, request Request) ([][32]byte, error) {
 	stdout, err := c.run(ctx, "proof", "--commit", commitment.Commit)
 	if err != nil {
 		return nil, err
@@ -160,9 +160,15 @@ func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []by
 		copy(node[:], raw)
 		path = append(path, node)
 	}
-	root, err := RootFromFilePath(commitment.RequestID, file, steps, callsPerStep, path)
+	if request.RequestID != commitment.RequestID {
+		return nil, fmt.Errorf("the commitment is for request %s, not %s", commitment.RequestID, request.RequestID)
+	}
+	root, leaves, err := entry.FileRoot(request, file, path)
 	if err != nil {
 		return nil, err
+	}
+	if answer.NLeaves != leaves || answer.Index != leaves-1 {
+		return nil, fmt.Errorf("the file proof places leaf %d of %d, the contract places %d of %d", answer.Index, answer.NLeaves, leaves-1, leaves)
 	}
 	if hex.EncodeToString(root[:]) != commitment.Root {
 		return nil, fmt.Errorf("the file proof rebuilds %x, not the committed root %s", root, commitment.Root)

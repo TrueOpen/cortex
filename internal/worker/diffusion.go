@@ -72,8 +72,11 @@ func diffusionMediaType(taskType uint32) (string, error) {
 		return "image/png", nil
 	case 7:
 		return "video/mp4", nil
+	case 8:
+		// wire ANCHOR_SPEECH_GENERATION_V1 section 5.
+		return "audio/wav", nil
 	}
-	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION or VIDEO_GENERATION", taskType)
+	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION, VIDEO_GENERATION or SPEECH_GENERATION", taskType)
 }
 
 // HandleDiffusionAssignment runs one task of a diffusion profile through
@@ -110,7 +113,7 @@ func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclien
 		return InferResult{}, err
 	}
 	if generation == nil || !nodewire.IsDiffusionTaskType(generation.TaskType) {
-		return InferResult{}, fmt.Errorf("a diffusion task must be IMAGE_GENERATION or VIDEO_GENERATION")
+		return InferResult{}, fmt.Errorf("a diffusion task must be IMAGE_GENERATION, VIDEO_GENERATION or SPEECH_GENERATION")
 	}
 	mediaType, err := diffusionMediaType(generation.TaskType)
 	if err != nil {

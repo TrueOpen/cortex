@@ -86,14 +86,11 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	}
 	// 2. An input or a W that does not make a request is the dispatch
 	// Builder's fault: the order should not have been dispatched.
-	parsed, err := ParseInput(input)
-	if err != nil {
-		return abstain(ReasonRequestInvalid)
-	}
-	request, err := AssembleRequest(registry, task.RegistrationHash, task.WorkUnits, task.TaskType, task.TaskID, parsed)
+	request, err := BuildRequest(registry, task.RegistrationHash, task.WorkUnits, task.TaskType, task.TaskID, input)
 	if err != nil {
 		var refused *RequestError
-		if errors.As(err, &refused) {
+		var invalid *InputError
+		if errors.As(err, &refused) || errors.As(err, &invalid) {
 			return abstain(ReasonRequestInvalid)
 		}
 		return Vote{}, err
@@ -106,9 +103,15 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		return Vote{Verdict: OpeningUnavailable}, nil
 	}
 
-	sampled, err := SampleFromRaw(task.Positions, request.Steps)
-	if err != nil {
-		return Vote{}, err
+	// A speech checker recomputes the whole order: the two recorded values map to no step, and the task names
+	// none (wire ANCHOR_SPEECH_GENERATION_V1 §6).
+	steps := []uint64{}
+	if request.Speech == nil {
+		sampled, err := SampleFromRaw(task.Positions, request.Steps)
+		if err != nil {
+			return Vote{}, err
+		}
+		steps = []uint64{sampled[0], sampled[1]}
 	}
 	openingPath, err := store.Put(task.TaskID+".ivo", opening)
 	if err != nil {
@@ -121,7 +124,7 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
 		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
 		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
-		Steps:          []uint64{sampled[0], sampled[1]}, Label: task.TaskID,
+		Steps:          steps, Label: task.TaskID,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
@@ -138,7 +141,31 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if err != nil {
 		return Vote{}, err
 	}
+	if request.Speech != nil {
+		return SpeechPanelVote(result, task.Positions)
+	}
 	return PanelVote(result, task.Positions, request.Steps)
+}
+
+// SpeechPanelVote turns the checker's verdict on a speech order into the reveal (wire ANCHOR_SPEECH_GENERATION_V1
+// §7). Position verdicts carry no step: a PASS marks both recorded positions PASS and a REJECT marks both
+// NO_VERDICT, whatever check decided it.
+func SpeechPanelVote(result VerifyResult, positions [2]uint64) (Vote, error) {
+	outcome, err := ClassifyVerdict(result.Vote, result.Kind)
+	if err != nil {
+		return Vote{}, err
+	}
+	switch outcome {
+	case VerifierFailed, OpeningUnavailable:
+		return Vote{Verdict: outcome}, nil
+	case NoConsensus:
+		return abstain(result.Kind)
+	}
+	verdict := Passed
+	if outcome == WorkerFailed {
+		verdict = NoConsensus
+	}
+	return Vote{Verdict: outcome, Positions: []PositionVerdict{{positions[0], verdict}, {positions[1], verdict}}}, nil
 }
 
 // PanelVote turns the checker's verdict into the reveal of §7.

@@ -14,6 +14,8 @@ github.com/TrueOpen/wire v0.6.3-0.20261204070420-be633fcdb038 h1:G1p1pUZp2utm/6Q
 github.com/TrueOpen/wire v0.6.3-0.20261204070420-be633fcdb038/go.mod h1:CHGgSYdH+0kK6yMcyk6obRVBX2r3wPvGzvlrudSPsgU=
 github.com/TrueOpen/wire v0.6.3 h1:xUjwLFBSy5/M1RW6VFL1q6G4dofQ4EsBfPAWttzwx6Q=
 github.com/TrueOpen/wire v0.6.3/go.mod h1:CHGgSYdH+0kK6yMcyk6obRVBX2r3wPvGzvlrudSPsgU=
+github.com/TrueOpen/wire v0.6.4-0.20261207034304-12ca85c92afb h1:Y0d8ZDA3jm58iewQJ5nQ3QmXBFornEoaPoaPA+oZbIY=
+github.com/TrueOpen/wire v0.6.4-0.20261207034304-12ca85c92afb/go.mod h1:CHGgSYdH+0kK6yMcyk6obRVBX2r3wPvGzvlrudSPsgU=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f h1:JjxwchlOepwsUWcQwD2mLUAGE9aCp0/ehy6yCHFBOvo=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f/go.mod h1:tMDTce/yLLN/SK8gMOxQfnyeMeCg8KGzp0D1cbECEeo=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=

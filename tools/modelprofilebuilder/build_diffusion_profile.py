@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an image/video model's DiffusionModelProfileManifestV1 and registration profile.
+"""Build an image, video or speech model's DiffusionModelProfileManifestV1 and registration profile.
 
 Inputs: the step checker's registry (`registry.json` from TrueOpen/imgvid-check) and one of its entries, the
 model's local Hugging Face snapshot (for model_index.json and parameter counts), the target chain and the
@@ -14,6 +14,13 @@ against wire's testdata/v1/hub/model_profile_diffusion_v1.json by --selftest.
 From the registry entry (never edited here): the file list (path, size, sha256), the model id that becomes
 registration_hash, env_class_id, the task types (frames null: IMAGE_GENERATION, otherwise VIDEO_GENERATION) and
 calls_per_step. Artifact hashes follow build_model_profile.py (TRUEOPEN_MODEL_FILE_MANIFEST_V1 etc.).
+
+A speech entry (`kind` `speech`, wire docs/ANCHOR_SPEECH_GENERATION_V1.md sections 1 and 2) declares
+SPEECH_GENERATION alone and modality AUDIO. It has no model_index.json: --config-file names the model's config
+(default config.json) and --tokenizer-file the vocabulary file whose bundle hash is tokenizer_hash (default: the
+config file, which is where a Kokoro model keeps its vocabulary). Its schema_hash covers one JSON input component
+and one AUDIO/WAV output component. --selftest-speech builds a profile from a synthetic speech entry and checks
+those rules; wire publishes no speech profile vector, so framing stays pinned by --selftest alone.
 
 Placeholders that must be finalized before a real registration (each prints a warning): schema_hash (the merged
 component schema hash has no published producer yet, as for text), manifest_uri on the first pass, and the
@@ -34,7 +41,9 @@ import build_model_profile as bmp  # noqa: E402
 DIFFUSION_MANIFEST_DOMAIN = "TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1"
 RUNTIME_CLASS = "DIFFUSION_STEP_SAMPLE_V1"
 EVIDENCE_KIND_WORKER_ANCHOR_OPENING = 5
-TASK_TYPE_NUM = {"IMAGE_GENERATION": 5, "VIDEO_GENERATION": 7}
+TASK_TYPE_NUM = {"IMAGE_GENERATION": 5, "VIDEO_GENERATION": 7, "SPEECH_GENERATION": 8}
+MODALITY = {"IMAGE_GENERATION": "IMAGE", "VIDEO_GENERATION": "VIDEO", "SPEECH_GENERATION": "AUDIO"}
+SPEECH_OUTPUT_COMPONENT = "AUDIO/WAV"
 REQUIRED_CAPABILITIES = ["IVC_ENV_CLASS_MATCH", "IVC_CHALLENGE_ALL_OPEN_SPECS"]
 TOKENIZER_NAMES = {"tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt", "spiece.model", "sentencepiece.bpe.model"}
 TOKENIZER_CONFIG_NAMES = {"tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"}
@@ -47,6 +56,20 @@ DEFAULTS = dict(initial_output_price=2000, min_order_value=100000, verify_ratio_
 def checker_canonical(value: Any) -> bytes:
     """The step checker's canonical JSON (imgvid-check registry.canon): sorted keys, no whitespace, raw UTF-8."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def speech_role(path: str, config_file: str, tokenizer_files: set[str]) -> str:
+    """Roles of a speech entry's files: the vocabulary file is the TOKENIZER even when it is also the config."""
+    name = Path(path).name.lower()
+    if path in tokenizer_files:
+        return "TOKENIZER"
+    if path == config_file:
+        return "MODEL_CONFIG"
+    if name in TOKENIZER_CONFIG_NAMES:
+        return "TOKENIZER_CONFIG"
+    if "/" not in path and name.endswith((".safetensors", ".bin", ".pth")):
+        return "WEIGHT_SHARD"
+    return "OTHER_REQUIRED"   # voice packs, auxiliary configs
 
 
 def diffusion_role(path: str) -> str:
@@ -162,12 +185,21 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
     warnings: list[str] = []
     raw, reg, sec, entry_model_id = load_entry(Path(args.registry), args.entry)
     snap = Path(args.snapshot)
+    speech = sec.get("kind") == "speech"
+    config_file = getattr(args, "config_file", "") or ("config.json" if speech else "model_index.json")
+    tokenizer_files = {t for t in (getattr(args, "tokenizer_file", None) or ([config_file] if speech else []))}
+    if not speech and (config_file != "model_index.json" or tokenizer_files):
+        raise SystemExit("--config-file and --tokenizer-file apply to a speech entry only")
+    for name in {config_file} | tokenizer_files:
+        if name not in sec["files"]:
+            raise SystemExit(f"{name}: not a file of the entry")
     files = []
     for rel, (size, sha) in sorted(sec["files"].items(), key=lambda kv: kv[0].encode()):
-        files.append({"digest": "sha256:" + sha, "path": rel, "role": diffusion_role(rel), "size_bytes": size})
-    index_bytes = (snap / "model_index.json").read_bytes()
-    if hashlib.sha256(index_bytes).hexdigest() != sec["files"]["model_index.json"][1]:
-        raise SystemExit("the snapshot's model_index.json is not the registered one")
+        role = speech_role(rel, config_file, tokenizer_files) if speech else diffusion_role(rel)
+        files.append({"digest": "sha256:" + sha, "path": rel, "role": role, "size_bytes": size})
+    index_bytes = (snap / config_file).read_bytes()
+    if hashlib.sha256(index_bytes).hexdigest() != sec["files"][config_file][1]:
+        raise SystemExit(f"the snapshot's {config_file} is not the registered one")
     if args.verify_files:
         for f in files:
             if bmp.sha256_file(snap / f["path"]) != f["digest"]:
@@ -184,7 +216,15 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
     open_specs = [s for s in sec["specs"] if s.get("work_units") is not None]
     if not open_specs:
         raise SystemExit("the entry has no open spec (no work_units)")
-    task_types = sorted({"VIDEO_GENERATION" if s.get("frames") else "IMAGE_GENERATION" for s in open_specs}, key=TASK_TYPE_NUM.get)
+    if speech:
+        block = sec.get("speech") or {}
+        if block.get("input") != "phonemes" or not block.get("voices") or not block.get("alphabet"):
+            raise SystemExit("the speech entry lacks its speech block (input, voices, alphabet)")
+        if any("max_units" not in s for s in sec["specs"]) or "calls_per_step" in sec:
+            raise SystemExit("a speech entry's specs carry max_units and the entry no calls_per_step")
+        task_types = ["SPEECH_GENERATION"]
+    else:
+        task_types = sorted({"VIDEO_GENERATION" if s.get("frames") else "IMAGE_GENERATION" for s in open_specs}, key=TASK_TYPE_NUM.get)
     registration_hash = "0x" + entry_model_id
     vp, thresholds, batch = verification_blocks(registration_hash, args.max_opening_bytes)
 
@@ -194,7 +234,8 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         model_id = model_id[0]
     schema_hash = args.schema_hash or bmp.PLACEHOLDER_SCHEMA_HASH
     if not args.schema_hash:
-        warnings.append("schema_hash is a placeholder: the merged input/output component schema hash has no published producer")
+        warnings.append("schema_hash is a placeholder: the merged input/output component schema hash has no published producer"
+                        + (f" (a speech profile's covers one JSON input and one {SPEECH_OUTPUT_COMPONENT} output component)" if speech else ""))
     for k, v in DEFAULTS.items():
         if getattr(args, k) == v:
             warnings.append(f"{k} is the default {v}: review before registering")
@@ -208,6 +249,7 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
     except Exception as e:  # parameter counts are display only
         warnings.append(f"parameter count not computed: {e}")
     dtype = sec.get("dtype", "bf16")
+    bits = 32 if speech and dtype.lower() in ("fp32", "float32") else 16
     manifest = {
         "artifacts": {"file_manifest_hash": file_manifest_hash, "files": files, "model_config_hash": model_config_hash,
                       "model_weight_digest": weight_digest, "tokenizer_hash": tokenizer_hash},
@@ -218,11 +260,11 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
                          "registry_sha256": "0x" + hashlib.sha256(raw).hexdigest(), "registry_uri": args.registry_uri},
         "manifest_version": 1,
         "metadata": {"display_tag_hash": bmp.EMPTY_BYTES32, "license_ref": args.license_ref, "metadata_uri": ""},
-        "model_config_summary": {"active_params": params, "architecture": "diffusion", "context_length": 0,
-                                 "modality": ["VIDEO" if t == "VIDEO_GENERATION" else "IMAGE" for t in task_types],
+        "model_config_summary": {"active_params": params, "architecture": "speech" if speech else "diffusion", "context_length": 0,
+                                 "modality": [MODALITY[t] for t in task_types],
                                  "model_type": sec.get("pipeline", ""),
                                  "moe": {"enabled": False, "num_experts": 0, "num_experts_per_tok": 0},
-                                 "quantization": {"bits": 16, "method": dtype.upper()}, "total_params": params},
+                                 "quantization": {"bits": bits, "method": dtype.upper()}, "total_params": params},
         "pricing_profile": {"initial_output_price": args.initial_output_price, "min_order_value": args.min_order_value,
                             "verify_ratio_bps": args.verify_ratio_bps},
         "profile_spec": {"challenge_open_window_blocks": args.challenge_open_window_blocks, "generation_type": "SAMPLED",
@@ -243,8 +285,9 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
                                                       schema_hash=schema_hash, tokenizer_hash=tokenizer_hash,
                                                       verification_profile=vp, batch_verification=batch)
     summary = dict(entry=args.entry, registration_hash=registration_hash, env_class_id=reg["env_class_id"],
-                   task_types=task_types, open_specs=[{k: s.get(k) for k in ("width", "height", "frames", "steps", "work_units")}
-                                                      for s in open_specs],
+                   task_types=task_types,
+                   open_specs=[{k: s.get(k) for k in (("max_units", "work_units") if speech else ("width", "height", "frames", "steps", "work_units"))}
+                               for s in open_specs],
                    max_work_units=max(s["work_units"] for s in open_specs), max_opening_bytes=args.max_opening_bytes)
     return manifest, summary, warnings
 
@@ -273,9 +316,64 @@ def selftest(vector_path: Path) -> int:
     return 0 if ok else 1
 
 
+def selftest_speech() -> int:
+    """Build a profile from a synthetic speech entry and check the rules a speech profile adds."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        snap = Path(tmp) / "snap"
+        (snap / "voices").mkdir(parents=True)
+        contents = {"config.json": b'{"vocab":{"a":1,"b":2}}', "model.pth": b"weights", "voices/v1.pt": b"voice"}
+        for rel, data in contents.items():
+            (snap / rel).write_bytes(data)
+        env = {"gpu": {"name": "test"}}
+        env_id = hashlib.sha256(checker_canonical(env)).hexdigest()
+        sec = {"kind": "speech", "dtype": "fp32", "repo": "example/speech", "revision": "0" * 40,
+               "files": {rel: [len(data), hashlib.sha256(data).hexdigest()] for rel, data in contents.items()},
+               "speech": {"input": "phonemes", "sample_rate": 24000, "channels": 1, "chunk_samples": 24000,
+                          "voices": ["v1"], "alphabet": "ab "},
+               "specs": [{"max_units": 64, "batch_cap": 1, "work_units": 50}, {"max_units": 128, "batch_cap": 1},
+                         {"max_units": 510, "batch_cap": 1, "work_units": 300}]}
+        reg = {"format": "ivc-registry-1", "env_class": env, "env_class_id": env_id, "models": {"speech": sec},
+               "model_ids": {"speech": hashlib.sha256(checker_canonical([env_id, sec])).hexdigest()}}
+        (Path(tmp) / "registry.json").write_bytes(checker_canonical(reg))
+        args = argparse.Namespace(registry=str(Path(tmp) / "registry.json"), entry="speech", snapshot=str(snap), verify_files=True,
+                                  chain_id="trueopen-test-1", proposer_address="trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+                                  schema_hash="", manifest_uri="", registry_uri="", display_name="", license_ref="",
+                                  engine_version="imgvid-check", max_opening_bytes=1 << 20, profile_version=1,
+                                  previous_profile_version=0, config_file="", tokenizer_file=None, **DEFAULTS)
+        manifest, summary, _ = build(args)
+        roles = {f["path"]: f["role"] for f in manifest["artifacts"]["files"]}
+        tok = [{k: f[k] for k in ("digest", "path", "role", "size_bytes")} for f in manifest["artifacts"]["files"] if f["path"] == "config.json"]
+        ok = manifest["profile_spec"]["task_types"] == ["SPEECH_GENERATION"]
+        ok &= manifest["model_config_summary"]["modality"] == ["AUDIO"]
+        ok &= roles == {"config.json": "TOKENIZER", "model.pth": "WEIGHT_SHARD", "voices/v1.pt": "OTHER_REQUIRED"}
+        ok &= manifest["artifacts"]["tokenizer_hash"] == bmp.h_v1("TRUEOPEN_MODEL_TOKENIZER_BUNDLE_V1", bmp.canonical_json_bytes(tok))
+        ok &= manifest["verification_profile"]["evidence_schema"]["required_infer_evidence"][0]["registration_hash"] == "0x" + reg["model_ids"]["speech"]
+        ok &= manifest["runtime_requirements"]["runtime_class"] == RUNTIME_CLASS
+        ok &= summary["open_specs"] == [{"max_units": 64, "work_units": 50}, {"max_units": 510, "work_units": 300}] and summary["max_work_units"] == 300
+        out = registration(manifest, args.chain_id, args.proposer_address, "", {"amount": 0, "denom": "uusdc"})
+        ok &= out["chain_projection"]["tokenizer_hash"] == manifest["artifacts"]["tokenizer_hash"]
+        # An image entry is refused the speech-only flags, and a speech entry needs its speech block.
+        for mutate in (lambda a, s: setattr(a, "tokenizer_file", ["missing.json"]), lambda a, s: s.pop("speech")):
+            bad_sec = json.loads(json.dumps(sec)); bad_args = argparse.Namespace(**vars(args))
+            mutate(bad_args, bad_sec)
+            bad = dict(reg, models={"speech": bad_sec}, model_ids={"speech": hashlib.sha256(checker_canonical([env_id, bad_sec])).hexdigest()})
+            (Path(tmp) / "bad.json").write_bytes(checker_canonical(bad)); bad_args.registry = str(Path(tmp) / "bad.json")
+            try:
+                build(bad_args)
+                ok = False
+            except SystemExit:
+                pass
+    print("speech selftest", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--selftest", metavar="WIRE_VECTOR", help="check framing against wire testdata/v1/hub/model_profile_diffusion_v1.json")
+    ap.add_argument("--selftest-speech", action="store_true", help="build a profile from a synthetic speech entry and check the speech rules")
+    ap.add_argument("--config-file", default="", help="speech entry: the model config file (default config.json)")
+    ap.add_argument("--tokenizer-file", action="append", help="speech entry: the vocabulary file(s) hashed into tokenizer_hash (default: the config file)")
     ap.add_argument("--registry"); ap.add_argument("--entry"); ap.add_argument("--snapshot", help="local HF snapshot of the entry's repo@revision")
     ap.add_argument("--registry-uri", default=""); ap.add_argument("--manifest-uri", default="")
     ap.add_argument("--chain-id"); ap.add_argument("--proposer-address")
@@ -291,6 +389,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.selftest:
         return selftest(Path(a.selftest))
+    if a.selftest_speech:
+        return selftest_speech()
     for need in ("registry", "entry", "snapshot", "chain_id", "proposer_address", "max_opening_bytes", "output_dir"):
         if getattr(a, need) in (None, ""):
             ap.error(f"--{need.replace('_', '-')} is required")

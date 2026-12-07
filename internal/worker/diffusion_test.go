@@ -103,6 +103,14 @@ type diffusionHarness struct {
 
 func newDiffusionHarness(t *testing.T) diffusionHarness {
 	t.Helper()
+	return newDiffusionHarnessFor(t, diffusionTestGeneration(), []byte("\x89PNG\r\n\x1a\n the delivered image"), "image/png")
+}
+
+// newDiffusionHarnessFor is the harness for one order of a file-delivering
+// profile: its generation context, and the file and media type the generator
+// answers with.
+func newDiffusionHarnessFor(t *testing.T, generation nodewire.GenerationContext, file []byte, mediaType string) diffusionHarness {
+	t.Helper()
 	keys := map[string]*secp256k1.PrivateKey{}
 	var builders []BuilderEndpoint
 	for i := range 3 {
@@ -120,9 +128,8 @@ func newDiffusionHarness(t *testing.T) diffusionHarness {
 			ServicePubkey: hex.EncodeToString(private.PubKey().SerializeCompressed()), CurrentHeight: 100, AuthorizationNonce: 1})
 	}
 	taskData := &diffusionTaskData{keys: keys, failing: map[string]error{}}
-	file := []byte("\x89PNG\r\n\x1a\n the delivered image")
 	delivery := DiffusionDelivery{
-		File: file, MediaType: "image/png", AnchorRoot: sha256.Sum256([]byte("anchor root")),
+		File: file, MediaType: mediaType, AnchorRoot: sha256.Sum256([]byte("anchor root")),
 		FilePath:    [][32]byte{sha256.Sum256([]byte("a")), sha256.Sum256([]byte("b"))},
 		OpeningHash: sha256.Sum256([]byte("opening")), OpeningSizeBytes: 4096,
 	}
@@ -134,12 +141,12 @@ func newDiffusionHarness(t *testing.T) diffusionHarness {
 		cfg.ProfileEvidenceRequirements = diffusionTestRequirements()
 		cfg.ReceivingBuilder = diffusionBuilders{list: builders}
 		cfg.GenerationReader = generationReaderFunc(func(context.Context, string, codec.Hash) (nodewire.GenerationContext, error) {
-			return diffusionTestGeneration(), nil
+			return generation, nil
 		})
 	})
 	h.taskFacts.override = func(taskID string) (taskfacts.Facts, error) {
 		facts := workerTestServedTaskFacts(taskID)
-		digest, err := diffusionTestGeneration().Digest()
+		digest, err := generation.Digest()
 		if err != nil {
 			return taskfacts.Facts{}, err
 		}
@@ -368,5 +375,58 @@ func TestDiffusionAssignmentRefusesWhatTheChainWould(t *testing.T) {
 				t.Fatal("signed or uploaded")
 			}
 		})
+	}
+}
+
+// A speech order (wire ANCHOR_SPEECH_GENERATION_V1 sections 4 and 5) takes
+// the same path as an image order: task type 8 reaches the generator, the
+// receipt counts W and commits the anchor root, and the WAV is uploaded whole
+// to every Task Builder as audio/wav with its audit path.
+func TestSpeechAssignmentSignsAndDeliversTheWAV(t *testing.T) {
+	generation := diffusionTestGeneration()
+	generation.TaskType, generation.Params.MaxOutputTokens, generation.Params.MaxOutputDuration = 8, 80, 800
+	wav := append([]byte("RIFF\x2a\x00\x00\x00WAVEfmt "), bytes.Repeat([]byte{0x01}, 38)...)
+	h := newDiffusionHarnessFor(t, generation, wav, "audio/wav")
+	event := finalizedTask()
+	result, err := h.worker.HandleDiffusionAssignment(context.Background(), event, h.generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.generator.tasks) != 1 || h.generator.tasks[0].WorkUnits() != 80 || h.generator.tasks[0].Generation.TaskType != 8 ||
+		!bytes.Equal(h.generator.tasks[0].Input, event.Input) {
+		t.Fatalf("generator tasks = %+v", h.generator.tasks)
+	}
+	receipt := result.TaskDataReceipt
+	fileSum := sha256.Sum256(wav)
+	if receipt.OutputHash != hex.EncodeToString(fileSum[:]) || receipt.OutputSizeBytes != uint64(len(wav)) || receipt.OutputLeafCount != 1 ||
+		receipt.GeneratedTokenCount != 80 || len(receipt.RequiredEvidenceCommitments) != 1 ||
+		receipt.RequiredEvidenceCommitments[0].EvidenceHashOrRoot != codec.Hash(h.delivery.AnchorRoot) {
+		t.Fatalf("receipt = %+v", receipt)
+	}
+	if err := h.worker.verifyReceiptSignature(context.Background(), receipt); err != nil {
+		t.Fatalf("receipt signature: %v", err)
+	}
+	if len(h.taskData.uploads) != 3 {
+		t.Fatalf("uploads = %d, want one per Task Builder", len(h.taskData.uploads))
+	}
+	for _, upload := range h.taskData.uploads {
+		if upload.MediaType != "audio/wav" || !bytes.Equal(upload.Data, wav) || upload.Key.ContentHash != receipt.OutputHash ||
+			len(upload.OutputFilePath) != len(h.delivery.FilePath) {
+			t.Errorf("upload = %+v (%s)", upload.Key, upload.MediaType)
+		}
+	}
+
+	// A generator that answers a speech order with another media type is
+	// refused before anything is signed, and the reserved task type 9 is not
+	// a file-delivering order.
+	wrong := newDiffusionHarnessFor(t, generation, wav, "image/png")
+	if _, err := wrong.worker.HandleDiffusionAssignment(context.Background(), finalizedTask(), wrong.generator); err == nil || len(wrong.taskData.uploads) != 0 {
+		t.Errorf("a PNG media type for a speech order: %v (%d uploads)", err, len(wrong.taskData.uploads))
+	}
+	reserved := generation
+	reserved.TaskType = 9
+	none := newDiffusionHarnessFor(t, reserved, wav, "audio/wav")
+	if _, err := none.worker.HandleDiffusionAssignment(context.Background(), finalizedTask(), none.generator); err == nil || len(none.taskData.uploads) != 0 {
+		t.Errorf("task type 9: %v (%d uploads)", err, len(none.taskData.uploads))
 	}
 }
