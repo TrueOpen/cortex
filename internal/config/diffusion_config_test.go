@@ -73,6 +73,23 @@ func TestDiffusionValuesAreChecked(t *testing.T) {
 	}
 }
 
+// diffusion.lora_dir is optional; when set it is an absolute path.
+func TestDiffusionLoraDir(t *testing.T) {
+	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, diffusionBlock+"  lora_dir: /var/lib/cortex/loras\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Diffusion.LoraDir != "/var/lib/cortex/loras" {
+		t.Fatalf("lora_dir %q", cfg.Diffusion.LoraDir)
+	}
+	for _, bad := range []string{"loras", "./loras", "' /var/lib/cortex/loras'"} {
+		if _, err := LoadFileWithOverrides(validWithDiffusion(t, diffusionBlock+"  lora_dir: "+bad+"\n"), nil); err == nil ||
+			!strings.Contains(err.Error(), "lora_dir") {
+			t.Errorf("%s: error %v", bad, err)
+		}
+	}
+}
+
 func TestCheckerRegistryIsPinnedAsAPair(t *testing.T) {
 	base := CheckerConfig{Program: "ivc", RegistryDir: "/r", WorkDir: "/w"}
 	if err := base.Validate(); err != nil {

@@ -285,6 +285,8 @@ type Spec struct {
 	MaxUnits uint64 `json:"max_units"`
 	// References is how many reference images an order for this spec takes (order_input entries only).
 	References uint64 `json:"references"`
+	// Loras is how many LoRA files an order for this spec names (entries with an order_input.lora block only).
+	Loras uint64 `json:"loras"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -420,6 +422,9 @@ type Request struct {
 	// ReferenceImages are the input's base64 reference images, in order; non-nil exactly for an entry with an
 	// order_input block (the request then carries the member, also when it is empty).
 	ReferenceImages []string
+	// Loras is the input's LoRA list, unchanged and in order (wire ANCHOR_DIFFUSION_LORA_V1 section 4); non-nil
+	// exactly for an entry with an order_input.lora block.
+	Loras []LoraRef
 }
 
 // AssembleRequest builds the request the SDK, the Builders, the Worker and every panel member hand to the step

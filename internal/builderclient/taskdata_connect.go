@@ -598,6 +598,13 @@ func (c *ConnectTaskDataClient) ingress(endpoint string) (nexusv1connect.Ingress
 // observable on its own: the Connect client ingress returns does not expose the
 // base URL it was built with.
 func (c *ConnectTaskDataClient) dialOrigin(endpoint string) (string, error) {
+	return TaskDataDialOrigin(endpoint, c.transport)
+}
+
+// TaskDataDialOrigin is the origin a published Builder endpoint is dialled at
+// under transport, or the refusal; every HTTP call to a Builder's ingress (the
+// task-data RPCs, the LoRA store) takes the same decision.
+func TaskDataDialOrigin(endpoint string, transport TaskDataTransport) (string, error) {
 	parsed, err := ParseNexusEndpoint(endpoint)
 	if err != nil {
 		return "", fmt.Errorf("task data endpoint: %w", err)
@@ -609,11 +616,11 @@ func (c *ConnectTaskDataClient) dialOrigin(endpoint string) (string, error) {
 	// The downgrade runs before the plaintext gate, never instead of it: a
 	// descriptor that asked for TLS and is dialled in the clear is exactly the
 	// case the gate exists for.
-	if c.transport.DowngradeEndpointTLS {
+	if transport.DowngradeEndpointTLS {
 		parsed = parsed.WithoutTLS()
 	}
 	baseURL := parsed.DialURI
-	if parsed.Plaintext && !c.transport.AllowInsecureEndpoint {
+	if parsed.Plaintext && !transport.AllowInsecureEndpoint {
 		return "", fmt.Errorf("task data endpoint %s is plaintext: set nexus.allow_insecure_descriptor to accept it", baseURL)
 	}
 	return baseURL, nil

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 )
 
 // The panel member's side of §7. A member reads the order input, the opening
@@ -17,6 +18,9 @@ import (
 //	1. input: none matching input_hash from either source     UNAVAILABLE
 //	2. request cannot be built or the checker refuses it      abstain, REQUEST_INVALID
 //	3. opening: not fetched, or not the recorded hash/size    UNAVAILABLE
+//	3a. LoRA files of the request (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4):
+//	    one not obtained from the Task Builders' stores or the Worker,
+//	    hashing to its name and within file.max_bytes        UNAVAILABLE
 //	4..9 are the checker's, and come back as its vote.
 
 // PositionVerdict is one recorded sample value and what the member decided
@@ -67,10 +71,31 @@ type Material interface {
 	Delivered(ctx context.Context) ([]byte, error)
 }
 
+// LoraMaterial is the optional part of a Material that obtains the LoRA files
+// a request names (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4). It is asked for
+// by type assertion, so a Material without it still compiles; Decide refuses to
+// vote on a request with LoRAs when the Material or the Store lacks it.
+type LoraMaterial interface {
+	// Lora writes the file named sha256Hex to dir as <sha256Hex>.safetensors,
+	// from the Task Builders' stores first and the Worker's data endpoint
+	// after, keeping only bytes that hash to the name and are at most maxBytes
+	// long. An error wrapping ErrLoraUnavailable means no source served it;
+	// any other error is the member's own.
+	Lora(ctx context.Context, sha256Hex string, maxBytes int64, dir string) error
+}
+
 // Store writes the member's own copy of a file and returns its path, so the
 // checker reads from disk rather than from this process.
 type Store interface {
 	Put(name string, content []byte) (path string, err error)
+}
+
+// LoraStore is the optional part of a Store that gives a task its own LoRA
+// directory, the checker's lora_dir, and removes it once the member voted
+// (section 5.5: a panel member may delete after it voted).
+type LoraStore interface {
+	LoraDir(taskID string) (string, error)
+	ReleaseLoraDir(taskID string)
 }
 
 // Decide runs §7 for one task and returns the reveal. It never returns an
@@ -102,6 +127,24 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if err != nil || uint64(len(opening)) != task.OpeningSizeBytes || sha256.Sum256(opening) != task.OpeningHash {
 		return Vote{Verdict: OpeningUnavailable}, nil
 	}
+	// 3a. Every LoRA file the request names, before the replay. The Worker
+	// must be able to serve what it used, so a file no source serves is
+	// UNAVAILABLE and the checker is not run. A file with the right hash that
+	// breaks the file rules is the checker's to refuse (REQUEST_INVALID).
+	loraDir := ""
+	if len(request.Loras) > 0 {
+		dir, release, unavailable, err := fetchLoras(ctx, task.TaskID, registry, request, material, store)
+		if err != nil {
+			return Vote{}, err
+		}
+		if release != nil {
+			defer release()
+		}
+		if unavailable {
+			return Vote{Verdict: OpeningUnavailable}, nil
+		}
+		loraDir = dir
+	}
 
 	// A speech checker recomputes the whole order: the two recorded values map to no step, and the task names
 	// none (wire ANCHOR_SPEECH_GENERATION_V1 §6).
@@ -124,7 +167,7 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
 		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
 		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
-		Steps:          steps, Label: task.TaskID,
+		Steps:          steps, Label: task.TaskID, LoraDir: loraDir,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
@@ -145,6 +188,46 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		return SpeechPanelVote(result, task.Positions)
 	}
 	return PanelVote(result, task.Positions, request.Steps)
+}
+
+// fetchLoras obtains the request's LoRA files into the task's LoRA directory.
+// unavailable is true when a file could not be obtained from any source; an
+// error is the member's own failure (no LoRA support, its disk, a cancelled
+// ctx), which is no vote at all.
+func fetchLoras(ctx context.Context, taskID string, registry Registry, request Request, material Material, store Store) (dir string, release func(), unavailable bool, err error) {
+	source, ok := material.(LoraMaterial)
+	if !ok {
+		return "", nil, false, errors.New("the request names LoRA files and this member's material source cannot fetch them")
+	}
+	loraStore, ok := store.(LoraStore)
+	if !ok {
+		return "", nil, false, errors.New("the request names LoRA files and this member's store has no LoRA directory")
+	}
+	entry, err := registry.Entry(request.Model)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if entry.OrderInput == nil || entry.OrderInput.Lora == nil {
+		return "", nil, false, fmt.Errorf("entry %q registers no lora block", request.Model)
+	}
+	dir, err = loraStore.LoraDir(taskID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	release = func() { loraStore.ReleaseLoraDir(taskID) }
+	for _, lora := range request.Loras {
+		err := source.Lora(ctx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, dir)
+		switch {
+		case err == nil:
+		case ctx.Err() != nil:
+			return "", release, false, ctx.Err()
+		case errors.Is(err, ErrLoraUnavailable):
+			return "", release, true, nil
+		default:
+			return "", release, false, err
+		}
+	}
+	return dir, release, false, nil
 }
 
 // SpeechPanelVote turns the checker's verdict on a speech order into the reveal (wire ANCHOR_SPEECH_GENERATION_V1

@@ -78,8 +78,16 @@ func (e *ServiceError) Error() string {
 	return fmt.Sprintf("ivc service %s answered %d: %s", e.Path, e.Status, e.Message)
 }
 
-// Temporary reports whether asking again may succeed.
-func (e *ServiceError) Temporary() bool { return e.Status >= 500 }
+// Temporary reports whether asking again may succeed: a 5xx, or the 409
+// lora_unavailable of a generate call whose LoRA file the service does not
+// find in its directory yet (wire ANCHOR_DIFFUSION_LORA_V1 section 5.3).
+func (e *ServiceError) Temporary() bool {
+	return e.Status >= 500 || (e.Status == http.StatusConflict && e.Message == ServiceLoraUnavailable)
+}
+
+// ServiceLoraUnavailable is the service's error for a request whose LoRA file
+// is not in its LoRA directory.
+const ServiceLoraUnavailable = "lora_unavailable"
 
 // IsServiceRefusal reports whether err is the service refusing the request
 // itself (a 4xx), which asking again cannot change.

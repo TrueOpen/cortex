@@ -103,6 +103,17 @@ type DiffusionConfig struct {
 	// OpeningPollMS is how often the audits of delivered tasks are read for
 	// sampled positions; 0 means 5000.
 	OpeningPollMS uint64 `yaml:"opening_poll_ms"`
+	// LoraDir keeps the LoRA files orders name (wire
+	// ANCHOR_DIFFUSION_LORA_V1), each as <sha256>.safetensors. Before a
+	// generation the node fetches every file of the order by its hash from
+	// the task's Task Builders' LoRA stores (then dispatch.builders) into it;
+	// the ivc worker service reads the files from it, so it must be the
+	// service's LoRA directory; and the data endpoint serves them at
+	// <data_public_base_url>/lora/<sha256> to panel members. The node never
+	// deletes a file from it: the Worker must serve a file until the audit of
+	// every task that used it is final. Empty means the node offers no
+	// profile whose orders name LoRA files.
+	LoraDir string `yaml:"lora_dir"`
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -130,6 +141,9 @@ func (c DiffusionConfig) Validate() error {
 	}
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "" {
 		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
+	}
+	if c.LoraDir != "" && (strings.TrimSpace(c.LoraDir) != c.LoraDir || !filepath.IsAbs(c.LoraDir)) {
+		return fmt.Errorf("diffusion.lora_dir must be an absolute path, got %q", c.LoraDir)
 	}
 	for name, value := range map[string]string{"service_url": c.ServiceURL, "data_public_base_url": c.DataPublicBaseURL} {
 		parsed, err := url.Parse(value)

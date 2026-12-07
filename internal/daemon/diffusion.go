@@ -38,7 +38,12 @@ import (
 //   - serve the opening file and the order input behind opening_uri and
 //     anchor_commit_uri until the audit is final. No Builder serves either,
 //     so a member that cannot fetch one votes UNAVAILABLE and the Worker is
-//     timed out.
+//     timed out;
+//   - serve every LoRA file it used at <base>/lora/<sha256> until the audit of
+//     every task that used it is final (wire ANCHOR_DIFFUSION_LORA_V1 section
+//     5.3). This version never deletes a file from the LoRA directory, which
+//     keeps that promise for any audit length; an operator may prune files no
+//     unfinished task names.
 //
 // The chain is polled for the audits of the recorded tasks (Run); nothing in
 // the text flow watches anchor audits, since the text anchor sidecar records
@@ -69,6 +74,16 @@ type DiffusionWorkerConfig struct {
 	StateDir string
 	// PublicBaseURL is where panel members reach the data endpoint.
 	PublicBaseURL string
+	// LoraDir is where the LoRA files of orders are kept as
+	// <sha256>.safetensors: fetched here before the service is asked to
+	// generate, read from here by the ivc worker service (it must be the
+	// service's LoRA directory), and served at <base>/lora/<sha256>. Files are
+	// never deleted by the node. Empty means the node takes no order of an
+	// entry with LoRAs.
+	LoraDir string
+	// LoraSources lists the LoRA stores a task's files are fetched from, the
+	// task's Task Builders first (BuilderLoraStores.Sources). Nil means none.
+	LoraSources func(ctx context.Context, taskID string) ([]imgvid.LoraSource, error)
 	// Operator is this Worker's operator address; an audit of another
 	// Worker's task is not this node's to open.
 	Operator string
@@ -135,6 +150,12 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 			return nil, fmt.Errorf("diffusion state directory: %w", err)
 		}
 	}
+	if strings.TrimSpace(cfg.LoraDir) != "" {
+		// Readable by the ivc worker service, which may run as another user.
+		if err := os.MkdirAll(cfg.LoraDir, 0o755); err != nil {
+			return nil, fmt.Errorf("diffusion LoRA directory: %w", err)
+		}
+	}
 	if cfg.PollEvery <= 0 {
 		cfg.PollEvery = defaultDiffusionPoll
 	}
@@ -168,8 +189,12 @@ func (d *DiffusionWorker) ServesProfile(profile chainclient.CurrentProfileSnapsh
 	if err != nil {
 		return fmt.Errorf("the pinned step checker registry cannot serve this profile: %w", err)
 	}
-	if _, err := d.cfg.Registry.Entry(name); err != nil {
+	entry, err := d.cfg.Registry.Entry(name)
+	if err != nil {
 		return err
+	}
+	if entry.OrderInput != nil && entry.OrderInput.Lora != nil && strings.TrimSpace(d.cfg.LoraDir) == "" {
+		return errors.New("the profile's orders name LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
 	}
 	return nil
 }
@@ -238,6 +263,11 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
+	if len(request.Loras) > 0 {
+		if err := g.d.fetchLoras(ctx, task.TaskID, request); err != nil {
+			return worker.DiffusionDelivery{}, err
+		}
+	}
 	commitment, err := g.d.cfg.Service.Generate(ctx, request, task.Input)
 	if err != nil {
 		if imgvid.IsServiceRefusal(err) {
@@ -267,6 +297,46 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		File: generated.File, MediaType: generated.MediaType, AnchorRoot: generated.AnchorRoot, FilePath: generated.FilePath,
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
 	}, nil
+}
+
+// fetchLoras makes the LoRA directory hold every file the request names before
+// the service is asked to generate (wire ANCHOR_DIFFUSION_LORA_V1 section
+// 5.3): each from the first store that serves bytes hashing to its name within
+// the entry's file.max_bytes. A file no store serves fails the attempt as
+// retryable, as does the service's own 409 lora_unavailable; a node without a
+// LoRA directory cannot serve the order at all.
+func (d *DiffusionWorker) fetchLoras(ctx context.Context, taskID string, request imgvid.Request) error {
+	if strings.TrimSpace(d.cfg.LoraDir) == "" {
+		return errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
+	}
+	entry, err := d.cfg.Registry.Entry(request.Model)
+	if err != nil {
+		return err
+	}
+	if entry.OrderInput == nil || entry.OrderInput.Lora == nil {
+		return fmt.Errorf("entry %q registers no lora block", request.Model)
+	}
+	maxBytes := entry.OrderInput.Lora.File.MaxBytes
+	var sources []imgvid.LoraSource
+	listed := false
+	for _, lora := range request.Loras {
+		if imgvid.LoraFileMatches(filepath.Join(d.cfg.LoraDir, imgvid.LoraFileName(lora.SHA256)), lora.SHA256, maxBytes) {
+			continue // already held, from this or an earlier order
+		}
+		if !listed && d.cfg.LoraSources != nil {
+			var listErr error
+			sources, listErr = d.cfg.LoraSources(ctx, taskID)
+			if listErr != nil {
+				d.log.Warn("the task's Builders could not all be listed for its LoRA files", "task_id", taskID, "error", listErr)
+			}
+		}
+		listed = true
+		if _, err := imgvid.FetchLoraFile(ctx, d.cfg.LoraDir, lora.SHA256, maxBytes, sources); err != nil {
+			return builderclient.Retryable(fmt.Errorf("fetch LoRA file %s: %w", lora.SHA256, err))
+		}
+		d.log.Info("LoRA file fetched", "task_id", taskID, "sha256", lora.SHA256)
+	}
+	return nil
 }
 
 // --- task records ---------------------------------------------------------------
@@ -411,23 +481,33 @@ func writeFileAtomic(path string, raw []byte) error {
 
 // --- the data endpoint ---------------------------------------------------------
 
-// Handler is the Worker's data endpoint: GET .../opening/<task id> and
-// .../input/<task id>, whatever path prefix the public address carries. The
-// prefix is dropped rather than matched, so the endpoint answers under the
-// configured base and under a frozen da_uri_prefix alike; the task id is still
-// a map key, never a path element.
+// Handler is the Worker's data endpoint: GET .../opening/<task id>,
+// .../input/<task id> and .../lora/<sha256>, whatever path prefix the public
+// address carries. The prefix is dropped rather than matched, so the endpoint
+// answers under the configured base and under a frozen da_uri_prefix alike;
+// the task id is still a map key and the LoRA name a checked hash, never a
+// path element. The route is the one that appears last in the path.
 func (d *DiffusionWorker) Handler() http.Handler {
+	loras := imgvid.LoraFileHandler(d.cfg.LoraDir)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		for _, route := range []string{"/opening/", "/input/"} {
-			if i := strings.LastIndex(path, route); i >= 0 {
-				clone := r.Clone(r.Context())
-				clone.URL.Path = path[i:]
-				d.files.ServeHTTP(w, clone)
-				return
+		at, matched := -1, ""
+		for _, route := range []string{"/opening/", "/input/", imgvid.LoraRoute} {
+			if i := strings.LastIndex(path, route); i > at {
+				at, matched = i, route
 			}
 		}
-		http.NotFound(w, r)
+		if at < 0 {
+			http.NotFound(w, r)
+			return
+		}
+		clone := r.Clone(r.Context())
+		clone.URL.Path = path[at:]
+		if matched == imgvid.LoraRoute {
+			loras.ServeHTTP(w, clone)
+			return
+		}
+		d.files.ServeHTTP(w, clone)
 	})
 }
 

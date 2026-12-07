@@ -34,6 +34,9 @@ type OrderInputSpec struct {
 		Height   uint32 `json:"height"`
 		MaxBytes int    `json:"max_bytes"`
 	} `json:"reference"`
+	// Lora is the lora block of an entry whose orders name LoRA files (wire ANCHOR_DIFFUSION_LORA_V1); nil for
+	// the five-member input.
+	Lora *LoraSpec `json:"lora"`
 }
 
 func (o *OrderInputSpec) validate() error {
@@ -49,6 +52,11 @@ func (o *OrderInputSpec) validate() error {
 	if o.Reference.Format != "png-rgb8" || o.Reference.Width == 0 || o.Reference.Height == 0 || o.Reference.MaxBytes <= 0 {
 		return errors.New("order_input.reference is malformed")
 	}
+	if o.Lora != nil {
+		if err := o.Lora.validate(); err != nil {
+			return fmt.Errorf("order_input.lora: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -60,16 +68,25 @@ const (
 	ReasonReferenceCount         = "reference_count"
 )
 
-// RefInput is one parsed imgvid-ref-v1 input: the base members and the reference strings as written.
+// RefInput is one parsed imgvid-ref-v1 input: the base members and the reference strings as written, and for an
+// entry with a lora block the LoRA list in order (non-nil, possibly empty).
 type RefInput struct {
 	Input
 	ReferenceImages []string
+	Loras           []LoraRef
 }
 
 var refInputKeys = []string{"prompt", "negative_prompt", "seed", "guidance_milli", "reference_images"}
 
-// ParseRefInput reads an imgvid-ref-v1 input, refusing it for the first rule broken (section 2).
+// ParseRefInput reads an imgvid-ref-v1 input, refusing it for the first rule broken (section 2). An entry with a
+// lora block takes the six-member input of wire ANCHOR_DIFFUSION_LORA_V1 section 2: loras is one of the members for
+// unknown_key and missing_key, its type is checked in the same step as the other members' types, and its own rules
+// come after the reference images.
 func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
+	keys := refInputKeys
+	if spec.Lora != nil {
+		keys = loraInputKeys
+	}
 	if !utf8.Valid(raw) {
 		return RefInput{}, &InputError{ReasonInvalidUTF8}
 	}
@@ -90,11 +107,11 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 		return RefInput{}, err
 	}
 	for name := range members {
-		if !slicesContains(refInputKeys, name) {
+		if !slicesContains(keys, name) {
 			return RefInput{}, &InputError{ReasonUnknownKey}
 		}
 	}
-	for _, name := range refInputKeys {
+	for _, name := range keys {
 		if _, ok := members[name]; !ok {
 			return RefInput{}, &InputError{ReasonMissingKey}
 		}
@@ -124,6 +141,13 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 		}
 		input.ReferenceImages = append(input.ReferenceImages, s)
 	}
+	var loras []loraElement
+	if spec.Lora != nil {
+		var ok bool
+		if loras, ok = parseLoraElements(members["loras"]); !ok {
+			return RefInput{}, &InputError{ReasonWrongType}
+		}
+	}
 	for _, name := range []string{"prompt", "negative_prompt", "seed"} {
 		if !escapesArePaired(members[name]) {
 			return RefInput{}, &InputError{ReasonInvalidUTF8}
@@ -150,6 +174,11 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 	}
 	for _, s := range input.ReferenceImages {
 		if err := checkReference(s, spec); err != nil {
+			return RefInput{}, err
+		}
+	}
+	if spec.Lora != nil {
+		if input.Loras, err = checkLoras(loras, spec.Lora); err != nil {
 			return RefInput{}, err
 		}
 	}
@@ -316,5 +345,12 @@ func AssembleRefRequest(registry Registry, registrationHash string, workUnits ui
 		return Request{}, &RequestError{ReasonReferenceCount}
 	}
 	request.ReferenceImages = append([]string{}, input.ReferenceImages...)
+	if entry.OrderInput != nil && entry.OrderInput.Lora != nil {
+		// wire ANCHOR_DIFFUSION_LORA_V1 section 4: after the reference count, the LoRA count must be the spec's.
+		if uint64(len(input.Loras)) != spec.Loras {
+			return Request{}, &RequestError{ReasonLoraCount}
+		}
+		request.Loras = append([]LoraRef{}, input.Loras...)
+	}
 	return request, nil
 }

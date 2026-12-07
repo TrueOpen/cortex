@@ -167,7 +167,9 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 		Order:    daemon.DiffusionPanelOrders{Chain: orders, Profiles: daemon.NewRegisteredProfileCache(profiles)},
 		Registry: registry,
 		Material: daemon.DiffusionPanelMaterial{Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints,
-			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth},
+			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth,
+			Transport: builderclient.TaskDataTransport{
+				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}},
 		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material")},
 		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
 	}, nil
