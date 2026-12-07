@@ -316,6 +316,9 @@ type diffusionRequestJSON struct {
 	Guidance       float64 `json:"guidance"`
 	// ReferenceImages is written only for a request of an order_input entry.
 	ReferenceImages *[]string `json:"reference_images,omitempty"`
+	// Loras is written only for a request of an entry with an order_input.lora block, so every other request is
+	// byte for byte what it was.
+	Loras *[]LoraRef `json:"loras,omitempty"`
 }
 
 // MarshalJSON writes the request in the shape of its kind: the six members of a speech request (§4), or the ten of
@@ -333,6 +336,10 @@ func (r Request) MarshalJSON() ([]byte, error) {
 	if r.ReferenceImages != nil {
 		refs := r.ReferenceImages
 		d.ReferenceImages = &refs
+	}
+	if r.Loras != nil {
+		loras := r.Loras
+		d.Loras = &loras
 	}
 	return json.Marshal(d)
 }
@@ -368,6 +375,9 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 		Prompt: d.Prompt, NegativePrompt: d.NegativePrompt, Seed: d.Seed, Guidance: d.Guidance}
 	if d.ReferenceImages != nil {
 		r.ReferenceImages = *d.ReferenceImages
+	}
+	if d.Loras != nil {
+		r.Loras = *d.Loras
 	}
 	return nil
 }

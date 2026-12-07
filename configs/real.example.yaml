@@ -310,6 +310,10 @@ health:
 #       work_dir: /var/lib/cortex/ivc-work
 #       registry_file: /etc/cortex/ivc/registry.json
 #       registry_sha256: <64 hex>
+#     # A request naming LoRA files has them fetched (Task Builders' stores
+#     # first, then the Worker's <base>/lora/<sha256>) into
+#     # <work_dir>/material/loras/<task id>, handed to the checker as lora_dir,
+#     # and removed after the vote; a file no source serves is UNAVAILABLE.
 # Display-only GPU inventory reported to the Builders (wire
 # docs/NODE_INVENTORY_REPORT.md). Off by default; never affects readiness.
 # inventory:
@@ -351,3 +355,10 @@ health:
 #   data_public_base_url: https://worker.example.org/ivc
 #   generate_timeout_ms: 1800000
 #   opening_poll_ms: 5000
+#   # LoRA files of image orders (wire docs/ANCHOR_DIFFUSION_LORA_V1.md), kept as
+#   # <sha256>.safetensors: fetched from the task's Task Builders' stores
+#   # (GET <builder>/v1/loras/<sha256>, pinned TLS) before each generation, read
+#   # by the worker service (its LoRA directory), served to panel members at
+#   # <data_public_base_url>/lora/<sha256>, and never deleted by the node.
+#   # Absolute path; empty means profiles whose orders name LoRAs are not offered.
+#   lora_dir: /var/lib/cortex/loras

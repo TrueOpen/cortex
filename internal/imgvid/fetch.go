@@ -36,6 +36,10 @@ type HTTPMaterial struct {
 	// may be nil, which simply means that source is unavailable to this node.
 	BuilderInput     func(ctx context.Context) ([]byte, error)
 	BuilderDelivered func(ctx context.Context) ([]byte, error)
+	// BuilderLoras lists the Task Builders' LoRA stores in the chain's frozen
+	// order (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4). Nil, or an error,
+	// leaves only the Worker's endpoint.
+	BuilderLoras func(ctx context.Context) ([]LoraSource, error)
 	// Limit bounds a single body. Zero means MaxOpeningBytes.
 	Limit int64
 }
@@ -82,7 +86,70 @@ func (m HTTPMaterial) Delivered(ctx context.Context) ([]byte, error) {
 	return m.BuilderDelivered(ctx)
 }
 
+var _ LoraMaterial = HTTPMaterial{}
+
+// Lora obtains one LoRA file of the request into dir (wire
+// ANCHOR_DIFFUSION_LORA_V1 section 5.4): the Task Builders' stores first, in
+// the chain's order, then the Worker's data endpoint at <base>/lora/<sha256>,
+// <base> being the opening_uri's prefix before /opening/. Only bytes that hash
+// to the name and are at most maxBytes long are kept.
+func (m HTTPMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64, dir string) error {
+	var sources []LoraSource
+	var listErr error
+	if m.BuilderLoras != nil {
+		builders, err := m.BuilderLoras(ctx)
+		if err != nil {
+			listErr = err
+		}
+		sources = append(sources, builders...)
+	}
+	if base, ok := WorkerDataBase(m.OpeningURI); ok {
+		sources = append(sources, LoraSource{Name: "Worker " + base, Open: func(ctx context.Context, sha256Hex string) (io.ReadCloser, error) {
+			return m.open(ctx, base+loraRoute+sha256Hex)
+		}})
+	}
+	_, err := FetchLoraFile(ctx, dir, sha256Hex, maxBytes, sources)
+	if err != nil && listErr != nil {
+		err = fmt.Errorf("%w (the Task Builders could not be listed: %v)", err, listErr)
+	}
+	return err
+}
+
+// WorkerDataBase is the Worker's data endpoint base, the prefix of an
+// opening_uri before its last /opening/.
+func WorkerDataBase(openingURI string) (string, bool) {
+	i := strings.LastIndex(openingURI, openingRoute)
+	if i <= 0 {
+		return "", false
+	}
+	return openingURI[:i], true
+}
+
 func (m HTTPMaterial) get(ctx context.Context, address string) ([]byte, error) {
+	body, err := m.open(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	limit := m.Limit
+	if limit <= 0 {
+		limit = MaxOpeningBytes
+	}
+	// One byte past the limit, so a body that would have been truncated is an
+	// error rather than a short file the caller hashes and refuses as the
+	// Worker's fault.
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%s served more than the %d bytes a member will read", address, limit)
+	}
+	return raw, nil
+}
+
+// open GETs an address the Worker published and returns the body of a 200.
+func (m HTTPMaterial) open(ctx context.Context, address string) (io.ReadCloser, error) {
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return nil, fmt.Errorf("parse %q: %w", address, err)
@@ -104,23 +171,9 @@ func (m HTTPMaterial) get(ctx context.Context, address string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
 		return nil, fmt.Errorf("%s answered %s", address, response.Status)
 	}
-	limit := m.Limit
-	if limit <= 0 {
-		limit = MaxOpeningBytes
-	}
-	// One byte past the limit, so a body that would have been truncated is an
-	// error rather than a short file the caller hashes and refuses as the
-	// Worker's fault.
-	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("%s served more than the %d bytes a member will read", address, limit)
-	}
-	return body, nil
+	return response.Body, nil
 }

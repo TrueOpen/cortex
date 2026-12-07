@@ -189,6 +189,13 @@ type VerifyTask struct {
 	ReceiptFileSHA string   `json:"receipt_file_sha,omitempty"`
 	Steps          []uint64 `json:"steps"`
 	Label          string   `json:"label,omitempty"`
+	// LoraDir is the member's directory holding every LoRA file the request
+	// names as <sha256>.safetensors, each already checked against its name
+	// (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4); empty for a request without
+	// LoRAs. A file missing there is the checker's ABSTAIN
+	// opening_unavailable, a file breaking the format its
+	// request_not_registered.
+	LoraDir string `json:"lora_dir,omitempty"`
 }
 
 // VerifyResult is one row of the checker's verdict output.

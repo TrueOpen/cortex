@@ -79,6 +79,10 @@ func (o DiffusionPanelOrders) DiffusionOrder(ctx context.Context, taskID string)
 // Builders, each Builder asked in the chain's frozen order and authenticated as
 // this node's CORTEX service. Every byte is checked by the caller against the
 // chain's hash; a Builder that serves nothing or other bytes is skipped.
+//
+// The LoRA files a request names (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4)
+// come from the Task Builders' LoRA stores, in the same frozen order over the
+// same pinned TLS, and then from the Worker's <base>/lora/<sha256>.
 type DiffusionPanelMaterial struct {
 	Chain     DiffusionOrderChain
 	Builders  chainclient.SelectedTaskBuildersReader
@@ -90,6 +94,11 @@ type DiffusionPanelMaterial struct {
 	HTTP *http.Client
 	// MaxFileBytes bounds the input and the delivered file; zero means 256 MiB.
 	MaxFileBytes uint64
+	// LoraHTTP downloads LoRA files from the Builders' stores; nil uses
+	// builderclient.NewLoraStoreHTTPClient. Transport is the task-data
+	// transport decision, applied to the stores' addresses too.
+	LoraHTTP  *http.Client
+	Transport builderclient.TaskDataTransport
 }
 
 var _ auditduty.DiffusionMaterialSource = DiffusionPanelMaterial{}
@@ -107,6 +116,12 @@ func (m DiffusionPanelMaterial) Material(taskID, openingURI, anchorCommitURI str
 		}
 		material.BuilderDelivered = func(ctx context.Context) ([]byte, error) {
 			return m.fromBuilders(ctx, taskID, builderclient.DataKindOutput)
+		}
+	}
+	if m.Builders != nil && m.Endpoints != nil {
+		stores := BuilderLoraStores{Endpoints: m.Endpoints, Selected: m.Builders, HTTP: m.LoraHTTP, Transport: m.Transport}
+		material.BuilderLoras = func(ctx context.Context) ([]imgvid.LoraSource, error) {
+			return stores.Sources(ctx, taskID)
 		}
 	}
 	return material
@@ -170,10 +185,40 @@ func (m DiffusionPanelMaterial) fetch(ctx context.Context, endpoint, operator st
 		make([]byte, 0, int(metadata.SizeBytes)))
 }
 
-// DiffusionPanelStore writes the member's own copies for the checker.
+// DiffusionPanelStore writes the member's own copies for the checker. The
+// LoRA files of a task go to <Dir>/loras/<task id>, the checker's lora_dir,
+// which is removed once the member voted (wire ANCHOR_DIFFUSION_LORA_V1
+// section 5.5).
 type DiffusionPanelStore struct{ Dir string }
 
-var _ imgvid.Store = DiffusionPanelStore{}
+var (
+	_ imgvid.Store     = DiffusionPanelStore{}
+	_ imgvid.LoraStore = DiffusionPanelStore{}
+)
+
+// LoraDir creates the task's LoRA directory.
+func (s DiffusionPanelStore) LoraDir(taskID string) (string, error) {
+	dir, err := s.loraDir(taskID)
+	if err != nil {
+		return "", err
+	}
+	return dir, os.MkdirAll(dir, 0o755)
+}
+
+// ReleaseLoraDir removes the task's LoRA directory.
+func (s DiffusionPanelStore) ReleaseLoraDir(taskID string) {
+	if dir, err := s.loraDir(taskID); err == nil {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func (s DiffusionPanelStore) loraDir(taskID string) (string, error) {
+	taskID = strings.ToLower(strings.TrimPrefix(taskID, "0x"))
+	if len(taskID) != imgvid.RequestIDSize || strings.Trim(taskID, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("task ID %q is not 64 lowercase hex characters", taskID)
+	}
+	return filepath.Join(s.Dir, "loras", taskID), nil
+}
 
 // Put writes one file under Dir; the name is the task id and a suffix.
 func (s DiffusionPanelStore) Put(name string, content []byte) (string, error) {

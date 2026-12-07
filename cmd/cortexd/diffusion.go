@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
@@ -35,8 +36,18 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		submitter = rt.WorkloadSubmitter
 	}
 	service := &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
+	// LoRA files are fetched from the task's Task Builders' stores, then the
+	// configured dispatch Builders, over the same pinned TLS as task data.
+	var loraSources func(context.Context, string) ([]imgvid.LoraSource, error)
+	if rt.BuilderEndpoints != nil {
+		stores := daemon.BuilderLoraStores{Endpoints: rt.BuilderEndpoints, Selected: rt.SelectedTaskBuilders, Extra: cfg.Dispatch.Builders,
+			Transport: builderclient.TaskDataTransport{
+				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}}
+		loraSources = stores.Sources
+	}
 	worker, err := daemon.NewDiffusionWorker(daemon.DiffusionWorkerConfig{
 		Service: service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
+		LoraDir: d.LoraDir, LoraSources: loraSources,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
 		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond, Logger: slog.Default(),
