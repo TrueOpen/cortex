@@ -171,7 +171,7 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth,
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}},
-		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material")},
+		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material"), LoraCacheBytes: cfg.Verifier.Audit.LoraCacheBytes},
 		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
 	}, nil
 }

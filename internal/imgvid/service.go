@@ -89,6 +89,13 @@ func (e *ServiceError) Temporary() bool {
 // is not in its LoRA directory.
 const ServiceLoraUnavailable = "lora_unavailable"
 
+// IsLoraUnavailable reports whether err is the service's 409 lora_unavailable: a
+// LoRA file the request names is not in the service's LoRA directory.
+func IsLoraUnavailable(err error) bool {
+	var service *ServiceError
+	return errors.As(err, &service) && service.Status == http.StatusConflict && service.Message == ServiceLoraUnavailable
+}
+
 // IsServiceRefusal reports whether err is the service refusing the request
 // itself (a 4xx), which asking again cannot change.
 func IsServiceRefusal(err error) bool {

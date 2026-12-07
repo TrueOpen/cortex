@@ -389,8 +389,9 @@ func TestDiffusionOpeningIsSubmittedAndServed(t *testing.T) {
 		t.Fatalf("submission = %+v / %+v", request, message)
 	}
 
-	// Served under the public path prefix, checked against the chain's hashes.
-	for path, want := range map[string][]byte{"/ivc/opening/" + h.f.taskID: h.service.opening, "/ivc/input/" + h.f.taskID: h.f.input} {
+	// Served under the public path prefix, checked against the chain's hashes. The input is served only on a
+	// signed read of a panel member (TestDiffusionDataEndpointReads).
+	for path, want := range map[string][]byte{"/ivc/opening/" + h.f.taskID: h.service.opening} {
 		recorder := httptest.NewRecorder()
 		h.worker.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
 		if recorder.Code != http.StatusOK || recorder.Body.String() != string(want) {

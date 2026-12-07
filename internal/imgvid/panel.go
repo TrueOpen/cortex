@@ -98,6 +98,10 @@ type LoraStore interface {
 	ReleaseLoraDir(taskID string)
 }
 
+// ErrOwnMaterial is Decide's refusal to vote when the checker cannot read the
+// files the member itself fetched and checked: the member's own failure.
+var ErrOwnMaterial = errors.New("the member's own material is unreadable")
+
 // ErrRegistrationNotHeld is Decide's refusal to judge a task whose profile
 // registration the registry it was handed does not hold. It is the member's
 // own configuration (a stale registry file, a checker pointed at the wrong
@@ -120,6 +124,9 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// the request, and the input is the Worker's own material too, so a member
 	// that cannot get it from either source votes UNAVAILABLE.
 	input, err := material.Input(ctx)
+	if local := (*localIOError)(nil); errors.As(err, &local) {
+		return Vote{}, err
+	}
 	if err != nil || sha256.Sum256(input) != task.InputHash {
 		return Vote{Verdict: OpeningUnavailable}, nil
 	}
@@ -197,6 +204,14 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	result, err := checker.Verify(ctx, request.Model, verifyTask)
 	if err != nil {
 		return Vote{}, err
+	}
+	if result.Vote == "ABSTAIN" && result.Kind == "opening_unavailable" {
+		// The member fetched the opening and every LoRA file itself and checked
+		// each against the chain's hash and its name before the checker ran, so a
+		// checker that cannot read them is reading this member's own copies
+		// (another directory, a full disk, a file cleared before the replay). That
+		// is the member's failure: no vote, never UNAVAILABLE against the Worker.
+		return Vote{}, fmt.Errorf("%w: the checker could not read this member's own verified copies: %s", ErrOwnMaterial, result.Reason)
 	}
 	if request.Speech != nil {
 		return SpeechPanelVote(result, task.Positions)

@@ -39,6 +39,8 @@ type DiffusionTask struct {
 	SessionID  string
 	Input      []byte
 	Generation nodewire.GenerationContext
+	// InferDeadlineHeight is the height the receipt must land by; zero when not known yet.
+	InferDeadlineHeight uint64
 }
 
 // WorkUnits is the order's W: generation_params.max_output_tokens.
@@ -122,7 +124,8 @@ func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclien
 	if len(event.Input) == 0 {
 		return InferResult{}, errors.New("the order input is not committed for this task")
 	}
-	task := DiffusionTask{TaskID: event.TaskID, SessionID: event.SessionID, Input: event.Input, Generation: *generation}
+	task := DiffusionTask{TaskID: event.TaskID, SessionID: event.SessionID, Input: event.Input, Generation: *generation,
+		InferDeadlineHeight: event.InferDeadlineHeight}
 	generatedAt := time.Now()
 	delivery, err := generator.GenerateDiffusion(ctx, task)
 	if err != nil {

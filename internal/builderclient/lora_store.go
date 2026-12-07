@@ -14,8 +14,10 @@ import (
 //
 //	GET <endpoint>/v1/loras/<sha256>   200 with the bytes, or 404
 //
-// The read needs no authentication. The bytes are never trusted: the caller bounds the body and hashes it against
-// the name it asked for.
+// The read is signed with this node's Cortex service key (ServiceRequestAuthHeader, method
+// ServiceRequestGetLoraFile) for the profile it fetches the file for: the Builder serves a file only to the Workers
+// and Auditors of a profile it was checked against. The bytes are never trusted: the caller bounds the body and
+// hashes it against the name it asked for.
 
 // LoraStoreTimeout bounds one LoRA download, the whole body included. Files are up to a few hundred MB.
 const LoraStoreTimeout = 30 * time.Minute
@@ -39,7 +41,7 @@ func LoraStoreURL(endpoint, sha256Hex string, transport TaskDataTransport) (stri
 
 // OpenLoraFile GETs one LoRA file from a Builder's store and returns the body of a 200. ctx should carry the
 // Builder's pin. The caller closes the body.
-func OpenLoraFile(ctx context.Context, client *http.Client, endpoint, sha256Hex string, transport TaskDataTransport) (io.ReadCloser, error) {
+func OpenLoraFile(ctx context.Context, client *http.Client, endpoint, sha256Hex string, transport TaskDataTransport, header http.Header) (io.ReadCloser, error) {
 	address, err := LoraStoreURL(endpoint, sha256Hex, transport)
 	if err != nil {
 		return nil, err
@@ -47,6 +49,9 @@ func OpenLoraFile(ctx context.Context, client *http.Client, endpoint, sha256Hex 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
+	}
+	for key, values := range header {
+		request.Header[key] = values
 	}
 	if client == nil {
 		client = NewLoraStoreHTTPClient()

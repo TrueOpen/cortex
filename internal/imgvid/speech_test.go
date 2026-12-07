@@ -366,3 +366,22 @@ func TestRequestJSONShapes(t *testing.T) {
 		})
 	}
 }
+
+// The member fetched and checked the opening (and any LoRA file) itself before the checker ran, so a checker that
+// cannot read them reports the member's own failure: no vote, never UNAVAILABLE against the Worker.
+func TestDecideOwnMaterialUnreadableIsNoVote(t *testing.T) {
+	f := loadSpeechFixture(t)
+	opening := []byte("speech opening bytes")
+	task := PanelTask{
+		TaskID: f.taskID, RegistrationHash: f.registration, WorkUnits: 50, TaskType: SpeechGeneration,
+		Positions: [2]uint64{1 << 63, 5}, InputHash: sha256.Sum256(f.input),
+		OpeningHash: sha256.Sum256(opening), OpeningSizeBytes: uint64(len(opening)),
+		OutputHash: sha256.Sum256(f.file), AnchorRoot: mustHash32(t, f.root),
+	}
+	material := fakeMaterial{input: f.input, opening: opening, delivered: f.file}
+	checker := fakeChecker(t, `echo '{"request_id":"`+f.taskID+`","vote":"ABSTAIN","kind":"opening_unavailable","reason":"no such file"}'`)
+	vote, err := Decide(context.Background(), task, f.registry, material, fileStore{t.TempDir()}, checker)
+	if !errors.Is(err, ErrOwnMaterial) {
+		t.Fatalf("Decide = %+v, %v; want ErrOwnMaterial and no vote", vote, err)
+	}
+}

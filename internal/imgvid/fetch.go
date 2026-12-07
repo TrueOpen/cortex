@@ -40,6 +40,12 @@ type HTTPMaterial struct {
 	// order (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4). Nil, or an error,
 	// leaves only the Worker's endpoint.
 	BuilderLoras func(ctx context.Context) ([]LoraSource, error)
+	// TaskID is the audited task. SignWorkerRead signs a read of the Worker's
+	// /input/ or /lora/ (method WorkerInputMethod or WorkerLoraMethod, name
+	// the task id or the file's SHA-256): the Worker serves those only to
+	// the task's panel members. Nil sends the read unsigned.
+	TaskID         string
+	SignWorkerRead func(ctx context.Context, method, name string) (http.Header, error)
 	// Limit bounds a single body. Zero means MaxOpeningBytes.
 	Limit int64
 }
@@ -57,9 +63,14 @@ func (m HTTPMaterial) Input(ctx context.Context) ([]byte, error) {
 		failures = append(failures, "Task Builders: "+err.Error())
 	}
 	if m.AnchorCommitURI != "" {
-		body, err := m.get(ctx, m.AnchorCommitURI)
+		body, err := m.getSigned(ctx, m.AnchorCommitURI, WorkerInputMethod, m.TaskID)
 		if err == nil {
 			return body, nil
+		}
+		var local *localIOError
+		if errors.As(err, &local) {
+			// This member could not even ask: its own failure, not the Worker's.
+			return nil, err
 		}
 		failures = append(failures, "anchor_commit_uri: "+err.Error())
 	}
@@ -105,7 +116,11 @@ func (m HTTPMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64
 	}
 	if base, ok := WorkerDataBase(m.OpeningURI); ok {
 		sources = append(sources, LoraSource{Name: "Worker " + base, Open: func(ctx context.Context, sha256Hex string) (io.ReadCloser, error) {
-			return m.open(ctx, base+loraRoute+sha256Hex)
+			header, err := m.workerReadHeader(ctx, WorkerLoraMethod, sha256Hex)
+			if err != nil {
+				return nil, err
+			}
+			return m.open(ctx, base+loraRoute+sha256Hex, header)
 		}})
 	}
 	_, err := FetchLoraFile(ctx, dir, sha256Hex, maxBytes, sources)
@@ -125,8 +140,39 @@ func WorkerDataBase(openingURI string) (string, bool) {
 	return openingURI[:i], true
 }
 
+// WorkerInputMethod and WorkerLoraMethod are the methods a signed read of a
+// Worker's /input/ and /lora/ names (builderclient.ServiceRequestWorkerInput
+// and ServiceRequestWorkerLora).
+const (
+	WorkerInputMethod = "/cortex.v1.WorkerData/GetInput"
+	WorkerLoraMethod  = "/cortex.v1.WorkerData/GetLora"
+)
+
+func (m HTTPMaterial) workerReadHeader(ctx context.Context, method, name string) (http.Header, error) {
+	if m.SignWorkerRead == nil {
+		return nil, nil
+	}
+	header, err := m.SignWorkerRead(ctx, method, name)
+	if err != nil {
+		return nil, &localIOError{fmt.Errorf("sign the read of the Worker's data endpoint: %w", err)}
+	}
+	return header, nil
+}
+
+func (m HTTPMaterial) getSigned(ctx context.Context, address, method, name string) ([]byte, error) {
+	header, err := m.workerReadHeader(ctx, method, name)
+	if err != nil {
+		return nil, err
+	}
+	return m.read(ctx, address, header)
+}
+
 func (m HTTPMaterial) get(ctx context.Context, address string) ([]byte, error) {
-	body, err := m.open(ctx, address)
+	return m.read(ctx, address, nil)
+}
+
+func (m HTTPMaterial) read(ctx context.Context, address string, header http.Header) ([]byte, error) {
+	body, err := m.open(ctx, address, header)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +195,7 @@ func (m HTTPMaterial) get(ctx context.Context, address string) ([]byte, error) {
 }
 
 // open GETs an address the Worker published and returns the body of a 200.
-func (m HTTPMaterial) open(ctx context.Context, address string) (io.ReadCloser, error) {
+func (m HTTPMaterial) open(ctx context.Context, address string, header http.Header) (io.ReadCloser, error) {
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return nil, fmt.Errorf("parse %q: %w", address, err)
@@ -162,6 +208,9 @@ func (m HTTPMaterial) open(ctx context.Context, address string) (io.ReadCloser, 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
+	}
+	for key, values := range header {
+		request.Header[key] = values
 	}
 	client := m.Client
 	if client == nil {

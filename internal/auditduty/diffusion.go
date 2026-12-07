@@ -112,9 +112,11 @@ type DiffusionOrderReader interface {
 // DiffusionMaterialSource builds the fetcher for one task from the locations
 // the chain recorded.
 type DiffusionMaterialSource interface {
-	// Material fetches for one task. openingURI and anchorCommitURI are the
-	// Worker's own addresses from its opening submission.
-	Material(taskID, openingURI, anchorCommitURI string) imgvid.Material
+	// Material fetches for one task. worker is the audited Worker (the audit
+	// row's winner), whose data endpoint the member's reads are addressed to;
+	// openingURI and anchorCommitURI are its addresses from its opening
+	// submission.
+	Material(taskID, worker, openingURI, anchorCommitURI string) imgvid.Material
 }
 
 // Judge decides one round. The second result is false for a round that is not
@@ -149,7 +151,7 @@ func (j *DiffusionJudge) Judge(ctx context.Context, assignment AssignmentFile) (
 		OutputHash:       order.OutputHash,
 		AnchorRoot:       order.AnchorRoot,
 	}
-	material := j.Material.Material(assignment.TaskID, audit.GetOpeningUri(), audit.GetAnchorCommitUri())
+	material := j.Material.Material(assignment.TaskID, audit.GetWinnerWorker(), audit.GetOpeningUri(), audit.GetAnchorCommitUri())
 	registry, checker, held := j.checkerFor(task.RegistrationHash)
 	if !held {
 		// No configured registration holds the profile: this node cannot

@@ -272,6 +272,9 @@ type AuditDutyConfig struct {
 	// before each round's commit deadline, and this turns those heights into
 	// wall-clock time. 0 measures it from the chain heights the node reads.
 	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
+	// LoraCacheBytes bounds the LoRA files a panel member keeps between rounds
+	// (content-addressed, least recently used pruned first); 0 is 8 GiB.
+	LoraCacheBytes int64 `yaml:"lora_cache_bytes"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.
