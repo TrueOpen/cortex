@@ -204,6 +204,15 @@ func BuildRequest(registry Registry, registrationHash string, workUnits uint64, 
 		}
 		return AssembleSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
 	}
+	if name, err := registry.EntryForRegistration(registrationHash); err == nil {
+		if entry, err := registry.Entry(name); err == nil && entry.OrderInput != nil {
+			parsed, err := ParseRefInput(input, entry.OrderInput)
+			if err != nil {
+				return Request{}, err
+			}
+			return AssembleRefRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+		}
+	}
 	parsed, err := ParseInput(input)
 	if err != nil {
 		return Request{}, err
@@ -238,6 +247,8 @@ type diffusionRequestJSON struct {
 	NegativePrompt string  `json:"negative_prompt"`
 	Seed           uint64  `json:"seed"`
 	Guidance       float64 `json:"guidance"`
+	// ReferenceImages is written only for a request of an order_input entry.
+	ReferenceImages *[]string `json:"reference_images,omitempty"`
 }
 
 // MarshalJSON writes the request in the shape of its kind: the six members of a speech request (§4), or the ten of
@@ -247,8 +258,13 @@ func (r Request) MarshalJSON() ([]byte, error) {
 		return json.Marshal(speechRequestJSON{Model: r.Model, MaxUnits: r.Speech.MaxUnits, RequestID: r.RequestID,
 			Phonemes: r.Speech.Phonemes, Voice: r.Speech.Voice, Seed: r.Seed})
 	}
-	return json.Marshal(diffusionRequestJSON{Model: r.Model, Width: r.Width, Height: r.Height, Frames: r.Frames, Steps: r.Steps,
-		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: r.NegativePrompt, Seed: r.Seed, Guidance: r.Guidance})
+	d := diffusionRequestJSON{Model: r.Model, Width: r.Width, Height: r.Height, Frames: r.Frames, Steps: r.Steps,
+		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: r.NegativePrompt, Seed: r.Seed, Guidance: r.Guidance}
+	if r.ReferenceImages != nil {
+		refs := r.ReferenceImages
+		d.ReferenceImages = &refs
+	}
+	return json.Marshal(d)
 }
 
 // UnmarshalJSON reads either shape; a request with a phonemes member is a speech request.
@@ -272,6 +288,9 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	}
 	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, RequestID: d.RequestID,
 		Prompt: d.Prompt, NegativePrompt: d.NegativePrompt, Seed: d.Seed, Guidance: d.Guidance}
+	if d.ReferenceImages != nil {
+		r.ReferenceImages = *d.ReferenceImages
+	}
 	return nil
 }
 
