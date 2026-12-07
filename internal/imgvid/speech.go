@@ -35,16 +35,29 @@ type SpeechEntry struct {
 	ChunkSamples uint64   `json:"chunk_samples"`
 	Voices       []string `json:"voices"`
 	Alphabet     string   `json:"alphabet"`
+
+	// The members of the text input forms (§2): the length unit, the languages an order may name, the longest
+	// instruction, and for qwen-clone the voice profile's shape and bounds. Lengths are in weighted units.
+	Units           string   `json:"units"`
+	Languages       []string `json:"languages"`
+	InstructMax     uint64   `json:"instruct_max_units"`
+	SpkEmbDim       uint64   `json:"spk_emb_dim"`
+	SpkEmbAbsMax    *uint64  `json:"spk_emb_abs_max"`
+	CodebookSize    uint64   `json:"codebook_size"`
+	RefFrames       []uint64 `json:"ref_frames"`
+	RefTextMaxUnits uint64   `json:"ref_text_max_units"`
 }
 
 func (s *SpeechEntry) validate() error {
 	switch {
 	case s == nil:
 		return errors.New("a speech entry registers no speech block")
-	case s.Input != SpeechInputPhonemes:
-		return fmt.Errorf("speech input form %q is not supported, want %q", s.Input, SpeechInputPhonemes)
+	case s.Input != SpeechInputPhonemes && !isQwenForm(s.Input):
+		return fmt.Errorf("speech input form %q is not supported", s.Input)
 	case s.SampleRate == 0 || s.SampleRate > 1<<31 || s.Channels == 0 || s.Channels > 255 || s.ChunkSamples == 0:
 		return errors.New("speech sample_rate, channels and chunk_samples must be positive")
+	case isQwenForm(s.Input):
+		return s.validateQwen()
 	case len(s.Voices) == 0 || s.Alphabet == "":
 		return errors.New("a speech entry registers at least one voice and a non-empty alphabet")
 	}
@@ -71,11 +84,18 @@ const (
 	ReasonLengthNotInSpec      = "length_not_in_spec"
 )
 
-// SpeechInput is one parsed speech order input.
+// SpeechInput is one parsed speech order input: phonemes and voice for the phonemes form; text, language and the
+// members of its form for a text form (Form names it, empty for phonemes).
 type SpeechInput struct {
 	Phonemes string
 	Voice    string
 	Seed     uint64
+
+	Form        string
+	Text        string
+	Language    string
+	Instruct    *string
+	VoicePrompt *VoicePrompt
 }
 
 var speechInputKeys = []string{"phonemes", "voice", "seed"}
@@ -168,15 +188,25 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 		// SpecForWorkUnits matched a speech task type to this entry only if it is a speech entry.
 		return Request{}, &RequestError{ReasonSpecTaskTypeMismatch}
 	}
-	if !slicesContains(entry.Speech.Voices, input.Voice) {
-		return Request{}, &RequestError{ReasonVoiceNotRegistered}
+	form := entry.Speech.Input
+	if (input.Form == "") != (form == SpeechInputPhonemes) || (input.Form != "" && input.Form != form) {
+		return Request{}, fmt.Errorf("a %q input does not match the entry's input form %q", input.Form, form)
 	}
-	for _, r := range input.Phonemes {
-		if !strings.ContainsRune(entry.Speech.Alphabet, r) {
-			return Request{}, &RequestError{ReasonPhonemeNotInAlphabet}
+	if isQwenForm(form) {
+		if err := checkQwenInput(*entry.Speech, input); err != nil {
+			return Request{}, err
+		}
+	} else {
+		if !slicesContains(entry.Speech.Voices, input.Voice) {
+			return Request{}, &RequestError{ReasonVoiceNotRegistered}
+		}
+		for _, r := range input.Phonemes {
+			if !strings.ContainsRune(entry.Speech.Alphabet, r) {
+				return Request{}, &RequestError{ReasonPhonemeNotInAlphabet}
+			}
 		}
 	}
-	units := SpeechUnits(input.Phonemes)
+	units := SpeechInputUnits(form, input)
 	if units > spec.MaxUnits {
 		return Request{}, &RequestError{ReasonLengthNotInSpec}
 	}
@@ -190,15 +220,34 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
 		return Request{}, fmt.Errorf("task ID must be %d hex characters, got %q", RequestIDSize, taskID)
 	}
-	return Request{Model: name, RequestID: requestID, Seed: input.Seed,
-		Speech: &SpeechRequest{MaxUnits: spec.MaxUnits, Phonemes: input.Phonemes, Voice: input.Voice}}, nil
+	speech := &SpeechRequest{MaxUnits: spec.MaxUnits, Phonemes: input.Phonemes, Voice: input.Voice}
+	if isQwenForm(form) {
+		speech = &SpeechRequest{MaxUnits: spec.MaxUnits, Form: form, Text: input.Text, Language: input.Language,
+			Voice: input.Voice, Instruct: input.Instruct, VoicePrompt: input.VoicePrompt}
+	}
+	return Request{Model: name, RequestID: requestID, Seed: input.Seed, Speech: speech}, nil
+}
+
+// speechInputForm is the input form of the speech entry a profile's registration_hash names, or "" when there is
+// none: an order then has no request for the reason AssembleSpeechRequest finds, and its input is read by the
+// phonemes form as before.
+func speechInputForm(registry Registry, registrationHash string) string {
+	name, err := registry.EntryForRegistration(registrationHash)
+	if err != nil {
+		return ""
+	}
+	entry, err := registry.Entry(name)
+	if err != nil || !entry.IsSpeech() {
+		return ""
+	}
+	return entry.Speech.Input
 }
 
 // BuildRequest parses an order's input by its task type and assembles the checker request. An *InputError or a
 // *RequestError means the order has no request, which is the dispatch Builder's fault.
 func BuildRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
 	if taskType == SpeechGeneration {
-		parsed, err := ParseSpeechInput(input)
+		parsed, err := ParseSpeechInputForm(input, speechInputForm(registry, registrationHash))
 		if err != nil {
 			return Request{}, err
 		}
@@ -220,11 +269,18 @@ func BuildRequest(registry Registry, registrationHash string, workUnits uint64, 
 	return AssembleRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
 }
 
-// SpeechRequest holds the members of a speech request that an image or video request does not have (§4).
+// SpeechRequest holds the members of a speech request that an image or video request does not have (§4). Form is
+// empty for the phonemes form; a text form carries text, language and the members its input has.
 type SpeechRequest struct {
 	MaxUnits uint64
 	Phonemes string
 	Voice    string
+
+	Form        string
+	Text        string
+	Language    string
+	Instruct    *string
+	VoicePrompt *VoicePrompt
 }
 
 type speechRequestJSON struct {
@@ -254,6 +310,9 @@ type diffusionRequestJSON struct {
 // MarshalJSON writes the request in the shape of its kind: the six members of a speech request (§4), or the ten of
 // an image or video request, exactly as before.
 func (r Request) MarshalJSON() ([]byte, error) {
+	if r.Speech != nil && r.Speech.Form != "" {
+		return r.marshalQwen()
+	}
 	if r.Speech != nil {
 		return json.Marshal(speechRequestJSON{Model: r.Model, MaxUnits: r.Speech.MaxUnits, RequestID: r.RequestID,
 			Phonemes: r.Speech.Phonemes, Voice: r.Speech.Voice, Seed: r.Seed})
@@ -272,6 +331,14 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return err
+	}
+	if _, text := probe["text"]; text {
+		request, err := unmarshalQwenRequest(raw)
+		if err != nil {
+			return err
+		}
+		*r = request
+		return nil
 	}
 	if _, speech := probe["phonemes"]; speech {
 		var s speechRequestJSON
