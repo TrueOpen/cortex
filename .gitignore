@@ -12,3 +12,7 @@ deploy/testnet/generated/
 
 # Local subagent-driven-development execution ledgers
 .superpowers/
+
+# Python bytecode
+__pycache__/
+*.pyc

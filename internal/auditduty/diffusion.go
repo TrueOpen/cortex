@@ -44,20 +44,36 @@ type DiffusionChecker struct {
 	Checker  *imgvid.Checker
 }
 
-// checkerFor picks the registration that holds registrationHash. A round whose
-// hash no registration holds is judged against the first one, which refuses it
-// with the reason the contract gives.
-func (j *DiffusionJudge) checkerFor(registrationHash string) (imgvid.Registry, *imgvid.Checker) {
+// checkerFor picks the registration that holds registrationHash: Registry
+// and Checker first, then More in order. ok is false when none holds it; the
+// round is then not this node's to judge with any of them, and it casts no
+// vote rather than refuse the order for a reason that is its own
+// configuration.
+func (j *DiffusionJudge) checkerFor(registrationHash string) (registry imgvid.Registry, checker *imgvid.Checker, ok bool) {
+	if _, err := j.Registry.EntryForRegistration(registrationHash); err == nil {
+		return j.Registry, j.Checker, true
+	}
 	for _, more := range j.More {
-		if _, err := j.Registry.EntryForRegistration(registrationHash); err == nil {
-			break
-		}
 		if _, err := more.Registry.EntryForRegistration(registrationHash); err == nil {
-			return more.Registry, more.Checker
+			return more.Registry, more.Checker, true
 		}
 	}
-	return j.Registry, j.Checker
+	return imgvid.Registry{}, nil, false
 }
+
+// Lane names the checker program that judges a round, so the Runner judges
+// the rounds of one program one at a time (each recomputes on the same GPU)
+// and the rounds of different programs side by side. A round no registration
+// holds gets a lane of its own: it fails at once and must not wait.
+func (j *DiffusionJudge) Lane(assignment AssignmentFile) string {
+	_, checker, held := j.checkerFor(assignment.RegistrationHash)
+	if !held || checker == nil {
+		return "unheld\x00" + assignment.RegistrationHash
+	}
+	return "checker\x00" + checker.Program + "\x00" + checker.RegistryDir + "\x00" + checker.WorkDir
+}
+
+var _ JudgeLanes = (*DiffusionJudge)(nil)
 
 // DiffusionOrder is the part of an audited task that does not come from the
 // audit row: the order's facts and the receipt's.
@@ -96,9 +112,11 @@ type DiffusionOrderReader interface {
 // DiffusionMaterialSource builds the fetcher for one task from the locations
 // the chain recorded.
 type DiffusionMaterialSource interface {
-	// Material fetches for one task. openingURI and anchorCommitURI are the
-	// Worker's own addresses from its opening submission.
-	Material(taskID, openingURI, anchorCommitURI string) imgvid.Material
+	// Material fetches for one task. worker is the audited Worker (the audit
+	// row's winner), whose data endpoint the member's reads are addressed to;
+	// openingURI and anchorCommitURI are its addresses from its opening
+	// submission.
+	Material(taskID, worker, openingURI, anchorCommitURI string) imgvid.Material
 }
 
 // Judge decides one round. The second result is false for a round that is not
@@ -133,14 +151,24 @@ func (j *DiffusionJudge) Judge(ctx context.Context, assignment AssignmentFile) (
 		OutputHash:       order.OutputHash,
 		AnchorRoot:       order.AnchorRoot,
 	}
-	material := j.Material.Material(assignment.TaskID, audit.GetOpeningUri(), audit.GetAnchorCommitUri())
-	registry, checker := j.checkerFor(task.RegistrationHash)
+	material := j.Material.Material(assignment.TaskID, audit.GetWinnerWorker(), audit.GetOpeningUri(), audit.GetAnchorCommitUri())
+	registry, checker, held := j.checkerFor(task.RegistrationHash)
+	if !held {
+		// No configured registration holds the profile: this node cannot
+		// check the model at all, like an environment mismatch. It should not
+		// have raised its hand, and it must not vote.
+		return VerdictFile{}, false, fmt.Errorf("no configured checker registry (verifier.audit.checker or more_checkers) holds registration %s of %s: "+
+			"the round is left without a vote from this node", task.RegistrationHash, assignment.ModelID)
+	}
 	vote, err := imgvid.Decide(ctx, task, registry, material, j.Store, checker)
 	if err != nil {
 		// An environment mismatch means this node cannot check the model at
 		// all. It should not have raised its hand, and it must not vote.
 		if errors.Is(err, imgvid.ErrEnvMismatch) {
 			return VerdictFile{}, false, fmt.Errorf("this node is not in the registered environment for %s: %w", assignment.ModelID, err)
+		}
+		if errors.Is(err, imgvid.ErrRegistrationNotHeld) {
+			return VerdictFile{}, false, fmt.Errorf("this node cannot judge %s: %w", assignment.ModelID, err)
 		}
 		return VerdictFile{}, false, err
 	}

@@ -29,7 +29,8 @@ func TaskDataProcedure(method string) string {
 func validTaskDataMethod(method string) bool {
 	switch method {
 	case TaskDataProcedure("UploadTaskResultObject"), TaskDataProcedure("GetTaskDataMetadata"),
-		TaskDataProcedure("FetchTaskData"), TaskDataProcedure("FinalizeTaskResult"), TaskDataProcedure("FinalizeVerifierEvidence"), TaskDataProcedure("UploadTaskOutputStream"):
+		TaskDataProcedure("FetchTaskData"), TaskDataProcedure("FinalizeTaskResult"), TaskDataProcedure("FinalizeVerifierEvidence"), TaskDataProcedure("UploadTaskOutputStream"),
+		ServiceRequestGetLoraFile, ServiceRequestGetLoraMeta, ServiceRequestWorkerInput, ServiceRequestWorkerLora:
 		return true
 	default:
 		return false

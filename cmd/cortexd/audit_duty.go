@@ -57,8 +57,9 @@ func newAuditDuty(cfg config.Config, rt *daemon.Runtime, host auditduty.Host) (*
 	}
 	runnerCfg := auditduty.Config{
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Spool: spool,
-		Verifier:  auditVerifier(cfg, rt, keys),
-		PollEvery: time.Duration(audit.PollMS) * time.Millisecond, Logger: slog.Default(),
+		Verifier:      auditVerifier(cfg, rt, keys),
+		PollEvery:     time.Duration(audit.PollMS) * time.Millisecond,
+		BlockInterval: time.Duration(audit.BlockIntervalMS) * time.Millisecond, Logger: slog.Default(),
 	}
 	if judge != nil {
 		runnerCfg.Judge = judge
@@ -170,7 +171,7 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth,
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}},
-		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material")},
+		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material"), LoraCacheBytes: cfg.Verifier.Audit.LoraCacheBytes},
 		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
 	}, nil
 }

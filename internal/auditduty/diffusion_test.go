@@ -226,7 +226,7 @@ func (s staticOrder) DiffusionOrder(context.Context, string) (DiffusionOrder, er
 
 type httpMaterialSource struct{ delivered []byte }
 
-func (s httpMaterialSource) Material(_, openingURI, anchorCommitURI string) imgvid.Material {
+func (s httpMaterialSource) Material(_, _, openingURI, anchorCommitURI string) imgvid.Material {
 	return imgvid.HTTPMaterial{
 		OpeningURI: openingURI, AnchorCommitURI: anchorCommitURI,
 		BuilderDelivered: func(context.Context) ([]byte, error) {

@@ -97,7 +97,7 @@ func TestDecideFetchesLorasBeforeTheChecker(t *testing.T) {
 			name := "builder" + string(rune('A'+i))
 			server := newLoraServer(t, name, "/v1/loras/", files, &log, &mu)
 			sources = append(sources, LoraSource{Name: name, Open: func(ctx context.Context, sha string) (io.ReadCloser, error) {
-				return HTTPMaterial{}.open(ctx, server.URL+"/v1/loras/"+sha)
+				return HTTPMaterial{}.open(ctx, server.URL+"/v1/loras/"+sha, nil)
 			}})
 		}
 		worker := newLoraServer(t, "worker", "/data/lora/", workerFiles, &log, &mu)

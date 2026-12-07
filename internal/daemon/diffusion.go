@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/taskdataauth"
 	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -53,6 +55,10 @@ type DiffusionWorker struct {
 	tasks diffusionTaskStore
 	files *imgvid.FileServer
 	log   *slog.Logger
+	// prefetch holds the LoRA downloads in flight, by task: they run off the
+	// model slot, so a slow store never holds the GPU's admission budget.
+	prefetchMu sync.Mutex
+	prefetch   map[string]*loraPrefetch
 	// warned keeps one log line per task and reason for a condition that
 	// repeats every poll.
 	mu     sync.Mutex
@@ -82,8 +88,14 @@ type DiffusionWorkerConfig struct {
 	// entry with LoRAs.
 	LoraDir string
 	// LoraSources lists the LoRA stores a task's files are fetched from, the
-	// task's Task Builders first (BuilderLoraStores.Sources). Nil means none.
-	LoraSources func(ctx context.Context, taskID string) ([]imgvid.LoraSource, error)
+	// task's Task Builders first (BuilderLoraStores.Sources), for the task's
+	// profile. Nil means none.
+	LoraSources func(ctx context.Context, taskID, modelID string, profileVersion uint32) ([]imgvid.LoraSource, error)
+	// ChainID and ServiceKeys check the signed reads of the data endpoint's
+	// /input/ and /lora/ (only the task's panel members are served). Nil
+	// ServiceKeys refuses every such read.
+	ChainID     string
+	ServiceKeys taskdataauth.CurrentServiceKeyReader
 	// Operator is this Worker's operator address; an audit of another
 	// Worker's task is not this node's to open.
 	Operator string
@@ -169,7 +181,7 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		cfg.Logger = slog.Default()
 	}
 	return &DiffusionWorker{cfg: cfg, tasks: diffusionTaskStore{dir: filepath.Join(cfg.StateDir, "tasks")}, files: files,
-		log: cfg.Logger.With("component", "diffusion"), warned: map[string]bool{}}, nil
+		log: cfg.Logger.With("component", "diffusion"), warned: map[string]bool{}, prefetch: map[string]*loraPrefetch{}}, nil
 }
 
 // --- offers -----------------------------------------------------------------
@@ -264,12 +276,23 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
 	if len(request.Loras) > 0 {
-		if err := g.d.fetchLoras(ctx, task.TaskID, request); err != nil {
+		// The files are fetched off the model slot: until every one is in the
+		// LoRA directory the attempt returns at once, retryable, and the slot
+		// goes to other work.
+		if err := g.d.lorasReady(task, request); err != nil {
 			return worker.DiffusionDelivery{}, err
 		}
 	}
 	commitment, err := g.d.cfg.Service.Generate(ctx, request, task.Input)
 	if err != nil {
+		if len(request.Loras) > 0 && imgvid.IsLoraUnavailable(err) && g.d.lorasHeld(request) {
+			// Every file is in diffusion.lora_dir with the right hash, yet the
+			// service does not find it: it reads another directory. Asking again
+			// cannot change that, so the task fails now rather than at its
+			// deadline.
+			return worker.DiffusionDelivery{}, fmt.Errorf("the ivc service does not see the LoRA files in diffusion.lora_dir %q "+
+				"(they are there with the right hashes): its --lora-dir must be the same directory: %w", g.d.cfg.LoraDir, err)
+		}
 		if imgvid.IsServiceRefusal(err) {
 			return worker.DiffusionDelivery{}, err
 		}
@@ -290,6 +313,9 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		OpeningSHA256: hex.EncodeToString(generated.OpeningHash[:]), OpeningBytes: generated.OpeningSizeBytes,
 		OutputHash: hex.EncodeToString(generated.OutputHash[:]), RecordedAt: g.d.cfg.Now().UTC(),
 	}
+	for _, lora := range request.Loras {
+		record.Loras = append(record.Loras, lora.SHA256)
+	}
 	if err := g.d.tasks.putIfAbsent(record); err != nil {
 		return worker.DiffusionDelivery{}, builderclient.Retryable(fmt.Errorf("record the diffusion task: %w", err))
 	}
@@ -299,24 +325,127 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	}, nil
 }
 
-// fetchLoras makes the LoRA directory hold every file the request names before
-// the service is asked to generate (wire ANCHOR_DIFFUSION_LORA_V1 section
-// 5.3): each from the first store that serves bytes hashing to its name within
-// the entry's file.max_bytes. A file no store serves fails the attempt as
-// retryable, as does the service's own 409 lora_unavailable; a node without a
-// LoRA directory cannot serve the order at all.
-func (d *DiffusionWorker) fetchLoras(ctx context.Context, taskID string, request imgvid.Request) error {
+// loraPrefetchMarginBlocks is how many blocks before the inference deadline a
+// LoRA download in flight is given up: the generation, the upload and the
+// receipt still need the rest.
+const loraPrefetchMarginBlocks = 10
+
+// loraPrefetch is one task's LoRA download in flight, or its last outcome.
+type loraPrefetch struct {
+	done chan struct{}
+	err  error
+}
+
+// errLoraPending is the retryable answer of an attempt whose LoRA files are
+// still being fetched.
+var errLoraPending = errors.New("the order's LoRA files are being fetched; the model slot is released until they are here")
+
+// lorasReady reports whether every LoRA file the request names is in the LoRA
+// directory. When one is not, it starts (or keeps) the task's download off the
+// model slot and returns a retryable error, so the runner tries again later
+// with the slot free in between (wire ANCHOR_DIFFUSION_LORA_V1 section 5.3).
+func (d *DiffusionWorker) lorasReady(task worker.DiffusionTask, request imgvid.Request) error {
 	if strings.TrimSpace(d.cfg.LoraDir) == "" {
 		return errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
 	}
+	if d.lorasHeld(request) {
+		d.prefetchMu.Lock()
+		delete(d.prefetch, task.TaskID)
+		d.prefetchMu.Unlock()
+		return nil
+	}
+	d.prefetchMu.Lock()
+	defer d.prefetchMu.Unlock()
+	if p, ok := d.prefetch[task.TaskID]; ok {
+		select {
+		case <-p.done:
+			// The last download failed; start another and report why.
+			delete(d.prefetch, task.TaskID)
+			d.startPrefetchLocked(task, request)
+			return builderclient.Retryable(fmt.Errorf("fetch the order's LoRA files: %w", p.err))
+		default:
+			return builderclient.Retryable(errLoraPending)
+		}
+	}
+	d.startPrefetchLocked(task, request)
+	return builderclient.Retryable(errLoraPending)
+}
+
+// lorasHeld reports whether the LoRA directory holds every file the request
+// names, hashing to its name within the entry's file.max_bytes.
+func (d *DiffusionWorker) lorasHeld(request imgvid.Request) bool {
+	maxBytes, err := d.loraMaxBytes(request)
+	if err != nil {
+		return false
+	}
+	for _, lora := range request.Loras {
+		if !imgvid.LoraFileMatches(filepath.Join(d.cfg.LoraDir, imgvid.LoraFileName(lora.SHA256)), lora.SHA256, maxBytes) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *DiffusionWorker) loraMaxBytes(request imgvid.Request) (int64, error) {
 	entry, err := d.cfg.Registry.Entry(request.Model)
+	if err != nil {
+		return 0, err
+	}
+	if entry.OrderInput == nil || entry.OrderInput.Lora == nil {
+		return 0, fmt.Errorf("entry %q registers no lora block", request.Model)
+	}
+	return entry.OrderInput.Lora.File.MaxBytes, nil
+}
+
+// startPrefetchLocked fetches the task's LoRA files in the background. The
+// download is given up loraPrefetchMarginBlocks before the task's inference
+// deadline (or after builderclient.LoraStoreTimeout when the deadline is not
+// known yet), so it never runs past the point where the order could still be
+// delivered. The caller holds prefetchMu.
+func (d *DiffusionWorker) startPrefetchLocked(task worker.DiffusionTask, request imgvid.Request) {
+	p := &loraPrefetch{done: make(chan struct{})}
+	d.prefetch[task.TaskID] = p
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), builderclient.LoraStoreTimeout)
+		defer cancel()
+		if task.InferDeadlineHeight > loraPrefetchMarginBlocks && d.cfg.Chain != nil {
+			go d.cancelAtHeight(ctx, cancel, task.InferDeadlineHeight-loraPrefetchMarginBlocks)
+		}
+		p.err = d.fetchLoras(ctx, task, request)
+		if p.err == nil {
+			d.log.Info("LoRA files of an order fetched", "task_id", task.TaskID, "files", len(request.Loras))
+		} else {
+			d.log.Warn("LoRA files of an order not fetched", "task_id", task.TaskID, "error", p.err)
+		}
+		close(p.done)
+	}()
+}
+
+// cancelAtHeight cancels ctx once the committed height reaches height.
+func (d *DiffusionWorker) cancelAtHeight(ctx context.Context, cancel context.CancelFunc, height uint64) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		if h, err := d.cfg.Chain.CommittedHeight(ctx); err == nil && h >= height {
+			cancel()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// fetchLoras makes the LoRA directory hold every file the request names: each
+// from the first store that serves bytes hashing to its name within the
+// entry's file.max_bytes.
+func (d *DiffusionWorker) fetchLoras(ctx context.Context, task worker.DiffusionTask, request imgvid.Request) error {
+	maxBytes, err := d.loraMaxBytes(request)
 	if err != nil {
 		return err
 	}
-	if entry.OrderInput == nil || entry.OrderInput.Lora == nil {
-		return fmt.Errorf("entry %q registers no lora block", request.Model)
-	}
-	maxBytes := entry.OrderInput.Lora.File.MaxBytes
 	var sources []imgvid.LoraSource
 	listed := false
 	for _, lora := range request.Loras {
@@ -325,16 +454,16 @@ func (d *DiffusionWorker) fetchLoras(ctx context.Context, taskID string, request
 		}
 		if !listed && d.cfg.LoraSources != nil {
 			var listErr error
-			sources, listErr = d.cfg.LoraSources(ctx, taskID)
+			sources, listErr = d.cfg.LoraSources(ctx, task.TaskID, task.Generation.ModelID, task.Generation.ProfileVersion)
 			if listErr != nil {
-				d.log.Warn("the task's Builders could not all be listed for its LoRA files", "task_id", taskID, "error", listErr)
+				d.log.Warn("the task's Builders could not all be listed for its LoRA files", "task_id", task.TaskID, "error", listErr)
 			}
 		}
 		listed = true
 		if _, err := imgvid.FetchLoraFile(ctx, d.cfg.LoraDir, lora.SHA256, maxBytes, sources); err != nil {
-			return builderclient.Retryable(fmt.Errorf("fetch LoRA file %s: %w", lora.SHA256, err))
+			return fmt.Errorf("fetch LoRA file %s: %w", lora.SHA256, err)
 		}
-		d.log.Info("LoRA file fetched", "task_id", taskID, "sha256", lora.SHA256)
+		d.log.Info("LoRA file fetched", "task_id", task.TaskID, "sha256", lora.SHA256)
 	}
 	return nil
 }
@@ -354,6 +483,9 @@ type diffusionTaskRecord struct {
 	OpeningBytes  uint64    `json:"opening_bytes"`
 	OutputHash    string    `json:"output_hash"`
 	RecordedAt    time.Time `json:"recorded_at"`
+	// Loras are the SHA-256 of the LoRA files the order named: the data
+	// endpoint serves them to the task's panel members until its audit is final.
+	Loras []string `json:"loras,omitempty"`
 	// OpeningSubmittedHeight and OpeningTx are the last opening submission.
 	OpeningSubmittedHeight uint64 `json:"opening_submitted_height,omitempty"`
 	OpeningTx              string `json:"opening_tx,omitempty"`
@@ -392,6 +524,16 @@ func (s *diffusionTaskStore) putIfAbsent(record diffusionTaskRecord) error {
 		return err
 	}
 	return writeDiffusionRecord(path, record)
+}
+
+func (s *diffusionTaskStore) get(taskID string) (diffusionTaskRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path, err := s.path(taskID)
+	if err != nil {
+		return diffusionTaskRecord{}, err
+	}
+	return readDiffusionRecord(path)
 }
 
 func (s *diffusionTaskStore) update(record diffusionTaskRecord) error {
@@ -503,12 +645,81 @@ func (d *DiffusionWorker) Handler() http.Handler {
 		}
 		clone := r.Clone(r.Context())
 		clone.URL.Path = path[at:]
+		if matched != "/opening/" {
+			// The order input (prompts, reference photos, voice profiles) and the
+			// LoRA files are served only to the task's panel members, on a read
+			// signed by their service key. The opening is public.
+			name := strings.TrimPrefix(clone.URL.Path, matched)
+			if status, err := d.authorizeDataRead(r, matched, name); err != nil {
+				http.Error(w, err.Error(), status)
+				return
+			}
+		}
 		if matched == imgvid.LoraRoute {
 			loras.ServeHTTP(w, clone)
 			return
 		}
 		d.files.ServeHTTP(w, clone)
 	})
+}
+
+// dataReadMaxExpiryBlocks bounds how far ahead a signed read of the data
+// endpoint may expire.
+const dataReadMaxExpiryBlocks = 200
+
+// authorizeDataRead admits a read of /input/<task> or /lora/<sha256> signed by
+// the service key of a member of a panel round of the task (the audit row's
+// panel_rounds), for a LoRA file the task's order named. It returns the HTTP
+// status of a refusal.
+func (d *DiffusionWorker) authorizeDataRead(r *http.Request, route, name string) (int, error) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return http.StatusMethodNotAllowed, errors.New("method not allowed")
+	}
+	value := r.Header.Get(builderclient.ServiceRequestAuthHeader)
+	if value == "" {
+		return http.StatusUnauthorized, errors.New("the order input and LoRA files are served only to the task's panel members, on a signed read")
+	}
+	auth, err := builderclient.DecodeServiceRequestAuth(value)
+	if err != nil {
+		return http.StatusUnauthorized, err
+	}
+	taskID, method := name, builderclient.ServiceRequestWorkerInput
+	if route == imgvid.LoraRoute {
+		taskID, method = strings.ToLower(r.Header.Get(builderclient.WorkerDataTaskHeader)), builderclient.ServiceRequestWorkerLora
+	}
+	record, err := d.tasks.get(taskID)
+	if err != nil {
+		return http.StatusNotFound, errors.New("no such task")
+	}
+	if route == imgvid.LoraRoute && !slices.Contains(record.Loras, name) {
+		return http.StatusNotFound, errors.New("the task's order names no such LoRA file")
+	}
+	if d.cfg.ServiceKeys == nil || d.cfg.Chain == nil {
+		return http.StatusServiceUnavailable, errors.New("this node cannot check signed reads")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	requester, err := taskdataauth.VerifyServiceRequest(ctx, d.cfg.ServiceKeys, d.cfg.ChainID, d.cfg.Operator, method,
+		builderclient.WorkerDataBodyDigest(method, taskID, name), auth, dataReadMaxExpiryBlocks)
+	if errors.Is(err, taskdataauth.ErrServiceRequestRefused) {
+		return http.StatusForbidden, err
+	}
+	if err != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("check the read: %w", err)
+	}
+	audit, err := d.cfg.Chain.AnchorAudit(ctx, taskID)
+	if errors.Is(err, chainclient.ErrNotFound) {
+		return http.StatusForbidden, errors.New("the task has no audit")
+	}
+	if err != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("read the task's audit: %w", err)
+	}
+	for _, round := range audit.GetPanelRounds() {
+		if slices.Contains(round.GetMembers(), requester) {
+			return http.StatusOK, nil
+		}
+	}
+	return http.StatusForbidden, fmt.Errorf("%s is not a panel member of the task", requester)
 }
 
 // ServeData runs the data endpoint on listen until ctx ends.

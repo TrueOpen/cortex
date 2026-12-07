@@ -2,6 +2,7 @@ package imgvid
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -181,4 +182,107 @@ func TestSpeechQwenBuildRequest(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", c.Name, got, err)
 		}
 	}
+}
+
+// The file cases of the Qwen3-TTS vectors (wire §5): an accepted WAV has the vector's chunk and leaf counts, file
+// leaf, audit path and root, and the path does not verify from another index; a WAV that is not whole frames or
+// exceeds its spec's frame cap is refused before the Worker signs.
+func TestSpeechQwenFileVectors(t *testing.T) {
+	raw, err := os.ReadFile(speechQwenVectorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		RegistryFileUTF8 string `json:"registry_file_utf8"`
+		FileCases        []struct {
+			Name           string   `json:"name"`
+			Entry          string   `json:"entry"`
+			MaxUnits       uint64   `json:"max_units"`
+			SampleFrames   uint64   `json:"sample_frames"`
+			Accepted       bool     `json:"accepted"`
+			FileHex        string   `json:"file_hex"`
+			TaskIDHex      string   `json:"task_id_hex"`
+			Chunks         uint64   `json:"chunks"`
+			LeafCount      uint64   `json:"leaf_count"`
+			FileLeafIndex  uint64   `json:"file_leaf_index"`
+			FileSHA256Hex  string   `json:"file_sha256_hex"`
+			FileLeafHash   string   `json:"file_leaf_hash_hex"`
+			OutputFilePath []string `json:"output_file_path_hex"`
+			AnchorRootHex  string   `json:"anchor_root_hex"`
+		} `json:"file_cases"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := ParseRegistry([]byte(v.RegistryFileUTF8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.FileCases) == 0 {
+		t.Fatal("the vectors have no file cases")
+	}
+	accepted, refused := 0, 0
+	for _, c := range v.FileCases {
+		t.Run(c.Name, func(t *testing.T) {
+			entry, err := registry.Entry(c.Entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, _ := hex.DecodeString(c.FileHex)
+			frames, err := CanonicalWAVFrames(file, entry.Speech.Channels, entry.Speech.SampleRate)
+			if err != nil || frames != c.SampleFrames {
+				t.Fatalf("sample frames = %d, %v; want %d", frames, err, c.SampleFrames)
+			}
+			request := Request{RequestID: c.TaskIDHex, Speech: &SpeechRequest{MaxUnits: c.MaxUnits, Form: entry.Speech.Input}}
+			err = entry.CheckSpeechSampleCount(request, frames)
+			if !c.Accepted {
+				refused++
+				if err == nil {
+					t.Fatal("accepted a WAV the contract refuses")
+				}
+				return
+			}
+			accepted++
+			if err != nil {
+				t.Fatalf("refused an accepted WAV: %v", err)
+			}
+			leaves, err := SpeechLeafCount(frames, entry.Speech.ChunkSamples)
+			if err != nil || leaves != c.LeafCount || leaves != c.Chunks+2 || c.FileLeafIndex != leaves-1 {
+				t.Fatalf("leaves = %d (%v), want %d = chunks %d + 2, file leaf at %d", leaves, err, c.LeafCount, c.Chunks, c.FileLeafIndex)
+			}
+			if sum := sha256.Sum256(file); hex.EncodeToString(sum[:]) != c.FileSHA256Hex {
+				t.Fatalf("file sha256 %x, want %s", sum, c.FileSHA256Hex)
+			}
+			leaf, err := SpeechFileLeafHash(c.TaskIDHex, file)
+			if err != nil || hex.EncodeToString(leaf[:]) != c.FileLeafHash {
+				t.Fatalf("file leaf %x (%v), want %s", leaf, err, c.FileLeafHash)
+			}
+			path := make([][32]byte, len(c.OutputFilePath))
+			for i, sibling := range c.OutputFilePath {
+				copy(path[i][:], mustHexBytes(t, sibling))
+			}
+			root, count, err := entry.FileRoot(request, file, path)
+			if err != nil || count != c.LeafCount || hex.EncodeToString(root[:]) != c.AnchorRootHex {
+				t.Fatalf("root %x of %d leaves (%v), want %s of %d", root, count, err, c.AnchorRootHex, c.LeafCount)
+			}
+			if c.FileLeafIndex > 0 {
+				other, err := rootFromPath(leaf, c.FileLeafIndex-1, c.LeafCount, path)
+				if err == nil && hex.EncodeToString(other[:]) == c.AnchorRootHex {
+					t.Fatal("the audit path verifies from another index")
+				}
+			}
+		})
+	}
+	if accepted == 0 || refused == 0 {
+		t.Fatalf("the file cases cover %d accepted and %d refused files, want both", accepted, refused)
+	}
+}
+
+func mustHexBytes(t *testing.T, text string) []byte {
+	t.Helper()
+	raw, err := hex.DecodeString(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

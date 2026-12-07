@@ -111,6 +111,9 @@ func ParseSpeechInputForm(raw []byte, form string) (SpeechInput, error) {
 	if !utf8.Valid(raw) {
 		return SpeechInput{}, &InputError{ReasonInvalidUTF8}
 	}
+	if jsonTooDeep(raw) {
+		return SpeechInput{}, &InputError{ReasonNotJSON}
+	}
 	if err := oneJSONObject(raw); err != nil {
 		return SpeechInput{}, err
 	}

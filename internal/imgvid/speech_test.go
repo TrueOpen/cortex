@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,13 @@ func TestDecideSpeechOrder(t *testing.T) {
 	} {
 		task, served := withInput(input)
 		rows[name] = row{task, served, NoConsensus, "REQUEST_INVALID"}
+	}
+	// A registry that does not hold the profile's registration is the member's own configuration: no vote, and
+	// in particular no REQUEST_INVALID abstention blaming the dispatch Builder.
+	unheld := base
+	unheld.RegistrationHash = strings.Repeat("ab", 32)
+	if vote, err := Decide(context.Background(), unheld, f.registry, material, fileStore{t.TempDir()}, never); !errors.Is(err, ErrRegistrationNotHeld) {
+		t.Fatalf("Decide with an unheld registration = %+v, %v; want ErrRegistrationNotHeld", vote, err)
 	}
 	for name, c := range rows {
 		t.Run(name, func(t *testing.T) {
@@ -356,5 +364,24 @@ func TestRequestJSONShapes(t *testing.T) {
 				t.Errorf("read back as %s, want %s", again, raw)
 			}
 		})
+	}
+}
+
+// The member fetched and checked the opening (and any LoRA file) itself before the checker ran, so a checker that
+// cannot read them reports the member's own failure: no vote, never UNAVAILABLE against the Worker.
+func TestDecideOwnMaterialUnreadableIsNoVote(t *testing.T) {
+	f := loadSpeechFixture(t)
+	opening := []byte("speech opening bytes")
+	task := PanelTask{
+		TaskID: f.taskID, RegistrationHash: f.registration, WorkUnits: 50, TaskType: SpeechGeneration,
+		Positions: [2]uint64{1 << 63, 5}, InputHash: sha256.Sum256(f.input),
+		OpeningHash: sha256.Sum256(opening), OpeningSizeBytes: uint64(len(opening)),
+		OutputHash: sha256.Sum256(f.file), AnchorRoot: mustHash32(t, f.root),
+	}
+	material := fakeMaterial{input: f.input, opening: opening, delivered: f.file}
+	checker := fakeChecker(t, `echo '{"request_id":"`+f.taskID+`","vote":"ABSTAIN","kind":"opening_unavailable","reason":"no such file"}'`)
+	vote, err := Decide(context.Background(), task, f.registry, material, fileStore{t.TempDir()}, checker)
+	if !errors.Is(err, ErrOwnMaterial) {
+		t.Fatalf("Decide = %+v, %v; want ErrOwnMaterial and no vote", vote, err)
 	}
 }

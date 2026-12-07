@@ -11,6 +11,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/observability"
+	"github.com/TrueOpen/cortex/internal/taskdataauth"
 	"github.com/TrueOpen/cortex/internal/txclient"
 )
 
@@ -38,16 +39,23 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	service := &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
 	// LoRA files are fetched from the task's Task Builders' stores, then the
 	// configured dispatch Builders, over the same pinned TLS as task data.
-	var loraSources func(context.Context, string) ([]imgvid.LoraSource, error)
+	var loraSources func(context.Context, string, string, uint32) ([]imgvid.LoraSource, error)
 	if rt.BuilderEndpoints != nil {
 		stores := daemon.BuilderLoraStores{Endpoints: rt.BuilderEndpoints, Selected: rt.SelectedTaskBuilders, Extra: cfg.Dispatch.Builders,
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}}
+		if rt.TaskDataAuth != nil {
+			// The stores serve a file only on a read signed for a profile it was checked against.
+			stores.Auth = rt.TaskDataAuth
+		}
 		loraSources = stores.Sources
 	}
+	// Signed reads of the data endpoint's /input/ and /lora/ are checked
+	// against the requester's service key on chain.
+	serviceKeys, _ := rt.Dependencies.Keeper.(taskdataauth.CurrentServiceKeyReader)
 	worker, err := daemon.NewDiffusionWorker(daemon.DiffusionWorkerConfig{
 		Service: service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
-		LoraDir: d.LoraDir, LoraSources: loraSources,
+		LoraDir: d.LoraDir, LoraSources: loraSources, ChainID: cfg.ChainID, ServiceKeys: serviceKeys,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
 		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond, Logger: slog.Default(),

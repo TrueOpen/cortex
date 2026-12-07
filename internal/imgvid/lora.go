@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // LoRA files in image orders (wire docs/ANCHOR_DIFFUSION_LORA_V1.md): an entry whose order_input carries a lora
@@ -192,14 +193,24 @@ func FetchLoraFile(ctx context.Context, dir, sha256Hex string, maxBytes int64, s
 	}
 	path := filepath.Join(dir, LoraFileName(sha256Hex))
 	if LoraFileMatches(path, sha256Hex, maxBytes) {
+		// Kept: mark it used, so a cache pruned by age keeps what is in use.
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
 		return path, nil
 	}
 	var failures []string
-	for _, source := range sources {
+	for i, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		err := fetchLoraFrom(ctx, source, dir, path, sha256Hex, maxBytes)
+		// Under a deadline each source gets an equal share of what is left, so
+		// one slow source cannot spend the time the others would have needed.
+		sourceCtx, cancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok && len(sources)-i > 1 {
+			sourceCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(sources)-i))
+		}
+		err := fetchLoraFrom(sourceCtx, source, dir, path, sha256Hex, maxBytes)
+		cancel()
 		if err == nil {
 			return path, nil
 		}

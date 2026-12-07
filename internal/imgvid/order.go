@@ -80,6 +80,9 @@ func ParseInput(raw []byte) (Input, error) {
 	if !utf8.Valid(raw) {
 		return Input{}, &InputError{ReasonInvalidUTF8}
 	}
+	if jsonTooDeep(raw) {
+		return Input{}, &InputError{ReasonNotJSON}
+	}
 	// One JSON value and nothing else: a byte order mark, trailing data, a syntax error, a control character in a
 	// string, NaN or Infinity all land here.
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -268,6 +271,8 @@ type Entry struct {
 	// OrderInput is the order_input block of an entry whose orders carry reference images
 	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
 	OrderInput *OrderInputSpec `json:"order_input"`
+	// SamplesPerFrame is, for a text-form speech entry, the number of sample frames one model frame decodes to.
+	SamplesPerFrame uint64 `json:"samples_per_frame"`
 }
 
 // IsSpeech reports whether the entry is a speech entry.
@@ -287,6 +292,8 @@ type Spec struct {
 	References uint64 `json:"references"`
 	// Loras is how many LoRA files an order for this spec names (entries with an order_input.lora block only).
 	Loras uint64 `json:"loras"`
+	// MaxFrames is the frame cap of a text-form speech spec: the delivered file holds at most that many model frames.
+	MaxFrames uint64 `json:"max_frames"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -459,6 +466,38 @@ func slicesContains(list []string, want string) bool {
 	for _, item := range list {
 		if item == want {
 			return true
+		}
+	}
+	return false
+}
+
+// MaxJSONDepth is the deepest nesting of objects and arrays an order input may have; deeper is not_json, as the
+// Task Builder (nexus maxJSONDepth) and the checker rule it.
+const MaxJSONDepth = 64
+
+// jsonTooDeep reports whether raw nests objects and arrays more than MaxJSONDepth deep, counting brackets outside
+// strings. It runs before any decoding, so a deeply nested input is refused for the same reason everywhere.
+func jsonTooDeep(raw []byte) bool {
+	depth, inString, escaped := 0, false, false
+	for _, c := range raw {
+		switch {
+		case inString:
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '{' || c == '[':
+			if depth++; depth > MaxJSONDepth {
+				return true
+			}
+		case c == '}' || c == ']':
+			depth--
 		}
 	}
 	return false

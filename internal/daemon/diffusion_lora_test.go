@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/TrueOpen/cortex/internal/chainclient"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
@@ -188,7 +190,7 @@ func TestDiffusionLoraFetchServeAndAudit(t *testing.T) {
 	t.Cleanup(serviceServer.Close)
 	stores := BuilderLoraStores{Endpoints: endpoints, Selected: staticTaskBuilders{hrBuilderA, hrBuilderB, loraBuilderC},
 		Extra: []string{hrBuilderB, loraBuilderD}}
-	newWorker := func(t *testing.T, dir string, sources func(context.Context, string) ([]imgvid.LoraSource, error)) *DiffusionWorker {
+	newWorker := func(t *testing.T, dir string, sources func(context.Context, string, string, uint32) ([]imgvid.LoraSource, error)) *DiffusionWorker {
 		dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
 			Service: &imgvid.Service{BaseURL: serviceServer.URL}, Registry: f.registry, StateDir: t.TempDir(),
 			PublicBaseURL: "https://worker.example/ivc", Operator: hrCortex, Chain: &diffusionChain{}, LoraDir: dir,
@@ -203,13 +205,22 @@ func TestDiffusionLoraFetchServeAndAudit(t *testing.T) {
 		Generation: nodewire.GenerationContext{TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 10}}}
 
 	dw := newWorker(t, loraDir, stores.Sources)
+	// The first attempt starts the download off the model slot and returns at once, retryably, without asking
+	// the service.
 	_, err := dw.Generator(f.registration).GenerateDiffusion(context.Background(), task)
-	// The service's 409 lora_unavailable is retryable, not a refusal.
-	if err == nil || !builderclient.IsRetryable(err) || imgvid.IsServiceRefusal(err) {
-		t.Fatalf("generate: %v", err)
+	if err == nil || !builderclient.IsRetryable(err) || !errors.Is(err, errLoraPending) || service.generated != 0 {
+		t.Fatalf("first attempt: %v (service asked %d times)", err, service.generated)
 	}
+	dw.waitLoraPrefetch(f.taskID)
 	if got := log.String(); got != "empty,other-bytes,holding" {
 		t.Fatalf("stores asked: %s", got)
+	}
+	// With the file held the service is asked. It answers 409 lora_unavailable although the file is in
+	// diffusion.lora_dir with the right hash: the service reads another directory, which asking again cannot
+	// change, so the attempt fails at once and says so.
+	_, err = dw.Generator(f.registration).GenerateDiffusion(context.Background(), task)
+	if err == nil || builderclient.IsRetryable(err) || !strings.Contains(err.Error(), "lora_dir") {
+		t.Fatalf("generate: %v", err)
 	}
 	if service.generated != 1 || !service.present || len(service.loras) != 1 ||
 		service.loras[0] != (imgvid.LoraRef{SHA256: f.sha, ScaleMilli: 800}) {
@@ -231,10 +242,16 @@ func TestDiffusionLoraFetchServeAndAudit(t *testing.T) {
 		generated := service.generated
 		service.mu.Unlock()
 		none := BuilderLoraStores{Endpoints: endpoints, Selected: staticTaskBuilders{hrBuilderA, hrBuilderB, loraBuilderC}}
-		_, err := newWorker(t, t.TempDir(), none.Sources).Generator(f.registration).GenerateDiffusion(context.Background(), task)
+		nobody := newWorker(t, t.TempDir(), none.Sources)
+		if _, err := nobody.Generator(f.registration).GenerateDiffusion(context.Background(), task); !errors.Is(err, errLoraPending) {
+			t.Fatalf("first attempt: %v", err)
+		}
+		nobody.waitLoraPrefetch(f.taskID)
+		_, err := nobody.Generator(f.registration).GenerateDiffusion(context.Background(), task)
 		if err == nil || !builderclient.IsRetryable(err) || !errors.Is(err, imgvid.ErrLoraUnavailable) {
 			t.Fatalf("generate: %v", err)
 		}
+		nobody.waitLoraPrefetch(f.taskID) // the retry it started
 		if service.generated != generated {
 			t.Fatal("the service was asked without the file")
 		}
@@ -255,33 +272,41 @@ func TestDiffusionLoraFetchServeAndAudit(t *testing.T) {
 		}
 	})
 
-	// The data endpoint serves the file under the public base, and nothing else.
+	// The data endpoint serves the file under the public base, only on a read signed by a panel member of a
+	// task whose order named it, and nothing else. (Signed reads are tested in TestDiffusionDataEndpointReads.)
+	if err := dw.tasks.putIfAbsent(diffusionTaskRecord{TaskID: f.taskID, Root: "r", OpeningSHA256: "o", OutputHash: "h",
+		Loras: []string{f.sha}, RecordedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
 	data := httptest.NewServer(dw.Handler())
 	t.Cleanup(data.Close)
 	for path, want := range map[string]int{
-		"/ivc/lora/" + f.sha:                     http.StatusOK,
-		"/ivc/lora/" + strings.Repeat("cd", 32):  http.StatusNotFound,
-		"/ivc/lora/" + f.sha + ".safetensors":    http.StatusNotFound,
-		"/ivc/lora/" + strings.ToUpper(f.sha):    http.StatusNotFound,
-		"/ivc/opening/" + f.taskID + "/lora/x":   http.StatusNotFound,
-		"/ivc/input/" + strings.Repeat("cd", 32): http.StatusNotFound,
+		"/ivc/lora/" + f.sha:                     http.StatusUnauthorized,
+		"/ivc/lora/" + strings.Repeat("cd", 32):  http.StatusUnauthorized,
+		"/ivc/opening/" + f.taskID + "/lora/x":   http.StatusUnauthorized,
+		"/ivc/input/" + strings.Repeat("cd", 32): http.StatusUnauthorized,
 	} {
 		response, err := http.Get(data.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
-		if response.StatusCode != want || (want == http.StatusOK && !bytes.Equal(body, f.lora)) {
+		if response.StatusCode != want {
 			t.Errorf("%s: %d", path, response.StatusCode)
 		}
 	}
+	// The member side: a member reads the Worker's endpoint with its signed read; this test's stand-in for
+	// the Worker serves the LoRA directory as the endpoint used to, to exercise the order of sources.
+	public := httptest.NewServer(http.StripPrefix("/ivc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		imgvid.LoraFileHandler(loraDir).ServeHTTP(w, r)
+	})))
+	t.Cleanup(public.Close)
 
 	// The panel member: the Task Builders in the chain's order (pinned), then the Worker's endpoint.
-	openingURI := data.URL + "/ivc/opening/" + f.taskID
+	openingURI := public.URL + "/ivc/opening/" + f.taskID
 	panel := func(builders ...string) imgvid.LoraMaterial {
-		return DiffusionPanelMaterial{Builders: staticTaskBuilders(builders), Endpoints: endpoints}.
-			Material(f.taskID, openingURI, "").(imgvid.LoraMaterial)
+		return DiffusionPanelMaterial{Builders: staticTaskBuilders(builders), Endpoints: endpoints, Chain: loraFactsChain{}}.
+			Material(f.taskID, hrCortex, openingURI, "").(imgvid.LoraMaterial)
 	}
 	maxBytes := int64(4096)
 	t.Run("panel: Task Builders first", func(t *testing.T) {
@@ -315,19 +340,68 @@ func TestDiffusionLoraFetchServeAndAudit(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
-	t.Run("panel store", func(t *testing.T) {
-		store := DiffusionPanelStore{Dir: t.TempDir()}
+	t.Run("panel store is a cache", func(t *testing.T) {
+		store := DiffusionPanelStore{Dir: t.TempDir(), LoraCacheBytes: int64(len(f.lora))}
 		dir, err := store.LoraDir(f.taskID)
 		if err != nil || !strings.HasPrefix(dir, store.Dir) {
 			t.Fatalf("dir %q %v", dir, err)
 		}
 		_ = os.WriteFile(filepath.Join(dir, f.sha+".safetensors"), f.lora, 0o644)
+		// A second round uses the same files while the first still runs.
+		again, _ := store.LoraDir(strings.Repeat("ab", 32))
+		if again != dir {
+			t.Fatalf("a second round got %q, not the shared cache %q", again, dir)
+		}
 		store.ReleaseLoraDir(f.taskID)
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Fatalf("released directory remains: %v", err)
+		store.ReleaseLoraDir(strings.Repeat("ab", 32))
+		// Within the bound the file is kept for the next round, which does not fetch it again.
+		if _, err := os.Stat(filepath.Join(dir, f.sha+".safetensors")); err != nil {
+			t.Fatalf("a cached file within the bound was pruned: %v", err)
+		}
+		before := log.String()
+		if err := panel(hrBuilderA).Lora(context.Background(), f.sha, maxBytes, dir); err != nil || log.String() != before {
+			t.Fatalf("a cached file was fetched again: %v (%s)", err, log.String())
+		}
+		// Past the bound the least recently used file goes once no round uses the cache.
+		other := []byte("another lora file")
+		older := filepath.Join(dir, hex.EncodeToString(sha256Sum(other))+".safetensors")
+		_ = os.WriteFile(older, other, 0o644)
+		past := time.Now().Add(-time.Hour)
+		_ = os.Chtimes(older, past, past)
+		if _, err := store.LoraDir(f.taskID); err != nil {
+			t.Fatal(err)
+		}
+		store.ReleaseLoraDir(f.taskID)
+		if _, err := os.Stat(older); !os.IsNotExist(err) {
+			t.Fatalf("the least recently used file past the bound remains: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, f.sha+".safetensors")); err != nil {
+			t.Fatalf("the recently used file was pruned: %v", err)
 		}
 		if _, err := store.LoraDir("../x"); err == nil {
-			t.Fatal("a directory outside the store")
+			t.Fatal("a round with a bad task id")
 		}
 	})
+}
+
+func sha256Sum(b []byte) []byte {
+	sum := sha256.Sum256(b)
+	return sum[:]
+}
+
+// loraFactsChain answers a task's profile for its LoRA downloads.
+type loraFactsChain struct{}
+
+func (loraFactsChain) DiffusionOrderFacts(context.Context, string) (chainclient.DiffusionOrderFacts, error) {
+	return chainclient.DiffusionOrderFacts{ModelID: strings.Repeat("ab", 32), ProfileVersion: 1}, nil
+}
+
+// waitLoraPrefetch waits for the task's LoRA download in flight, if any.
+func (d *DiffusionWorker) waitLoraPrefetch(taskID string) {
+	d.prefetchMu.Lock()
+	p := d.prefetch[taskID]
+	d.prefetchMu.Unlock()
+	if p != nil {
+		<-p.done
+	}
 }
