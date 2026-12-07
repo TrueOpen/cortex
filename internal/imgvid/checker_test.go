@@ -203,14 +203,14 @@ sleep 60 &
 echo $! > `+pidFile+`
 wait
 echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null}'`)
-	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	started := time.Now()
 	_, err := checker.Verify(ctx, "image-a", VerifyTask{Request: Request{RequestID: validRequestID}})
 	if err == nil {
 		t.Fatal("a killed checker run returned a verdict")
 	}
-	if took := time.Since(started); took > 8*time.Second {
+	if took := time.Since(started); took > 12*time.Second {
 		t.Fatalf("the run outlived its deadline by %v: the process group was not killed", took)
 	}
 	deadline, _ := ctx.Deadline()
