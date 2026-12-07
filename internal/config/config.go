@@ -97,9 +97,23 @@ type DiffusionConfig struct {
 	// start with it.
 	DataListen        string `yaml:"data_listen"`
 	DataPublicBaseURL string `yaml:"data_public_base_url"`
-	// GenerateTimeoutMS bounds one generate call to the service; 0 means 30
-	// minutes. The inference deadline still bounds the task.
-	GenerateTimeoutMS uint64 `yaml:"generate_timeout_ms"`
+	// One generate call to the service is bounded by the order's W (1 W is
+	// 10 ms of the registered batch-1 generation time):
+	//   generate_timeout_base_ms + W x 10 ms x generate_timeout_work_factor
+	//   + generate_queue_wait_ms
+	// and never past the time left to the task's inference deadline. The
+	// defaults (20 min, 3, 10 min) give about 30 minutes for an image and 67
+	// for a Wan 720p video (W = 74000). Raise generate_queue_wait_ms on a
+	// host whose GPU is shared with other services: the wait for it counts.
+	// GenerateTimeoutMS, when set, is instead the bound of every call
+	// whatever W (the older fixed bound); 0 computes it from W.
+	GenerateTimeoutMS         uint64  `yaml:"generate_timeout_ms"`
+	GenerateTimeoutBaseMS     uint64  `yaml:"generate_timeout_base_ms"`
+	GenerateTimeoutWorkFactor float64 `yaml:"generate_timeout_work_factor"`
+	GenerateQueueWaitMS       uint64  `yaml:"generate_queue_wait_ms"`
+	// BlockIntervalMS converts the blocks left to the inference deadline into
+	// time for that cap; 0 measures it from the chain heights the node reads.
+	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
 	// OpeningPollMS is how often the audits of delivered tasks are read for
 	// sampled positions; 0 means 5000.
 	OpeningPollMS uint64 `yaml:"opening_poll_ms"`
@@ -130,6 +144,9 @@ func (c DiffusionConfig) Validate() error {
 	}
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "" {
 		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
+	}
+	if c.GenerateTimeoutWorkFactor < 0 || c.GenerateTimeoutWorkFactor > 1000 {
+		return fmt.Errorf("diffusion.generate_timeout_work_factor must be between 0 (the default, 3) and 1000, got %v", c.GenerateTimeoutWorkFactor)
 	}
 	for name, value := range map[string]string{"service_url": c.ServiceURL, "data_public_base_url": c.DataPublicBaseURL} {
 		parsed, err := url.Parse(value)
@@ -258,6 +275,18 @@ type AuditDutyConfig struct {
 	// before each round's commit deadline, and this turns those heights into
 	// wall-clock time. 0 measures it from the chain heights the node reads.
 	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
+	// MaxOpenPanelDuties is how many panel duties this node holds open at
+	// once: rounds the chain assigned to it that it has not committed to yet,
+	// plus rounds it raised its hand for that are not drawn yet. At the limit
+	// it raises its hand for no further round (a panel is drawn only from the
+	// nodes that raised their hand, ADR-0046 decision 1), so it never takes on
+	// a round it cannot judge and commit before the commit deadline; a round
+	// held back is raised if a place frees before its hand-raise window
+	// closes. Not raising a hand is no fault on chain, only a lower response
+	// rate. 0 means 1: the node's judge runs one round at a time. Raise it
+	// when the checker runs rounds side by side (several lanes or GPUs) and a
+	// round is judged well inside its commit window.
+	MaxOpenPanelDuties uint32 `yaml:"max_open_panel_duties"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.

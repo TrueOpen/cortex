@@ -68,8 +68,17 @@ type Request struct {
 	FeeGrant        string
 	Memo            string
 	AccountSequence uint64
-	DeadlineHeight  uint64
-	MaterialDigest  codec.Hash
+	// DeadlineHeight is the signed transaction's timeout_height. Callers set
+	// it to the last height the protocol takes the message at, so a message
+	// that missed its window is never included late at this node's expense.
+	DeadlineHeight uint64
+	// WindowCloseHeight, when above DeadlineHeight, says DeadlineHeight is
+	// only a validity bound of the signed transaction and the protocol takes
+	// the message until WindowCloseHeight: a transaction whose bound passed
+	// while the window is open is signed again with a later bound. Zero:
+	// DeadlineHeight is the window.
+	WindowCloseHeight uint64
+	MaterialDigest    codec.Hash
 }
 
 type Observation struct {

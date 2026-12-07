@@ -209,3 +209,23 @@ func TestMoreCheckersNeedTheChecker(t *testing.T) {
 		t.Errorf("a complete checker with more_checkers: %v", err)
 	}
 }
+
+// The W-proportional generate bound reads its three keys and the block
+// interval; a negative work factor is refused.
+func TestDiffusionGenerateTimeoutKeys(t *testing.T) {
+	block := strings.Replace(diffusionBlock, "  generate_timeout_ms: 600000\n",
+		"  generate_timeout_base_ms: 900000\n  generate_timeout_work_factor: 2.5\n  generate_queue_wait_ms: 3600000\n  block_interval_ms: 800\n", 1)
+	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, block), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := cfg.Diffusion
+	if d.GenerateTimeoutMS != 0 || d.GenerateTimeoutBaseMS != 900000 || d.GenerateTimeoutWorkFactor != 2.5 ||
+		d.GenerateQueueWaitMS != 3600000 || d.BlockIntervalMS != 800 {
+		t.Fatalf("diffusion %+v", d)
+	}
+	bad := strings.Replace(block, "2.5", "-1", 1)
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, bad), nil); err == nil || !strings.Contains(err.Error(), "generate_timeout_work_factor") {
+		t.Fatalf("a negative work factor: %v", err)
+	}
+}

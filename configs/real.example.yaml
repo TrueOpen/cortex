@@ -297,6 +297,13 @@ health:
 #     # Keep poll_ms well below the reveal window of a panel round times the
 #     # block time: the result must be sent inside that window.
 #     poll_ms: 10000
+#     # The most panel duties held open at once: assigned rounds not committed
+#     # yet plus hand-raised rounds not drawn yet. At the limit the node raises
+#     # its hand for no further round (a panel is drawn only from the nodes that
+#     # raised their hand), so it never takes on a round it cannot judge and
+#     # commit in time; not raising a hand is no fault, only a lower response
+#     # rate. 0 means 1: the judge runs one round at a time.
+#     max_open_panel_duties: 1
 #     node_homes: []
 #     # only: true makes this an audit-only node: no model service
 #     # (model_management and local_identity.model_service_id are not needed),
@@ -354,5 +361,15 @@ health:
 #   state_dir: /var/lib/cortex/diffusion            # survives restarts
 #   data_listen: 0.0.0.0:8095
 #   data_public_base_url: https://worker.example.org/ivc
-#   generate_timeout_ms: 1800000
+#   # One generate call is bounded by the order's W (1 W = 10 ms of the
+#   # registered batch-1 time): base + W x 10 ms x work_factor + queue_wait,
+#   # never past the time left to the task's inference deadline. The defaults
+#   # give ~30 min for an image and ~67 min for a Wan 720p video (W = 74000).
+#   # Raise generate_queue_wait_ms when the GPU is shared with other services.
+#   generate_timeout_base_ms: 1200000
+#   generate_timeout_work_factor: 3
+#   generate_queue_wait_ms: 600000
+#   # generate_timeout_ms: a fixed bound for every call whatever W (the older
+#   # setting); leave it unset to scale with W.
+#   block_interval_ms: 0                            # 0 measures it from the chain
 #   opening_poll_ms: 5000

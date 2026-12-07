@@ -59,7 +59,8 @@ func newAuditDuty(cfg config.Config, rt *daemon.Runtime, host auditduty.Host) (*
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Spool: spool,
 		Verifier:      auditVerifier(cfg, rt, keys),
 		PollEvery:     time.Duration(audit.PollMS) * time.Millisecond,
-		BlockInterval: time.Duration(audit.BlockIntervalMS) * time.Millisecond, Logger: slog.Default(),
+		BlockInterval: time.Duration(audit.BlockIntervalMS) * time.Millisecond,
+		Capacity:      rt.PanelCapacity(), Logger: slog.Default(),
 	}
 	if judge != nil {
 		runnerCfg.Judge = judge

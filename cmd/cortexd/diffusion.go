@@ -35,8 +35,12 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		submitter = rt.WorkloadSubmitter
 	}
 	service := &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
+	ms := func(v uint64) time.Duration { return time.Duration(v) * time.Millisecond }
 	worker, err := daemon.NewDiffusionWorker(daemon.DiffusionWorkerConfig{
-		Service: service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
+		GenerateTimeouts: imgvid.GenerateTimeouts{Fixed: ms(d.GenerateTimeoutMS), Base: ms(d.GenerateTimeoutBaseMS),
+			WorkFactor: d.GenerateTimeoutWorkFactor, QueueWait: ms(d.GenerateQueueWaitMS)},
+		BlockInterval: ms(d.BlockIntervalMS),
+		Service:       service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
 		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond, Logger: slog.Default(),
