@@ -168,3 +168,23 @@ func mustHash32(t *testing.T, text string) [32]byte {
 	copy(out[:], raw)
 	return out
 }
+
+func TestDecodeVerdictReadsALineOrAnArray(t *testing.T) {
+	line := []byte("loading\n{\"request_id\":\"ab\",\"vote\":\"PASS\",\"kind\":null}\n")
+	array := []byte("loading\n[\n {\n  \"label\": null,\n  \"request_id\": \"ab\",\n  \"vote\": \"FAIL\",\n  \"kind\": \"audio\",\n  \"reason\": \"x\"\n }\n]\n")
+	oneLine := []byte("[{\"request_id\":\"ab\",\"vote\":\"PASS\",\"kind\":null}]\n")
+	for name, c := range map[string]struct {
+		out  []byte
+		vote string
+	}{"line": {line, "PASS"}, "array": {array, "FAIL"}, "one-line array": {oneLine, "PASS"}} {
+		got, err := decodeVerdict(c.out)
+		if err != nil || got.RequestID != "ab" || got.Vote != c.vote {
+			t.Fatalf("%s: %+v, %v", name, got, err)
+		}
+	}
+	for _, bad := range []string{"", "nothing\n", "[]\n", "[{\"request_id\":\"a\"},{\"request_id\":\"b\"}]\n"} {
+		if got, err := decodeVerdict([]byte(bad)); err == nil && got.RequestID != "" {
+			t.Fatalf("%q decoded to %+v", bad, got)
+		}
+	}
+}

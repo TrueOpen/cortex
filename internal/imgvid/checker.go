@@ -220,14 +220,33 @@ func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (Ve
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	var result VerifyResult
-	if err := json.Unmarshal(lastJSONLine(stdout), &result); err != nil {
+	result, err := decodeVerdict(stdout)
+	if err != nil {
 		return VerifyResult{}, fmt.Errorf("decode the checker's verdict: %w", err)
 	}
 	if result.RequestID != task.Request.RequestID {
 		return VerifyResult{}, fmt.Errorf("the checker answered for request %q, not %q", result.RequestID, task.Request.RequestID)
 	}
 	return result, nil
+}
+
+// decodeVerdict reads the verdict of the one task a verify run was given. The
+// image and video checker prints one JSON object per task on its own line, so
+// the last line is the answer; a checker that prints its rows as one JSON
+// array instead (over several lines or one) is read as that array's only row.
+func decodeVerdict(stdout []byte) (VerifyResult, error) {
+	var result VerifyResult
+	lineErr := json.Unmarshal(lastJSONLine(stdout), &result)
+	if lineErr == nil {
+		return result, nil
+	}
+	if start := bytes.LastIndex(stdout, []byte("\n[")); start >= 0 || bytes.HasPrefix(bytes.TrimSpace(stdout), []byte("[")) {
+		var rows []VerifyResult
+		if json.Unmarshal(bytes.TrimSpace(stdout[start+1:]), &rows) == nil && len(rows) == 1 {
+			return rows[0], nil
+		}
+	}
+	return VerifyResult{}, lineErr
 }
 
 // run invokes one subcommand. Exit code 2 is the start-up environment

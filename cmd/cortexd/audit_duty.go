@@ -153,7 +153,17 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 	if !ok {
 		return nil, fmt.Errorf("verifier.audit.checker needs a Keeper client that reads profiles")
 	}
+	var more []auditduty.DiffusionChecker
+	for _, extra := range cfg.Verifier.Audit.MoreCheckers {
+		extraRegistry, err := daemon.LoadDiffusionRegistry(extra.RegistryFile, extra.RegistrySHA256)
+		if err != nil {
+			return nil, err
+		}
+		more = append(more, auditduty.DiffusionChecker{Registry: extraRegistry,
+			Checker: imgvid.NewChecker(extra.Program, extra.Args, extra.RegistryDir, extra.WorkDir)})
+	}
 	return &auditduty.DiffusionJudge{
+		More:     more,
 		Order:    daemon.DiffusionPanelOrders{Chain: orders, Profiles: daemon.NewRegisteredProfileCache(profiles)},
 		Registry: registry,
 		Material: daemon.DiffusionPanelMaterial{Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints,

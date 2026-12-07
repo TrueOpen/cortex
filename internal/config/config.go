@@ -262,6 +262,12 @@ type AuditDutyConfig struct {
 	// write the verdict; without it those rounds are left to the spool like
 	// every other kind.
 	Checker CheckerConfig `yaml:"checker"`
+	// MoreCheckers are further checker programs, each with its own registry
+	// (a speech checker next to the image and video one). Every one needs
+	// program, registry_dir, work_dir, registry_file and registry_sha256, and
+	// they are used only together with checker. A round is judged by the one
+	// whose registry holds the profile's registration hash.
+	MoreCheckers []CheckerConfig `yaml:"more_checkers"`
 	// Only makes the node an audit-only Verifier: it has no model service, its
 	// support declaration carries audit_capability alone, and it serves no
 	// inference and no logprob verification. local_identity.model_service_id
@@ -1570,6 +1576,17 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Verifier.Audit.Checker.Validate(); err != nil {
 		problems = append(problems, err.Error())
+	}
+	for i, more := range c.Verifier.Audit.MoreCheckers {
+		if err := more.Validate(); err != nil {
+			problems = append(problems, fmt.Sprintf("verifier.audit.more_checkers[%d]: %v", i, err))
+		}
+		if !more.Enabled() || strings.TrimSpace(more.RegistryFile) == "" {
+			problems = append(problems, fmt.Sprintf("verifier.audit.more_checkers[%d] needs program, registry_dir, work_dir, registry_file and registry_sha256", i))
+		}
+	}
+	if len(c.Verifier.Audit.MoreCheckers) > 0 && strings.TrimSpace(c.Verifier.Audit.Checker.RegistryFile) == "" {
+		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its registry_file")
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
 		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")

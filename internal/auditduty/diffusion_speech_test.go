@@ -169,6 +169,16 @@ echo '{"request_id":"` + taskID + `","vote":"PASS","kind":null}'`
 		t.Fatalf("the checker was handed %s", tasks)
 	}
 
+	// A node that holds the speech registration as a second one (its first is
+	// some other registry) judges the round with the second checker.
+	other := imgvid.Registry{EnvClassID: registry.EnvClassID, Models: map[string]json.RawMessage{}}
+	second, _ := judgeWith(script, order)
+	second.More = []DiffusionChecker{{Registry: second.Registry, Checker: second.Checker}}
+	second.Registry, second.Checker = other, imgvid.NewChecker(fakeIVC(t, "exit 3"), nil, t.TempDir(), t.TempDir())
+	if verdict, ok, err := second.Judge(context.Background(), assignment); err != nil || !ok || verdict.Vote != VotePass {
+		t.Fatalf("Judge with the speech registration second = %+v, %v, %v", verdict, ok, err)
+	}
+
 	// REJECT, whichever check decided it: both positions NO_VERDICT.
 	for _, kind := range []string{"audio", "codes", "structure", "file"} {
 		judge, _ := judgeWith(`echo '{"request_id":"`+taskID+`","vote":"FAIL","kind":"`+kind+`"}'`, order)

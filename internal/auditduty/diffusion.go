@@ -31,6 +31,32 @@ type DiffusionJudge struct {
 	Store imgvid.Store
 	// Checker runs `ivc`.
 	Checker *imgvid.Checker
+	// More holds further registrations this node checks, each with the
+	// checker program that reads it (a speech checker next to the image and
+	// video one, say). A round is judged with the registration that holds its
+	// profile's registration hash; Registry and Checker are tried first.
+	More []DiffusionChecker
+}
+
+// DiffusionChecker is one registration and the checker program that reads it.
+type DiffusionChecker struct {
+	Registry imgvid.Registry
+	Checker  *imgvid.Checker
+}
+
+// checkerFor picks the registration that holds registrationHash. A round whose
+// hash no registration holds is judged against the first one, which refuses it
+// with the reason the contract gives.
+func (j *DiffusionJudge) checkerFor(registrationHash string) (imgvid.Registry, *imgvid.Checker) {
+	for _, more := range j.More {
+		if _, err := j.Registry.EntryForRegistration(registrationHash); err == nil {
+			break
+		}
+		if _, err := more.Registry.EntryForRegistration(registrationHash); err == nil {
+			return more.Registry, more.Checker
+		}
+	}
+	return j.Registry, j.Checker
 }
 
 // DiffusionOrder is the part of an audited task that does not come from the
@@ -108,7 +134,8 @@ func (j *DiffusionJudge) Judge(ctx context.Context, assignment AssignmentFile) (
 		AnchorRoot:       order.AnchorRoot,
 	}
 	material := j.Material.Material(assignment.TaskID, audit.GetOpeningUri(), audit.GetAnchorCommitUri())
-	vote, err := imgvid.Decide(ctx, task, j.Registry, material, j.Store, j.Checker)
+	registry, checker := j.checkerFor(task.RegistrationHash)
+	vote, err := imgvid.Decide(ctx, task, registry, material, j.Store, checker)
 	if err != nil {
 		// An environment mismatch means this node cannot check the model at
 		// all. It should not have raised its hand, and it must not vote.
