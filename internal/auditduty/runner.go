@@ -19,6 +19,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/verifier"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 	"google.golang.org/protobuf/proto"
@@ -94,7 +95,12 @@ type Config struct {
 	// heights this Runner reads, DefaultBlockInterval until it has a
 	// measurement.
 	BlockInterval time.Duration
-	Logger        *slog.Logger
+	// Capacity counts this node's open panel duties for the hand-raiser, so
+	// it holds back its hand while the node cannot take more work (see
+	// capacity.go). The Runner reports the assigned rounds into it at every
+	// poll. Nil: not counted.
+	Capacity *PanelCapacity
+	Logger   *slog.Logger
 }
 
 // Judge decides one panel round locally.
@@ -104,6 +110,14 @@ type Judge interface {
 	// round is then left to whatever program does. ctx carries the round's
 	// deadline: the judge must give up when it passes.
 	Judge(ctx context.Context, assignment AssignmentFile) (verdict VerdictFile, ok bool, err error)
+}
+
+// JudgeClaims is implemented by a Judge that can tell, without judging, that a
+// round is its own to decide (no external program will write its verdict). A
+// round it claims that has no time left to be judged and committed is closed
+// at once instead of waiting out its deadline.
+type JudgeClaims interface {
+	Claims(assignment AssignmentFile) bool
 }
 
 // JudgeLanes is implemented by a Judge that runs more than one checker
@@ -140,6 +154,14 @@ const (
 	closedCommitMissed = "commit_not_accepted_by_commit_deadline"
 	closedRevealMissed = "result_not_accepted_by_round_end"
 	closedByChain      = "round_closed_by_chain"
+	// closedNoJudgeTime: the round reached this node's own judge with too
+	// little time left before its commit deadline to judge it and commit.
+	closedNoJudgeTime = "no_time_to_judge_before_commit_deadline"
+	// closedCommitExpired and closedRevealExpired: the signed transaction
+	// could no longer be included before the deadline (the chain height was
+	// at the commit or reveal deadline, or the chain refused it with code 30).
+	closedCommitExpired = "commit_tx_past_commit_deadline"
+	closedRevealExpired = "result_tx_past_reveal_deadline"
 )
 
 // Runner moves assignments into the spool and commits to and reveals the
@@ -433,10 +455,41 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	r.startJudges(ctx, height)
 	r.pruneJudges(open)
+	r.reportCapacity(ctx, open, height)
 	if err := r.clearFinished(ctx, open); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
+}
+
+// reportCapacity tells the hand-raiser which listed rounds still need this
+// node's judge and commit, and settles the hand-raises whose rounds were drawn
+// without it.
+func (r *Runner) reportCapacity(ctx context.Context, open map[string]bool, height uint64) {
+	if r.cfg.Capacity == nil {
+		return
+	}
+	needWork := map[string]bool{}
+	r.mu.Lock()
+	for key := range open {
+		e := r.ledger.Rounds[key]
+		if e == nil || (e.Closed == "" && !e.CommitSent && (e.CommitDeadline == 0 || height <= e.CommitDeadline)) {
+			needWork[key] = true
+		}
+	}
+	r.mu.Unlock()
+	r.cfg.Capacity.setAssigned(open, needWork, height)
+	r.settleRaises(ctx, height)
+}
+
+// freshHeight re-reads the chain height before something is signed and sent:
+// a poll that spent time on other rounds must not sign with a stale view of
+// the deadline. A failed read keeps the height the poll started with.
+func (r *Runner) freshHeight(ctx context.Context, height uint64) uint64 {
+	if h, err := r.cfg.Chain.CommittedHeight(ctx); err == nil && h > height {
+		return h
+	}
+	return height
 }
 
 // wantJudge notes a round this node may decide itself, by writing the
@@ -517,11 +570,35 @@ func (r *Runner) startJudges(ctx context.Context, height uint64) {
 		}
 		budget, ok := r.judgeBudget(w.commitDeadline, height)
 		if !ok {
-			continue // no time left to judge and commit; the round closes at its deadline
+			// No time left to judge and commit. A round only this node's
+			// judge decides is closed now rather than started and abandoned;
+			// any other round closes at its deadline unless a program writes
+			// its verdict in time.
+			if claims, is := r.cfg.Judge.(JudgeClaims); is && claims.Claims(w.assignment) {
+				r.closeUnjudged(w, height)
+			}
+			continue
 		}
 		r.judging[w.key], r.busy[lane] = true, true
 		r.judges.Add(1)
 		go r.judge(ctx, w, lane, budget)
+	}
+}
+
+// closeUnjudged closes a round this node's own judge cannot finish before the
+// commit deadline. Its caller holds judgeMu.
+func (r *Runner) closeUnjudged(w judgeRequest, height uint64) {
+	if _, err := r.update(w.key, func(e *ledgerEntry) bool {
+		if e.Closed != "" || e.Verdict != nil {
+			return false
+		}
+		r.log.Warn("panel round not judged: its commit deadline is too close to judge and commit in time; nothing is sent for it",
+			"task_id", w.assignment.TaskID, "panel_round", w.assignment.PanelRound,
+			"commit_deadline_height", w.commitDeadline, "height", height, "margin_blocks", judgeCommitMarginBlocks)
+		e.Closed = closedNoJudgeTime
+		return true
+	}); err != nil {
+		r.log.Error("could not close an unjudged panel round in the ledger", "task_id", w.assignment.TaskID, "error", err)
 	}
 }
 
@@ -658,6 +735,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 		return fmt.Errorf("ledger task hash: %w", err)
 	}
 	if !e.CommitAccepted && r.due("c:"+key) {
+		height = r.freshHeight(ctx, height)
 		e, err = r.commit(ctx, key, round, e, height)
 		r.noteSend("c:"+key, err, e.CommitSent && !e.CommitAccepted)
 		if err != nil {
@@ -667,7 +745,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 	if !e.CommitSent || e.Closed != "" || !r.due("r:"+key) {
 		return nil
 	}
-	e, err = r.reveal(ctx, key, round, &audit, e, height)
+	e, err = r.reveal(ctx, key, round, &audit, e, r.freshHeight(ctx, height))
 	r.noteSend("r:"+key, err, e.RevealSent && !e.RevealAccepted)
 	return err
 }
@@ -807,6 +885,13 @@ func (r *Runner) commit(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelCommit(ctx, round, *e.Commit)
+	if txclient.IsDeadlinePassed(err) {
+		// The commit can no longer land: resending it would only be refused
+		// again (tx timeout height). The round is closed once, here.
+		r.log.Warn("the commit transaction can no longer be included before the commit deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_deadline_height", e.CommitDeadline, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedCommitExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		return e, fmt.Errorf("deliver the commit: %w", err)
 	}
@@ -903,6 +988,11 @@ func (r *Runner) reveal(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelResult(ctx, round, *e.Receipt)
+	if txclient.IsDeadlinePassed(err) {
+		r.log.Warn("the result transaction can no longer be included before the reveal deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "reveal_deadline_height", last, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedRevealExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		// Not marked sent: the next poll tries again while the round is open.
 		return e, fmt.Errorf("deliver the result: %w", err)

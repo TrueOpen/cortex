@@ -20,6 +20,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
 	"github.com/TrueOpen/cortex/internal/tasktrace"
+	"github.com/TrueOpen/cortex/internal/txclient"
 )
 
 // responsibilityKey names one role's attempt at one task hash. Both halves are
@@ -782,6 +783,19 @@ func (r *TaskRunner) retryAt(finishedAt time.Time, attempt uint32) time.Time {
 func (r *TaskRunner) applyRunFailure(role, taskID string, taskHash codec.Hash, err error, finishedAt time.Time,
 	stage *string, retryCount *uint32, retryAt *int64, lastError *string, halt *bool, haltCode, haltReason *string) {
 	*lastError = err.Error()
+	if txclient.IsDeadlinePassed(err) {
+		// A transaction whose window closed was dropped by the broadcaster
+		// (or refused by the chain for its timeout height). Retrying signs
+		// the same dead message again, so the responsibility stops here.
+		*stage = "failed"
+		r.cfg.Trace.ErrorEvent("responsibility_tx_deadline_passed",
+			tasktrace.Str("role", role), tasktrace.Str("task", taskID),
+			tasktrace.Hash("task_hash", taskHash), tasktrace.Err("error", err))
+		if r.cfg.Diagnostic != nil {
+			r.cfg.Diagnostic(TaskRunnerDiagnostic{Source: role, Record: taskID, Error: "stopped: " + err.Error(), Count: int64(*retryCount)})
+		}
+		return
+	}
 	if code, reason := autoHaltReason(err); code != "" {
 		*halt, *haltCode, *haltReason = true, code, reason
 		*stage = "failed"
