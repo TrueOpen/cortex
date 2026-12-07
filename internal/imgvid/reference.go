@@ -236,11 +236,13 @@ func CheckReferencePNG(b []byte, width, height uint32, maxBytes int) error {
 	if chunks[0].typ != "IHDR" || nIHDR != 1 || nIEND != 1 || len(chunks[len(chunks)-1].data) != 0 {
 		return errors.New("IHDR/IEND placement")
 	}
+	// The canonical reference PNG holds IHDR, IDAT and IEND only: any other chunk, critical or
+	// ancillary, well-formed or not, is refused (wire section 3.2). The step checker's decoder
+	// reads ancillary chunks and refuses some malformed ones, so a reference with any other chunk
+	// is an order with no request, refused before it reaches the checker.
 	for _, c := range chunks {
-		critical := c.typ[0] >= 'A' && c.typ[0] <= 'Z'
-		if (critical && c.typ != "IHDR" && c.typ != "PLTE" && c.typ != "IDAT" && c.typ != "IEND") ||
-			c.typ == "acTL" || c.typ == "fcTL" || c.typ == "fdAT" {
-			return fmt.Errorf("chunk %s not allowed", c.typ)
+		if c.typ != "IHDR" && c.typ != "IDAT" && c.typ != "IEND" {
+			return fmt.Errorf("chunk %s not allowed (a reference PNG holds IHDR, IDAT and IEND only)", c.typ)
 		}
 	}
 	ihdr := chunks[0].data
