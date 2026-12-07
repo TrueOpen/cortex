@@ -215,6 +215,10 @@ type WorkerLiabilityParamsSnapshot struct {
 	MinTaskLiability         uint64
 	OrderCoverageBps         uint32
 	ObjectiveForgerySlashBps uint32
+	// WorkerBondOrderValueMultiple is worker_bond_order_value_multiple: the
+	// bond in force must be at least this many times the order's value; 0 is
+	// no such rule.
+	WorkerBondOrderValueMultiple uint32
 }
 
 // WorkerLiabilityParamsAt reads the Worker liability params at height, which
@@ -242,6 +246,7 @@ func (c *KeeperABCIClient) WorkerLiabilityParamsAt(ctx context.Context, height u
 	return WorkerLiabilityParamsSnapshot{
 		Height: height, MinTaskLiability: minimum,
 		OrderCoverageBps: s.GetTaskLiabilityOrderCoverageBps(), ObjectiveForgerySlashBps: s.GetObjectiveForgerySlashBps(),
+		WorkerBondOrderValueMultiple: WorkerBondOrderValueMultiple(s),
 	}, nil
 }
 

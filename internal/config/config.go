@@ -347,6 +347,13 @@ type DispatchConfig struct {
 	// leaves the rare dense prompt to fail at the engine (stopped at once,
 	// slot returned).
 	MaxInputBytes uint64 `yaml:"max_input_bytes"`
+	// OfferInputCheckOff answers image, video and speech offers without first
+	// reading the order's input from the Builder and checking it against this
+	// node's input rules and its step checker's (wire PHASE1_CONTRACT
+	// "Offer-stage input read"). Off by default: the check lets the node
+	// refuse such an input INVALID_TICKET, which no one counts, instead of
+	// accepting it and timing out on it.
+	OfferInputCheckOff bool `yaml:"offer_input_check_off"`
 	// AnchorMaxSequenceTokens is, for a Profile that requires the anchor
 	// commitment, the longest sequence (prompt plus generated tokens) of an
 	// order this node takes; 0 sets no limit. An audit opening grows with the

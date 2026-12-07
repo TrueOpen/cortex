@@ -30,6 +30,7 @@ const (
 	reasonProfile    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_PROFILE_UNAVAILABLE
 	reasonExpired    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_EXPIRED
 	reasonInvalid    = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_INVALID_TICKET
+	reasonLiability  = taskv1.DispatchRejectReasonV1_DISPATCH_REJECT_REASON_V1_LIABILITY_EXHAUSTED
 )
 
 // Local reject classes (CD §5.1 "可审计的 reason 类别"; Q2).
@@ -53,7 +54,11 @@ const (
 	// be opened for is known to this node.
 	classAnchorSequenceLimitUnknown = "anchor_sequence_limit_unknown"
 	classNoFreeSlot                 = "no_free_slot"
-	classBuilderRetiring            = "builder_retiring"
+	// classBondBelowOrderMultiple: this node's bond is below
+	// worker_bond_order_value_multiple times the order's value; the chain
+	// would refuse the record, and it confirms a LIABILITY_EXHAUSTED reject.
+	classBondBelowOrderMultiple = "bond_below_order_value_multiple"
+	classBuilderRetiring        = "builder_retiring"
 	// classAnchorAdmission: the anchor sidecar admits no new audit obligation
 	// right now (ADR-0040); a moment, like no_free_slot.
 	classAnchorAdmission = "anchor_admission"
@@ -89,9 +94,19 @@ func refuse(reason taskv1.DispatchRejectReasonV1, class, format string, args ...
 // lease. A nil verdict and nil error means accept; an error is a failed read
 // (retryable). anchor reports that the Profile requires
 // WORKER_ANCHOR_OPENING, so accepting takes on an audit obligation.
-func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, err error) {
+func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, diffusion string, err error) {
+	v, anchor, diffusion, err = d.prechecksAt(ctx, t, so, oraw, session, height)
+	if v != nil || err != nil {
+		diffusion = ""
+	}
+	return v, anchor, diffusion, err
+}
+
+// prechecksAt is prechecks; diffusion is the registration_hash of an image,
+// video or speech order's profile, whose input is checked before the accept.
+func (d *Dispatcher) prechecksAt(ctx context.Context, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2, oraw []byte, session *chainclient.SessionSnapshot, height uint64) (v *verdict, anchor bool, diffusion string, err error) {
 	if v, err := d.checkOrder(ctx, t, so, oraw, session, height); v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	o := so.GetOrder()
 	modelHex := hex.EncodeToString(o.GetModelId())
@@ -99,31 +114,32 @@ func (d *Dispatcher) prechecks(ctx context.Context, t *taskv1.DispatchTicketV1, 
 	scope, err := d.chain.ModelSupportScopeAt(ctx, d.cfg.Operator, modelHex, strconv.FormatUint(uint64(version), 10), height)
 	haveScope := err == nil
 	if err != nil && !errors.Is(err, chainclient.ErrNotFound) {
-		return nil, false, builderclient.Retryable(fmt.Errorf("support scope: %w", err))
+		return nil, false, "", builderclient.Retryable(fmt.Errorf("support scope: %w", err))
 	}
 	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height)
 	if v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	taskID, _ := hash32(t.GetTaskId())
 	if v, err := d.checkProfile(ctx, modelHex, version, scope, haveScope, bond, taskID); v != nil || err != nil {
-		return v, false, err
+		return v, false, "", err
 	}
 	if scope.Profile.Profile.IsDiffusion() {
 		if v := d.diffusionOrder(o, scope.Profile); v != nil {
-			return v, false, nil
+			return v, false, "", nil
 		}
+		diffusion = scope.Profile.Profile.DiffusionRegistrationHash()
 	}
 	anchor = profileRequiresAnchorOpening(scope.Profile)
 	if anchor {
 		if v := d.anchorSequenceLimit(o); v != nil {
-			return v, anchor, nil
+			return v, anchor, "", nil
 		}
 	}
 	if v := d.checkPrice(o, modelHex, version); v != nil {
-		return v, anchor, nil
+		return v, anchor, "", nil
 	}
-	return d.checkInput(t, o), anchor, nil
+	return d.checkInput(t, o), anchor, diffusion, nil
 }
 
 // checkOrder is check 2 (order structure, user signature, task identity,
@@ -252,15 +268,22 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 	if need.Cmp(new(big.Int).SetUint64(available)) > 0 {
 		return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d is below required_task_liability %s", available, need), nil
 	}
+	if k := lp.WorkerBondOrderValueMultiple; k != 0 {
+		value, err := orderValue(o.GetGenerationParams().GetMaxOutputTokens(), o.GetPriceBid().GetAtomicUnits(), scope.Profile.Profile.PricingProfile.VerifyRatioBPS)
+		if err != nil {
+			return bond, refuse(reasonInvalid, classOrderInvalid, "order value: %v", err), nil
+		}
+		if required := value.Mul(value, big.NewInt(int64(k))); required.Cmp(new(big.Int).SetUint64(active)) > 0 {
+			return bond, refuse(reasonLiability, classBondBelowOrderMultiple, "bond %d is below worker_bond_order_value_multiple %d x the order's value (%s)", active, k, required), nil
+		}
+	}
 	return bond, nil, nil
 }
 
-// requiredTaskLiability is KC §4.1: max(min_task_liability,
-// ceil(order_value*coverage_bps/10000), floor(active_bond*slash_bps/10000))
-// with order_value = worker_max + verify_max, worker_max =
+// orderValue is worker_max + verify_max: worker_max =
 // floor(max_output_tokens*price_bid/1e6), verify_max =
 // floor(worker_max*verify_ratio_bps/10000).
-func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32, activeBond uint64, p chainclient.WorkerLiabilityParamsSnapshot) (*big.Int, error) {
+func orderValue(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32) (*big.Int, error) {
 	price, ok := new(big.Int).SetString(priceBid, 10)
 	if !ok || price.Sign() < 0 {
 		return nil, fmt.Errorf("price_bid %q is not a decimal amount", priceBid)
@@ -269,7 +292,19 @@ func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioB
 	workerMax.Quo(workerMax, big.NewInt(1_000_000))
 	verifyMax := new(big.Int).Mul(workerMax, big.NewInt(int64(verifyRatioBps)))
 	verifyMax.Quo(verifyMax, big.NewInt(10_000))
-	orderValue := new(big.Int).Add(workerMax, verifyMax)
+	return workerMax.Add(workerMax, verifyMax), nil
+}
+
+// requiredTaskLiability is KC §4.1: max(min_task_liability,
+// ceil(order_value*coverage_bps/10000), floor(active_bond*slash_bps/10000))
+// with order_value = worker_max + verify_max, worker_max =
+// floor(max_output_tokens*price_bid/1e6), verify_max =
+// floor(worker_max*verify_ratio_bps/10000).
+func requiredTaskLiability(maxOutputTokens uint64, priceBid string, verifyRatioBps uint32, activeBond uint64, p chainclient.WorkerLiabilityParamsSnapshot) (*big.Int, error) {
+	orderValue, err := orderValue(maxOutputTokens, priceBid, verifyRatioBps)
+	if err != nil {
+		return nil, err
+	}
 	coverage := new(big.Int).Mul(orderValue, big.NewInt(int64(p.OrderCoverageBps)))
 	coverage.Add(coverage, big.NewInt(9_999)).Quo(coverage, big.NewInt(10_000))
 	slash := new(big.Int).Mul(new(big.Int).SetUint64(activeBond), big.NewInt(int64(p.ObjectiveForgerySlashBps)))
@@ -398,8 +433,8 @@ func (d *Dispatcher) anchorSequenceBound() (limit uint64, source string) {
 // spec of the profile's registry entry, or a spec of the other task type, has
 // no full request and is refused INVALID_TICKET (the dispatch Builder's
 // fault, not counted against this node); one this node cannot serve is
-// refused PROFILE_UNAVAILABLE. The input itself arrives after the accept and
-// is checked when the request is built.
+// refused PROFILE_UNAVAILABLE. The input itself is read and checked before the
+// accept (offerInputCheck), and again when the request is built.
 func (d *Dispatcher) diffusionOrder(o *taskv1.TaskOrderV3, profile chainclient.CurrentModelProfileSnapshot) *verdict {
 	err := d.cfg.Diffusion.CheckOrder(profile.Profile, o.GetGenerationParams().GetMaxOutputTokens(), uint32(o.GetTaskType()))
 	var noRequest *imgvid.RequestError

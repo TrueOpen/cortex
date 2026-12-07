@@ -201,6 +201,15 @@ type DispatcherConfig struct {
 	// Diffusion serves image and video profiles (nil: an offer for one is
 	// refused PROFILE_UNAVAILABLE).
 	Diffusion *DiffusionWorker
+	// OfferInputCheckOff answers image, video and speech offers without the
+	// offer-stage input read (config dispatch.offer_input_check_off): their
+	// input is then first checked after the accept.
+	OfferInputCheckOff bool
+	// OfferInputAnswerMargin is how much of the accept window, besides
+	// AcceptSignMargin, is kept for answering after the offer-stage input
+	// check: the check is given up (and the offer accepted as before) when
+	// it has not finished by then. Default 300 ms.
+	OfferInputAnswerMargin time.Duration
 }
 
 // Dispatcher answers DispatchOfferV1, DispatchRevokeV1 and
@@ -242,6 +251,13 @@ type Dispatcher struct {
 	claimTxWarned   bool
 	gcAt            uint64
 	gcCursor        layout.StoredHash
+
+	// offerMu guards offerChecks, the offer-stage input reads in flight by
+	// ticket (offerInputCheck); afterFunc runs a function after a delay and
+	// returns its stop (time.AfterFunc; tests replace it).
+	offerMu     sync.Mutex
+	offerChecks map[layout.StoredHash]*offerInputCheck
+	afterFunc   func(time.Duration, func()) func() bool
 }
 
 // NewDispatcher validates cfg and fills local defaults.
@@ -299,6 +315,9 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 	if cfg.ConflictGraceBlocks == 0 {
 		cfg.ConflictGraceBlocks = cfg.ClaimRecheckBlocks
 	}
+	if cfg.OfferInputAnswerMargin <= 0 {
+		cfg.OfferInputAnswerMargin = defaultOfferInputAnswerMargin
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -318,7 +337,8 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		cfg: cfg, chain: newDispatchFacts(cfg.Chain), work: make(chan struct{}, 1),
 		profiles: profiles, deadline: map[layout.StoredHash]time.Time{}, received: map[layout.StoredHash]time.Time{},
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
-		conflictAlerted: map[layout.StoredHash]bool{},
+		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
+		afterFunc: func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
 	}
 	if err := d.recoverLeases(ctx); err != nil {
 		return nil, err
