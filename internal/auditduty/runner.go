@@ -95,7 +95,12 @@ type Config struct {
 	// heights this Runner reads, DefaultBlockInterval until it has a
 	// measurement.
 	BlockInterval time.Duration
-	Logger        *slog.Logger
+	// Capacity counts this node's open panel duties for the hand-raiser, so
+	// it holds back its hand while the node cannot take more work (see
+	// capacity.go). The Runner reports the assigned rounds into it at every
+	// poll. Nil: not counted.
+	Capacity *PanelCapacity
+	Logger   *slog.Logger
 }
 
 // Judge decides one panel round locally.
@@ -105,6 +110,14 @@ type Judge interface {
 	// round is then left to whatever program does. ctx carries the round's
 	// deadline: the judge must give up when it passes.
 	Judge(ctx context.Context, assignment AssignmentFile) (verdict VerdictFile, ok bool, err error)
+}
+
+// JudgeClaims is implemented by a Judge that can tell, without judging, that a
+// round is its own to decide (no external program will write its verdict). A
+// round it claims that has no time left to be judged and committed is closed
+// at once instead of waiting out its deadline.
+type JudgeClaims interface {
+	Claims(assignment AssignmentFile) bool
 }
 
 // JudgeLanes is implemented by a Judge that runs more than one checker
@@ -141,6 +154,9 @@ const (
 	closedCommitMissed = "commit_not_accepted_by_commit_deadline"
 	closedRevealMissed = "result_not_accepted_by_round_end"
 	closedByChain      = "round_closed_by_chain"
+	// closedNoJudgeTime: the round reached this node's own judge with too
+	// little time left before its commit deadline to judge it and commit.
+	closedNoJudgeTime = "no_time_to_judge_before_commit_deadline"
 	// closedCommitExpired and closedRevealExpired: the signed transaction
 	// could no longer be included before the deadline (the chain height was
 	// at the commit or reveal deadline, or the chain refused it with code 30).
@@ -439,10 +455,31 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	r.startJudges(ctx, height)
 	r.pruneJudges(open)
+	r.reportCapacity(ctx, open, height)
 	if err := r.clearFinished(ctx, open); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
+}
+
+// reportCapacity tells the hand-raiser which listed rounds still need this
+// node's judge and commit, and settles the hand-raises whose rounds were drawn
+// without it.
+func (r *Runner) reportCapacity(ctx context.Context, open map[string]bool, height uint64) {
+	if r.cfg.Capacity == nil {
+		return
+	}
+	needWork := map[string]bool{}
+	r.mu.Lock()
+	for key := range open {
+		e := r.ledger.Rounds[key]
+		if e == nil || (e.Closed == "" && !e.CommitSent && (e.CommitDeadline == 0 || height <= e.CommitDeadline)) {
+			needWork[key] = true
+		}
+	}
+	r.mu.Unlock()
+	r.cfg.Capacity.setAssigned(open, needWork, height)
+	r.settleRaises(ctx, height)
 }
 
 // freshHeight re-reads the chain height before something is signed and sent:
@@ -533,11 +570,35 @@ func (r *Runner) startJudges(ctx context.Context, height uint64) {
 		}
 		budget, ok := r.judgeBudget(w.commitDeadline, height)
 		if !ok {
-			continue // no time left to judge and commit; the round closes at its deadline
+			// No time left to judge and commit. A round only this node's
+			// judge decides is closed now rather than started and abandoned;
+			// any other round closes at its deadline unless a program writes
+			// its verdict in time.
+			if claims, is := r.cfg.Judge.(JudgeClaims); is && claims.Claims(w.assignment) {
+				r.closeUnjudged(w, height)
+			}
+			continue
 		}
 		r.judging[w.key], r.busy[lane] = true, true
 		r.judges.Add(1)
 		go r.judge(ctx, w, lane, budget)
+	}
+}
+
+// closeUnjudged closes a round this node's own judge cannot finish before the
+// commit deadline. Its caller holds judgeMu.
+func (r *Runner) closeUnjudged(w judgeRequest, height uint64) {
+	if _, err := r.update(w.key, func(e *ledgerEntry) bool {
+		if e.Closed != "" || e.Verdict != nil {
+			return false
+		}
+		r.log.Warn("panel round not judged: its commit deadline is too close to judge and commit in time; nothing is sent for it",
+			"task_id", w.assignment.TaskID, "panel_round", w.assignment.PanelRound,
+			"commit_deadline_height", w.commitDeadline, "height", height, "margin_blocks", judgeCommitMarginBlocks)
+		e.Closed = closedNoJudgeTime
+		return true
+	}); err != nil {
+		r.log.Error("could not close an unjudged panel round in the ledger", "task_id", w.assignment.TaskID, "error", err)
 	}
 }
 

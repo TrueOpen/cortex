@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -81,6 +82,19 @@ func (r *Runtime) AnchorAdmission() *AnchorAdmission {
 		r.anchorAdmission = NewAnchorAdmission(r.cfg.Dispatch.AnchorAdmission, nil, slog.Default())
 	})
 	return r.anchorAdmission
+}
+
+// PanelCapacity is the count of this node's open panel duties that holds back
+// its panel hand-raises at verifier.audit.max_open_panel_duties; nil when the
+// audit capability is off.
+func (r *Runtime) PanelCapacity() *auditduty.PanelCapacity {
+	if r == nil || !r.cfg.Verifier.Audit.Enabled {
+		return nil
+	}
+	r.panelCapacityOnce.Do(func() {
+		r.panelCapacity = auditduty.NewPanelCapacity(int(r.cfg.Verifier.Audit.MaxOpenPanelDuties))
+	})
+	return r.panelCapacity
 }
 
 type rosterClient interface {

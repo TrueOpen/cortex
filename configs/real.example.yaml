@@ -297,6 +297,13 @@ health:
 #     # Keep poll_ms well below the reveal window of a panel round times the
 #     # block time: the result must be sent inside that window.
 #     poll_ms: 10000
+#     # The most panel duties held open at once: assigned rounds not committed
+#     # yet plus hand-raised rounds not drawn yet. At the limit the node raises
+#     # its hand for no further round (a panel is drawn only from the nodes that
+#     # raised their hand), so it never takes on a round it cannot judge and
+#     # commit in time; not raising a hand is no fault, only a lower response
+#     # rate. 0 means 1: the judge runs one round at a time.
+#     max_open_panel_duties: 1
 #     node_homes: []
 #     # only: true makes this an audit-only node: no model service
 #     # (model_management and local_identity.model_service_id are not needed),

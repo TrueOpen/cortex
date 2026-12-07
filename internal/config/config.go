@@ -258,6 +258,18 @@ type AuditDutyConfig struct {
 	// before each round's commit deadline, and this turns those heights into
 	// wall-clock time. 0 measures it from the chain heights the node reads.
 	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
+	// MaxOpenPanelDuties is how many panel duties this node holds open at
+	// once: rounds the chain assigned to it that it has not committed to yet,
+	// plus rounds it raised its hand for that are not drawn yet. At the limit
+	// it raises its hand for no further round (a panel is drawn only from the
+	// nodes that raised their hand, ADR-0046 decision 1), so it never takes on
+	// a round it cannot judge and commit before the commit deadline; a round
+	// held back is raised if a place frees before its hand-raise window
+	// closes. Not raising a hand is no fault on chain, only a lower response
+	// rate. 0 means 1: the node's judge runs one round at a time. Raise it
+	// when the checker runs rounds side by side (several lanes or GPUs) and a
+	// round is judged well inside its commit window.
+	MaxOpenPanelDuties uint32 `yaml:"max_open_panel_duties"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.

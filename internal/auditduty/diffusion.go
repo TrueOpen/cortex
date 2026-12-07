@@ -75,6 +75,16 @@ func (j *DiffusionJudge) Lane(assignment AssignmentFile) string {
 
 var _ JudgeLanes = (*DiffusionJudge)(nil)
 
+// Claims reports a round one of this node's checker registrations holds: no
+// external program writes its verdict, so if the node cannot judge it in time
+// nobody will.
+func (j *DiffusionJudge) Claims(assignment AssignmentFile) bool {
+	_, checker, held := j.checkerFor(assignment.RegistrationHash)
+	return held && checker != nil
+}
+
+var _ JudgeClaims = (*DiffusionJudge)(nil)
+
 // DiffusionOrder is the part of an audited task that does not come from the
 // audit row: the order's facts and the receipt's.
 type DiffusionOrder struct {

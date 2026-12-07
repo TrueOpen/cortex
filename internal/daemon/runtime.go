@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/builderdirectory"
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -120,6 +121,11 @@ type Runtime struct {
 	// anchorAdmission is the ADR-0040 admission gate, built on first use.
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
+
+	// panelCapacity counts the audit capability's open panel duties, shared
+	// by the panel hand-raiser, the audit duty Runner and /metrics.
+	panelCapacityOnce sync.Once
+	panelCapacity     *auditduty.PanelCapacity
 
 	// diffusionProbe is the ivc worker service's health check
 	// (SetDiffusionProbe); nil until the DiffusionWorker is built.
