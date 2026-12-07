@@ -181,3 +181,31 @@ func TestDiffusionOnlyFromYAMLWithoutTransport(t *testing.T) {
 		t.Fatalf("text node: transport %q err %v", cfg.ModelManagement.Transport, err)
 	}
 }
+
+// more_checkers are read only next to verifier.audit.checker: a node that set
+// them without checker.program would build no judge and ignore them without a
+// word, so the configuration is refused.
+func TestMoreCheckersNeedTheChecker(t *testing.T) {
+	more := CheckerConfig{Program: "aud_exec.sh", RegistryDir: "/a", WorkDir: "/aw",
+		RegistryFile: "/a/registry.json", RegistrySHA256: strings.Repeat("cd", 32)}
+	for name, checker := range map[string]CheckerConfig{
+		"no checker":                     {},
+		"a checker without its program":  {RegistryDir: "/r", WorkDir: "/w", RegistryFile: "/r/registry.json", RegistrySHA256: strings.Repeat("ab", 32)},
+		"a checker without its registry": {Program: "ivc", RegistryDir: "/r", WorkDir: "/w"},
+	} {
+		cfg := validRealConfig()
+		cfg.Verifier.Audit.Enabled, cfg.Verifier.Audit.SpoolDir = true, t.TempDir()
+		cfg.Verifier.Audit.Checker, cfg.Verifier.Audit.MoreCheckers = checker, []CheckerConfig{more}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "more_checkers needs verifier.audit.checker") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	cfg := validRealConfig()
+	cfg.Verifier.Audit.Enabled, cfg.Verifier.Audit.SpoolDir = true, t.TempDir()
+	cfg.Verifier.Audit.Checker = CheckerConfig{Program: "ivc", RegistryDir: "/r", WorkDir: "/w",
+		RegistryFile: "/r/registry.json", RegistrySHA256: strings.Repeat("ab", 32)}
+	cfg.Verifier.Audit.MoreCheckers = []CheckerConfig{more}
+	if err := cfg.Validate(); err != nil && strings.Contains(err.Error(), "more_checkers") {
+		t.Errorf("a complete checker with more_checkers: %v", err)
+	}
+}
