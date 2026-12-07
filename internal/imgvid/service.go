@@ -40,8 +40,10 @@ type Service struct {
 	// the per-call timeouts below bound every call instead, because a
 	// generation and a small health read need very different bounds.
 	Client *http.Client
-	// GenerateTimeout bounds one /v1/generate call: the batch wait, the
-	// generation and the encoding. Zero means DefaultGenerateTimeout.
+	// GenerateTimeout bounds one Generate call: the batch wait, the
+	// generation and the encoding. Zero means DefaultGenerateTimeout. A
+	// Worker bounds each order by its W instead (GenerateTimeouts,
+	// GenerateWithTimeout).
 	GenerateTimeout time.Duration
 	// FetchTimeout bounds one GET. Zero means DefaultFetchTimeout.
 	FetchTimeout time.Duration
@@ -53,8 +55,8 @@ type Service struct {
 }
 
 const (
-	// DefaultGenerateTimeout leaves room for the batch wait and the largest
-	// registered spec; the inference deadline still bounds the task.
+	// DefaultGenerateTimeout is the bound of a Generate call that names no
+	// other; the inference deadline still bounds the task.
 	DefaultGenerateTimeout = 30 * time.Minute
 	// DefaultFetchTimeout bounds one read of a stored file.
 	DefaultFetchTimeout = 10 * time.Minute
@@ -140,6 +142,16 @@ func (s *Service) Health(ctx context.Context) (ServiceHealth, error) {
 // the request itself and keeps the input with the opening, so the Worker can
 // serve it behind anchor_commit_uri for as long as the audit lasts.
 func (s *Service) Generate(ctx context.Context, request Request, input []byte) (ServiceCommitment, error) {
+	return s.GenerateWithTimeout(ctx, request, input, orDefault(s.GenerateTimeout, DefaultGenerateTimeout))
+}
+
+// GenerateWithTimeout is Generate bounded by timeout instead of the service's
+// fixed bound: a Worker passes GenerateTimeouts.For(W), capped by the time left
+// to the task's inference deadline.
+func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, input []byte, timeout time.Duration) (ServiceCommitment, error) {
+	if timeout <= 0 {
+		timeout = orDefault(s.GenerateTimeout, DefaultGenerateTimeout)
+	}
 	if !isLowerHex(request.RequestID) || len(request.RequestID) != RequestIDSize {
 		return ServiceCommitment{}, fmt.Errorf("request_id must be %d lowercase hex characters", RequestIDSize)
 	}
@@ -153,7 +165,7 @@ func (s *Service) Generate(ctx context.Context, request Request, input []byte) (
 	if err != nil {
 		return ServiceCommitment{}, fmt.Errorf("encode the generate request: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, orDefault(s.GenerateTimeout, DefaultGenerateTimeout))
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	body, err := s.do(ctx, http.MethodPost, "/v1/generate", bytes.NewReader(payload), maxServiceJSONBytes)
 	if err != nil {
