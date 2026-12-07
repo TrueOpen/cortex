@@ -90,6 +90,9 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 	if !utf8.Valid(raw) {
 		return RefInput{}, &InputError{ReasonInvalidUTF8}
 	}
+	if jsonTooDeep(raw) {
+		return RefInput{}, &InputError{ReasonNotJSON}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var document any
