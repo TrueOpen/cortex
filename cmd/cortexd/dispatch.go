@@ -125,6 +125,6 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 			}
 			return key.AuthorizationNonce.Uint64(), nil
 		},
-		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Logger: slog.Default(),
+		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: rt.PanelCapacity(), Logger: slog.Default(),
 	})
 }

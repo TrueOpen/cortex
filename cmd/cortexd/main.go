@@ -473,6 +473,10 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 			state.AnchorAdmission = &observability.AnchorAdmissionState{Accepting: a.Accepting, RefusedOffers: a.RefusedOffers,
 				Limited: a.Limited, Slots: a.Slots, Reserved: a.Reserved, Free: a.Free}
 		}
+		if c := rt.PanelCapacity(); c != nil {
+			p := c.State()
+			state.PanelDuties = &observability.PanelDutiesState{Open: p.Open, Max: p.Max, SkippedHandraises: p.SkippedHandraises}
+		}
 		if rt.Store != nil && rt.Dispatch != nil {
 			answers, err := layout.DispatchAnswerCounts(ctx, rt.Store)
 			if err != nil {
