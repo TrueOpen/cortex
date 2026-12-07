@@ -19,6 +19,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/verifier"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 	"google.golang.org/protobuf/proto"
@@ -140,6 +141,11 @@ const (
 	closedCommitMissed = "commit_not_accepted_by_commit_deadline"
 	closedRevealMissed = "result_not_accepted_by_round_end"
 	closedByChain      = "round_closed_by_chain"
+	// closedCommitExpired and closedRevealExpired: the signed transaction
+	// could no longer be included before the deadline (the chain height was
+	// at the commit or reveal deadline, or the chain refused it with code 30).
+	closedCommitExpired = "commit_tx_past_commit_deadline"
+	closedRevealExpired = "result_tx_past_reveal_deadline"
 )
 
 // Runner moves assignments into the spool and commits to and reveals the
@@ -439,6 +445,16 @@ func (r *Runner) Step(ctx context.Context) error {
 	return firstErr
 }
 
+// freshHeight re-reads the chain height before something is signed and sent:
+// a poll that spent time on other rounds must not sign with a stale view of
+// the deadline. A failed read keeps the height the poll started with.
+func (r *Runner) freshHeight(ctx context.Context, height uint64) uint64 {
+	if h, err := r.cfg.Chain.CommittedHeight(ctx); err == nil && h > height {
+		return h
+	}
+	return height
+}
+
 // wantJudge notes a round this node may decide itself, by writing the
 // verdict file an external program would have written. It is judged after the
 // poll (startJudges), off the poll loop. A round that already has a verdict
@@ -658,6 +674,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 		return fmt.Errorf("ledger task hash: %w", err)
 	}
 	if !e.CommitAccepted && r.due("c:"+key) {
+		height = r.freshHeight(ctx, height)
 		e, err = r.commit(ctx, key, round, e, height)
 		r.noteSend("c:"+key, err, e.CommitSent && !e.CommitAccepted)
 		if err != nil {
@@ -667,7 +684,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 	if !e.CommitSent || e.Closed != "" || !r.due("r:"+key) {
 		return nil
 	}
-	e, err = r.reveal(ctx, key, round, &audit, e, height)
+	e, err = r.reveal(ctx, key, round, &audit, e, r.freshHeight(ctx, height))
 	r.noteSend("r:"+key, err, e.RevealSent && !e.RevealAccepted)
 	return err
 }
@@ -807,6 +824,13 @@ func (r *Runner) commit(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelCommit(ctx, round, *e.Commit)
+	if txclient.IsDeadlinePassed(err) {
+		// The commit can no longer land: resending it would only be refused
+		// again (tx timeout height). The round is closed once, here.
+		r.log.Warn("the commit transaction can no longer be included before the commit deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_deadline_height", e.CommitDeadline, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedCommitExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		return e, fmt.Errorf("deliver the commit: %w", err)
 	}
@@ -903,6 +927,11 @@ func (r *Runner) reveal(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelResult(ctx, round, *e.Receipt)
+	if txclient.IsDeadlinePassed(err) {
+		r.log.Warn("the result transaction can no longer be included before the reveal deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "reveal_deadline_height", last, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedRevealExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		// Not marked sent: the next poll tries again while the round is open.
 		return e, fmt.Errorf("deliver the result: %w", err)

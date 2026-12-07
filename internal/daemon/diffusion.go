@@ -682,6 +682,13 @@ func (d *DiffusionWorker) submitOpening(ctx context.Context, record diffusionTas
 		GasPayer: submitter, FeeCap: d.cfg.FeeCap, DeadlineHeight: deadline,
 		MaterialDigest: codec.HashWithDomain("TRUEOPEN_DIFFUSION_ANCHOR_OPENING_V1", []byte(record.TaskID), payload),
 	})
+	if txclient.IsDeadlinePassed(err) {
+		// The window closed while the opening was being prepared: the
+		// transaction was dropped, and sending it again cannot help.
+		d.warnOnce(record.TaskID, "deadline", "the opening deadline of a sampled diffusion task passed before it was recorded",
+			"deadline", deadline, "error", err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("submit the anchor opening: %w", err)
 	}

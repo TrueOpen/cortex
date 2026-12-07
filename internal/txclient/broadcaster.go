@@ -113,6 +113,13 @@ type BroadcasterConfig struct {
 	RPC          RPC
 	Confirmer    Confirmer
 	Lifecycle    LifecycleRecorder
+	// Heights reads the chain height before a transaction with a deadline is
+	// signed, so one whose window already closed is never broadcast (see
+	// deadline.go). Nil: only the chain's code 30 refusal is seen.
+	Heights HeightReader
+	// RenewBlocks is how far past the current height a transaction whose
+	// validity bound passed is signed again; 0 means DefaultRenewBlocks.
+	RenewBlocks uint64
 }
 
 type Broadcaster struct {
@@ -202,8 +209,15 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	useRequestedSequence := requestedSequence != 0
 	var accountNumber uint64
 	var lastRejected Observation
+	var timeout, seenHeight uint64
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
+			return Observation{}, err
+		}
+		// Checked before anything is signed: a transaction whose window is
+		// closed is dropped, not broadcast to be refused again.
+		var err error
+		if timeout, err = b.timeoutFor(ctx, req, timeout, seenHeight); err != nil {
 			return Observation{}, err
 		}
 		if sequence == 0 || attempt > 0 {
@@ -236,7 +250,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			AccountSequence: sequence,
 			AccountNumber:   accountNumber,
 			GasLimit:        b.cfg.GasLimit,
-			DeadlineHeight:  req.DeadlineHeight,
+			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
 			PayloadDigest:   payloadDigest,
 		}
@@ -263,7 +277,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			AccountSequence: sequence,
 			Fee:             fee,
 			GasPayer:        gasPayer,
-			DeadlineHeight:  req.DeadlineHeight,
+			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
 		}
 		switch {
@@ -280,6 +294,22 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			lastRejected = obs
 			sequence = 0
 			continue
+		case result.Code == CodeTxTimeoutHeight:
+			// The chain is past this bound: the same bytes are refused for
+			// ever. The next attempt signs a later bound if the window is
+			// still open; otherwise the message is dropped. The sequence was
+			// not consumed by a CheckTx refusal.
+			obs.Rejected, obs.Status = true, LifecycleRejected
+			if err := b.record(ctx, req, obs, LifecycleRejected, 0, result.Log); err != nil {
+				return obs, err
+			}
+			seenHeight = max(seenHeight, heightFromTimeoutLog(result.Log), timeout)
+			if seenHeight < windowClose(req) {
+				lastRejected = obs
+				continue
+			}
+			return obs, &DeadlinePassedError{TaskID: req.TaskID, Kind: req.Kind, DeadlineHeight: timeout,
+				WindowCloseHeight: windowClose(req), Height: seenHeight, TxHash: obs.TxHash}
 		default:
 			obs.Rejected = true
 			obs.Status = LifecycleRejected
@@ -356,6 +386,14 @@ func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req R
 		return obs, fmt.Errorf("included transaction hash mismatch")
 	}
 	obs.IncludedHeight = included.Height
+	if included.Code == CodeTxTimeoutHeight && included.Height >= windowClose(req) {
+		obs.Rejected, obs.RejectReason, obs.Status = true, included.Log, LifecycleRejected
+		if err := b.record(ctx, req, obs, LifecycleRejected, included.Height, included.Log); err != nil {
+			return obs, err
+		}
+		return obs, &DeadlinePassedError{TaskID: req.TaskID, Kind: req.Kind, DeadlineHeight: obs.DeadlineHeight,
+			WindowCloseHeight: windowClose(req), Height: included.Height, TxHash: obs.TxHash}
+	}
 	if included.Code != CodeOK {
 		obs.Rejected = true
 		obs.RejectReason = included.Log

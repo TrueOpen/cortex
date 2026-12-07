@@ -372,8 +372,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	var workloadTxFactory func(string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
 		if confirmationReader, ok := keeperClient.(txclient.KeeperConfirmationReader); ok {
+			// The broadcaster reads the chain height before it signs a
+			// transaction with a deadline, so one whose window closed is
+			// dropped instead of broadcast to be refused (txclient/deadline.go).
+			heights, _ := keeperClient.(txclient.HeightReader)
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
 				return txclient.NewBroadcaster(txclient.BroadcasterConfig{
+					Heights: heights,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit,
 					Signer: txSigner, RPC: txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport}),
