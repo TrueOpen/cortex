@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 // delivered file and order input in its store:
 //
 //	GET  /v1/health                  {"ok", "role", "model", "env_class_id", "model_id", "specs"}
+//	POST /v1/assemble                {"input_b64", "registration_hash", "work_units", "task_id", "task_type"} -> {"request"} | {"request": null, "reason"}
 //	POST /v1/generate                {"request", "input_hex"} -> the commitment of that request
 //	GET  /v1/file/<task id hex>      the delivered file (PNG / MP4)
 //	GET  /v1/opening/<task id hex>   the opening file
@@ -180,6 +182,49 @@ func (s *Service) Generate(ctx context.Context, request Request, input []byte) (
 		return ServiceCommitment{}, fmt.Errorf("the ivc service committed to request %q, not %q", commitment.RequestID, request.RequestID)
 	}
 	return commitment, nil
+}
+
+// DefaultAssembleTimeout bounds one /v1/assemble call; the caller's context
+// (the offer's accept window) is usually shorter.
+const DefaultAssembleTimeout = 5 * time.Second
+
+// Assemble asks the service's own order rules (POST /v1/assemble: the input
+// rules, the request assembly and the checker's request check) whether the
+// order's input gives a full request. It returns the service's reason when it
+// does not, "" when it does, and an error when the service could not answer
+// (which says nothing about the input).
+func (s *Service) Assemble(ctx context.Context, registrationHash string, workUnits uint64, taskType uint32, taskID string, input []byte) (string, error) {
+	payload, err := json.Marshal(struct {
+		InputB64         string `json:"input_b64"`
+		RegistrationHash string `json:"registration_hash"`
+		WorkUnits        uint64 `json:"work_units"`
+		TaskID           string `json:"task_id"`
+		TaskType         uint32 `json:"task_type"`
+	}{base64.StdEncoding.EncodeToString(input), strings.ToLower(strings.TrimPrefix(registrationHash, "0x")), workUnits,
+		strings.ToLower(strings.TrimPrefix(taskID, "0x")), taskType})
+	if err != nil {
+		return "", fmt.Errorf("encode the assemble request: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, DefaultAssembleTimeout)
+	defer cancel()
+	body, err := s.do(ctx, http.MethodPost, "/v1/assemble", bytes.NewReader(payload), maxServiceJSONBytes)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Request json.RawMessage `json:"request"`
+		Reason  *string         `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return "", fmt.Errorf("decode the ivc service assemble answer: %w", err)
+	}
+	if request := bytes.TrimSpace(answer.Request); len(request) != 0 && !bytes.Equal(request, []byte("null")) {
+		return "", nil
+	}
+	if answer.Reason == nil || strings.TrimSpace(*answer.Reason) == "" {
+		return "", errors.New("the ivc service assembled no request and gave no reason")
+	}
+	return *answer.Reason, nil
 }
 
 // File reads the delivered file of a committed task.
