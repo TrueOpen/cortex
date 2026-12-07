@@ -460,6 +460,35 @@ func (e Entry) FileRoot(request Request, file []byte, path [][32]byte) (root [32
 	return root, leaves, err
 }
 
+// CheckSpeechSampleCount is wire ANCHOR_SPEECH_GENERATION_V1 §5 item 2: a delivered WAV of a text-form entry holds
+// whole model frames (samples_per_frame) and at most the frame cap of the request's spec (max_frames). The Task
+// Builder refuses any other file, so a Worker checks it before it signs a receipt. Other entries pass.
+func (e Entry) CheckSpeechSampleCount(request Request, sampleFrames uint64) error {
+	if !e.IsSpeech() || e.Speech == nil || !isQwenForm(e.Speech.Input) {
+		return nil
+	}
+	if request.Speech == nil {
+		return errors.New("a speech entry's request carries no speech members")
+	}
+	var spec *Spec
+	for i := range e.Specs {
+		if e.Specs[i].MaxUnits == request.Speech.MaxUnits {
+			spec = &e.Specs[i]
+			break
+		}
+	}
+	switch {
+	case spec == nil:
+		return fmt.Errorf("the entry registers no spec of max_units %d", request.Speech.MaxUnits)
+	case e.SamplesPerFrame == 0 || spec.MaxFrames == 0:
+		return errors.New("a text-form speech entry registers samples_per_frame and each spec its max_frames")
+	case sampleFrames%e.SamplesPerFrame != 0 || sampleFrames/e.SamplesPerFrame > spec.MaxFrames:
+		return fmt.Errorf("a WAV of %d sample frames is not whole frames of %d within the cap of %d frames",
+			sampleFrames, e.SamplesPerFrame, spec.MaxFrames)
+	}
+	return nil
+}
+
 // checkRequestKind refuses a request whose shape is not the one its task type and entry take.
 func (e Entry) checkRequestKind(request Request, taskType TaskType) error {
 	if e.IsSpeech() != (taskType == SpeechGeneration) || e.IsSpeech() != (request.Speech != nil) {

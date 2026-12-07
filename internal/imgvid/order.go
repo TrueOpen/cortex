@@ -265,6 +265,8 @@ type Entry struct {
 	Specs        []Spec `json:"specs"`
 	// Speech is the speech block of a speech entry, which has no calls_per_step.
 	Speech *SpeechEntry `json:"speech"`
+	// SamplesPerFrame is, for a text-form speech entry, the number of sample frames one model frame decodes to.
+	SamplesPerFrame uint64 `json:"samples_per_frame"`
 }
 
 // IsSpeech reports whether the entry is a speech entry.
@@ -280,6 +282,8 @@ type Spec struct {
 	WorkUnits *uint64 `json:"work_units"`
 	// MaxUnits is the input length tier of a speech spec, which has no width, height, frames or steps.
 	MaxUnits uint64 `json:"max_units"`
+	// MaxFrames is the frame cap of a text-form speech spec: the delivered file holds at most that many model frames.
+	MaxFrames uint64 `json:"max_frames"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
