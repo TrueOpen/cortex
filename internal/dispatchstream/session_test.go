@@ -93,6 +93,30 @@ func signReject(m *taskv1.DispatchRejectV1) *taskv1.DispatchRejectV1 {
 
 func reject(tag byte) *taskv1.DispatchRejectV1 { return signReject(unsignedReject(tag)) }
 
+// openVerify is a panel-round OPEN_VERIFY signed with keyHex under generation 1.
+func openVerify(t *testing.T, tag byte, keyHex string) *nexusv1.OpenVerifyV1 {
+	t.Helper()
+	m := &nexusv1.OpenVerifyV1{
+		TaskId: h32(tag), TaskHash: h32(tag + 1), ModelId: h32(tag + 2), ProfileVersion: 1,
+		InferReceiptHash: h32(tag + 3), OutputHash: h32(tag + 4), WorkerOperatorAddress: testOperator, VerifyRound: 2,
+		Binding: &nexusv1.BuilderMessageBindingV1{ChainId: testChainID, BuilderAddress: testOperator, ServiceAuthorizationNonce: 1},
+	}
+	d, err := dispatchwire.Digest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signer.SignDigestWithPrivateKeyHex(keyHex, codec.Hash(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BuilderServiceSignature = sig
+	return m
+}
+
+func openVerifyFrame(nonce []byte, cursor uint64, m *nexusv1.OpenVerifyV1) *nexusv1.DispatchStreamFrameV1 {
+	return &nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: cursor, Message: &nexusv1.DispatchStreamFrameV1_OpenVerify{OpenVerify: m}}
+}
+
 func revokeFrame(nonce []byte, cursor uint64, m *nexusv1.DispatchRevokeV1) *nexusv1.DispatchStreamFrameV1 {
 	return &nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: cursor, Message: &nexusv1.DispatchStreamFrameV1_Revoke{Revoke: m}}
 }
@@ -493,6 +517,38 @@ func TestSession(t *testing.T) {
 		}
 		if n := len(h.handler.calls()); n != 1 {
 			t.Fatalf("handler called %d times, want 1", n)
+		}
+	})
+
+	t.Run("an identical OPEN_VERIFY after done still reaches the handler", func(t *testing.T) {
+		// The Builder sends a first panel round's OPEN_VERIFY again, byte for
+		// byte, when the chain re-freezes the round's candidate window; the
+		// Verifier must see it to hand-raise in the new window. Other repeats
+		// stay suppressed.
+		h := startSession(t, nil)
+		c, nonce := h.bind(t)
+		ov := openVerify(t, 7, builderKeyHex)
+		a := revoke(t, 1, builderKeyHex)
+		c.send(openVerifyFrame(nonce, 1, ov))
+		c.send(revokeFrame(nonce, 2, a))
+		c.send(openVerifyFrame(nonce, 3, ov))
+		c.send(revokeFrame(nonce, 4, a))
+		for want := uint64(1); want <= 4; want++ {
+			if f := c.recvSkippingKeepalive(); f.GetAck().GetAckedCursor() != want {
+				t.Fatalf("want ack %d, got %v", want, f)
+			}
+		}
+		var opens, revokes int
+		for _, f := range h.handler.calls() {
+			switch {
+			case f.GetOpenVerify() != nil:
+				opens++
+			case f.GetRevoke() != nil:
+				revokes++
+			}
+		}
+		if opens != 2 || revokes != 1 {
+			t.Fatalf("handler saw %d OPEN_VERIFY and %d revokes, want 2 and 1", opens, revokes)
 		}
 	})
 
