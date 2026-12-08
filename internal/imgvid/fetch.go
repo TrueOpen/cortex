@@ -136,7 +136,7 @@ func (m HTTPMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64
 			return m.open(ctx, base+loraRoute+sha256Hex, header)
 		}})
 	}
-	_, err := FetchLoraFile(ctx, dir, sha256Hex, maxBytes, sources)
+	_, err := FetchLoraFileRetrying(ctx, dir, sha256Hex, maxBytes, sources)
 	if err != nil && listErr != nil {
 		err = fmt.Errorf("%w (the Task Builders could not be listed: %v)", err, listErr)
 	}

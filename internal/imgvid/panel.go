@@ -186,12 +186,14 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// breaks the file rules is the checker's to refuse (REQUEST_INVALID).
 	loraDir := ""
 	if len(request.Loras) > 0 {
-		dir, release, unavailable, err := fetchLoras(ctx, task.TaskID, registry, request, material, store)
-		if err != nil {
-			return Vote{}, err
-		}
+		dir, release, unavailable, err := fetchLoras(ctx, fetchCtx, task.TaskID, registry, request, material, store)
+		// The cache is released whatever happened: a fetch that failed holds
+		// it too, and a reference never given back stops it being pruned.
 		if release != nil {
 			defer release()
+		}
+		if err != nil {
+			return Vote{}, err
 		}
 		if unavailable {
 			return Vote{Verdict: OpeningUnavailable}, nil
@@ -251,11 +253,12 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	return PanelVote(result, task.Positions, request.Steps)
 }
 
-// fetchLoras obtains the request's LoRA files into the task's LoRA directory.
-// unavailable is true when a file could not be obtained from any source; an
-// error is the member's own failure (no LoRA support, its disk, a cancelled
-// ctx), which is no vote at all.
-func fetchLoras(ctx context.Context, taskID string, registry Registry, request Request, material Material, store Store) (dir string, release func(), unavailable bool, err error) {
+// fetchLoras obtains the request's LoRA files into the task's LoRA directory,
+// under fetchCtx. unavailable is true when a file could not be obtained from
+// any source by the fetch deadline (fetchCtx's); an error is the member's own
+// failure (no LoRA support, its disk, ctx itself ending), which is no vote at
+// all. release, when not nil, must be called whatever the outcome.
+func fetchLoras(ctx, fetchCtx context.Context, taskID string, registry Registry, request Request, material Material, store Store) (dir string, release func(), unavailable bool, err error) {
 	source, ok := material.(LoraMaterial)
 	if !ok {
 		return "", nil, false, errors.New("the request names LoRA files and this member's material source cannot fetch them")
@@ -277,12 +280,19 @@ func fetchLoras(ctx context.Context, taskID string, registry Registry, request R
 	}
 	release = func() { loraStore.ReleaseLoraDir(taskID) }
 	for _, lora := range request.Loras {
-		err := source.Lora(ctx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, dir)
+		err := source.Lora(fetchCtx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, dir)
+		var local *localIOError
 		switch {
 		case err == nil:
+		case errors.As(err, &local):
+			return "", release, false, err
+		case errors.Is(err, ErrLoraUnavailable):
+			return "", release, true, nil
 		case ctx.Err() != nil:
 			return "", release, false, ctx.Err()
-		case errors.Is(err, ErrLoraUnavailable):
+		case fetchCtx.Err() != nil:
+			// The fetch deadline passed with the file not served: the Worker
+			// (the last source) did not serve what it used in time.
 			return "", release, true, nil
 		default:
 			return "", release, false, err
