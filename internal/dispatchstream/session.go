@@ -682,6 +682,19 @@ func (s *Session) handleFrame(ctx context.Context, c *conn, envelope []byte) (bu
 	if err != nil {
 		return false, err
 	}
+	// OPEN_VERIFY names no candidate window. When the chain re-freezes the
+	// window of a first panel round that could not form (node v0.6.9), the
+	// Builder sends the round's OPEN_VERIFY again with the same bytes so the
+	// node hand-raises in the new window; the hand-raiser tells a new window
+	// from a repeat by reading the chain. Suppressing the repeat here left
+	// every Verifier that had seen the first one out of the new window (devnet
+	// 2026-12-08, task c6a7641f). Both OPEN_VERIFY handlers are idempotent
+	// (the panel hand-raiser per window, the round-1 inbox per Builder), so a
+	// repeat is always handed over.
+	if done && v == variantOpenVerify {
+		s.cfg.Logger.Info("OPEN_VERIFY received again; handing it to the Verifier (a re-frozen panel window repeats it)", "cursor", cursor)
+		done = false
+	}
 	if done {
 		s.cfg.Logger.Debug("dispatch frame already handled; acking replay", "variant", v, "cursor", cursor)
 	} else {

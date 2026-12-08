@@ -49,6 +49,10 @@ func (d *Dispatcher) HandleInputResponse(ctx context.Context, builder string, r 
 	if rec.Builder != builder {
 		return fmt.Errorf("dispatch input for ticket %s from %s, which did not dispatch it", ticket, builder)
 	}
+	if rec.State == layout.DispatchOffered {
+		// An offer-stage read: the input is checked before the accept.
+		return d.offerInputChunk(rec, r)
+	}
 	if !rec.State.HoldsDuty() || rec.InputCommitted {
 		d.cfg.Logger.Debug("dispatch input ignored", "ticket", ticket.String(), "state", rec.State, "committed", rec.InputCommitted)
 		return nil
@@ -101,6 +105,12 @@ func (d *Dispatcher) commitInput(ctx context.Context, rec layout.DispatchRecord)
 		}
 		return fmt.Errorf("input for ticket %s does not match input_hash/input_size_bytes; discarded", rec.TicketHash)
 	}
+	return d.commitVerifiedInput(ctx, rec, input)
+}
+
+// commitVerifiedInput publishes input, already checked against input_hash and
+// input_size_bytes, under the task hash and starts the inference.
+func (d *Dispatcher) commitVerifiedInput(ctx context.Context, rec layout.DispatchRecord, input []byte) error {
 	so := &taskv1.SignedOrderV2{}
 	if err := proto.Unmarshal(rec.SignedOrder, so); err != nil {
 		return fmt.Errorf("stored order: %w", err)

@@ -82,7 +82,7 @@ func TestDiffusionPanelMaterial(t *testing.T) {
 	put(good, builderclient.DataKindInput, input, facts.InputHash)
 	put(good, builderclient.DataKindOutput, delivered, facts.OutputHash)
 	material := DiffusionPanelMaterial{Chain: staticOrderChain{facts: facts}, Builders: staticTaskBuilders{hrBuilderA},
-		Endpoints: echoingEndpoints{}, TaskData: good, Auth: auth}.Material(facts.TaskID, "", "")
+		Endpoints: echoingEndpoints{}, TaskData: good, Auth: auth}.Material(facts.TaskID, "", "", "")
 	ctx := context.Background()
 	if got, err := material.Input(ctx); err != nil || !bytes.Equal(got, input) {
 		t.Fatalf("input: %q %v", got, err)
@@ -96,7 +96,7 @@ func TestDiffusionPanelMaterial(t *testing.T) {
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(input) }))
 	defer worker.Close()
 	empty := DiffusionPanelMaterial{Chain: staticOrderChain{facts: facts}, Builders: staticTaskBuilders{hrBuilderA, hrBuilderB},
-		Endpoints: echoingEndpoints{}, TaskData: builderclient.NewFakeClient(), Auth: auth}.Material(facts.TaskID, "", worker.URL+"/input/"+facts.TaskID)
+		Endpoints: echoingEndpoints{}, TaskData: builderclient.NewFakeClient(), Auth: auth}.Material(facts.TaskID, "", "", worker.URL+"/input/"+facts.TaskID)
 	if got, err := empty.Input(ctx); err != nil || !bytes.Equal(got, input) {
 		t.Fatalf("input from the Worker: %q %v", got, err)
 	}
@@ -107,7 +107,7 @@ func TestDiffusionPanelMaterial(t *testing.T) {
 	wrong := builderclient.NewFakeClient()
 	put(wrong, builderclient.DataKindOutput, []byte("other"), facts.OutputHash)
 	bad := DiffusionPanelMaterial{Chain: staticOrderChain{facts: facts}, Builders: staticTaskBuilders{hrBuilderA},
-		Endpoints: echoingEndpoints{}, TaskData: wrong, Auth: auth}.Material(facts.TaskID, "", "")
+		Endpoints: echoingEndpoints{}, TaskData: wrong, Auth: auth}.Material(facts.TaskID, "", "", "")
 	if _, err := bad.Delivered(ctx); err == nil {
 		t.Fatal("a delivered file of other bytes was returned")
 	}

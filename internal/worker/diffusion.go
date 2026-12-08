@@ -39,6 +39,15 @@ type DiffusionTask struct {
 	SessionID  string
 	Input      []byte
 	Generation nodewire.GenerationContext
+	// InferDeadlineHeight is the height the receipt must land by: the
+	// dispatch record's infer_deadline_height once the record is known
+	// (InferDeadlineRecorded), before that the task's current bound.
+	InferDeadlineHeight uint64
+	// InferDeadlineRecorded says InferDeadlineHeight is the recorded infer
+	// deadline. Only then does it bound a generate call: before the record
+	// lands the task's bound is the shorter wait for the record, which a
+	// generation may outlast.
+	InferDeadlineRecorded bool
 }
 
 // WorkUnits is the order's W: generation_params.max_output_tokens.
@@ -72,8 +81,11 @@ func diffusionMediaType(taskType uint32) (string, error) {
 		return "image/png", nil
 	case 7:
 		return "video/mp4", nil
+	case 8:
+		// wire ANCHOR_SPEECH_GENERATION_V1 section 5.
+		return "audio/wav", nil
 	}
-	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION or VIDEO_GENERATION", taskType)
+	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION, VIDEO_GENERATION or SPEECH_GENERATION", taskType)
 }
 
 // HandleDiffusionAssignment runs one task of a diffusion profile through
@@ -110,7 +122,7 @@ func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclien
 		return InferResult{}, err
 	}
 	if generation == nil || !nodewire.IsDiffusionTaskType(generation.TaskType) {
-		return InferResult{}, fmt.Errorf("a diffusion task must be IMAGE_GENERATION or VIDEO_GENERATION")
+		return InferResult{}, fmt.Errorf("a diffusion task must be IMAGE_GENERATION, VIDEO_GENERATION or SPEECH_GENERATION")
 	}
 	mediaType, err := diffusionMediaType(generation.TaskType)
 	if err != nil {
@@ -119,7 +131,11 @@ func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclien
 	if len(event.Input) == 0 {
 		return InferResult{}, errors.New("the order input is not committed for this task")
 	}
-	task := DiffusionTask{TaskID: event.TaskID, SessionID: event.SessionID, Input: event.Input, Generation: *generation}
+	task := DiffusionTask{TaskID: event.TaskID, SessionID: event.SessionID, Input: event.Input, Generation: *generation,
+		InferDeadlineHeight: event.InferDeadlineHeight}
+	if state, err := w.deliveryState(ctx, event); err == nil && !state.Paused && state.InferDeadlineHeight != 0 {
+		task.InferDeadlineHeight, task.InferDeadlineRecorded = state.InferDeadlineHeight, true
+	}
 	generatedAt := time.Now()
 	delivery, err := generator.GenerateDiffusion(ctx, task)
 	if err != nil {

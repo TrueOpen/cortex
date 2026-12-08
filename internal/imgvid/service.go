@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 // delivered file and order input in its store:
 //
 //	GET  /v1/health                  {"ok", "role", "model", "env_class_id", "model_id", "specs"}
+//	POST /v1/assemble                {"input_b64", "registration_hash", "work_units", "task_id", "task_type"} -> {"request"} | {"request": null, "reason"}
 //	POST /v1/generate                {"request", "input_hex"} -> the commitment of that request
 //	GET  /v1/file/<task id hex>      the delivered file (PNG / MP4)
 //	GET  /v1/opening/<task id hex>   the opening file
@@ -38,8 +40,10 @@ type Service struct {
 	// the per-call timeouts below bound every call instead, because a
 	// generation and a small health read need very different bounds.
 	Client *http.Client
-	// GenerateTimeout bounds one /v1/generate call: the batch wait, the
-	// generation and the encoding. Zero means DefaultGenerateTimeout.
+	// GenerateTimeout bounds one Generate call: the batch wait, the
+	// generation and the encoding. Zero means DefaultGenerateTimeout. A
+	// Worker bounds each order by its W instead (GenerateTimeouts,
+	// GenerateWithTimeout).
 	GenerateTimeout time.Duration
 	// FetchTimeout bounds one GET. Zero means DefaultFetchTimeout.
 	FetchTimeout time.Duration
@@ -51,8 +55,8 @@ type Service struct {
 }
 
 const (
-	// DefaultGenerateTimeout leaves room for the batch wait and the largest
-	// registered spec; the inference deadline still bounds the task.
+	// DefaultGenerateTimeout is the bound of a Generate call that names no
+	// other; the inference deadline still bounds the task.
 	DefaultGenerateTimeout = 30 * time.Minute
 	// DefaultFetchTimeout bounds one read of a stored file.
 	DefaultFetchTimeout = 10 * time.Minute
@@ -78,8 +82,23 @@ func (e *ServiceError) Error() string {
 	return fmt.Sprintf("ivc service %s answered %d: %s", e.Path, e.Status, e.Message)
 }
 
-// Temporary reports whether asking again may succeed.
-func (e *ServiceError) Temporary() bool { return e.Status >= 500 }
+// Temporary reports whether asking again may succeed: a 5xx, or the 409
+// lora_unavailable of a generate call whose LoRA file the service does not
+// find in its directory yet (wire ANCHOR_DIFFUSION_LORA_V1 section 5.3).
+func (e *ServiceError) Temporary() bool {
+	return e.Status >= 500 || (e.Status == http.StatusConflict && e.Message == ServiceLoraUnavailable)
+}
+
+// ServiceLoraUnavailable is the service's error for a request whose LoRA file
+// is not in its LoRA directory.
+const ServiceLoraUnavailable = "lora_unavailable"
+
+// IsLoraUnavailable reports whether err is the service's 409 lora_unavailable: a
+// LoRA file the request names is not in the service's LoRA directory.
+func IsLoraUnavailable(err error) bool {
+	var service *ServiceError
+	return errors.As(err, &service) && service.Status == http.StatusConflict && service.Message == ServiceLoraUnavailable
+}
 
 // IsServiceRefusal reports whether err is the service refusing the request
 // itself (a 4xx), which asking again cannot change.
@@ -138,6 +157,16 @@ func (s *Service) Health(ctx context.Context) (ServiceHealth, error) {
 // the request itself and keeps the input with the opening, so the Worker can
 // serve it behind anchor_commit_uri for as long as the audit lasts.
 func (s *Service) Generate(ctx context.Context, request Request, input []byte) (ServiceCommitment, error) {
+	return s.GenerateWithTimeout(ctx, request, input, orDefault(s.GenerateTimeout, DefaultGenerateTimeout))
+}
+
+// GenerateWithTimeout is Generate bounded by timeout instead of the service's
+// fixed bound: a Worker passes GenerateTimeouts.For(W), capped by the time left
+// to the task's inference deadline.
+func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, input []byte, timeout time.Duration) (ServiceCommitment, error) {
+	if timeout <= 0 {
+		timeout = orDefault(s.GenerateTimeout, DefaultGenerateTimeout)
+	}
 	if !isLowerHex(request.RequestID) || len(request.RequestID) != RequestIDSize {
 		return ServiceCommitment{}, fmt.Errorf("request_id must be %d lowercase hex characters", RequestIDSize)
 	}
@@ -151,7 +180,7 @@ func (s *Service) Generate(ctx context.Context, request Request, input []byte) (
 	if err != nil {
 		return ServiceCommitment{}, fmt.Errorf("encode the generate request: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, orDefault(s.GenerateTimeout, DefaultGenerateTimeout))
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	body, err := s.do(ctx, http.MethodPost, "/v1/generate", bytes.NewReader(payload), maxServiceJSONBytes)
 	if err != nil {
@@ -165,6 +194,49 @@ func (s *Service) Generate(ctx context.Context, request Request, input []byte) (
 		return ServiceCommitment{}, fmt.Errorf("the ivc service committed to request %q, not %q", commitment.RequestID, request.RequestID)
 	}
 	return commitment, nil
+}
+
+// DefaultAssembleTimeout bounds one /v1/assemble call; the caller's context
+// (the offer's accept window) is usually shorter.
+const DefaultAssembleTimeout = 5 * time.Second
+
+// Assemble asks the service's own order rules (POST /v1/assemble: the input
+// rules, the request assembly and the checker's request check) whether the
+// order's input gives a full request. It returns the service's reason when it
+// does not, "" when it does, and an error when the service could not answer
+// (which says nothing about the input).
+func (s *Service) Assemble(ctx context.Context, registrationHash string, workUnits uint64, taskType uint32, taskID string, input []byte) (string, error) {
+	payload, err := json.Marshal(struct {
+		InputB64         string `json:"input_b64"`
+		RegistrationHash string `json:"registration_hash"`
+		WorkUnits        uint64 `json:"work_units"`
+		TaskID           string `json:"task_id"`
+		TaskType         uint32 `json:"task_type"`
+	}{base64.StdEncoding.EncodeToString(input), strings.ToLower(strings.TrimPrefix(registrationHash, "0x")), workUnits,
+		strings.ToLower(strings.TrimPrefix(taskID, "0x")), taskType})
+	if err != nil {
+		return "", fmt.Errorf("encode the assemble request: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, DefaultAssembleTimeout)
+	defer cancel()
+	body, err := s.do(ctx, http.MethodPost, "/v1/assemble", bytes.NewReader(payload), maxServiceJSONBytes)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Request json.RawMessage `json:"request"`
+		Reason  *string         `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return "", fmt.Errorf("decode the ivc service assemble answer: %w", err)
+	}
+	if request := bytes.TrimSpace(answer.Request); len(request) != 0 && !bytes.Equal(request, []byte("null")) {
+		return "", nil
+	}
+	if answer.Reason == nil || strings.TrimSpace(*answer.Reason) == "" {
+		return "", errors.New("the ivc service assembled no request and gave no reason")
+	}
+	return *answer.Reason, nil
 }
 
 // File reads the delivered file of a committed task.
@@ -279,8 +351,8 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	if err != nil {
 		return Generated{}, err
 	}
-	if (request.Frames == nil) != (taskType == ImageGeneration) {
-		return Generated{}, fmt.Errorf("a %s request has frames=%v", taskType, request.Frames)
+	if err := entry.checkRequestKind(request, taskType); err != nil {
+		return Generated{}, err
 	}
 	if c.MediaType != mediaType {
 		return Generated{}, fmt.Errorf("the service delivered %q for a %s task, want %q", c.MediaType, taskType, mediaType)
@@ -292,13 +364,6 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	}
 	if len(file) == 0 {
 		return Generated{}, errors.New("the delivered file is empty")
-	}
-	leaves, err := LeafCount(request.Steps, entry.CallsPerStep)
-	if err != nil {
-		return Generated{}, err
-	}
-	if c.NLeaves != leaves {
-		return Generated{}, fmt.Errorf("the commitment has %d leaves, the registry places %d", c.NLeaves, leaves)
 	}
 	root, err := hash32(c.Root)
 	if err != nil {
@@ -325,9 +390,23 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 		}
 		path = append(path, node)
 	}
-	rebuilt, err := RootFromFilePath(request.RequestID, file, request.Steps, entry.CallsPerStep, path)
+	rebuilt, leaves, err := entry.FileRoot(request, file, path)
 	if err != nil {
 		return Generated{}, err
+	}
+	if entry.IsSpeech() {
+		// The Task Builder refuses a text-form WAV that is not whole frames within the spec's cap (§5); catching it
+		// here keeps the Worker from signing a receipt for a file no Builder takes.
+		frames, err := CanonicalWAVFrames(file, entry.Speech.Channels, entry.Speech.SampleRate)
+		if err != nil {
+			return Generated{}, err
+		}
+		if err := entry.CheckSpeechSampleCount(request, frames); err != nil {
+			return Generated{}, err
+		}
+	}
+	if c.NLeaves != leaves {
+		return Generated{}, fmt.Errorf("the commitment has %d leaves, the registry places %d", c.NLeaves, leaves)
 	}
 	if rebuilt != root {
 		return Generated{}, fmt.Errorf("the audit path rebuilds %x, not the committed root %s", rebuilt, c.Root)

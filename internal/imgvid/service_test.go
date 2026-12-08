@@ -274,3 +274,46 @@ func TestServiceCommitmentDelivery(t *testing.T) {
 		})
 	}
 }
+
+// Assemble asks the service's own rules about an input: a request means none
+// of them refuse it, a null request names the reason, and an answer that is
+// neither, or no answer, says nothing about the input.
+func TestServiceAssemble(t *testing.T) {
+	var body map[string]any
+	answer := `{"request": {"model": "image-a"}}`
+	status := 200
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/assemble" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(answer))
+	}))
+	defer server.Close()
+	s := &Service{BaseURL: server.URL}
+	ctx := context.Background()
+	reason, err := s.Assemble(ctx, "0xAB", 420, 5, "0x"+strings.Repeat("Cd", 32), []byte("in"))
+	if err != nil || reason != "" {
+		t.Fatalf("accepted input: %q %v", reason, err)
+	}
+	if body["input_b64"] != "aW4=" || body["registration_hash"] != "ab" || body["work_units"] != float64(420) || body["task_type"] != float64(5) ||
+		body["task_id"] != strings.Repeat("cd", 32) {
+		t.Fatalf("body = %v", body)
+	}
+	answer = `{"request": null, "reason": "reference_png"}`
+	if reason, err := s.Assemble(ctx, "ab", 420, 5, strings.Repeat("cd", 32), []byte("in")); err != nil || reason != "reference_png" {
+		t.Fatalf("refused input: %q %v", reason, err)
+	}
+	for _, a := range []string{`{"request": null}`, `not json`} {
+		answer = a
+		if _, err := s.Assemble(ctx, "ab", 420, 5, strings.Repeat("cd", 32), []byte("in")); err == nil {
+			t.Fatalf("answer %s: no error", a)
+		}
+	}
+	answer, status = `{"error":"boom"}`, 500
+	if _, err := s.Assemble(ctx, "ab", 420, 5, strings.Repeat("cd", 32), []byte("in")); err == nil {
+		t.Fatal("a 500 is no answer")
+	}
+}

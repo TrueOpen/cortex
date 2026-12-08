@@ -28,6 +28,16 @@ type NodeState struct {
 	DispatchAnswers   []DispatchAnswerRow
 	// AnchorAdmission is nil unless dispatch.anchor_admission.file is set.
 	AnchorAdmission *AnchorAdmissionState
+	// PanelDuties is nil unless the audit capability is on.
+	PanelDuties *PanelDutiesState
+}
+
+// PanelDutiesState is the audit capability's open panel duties against
+// verifier.audit.max_open_panel_duties, and how many panel hand-raises were
+// held back at that limit since the process started.
+type PanelDutiesState struct {
+	Open, Max         int
+	SkippedHandraises uint64
 }
 
 // AnchorAdmissionState is the ADR-0040 admission gate: whether the anchor
@@ -80,6 +90,9 @@ var (
 	anchorReservedDesc  = prometheus.NewDesc("cortex_anchor_admission_reserved_slots", "Audit slots held by accepted tickets the sidecar does not account for yet.", nil, nil)
 	anchorFreeDesc      = prometheus.NewDesc("cortex_anchor_admission_free_slots", "Audit slots not held: what the node may still accept under a Profile requiring WORKER_ANCHOR_OPENING.", nil, nil)
 	scrapeErrorDesc     = prometheus.NewDesc("cortex_node_state_scrape_error", "The node state could not be read.", nil, nil)
+	panelOpenDesc       = prometheus.NewDesc("cortex_panel_open_duties", "Open panel duties: assigned rounds not committed yet plus hand-raised rounds not drawn yet; absent when the audit capability is off.", nil, nil)
+	panelMaxDesc        = prometheus.NewDesc("cortex_panel_max_open_duties", "verifier.audit.max_open_panel_duties in effect.", nil, nil)
+	panelSkippedDesc    = prometheus.NewDesc("cortex_panel_handraises_held_back_total", "Panel rounds whose hand-raise was held back because the open panel duties were at capacity, since process start.", nil, nil)
 )
 
 // NewMetricsHandler serves the node state together with the standard Go runtime
@@ -101,7 +114,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc} {
 		ch <- desc
 	}
 }
@@ -155,6 +168,11 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 			gauge(anchorReservedDesc, float64(a.Reserved))
 			gauge(anchorFreeDesc, float64(a.Free))
 		}
+	}
+	if p := state.PanelDuties; p != nil {
+		gauge(panelOpenDesc, float64(p.Open))
+		gauge(panelMaxDesc, float64(p.Max))
+		ch <- prometheus.MustNewConstMetric(panelSkippedDesc, prometheus.CounterValue, float64(p.SkippedHandraises))
 	}
 }
 

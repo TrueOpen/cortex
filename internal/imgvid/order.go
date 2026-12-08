@@ -23,6 +23,8 @@ type TaskType uint8
 const (
 	ImageGeneration TaskType = iota + 1
 	VideoGeneration
+	// SpeechGeneration is served by a registry entry of kind "speech" (wire ANCHOR_SPEECH_GENERATION_V1).
+	SpeechGeneration
 )
 
 func (t TaskType) String() string {
@@ -31,6 +33,8 @@ func (t TaskType) String() string {
 		return "IMAGE_GENERATION"
 	case VideoGeneration:
 		return "VIDEO_GENERATION"
+	case SpeechGeneration:
+		return "SPEECH_GENERATION"
 	}
 	return fmt.Sprintf("TaskType(%d)", uint8(t))
 }
@@ -75,6 +79,9 @@ var (
 func ParseInput(raw []byte) (Input, error) {
 	if !utf8.Valid(raw) {
 		return Input{}, &InputError{ReasonInvalidUTF8}
+	}
+	if jsonTooDeep(raw) {
+		return Input{}, &InputError{ReasonNotJSON}
 	}
 	// One JSON value and nothing else: a byte order mark, trailing data, a syntax error, a control character in a
 	// string, NaN or Infinity all land here.
@@ -254,9 +261,22 @@ const RegistryFormat = "ivc-registry-1"
 
 // Entry is the part of a registry entry read outside the checker (§3).
 type Entry struct {
+	// Kind is "image", "video" or "speech". An entry without one is an image or video entry, told apart by its
+	// specs' frames, as before the member existed.
+	Kind         string `json:"kind"`
 	CallsPerStep uint64 `json:"calls_per_step"`
 	Specs        []Spec `json:"specs"`
+	// Speech is the speech block of a speech entry, which has no calls_per_step.
+	Speech *SpeechEntry `json:"speech"`
+	// OrderInput is the order_input block of an entry whose orders carry reference images
+	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
+	OrderInput *OrderInputSpec `json:"order_input"`
+	// SamplesPerFrame is, for a text-form speech entry, the number of sample frames one model frame decodes to.
+	SamplesPerFrame uint64 `json:"samples_per_frame"`
 }
+
+// IsSpeech reports whether the entry is a speech entry.
+func (e Entry) IsSpeech() bool { return e.Kind == KindSpeech }
 
 // Spec is one registered size. A spec without work_units is not open, and frames is null for an image.
 type Spec struct {
@@ -266,6 +286,14 @@ type Spec struct {
 	Steps     uint64  `json:"steps"`
 	BatchCap  uint64  `json:"batch_cap"`
 	WorkUnits *uint64 `json:"work_units"`
+	// MaxUnits is the input length tier of a speech spec, which has no width, height, frames or steps.
+	MaxUnits uint64 `json:"max_units"`
+	// References is how many reference images an order for this spec takes (order_input entries only).
+	References uint64 `json:"references"`
+	// Loras is how many LoRA files an order for this spec names (entries with an order_input.lora block only).
+	Loras uint64 `json:"loras"`
+	// MaxFrames is the frame cap of a text-form speech spec: the delivered file holds at most that many model frames.
+	MaxFrames uint64 `json:"max_frames"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -321,8 +349,19 @@ func (r Registry) Entry(name string) (Entry, error) {
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return Entry{}, fmt.Errorf("decode entry %q: %w", name, err)
 	}
+	if entry.IsSpeech() {
+		if err := entry.Speech.validate(); err != nil {
+			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
+		}
+		return entry, nil
+	}
 	if entry.CallsPerStep == 0 {
 		return Entry{}, fmt.Errorf("entry %q registers no calls_per_step", name)
+	}
+	if entry.OrderInput != nil {
+		if err := entry.OrderInput.validate(); err != nil {
+			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
+		}
 	}
 	return entry, nil
 }
@@ -339,6 +378,16 @@ func (e Entry) SpecForWorkUnits(workUnits uint64, taskType TaskType) (Spec, erro
 	}
 	if len(hits) != 1 {
 		return Spec{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	if e.IsSpeech() || taskType == SpeechGeneration {
+		// A speech order is served by a speech entry and by nothing else.
+		if !e.IsSpeech() || taskType != SpeechGeneration {
+			return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
+		}
+		if hits[0].MaxUnits == 0 {
+			return Spec{}, fmt.Errorf("speech spec of W=%d registers no max_units", workUnits)
+		}
+		return hits[0], nil
 	}
 	if hits[0].TaskType() != taskType {
 		return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
@@ -362,17 +411,27 @@ const (
 
 // Request is the full checker request of §4.3. Nothing of it but the four input members comes from the input, and
 // it is never hashed, so its JSON form is free; only these values matter.
+//
+// A speech request (wire ANCHOR_SPEECH_GENERATION_V1 §4) has Speech set and carries model, max_units, request_id,
+// phonemes, voice and seed instead; MarshalJSON writes the shape of the request's kind.
 type Request struct {
-	Model          string  `json:"model"`
-	Width          uint64  `json:"width"`
-	Height         uint64  `json:"height"`
-	Frames         *uint64 `json:"frames"`
-	Steps          uint64  `json:"steps"`
-	RequestID      string  `json:"request_id"`
-	Prompt         string  `json:"prompt"`
-	NegativePrompt string  `json:"negative_prompt"`
-	Seed           uint64  `json:"seed"`
-	Guidance       float64 `json:"guidance"`
+	Model          string
+	Width          uint64
+	Height         uint64
+	Frames         *uint64
+	Steps          uint64
+	RequestID      string
+	Prompt         string
+	NegativePrompt string
+	Seed           uint64
+	Guidance       float64
+	Speech         *SpeechRequest
+	// ReferenceImages are the input's base64 reference images, in order; non-nil exactly for an entry with an
+	// order_input block (the request then carries the member, also when it is empty).
+	ReferenceImages []string
+	// Loras is the input's LoRA list, unchanged and in order (wire ANCHOR_DIFFUSION_LORA_V1 section 4); non-nil
+	// exactly for an entry with an order_input.lora block.
+	Loras []LoraRef
 }
 
 // AssembleRequest builds the request the SDK, the Builders, the Worker and every panel member hand to the step
@@ -407,6 +466,38 @@ func slicesContains(list []string, want string) bool {
 	for _, item := range list {
 		if item == want {
 			return true
+		}
+	}
+	return false
+}
+
+// MaxJSONDepth is the deepest nesting of objects and arrays an order input may have; deeper is not_json, as the
+// Task Builder (nexus maxJSONDepth) and the checker rule it.
+const MaxJSONDepth = 64
+
+// jsonTooDeep reports whether raw nests objects and arrays more than MaxJSONDepth deep, counting brackets outside
+// strings. It runs before any decoding, so a deeply nested input is refused for the same reason everywhere.
+func jsonTooDeep(raw []byte) bool {
+	depth, inString, escaped := 0, false, false
+	for _, c := range raw {
+		switch {
+		case inString:
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '{' || c == '[':
+			if depth++; depth > MaxJSONDepth {
+				return true
+			}
+		case c == '}' || c == ']':
+			depth--
 		}
 	}
 	return false

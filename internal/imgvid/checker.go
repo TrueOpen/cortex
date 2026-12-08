@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // Checker runs the step checker, `ivc`, as a child process. Cortex never
@@ -37,6 +38,10 @@ type Checker struct {
 	// Worker's durable evidence until an audit ends, so it is never a temp dir
 	// the operating system may clear.
 	WorkDir string
+	// Estimate is how long one run takes for an order's W, which a panel
+	// member keeps back from the fetch of the material and checks against the
+	// commit phase before it raises its hand. Zero fields take the defaults.
+	Estimate CheckEstimate
 	// Run executes the checker. Tests replace it; it is never nil in
 	// production because New fills it in.
 	Run func(ctx context.Context, program string, args []string) (stdout []byte, exitCode int, err error)
@@ -47,11 +52,31 @@ func NewChecker(program string, prefix []string, registryDir, workDir string) *C
 	return &Checker{Program: program, Prefix: prefix, RegistryDir: registryDir, WorkDir: workDir, Run: runProcess}
 }
 
+// DeadlineEnv is the environment variable a checker run is given when its
+// context has a deadline: the Unix time in seconds by which it is killed. A
+// wrapper that waits for a shared GPU lock can bound its wait with it (flock
+// -w) and exit instead of starting work that cannot finish in time.
+const DeadlineEnv = "CORTEX_CHECKER_DEADLINE_UNIX"
+
+// checkerWaitDelay bounds how long Wait keeps reading the output of a
+// checker whose process group was killed.
+const checkerWaitDelay = 10 * time.Second
+
 func runProcess(ctx context.Context, program string, args []string) ([]byte, int, error) {
 	cmd := exec.CommandContext(ctx, program, args...)
+	killProcessGroup(cmd)
+	cmd.WaitDelay = checkerWaitDelay
+	if deadline, ok := ctx.Deadline(); ok {
+		cmd.Env = append(os.Environ(), DeadlineEnv+"="+strconv.FormatInt(deadline.Unix(), 10))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		// Killed for the deadline or a shutdown: whatever it printed is not a
+		// verdict, whatever its exit status.
+		return nil, -1, fmt.Errorf("run %s: %w (stderr: %s)", program, ctxErr, trim(stderr.String()))
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		// A non-zero exit is part of the protocol, not a failure to run: the
@@ -131,7 +156,7 @@ func (c *Checker) Generate(ctx context.Context, model string, requests []Request
 // root (§4.4). The path is checked against the root here rather than trusted:
 // a Builder that refuses it fails the whole delivery, so it is better caught
 // before the upload.
-func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []byte, steps, callsPerStep uint64) ([][32]byte, error) {
+func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []byte, entry Entry, request Request) ([][32]byte, error) {
 	stdout, err := c.run(ctx, "proof", "--commit", commitment.Commit)
 	if err != nil {
 		return nil, err
@@ -160,9 +185,15 @@ func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []by
 		copy(node[:], raw)
 		path = append(path, node)
 	}
-	root, err := RootFromFilePath(commitment.RequestID, file, steps, callsPerStep, path)
+	if request.RequestID != commitment.RequestID {
+		return nil, fmt.Errorf("the commitment is for request %s, not %s", commitment.RequestID, request.RequestID)
+	}
+	root, leaves, err := entry.FileRoot(request, file, path)
 	if err != nil {
 		return nil, err
+	}
+	if answer.NLeaves != leaves || answer.Index != leaves-1 {
+		return nil, fmt.Errorf("the file proof places leaf %d of %d, the contract places %d of %d", answer.Index, answer.NLeaves, leaves-1, leaves)
 	}
 	if hex.EncodeToString(root[:]) != commitment.Root {
 		return nil, fmt.Errorf("the file proof rebuilds %x, not the committed root %s", root, commitment.Root)
@@ -183,6 +214,13 @@ type VerifyTask struct {
 	ReceiptFileSHA string   `json:"receipt_file_sha,omitempty"`
 	Steps          []uint64 `json:"steps"`
 	Label          string   `json:"label,omitempty"`
+	// LoraDir is the member's directory holding every LoRA file the request
+	// names as <sha256>.safetensors, each already checked against its name
+	// (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4); empty for a request without
+	// LoRAs. A file missing there is the checker's ABSTAIN
+	// opening_unavailable, a file breaking the format its
+	// request_not_registered.
+	LoraDir string `json:"lora_dir,omitempty"`
 }
 
 // VerifyResult is one row of the checker's verdict output.
@@ -214,14 +252,33 @@ func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (Ve
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	var result VerifyResult
-	if err := json.Unmarshal(lastJSONLine(stdout), &result); err != nil {
+	result, err := decodeVerdict(stdout)
+	if err != nil {
 		return VerifyResult{}, fmt.Errorf("decode the checker's verdict: %w", err)
 	}
 	if result.RequestID != task.Request.RequestID {
 		return VerifyResult{}, fmt.Errorf("the checker answered for request %q, not %q", result.RequestID, task.Request.RequestID)
 	}
 	return result, nil
+}
+
+// decodeVerdict reads the verdict of the one task a verify run was given. The
+// image and video checker prints one JSON object per task on its own line, so
+// the last line is the answer; a checker that prints its rows as one JSON
+// array instead (over several lines or one) is read as that array's only row.
+func decodeVerdict(stdout []byte) (VerifyResult, error) {
+	var result VerifyResult
+	lineErr := json.Unmarshal(lastJSONLine(stdout), &result)
+	if lineErr == nil {
+		return result, nil
+	}
+	if start := bytes.LastIndex(stdout, []byte("\n[")); start >= 0 || bytes.HasPrefix(bytes.TrimSpace(stdout), []byte("[")) {
+		var rows []VerifyResult
+		if json.Unmarshal(bytes.TrimSpace(stdout[start+1:]), &rows) == nil && len(rows) == 1 {
+			return rows[0], nil
+		}
+	}
+	return VerifyResult{}, lineErr
 }
 
 // run invokes one subcommand. Exit code 2 is the start-up environment

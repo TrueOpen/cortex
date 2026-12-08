@@ -200,7 +200,7 @@ func closedButFrozenVerifierWindow(t testing.TB) *httptest.Server {
 		Window: &taskv1.VerifierCandidateWindowState{
 			SchemaVersion: 1, TaskId: rawTaskID, VerifyRound: 1, Status: 2,
 			InferReceiptHash: []byte(strings.Repeat("r", 32)), CandidatePoolSnapshotId: []byte(strings.Repeat("s", 32)),
-			HandraiseCloseHeight: 581,
+			HandraiseCloseHeight: 581, AssignmentDeadlineHeight: 590,
 		},
 		Members: []*taskv1.VerifierCandidateWindowMemberState{{
 			SchemaVersion: 1, TaskId: rawTaskID, VerifyRound: 1, Slot: 3, SlotVersion: 7,
@@ -224,8 +224,8 @@ func TestFrozenVerifierWindowMemberAnswersAfterTheHandraiseIntervalClosed(t *tes
 	// The close height is still what the handraise expiry was, and the receipt
 	// hash still comes from the window rather than the caller -- dropping the
 	// gate must not drop the values the verify path reconciles against Keeper.
-	if member.ExpiryHeight != 581 {
-		t.Fatalf("ExpiryHeight = %d, want the frozen handraise close height 581", member.ExpiryHeight)
+	if member.ExpiryHeight != 581 || member.AssignmentDeadlineHeight != 590 {
+		t.Fatalf("ExpiryHeight = %d, AssignmentDeadlineHeight = %d, want the frozen handraise close height 581 and the window's assignment deadline 590", member.ExpiryHeight, member.AssignmentDeadlineHeight)
 	}
 	if got := string(member.InferReceiptHash); got != strings.Repeat("r", 32) {
 		t.Fatalf("InferReceiptHash = %q, want the window's", got)

@@ -97,12 +97,37 @@ type DiffusionConfig struct {
 	// start with it.
 	DataListen        string `yaml:"data_listen"`
 	DataPublicBaseURL string `yaml:"data_public_base_url"`
-	// GenerateTimeoutMS bounds one generate call to the service; 0 means 30
-	// minutes. The inference deadline still bounds the task.
-	GenerateTimeoutMS uint64 `yaml:"generate_timeout_ms"`
+	// One generate call to the service is bounded by the order's W (1 W is
+	// 10 ms of the registered batch-1 generation time):
+	//   generate_timeout_base_ms + W x 10 ms x generate_timeout_work_factor
+	//   + generate_queue_wait_ms
+	// and never past the time left to the task's inference deadline. The
+	// defaults (20 min, 3, 10 min) give about 30 minutes for an image and 67
+	// for a Wan 720p video (W = 74000). Raise generate_queue_wait_ms on a
+	// host whose GPU is shared with other services: the wait for it counts.
+	// GenerateTimeoutMS, when set, is instead the bound of every call
+	// whatever W (the older fixed bound); 0 computes it from W.
+	GenerateTimeoutMS         uint64  `yaml:"generate_timeout_ms"`
+	GenerateTimeoutBaseMS     uint64  `yaml:"generate_timeout_base_ms"`
+	GenerateTimeoutWorkFactor float64 `yaml:"generate_timeout_work_factor"`
+	GenerateQueueWaitMS       uint64  `yaml:"generate_queue_wait_ms"`
+	// BlockIntervalMS converts the blocks left to the inference deadline into
+	// time for that cap; 0 measures it from the chain heights the node reads.
+	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
 	// OpeningPollMS is how often the audits of delivered tasks are read for
 	// sampled positions; 0 means 5000.
 	OpeningPollMS uint64 `yaml:"opening_poll_ms"`
+	// LoraDir keeps the LoRA files orders name (wire
+	// ANCHOR_DIFFUSION_LORA_V1), each as <sha256>.safetensors. Before a
+	// generation the node fetches every file of the order by its hash from
+	// the task's Task Builders' LoRA stores (then dispatch.builders) into it;
+	// the ivc worker service reads the files from it, so it must be the
+	// service's LoRA directory; and the data endpoint serves them at
+	// <data_public_base_url>/lora/<sha256> to panel members. The node never
+	// deletes a file from it: the Worker must serve a file until the audit of
+	// every task that used it is final. Empty means the node offers no
+	// profile whose orders name LoRA files.
+	LoraDir string `yaml:"lora_dir"`
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -130,6 +155,12 @@ func (c DiffusionConfig) Validate() error {
 	}
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "" {
 		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
+	}
+	if c.LoraDir != "" && (strings.TrimSpace(c.LoraDir) != c.LoraDir || !filepath.IsAbs(c.LoraDir)) {
+		return fmt.Errorf("diffusion.lora_dir must be an absolute path, got %q", c.LoraDir)
+	}
+	if c.GenerateTimeoutWorkFactor < 0 || c.GenerateTimeoutWorkFactor > 1000 {
+		return fmt.Errorf("diffusion.generate_timeout_work_factor must be between 0 (the default, 3) and 1000, got %v", c.GenerateTimeoutWorkFactor)
 	}
 	for name, value := range map[string]string{"service_url": c.ServiceURL, "data_public_base_url": c.DataPublicBaseURL} {
 		parsed, err := url.Parse(value)
@@ -219,6 +250,16 @@ type CheckerConfig struct {
 	// rounds are left to the spool program.
 	RegistryFile   string `yaml:"registry_file"`
 	RegistrySHA256 string `yaml:"registry_sha256"`
+	// CheckTimeBaseMS and CheckTimeWorkFactor estimate one check of an order:
+	// base + W x 10 ms x factor. A panel member raises its hand only for a
+	// round whose estimated check, plus a minute for the material, fits the
+	// commit phase, and once drawn it keeps the estimate back from the time it
+	// gives the fetch of the material. 0 takes the defaults: 120000 ms, and a
+	// factor of 0.25 for image and video (two sampled steps) or 1.0 for
+	// speech (the whole order is recomputed). Set them from measured runs on
+	// this machine, including any wait for a shared GPU.
+	CheckTimeBaseMS     uint64  `yaml:"check_time_base_ms"`
+	CheckTimeWorkFactor float64 `yaml:"check_time_work_factor"`
 }
 
 // Enabled reports whether the node is configured to run the step checker.
@@ -240,6 +281,9 @@ func (c CheckerConfig) Validate() error {
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); digest != "" && (len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "") {
 		return fmt.Errorf("verifier.audit.checker.registry_sha256 must be 64 hex characters")
 	}
+	if f := c.CheckTimeWorkFactor; f < 0 || math.IsNaN(f) || math.IsInf(f, 0) || f > 1000 {
+		return fmt.Errorf("verifier.audit.checker.check_time_work_factor must be between 0 and 1000")
+	}
 	return nil
 }
 
@@ -253,6 +297,26 @@ type AuditDutyConfig struct {
 	// 10000. Keep it well below the reveal window of a panel round times the
 	// block time.
 	PollMS uint64 `yaml:"poll_ms"`
+	// BlockIntervalMS is the expected block time. The node judges the rounds
+	// it checks itself (checker, more_checkers) under a deadline a few blocks
+	// before each round's commit deadline, and this turns those heights into
+	// wall-clock time. 0 measures it from the chain heights the node reads.
+	BlockIntervalMS uint64 `yaml:"block_interval_ms"`
+	// LoraCacheBytes bounds the LoRA files a panel member keeps between rounds
+	// (content-addressed, least recently used pruned first); 0 is 8 GiB.
+	LoraCacheBytes int64 `yaml:"lora_cache_bytes"`
+	// MaxOpenPanelDuties is how many panel duties this node holds open at
+	// once: rounds the chain assigned to it that it has not committed to yet,
+	// plus rounds it raised its hand for that are not drawn yet. At the limit
+	// it raises its hand for no further round (a panel is drawn only from the
+	// nodes that raised their hand, ADR-0046 decision 1), so it never takes on
+	// a round it cannot judge and commit before the commit deadline; a round
+	// held back is raised if a place frees before its hand-raise window
+	// closes. Not raising a hand is no fault on chain, only a lower response
+	// rate. 0 means 1: the node's judge runs one round at a time. Raise it
+	// when the checker runs rounds side by side (several lanes or GPUs) and a
+	// round is judged well inside its commit window.
+	MaxOpenPanelDuties uint32 `yaml:"max_open_panel_duties"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.
@@ -262,6 +326,12 @@ type AuditDutyConfig struct {
 	// write the verdict; without it those rounds are left to the spool like
 	// every other kind.
 	Checker CheckerConfig `yaml:"checker"`
+	// MoreCheckers are further checker programs, each with its own registry
+	// (a speech checker next to the image and video one). Every one needs
+	// program, registry_dir, work_dir, registry_file and registry_sha256, and
+	// they are used only together with checker. A round is judged by the one
+	// whose registry holds the profile's registration hash.
+	MoreCheckers []CheckerConfig `yaml:"more_checkers"`
 	// Only makes the node an audit-only Verifier: it has no model service, its
 	// support declaration carries audit_capability alone, and it serves no
 	// inference and no logprob verification. local_identity.model_service_id
@@ -319,6 +389,13 @@ type DispatchConfig struct {
 	// leaves the rare dense prompt to fail at the engine (stopped at once,
 	// slot returned).
 	MaxInputBytes uint64 `yaml:"max_input_bytes"`
+	// OfferInputCheckOff answers image, video and speech offers without first
+	// reading the order's input from the Builder and checking it against this
+	// node's input rules and its step checker's (wire PHASE1_CONTRACT
+	// "Offer-stage input read"). Off by default: the check lets the node
+	// refuse such an input INVALID_TICKET, which no one counts, instead of
+	// accepting it and timing out on it.
+	OfferInputCheckOff bool `yaml:"offer_input_check_off"`
 	// AnchorMaxSequenceTokens is, for a Profile that requires the anchor
 	// commitment, the longest sequence (prompt plus generated tokens) of an
 	// order this node takes; 0 sets no limit. An audit opening grows with the
@@ -1570,6 +1647,19 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Verifier.Audit.Checker.Validate(); err != nil {
 		problems = append(problems, err.Error())
+	}
+	for i, more := range c.Verifier.Audit.MoreCheckers {
+		if err := more.Validate(); err != nil {
+			problems = append(problems, fmt.Sprintf("verifier.audit.more_checkers[%d]: %v", i, err))
+		}
+		if !more.Enabled() || strings.TrimSpace(more.RegistryFile) == "" {
+			problems = append(problems, fmt.Sprintf("verifier.audit.more_checkers[%d] needs program, registry_dir, work_dir, registry_file and registry_sha256", i))
+		}
+	}
+	if len(c.Verifier.Audit.MoreCheckers) > 0 && (!c.Verifier.Audit.Checker.Enabled() || strings.TrimSpace(c.Verifier.Audit.Checker.RegistryFile) == "") {
+		// Without checker.program the node builds no judge at all, and every
+		// more_checkers entry would be ignored without a word.
+		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its program and registry_file")
 	}
 	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
 		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")

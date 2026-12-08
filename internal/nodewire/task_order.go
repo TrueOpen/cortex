@@ -59,7 +59,7 @@ func (v *taskOrderTaskTypeValue) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &text); err != nil {
 		return fmt.Errorf("TaskOrderV3 task_type must be a ProtoJSON enum name: %w", err)
 	}
-	number := map[string]uint32{"TASK_TYPE_TEXT_GENERATION": 1, "TASK_TYPE_CHAT": 2, "TASK_TYPE_EMBEDDING": 3, "TASK_TYPE_CLASSIFICATION": 4, "TASK_TYPE_IMAGE_GENERATION": 5, "TASK_TYPE_MULTIMODAL": 6, "TASK_TYPE_VIDEO_GENERATION": 7}[text]
+	number := map[string]uint32{"TASK_TYPE_TEXT_GENERATION": 1, "TASK_TYPE_CHAT": 2, "TASK_TYPE_EMBEDDING": 3, "TASK_TYPE_CLASSIFICATION": 4, "TASK_TYPE_IMAGE_GENERATION": 5, "TASK_TYPE_MULTIMODAL": 6, "TASK_TYPE_VIDEO_GENERATION": 7, "TASK_TYPE_SPEECH_GENERATION": 8}[text]
 	if number == 0 {
 		return fmt.Errorf("TaskOrderV3 task_type is invalid")
 	}

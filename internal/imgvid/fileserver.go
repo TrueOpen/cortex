@@ -22,6 +22,8 @@ import (
 //
 //	GET <base>/opening/<task_id>   the opening file, opening_uri
 //	GET <base>/input/<task_id>     the order input bytes, anchor_commit_uri
+//	GET <base>/lora/<sha256>       a LoRA file the Worker used (LoraFileHandler;
+//	                               wire ANCHOR_DIFFUSION_LORA_V1 section 5.3)
 //
 // Nothing else is served, there is no listing, and the task id in the path is
 // a lookup key in a map rather than a path element, so no request can name a
@@ -29,7 +31,11 @@ import (
 const (
 	openingRoute = "/opening/"
 	inputRoute   = "/input/"
+	loraRoute    = "/lora/"
 )
+
+// LoraRoute is the data endpoint's path element before a LoRA file's hash.
+const LoraRoute = loraRoute
 
 // Material is one task's files, kept until its audit is final.
 type servedMaterial struct {
