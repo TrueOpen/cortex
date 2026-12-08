@@ -287,22 +287,32 @@ func auditCapabilityOf(unknown []byte) bool {
 // of anchor_panel_vote_window_blocks. A round's commit deadline is its vote
 // deadline minus this value (when that is not before the assignment height).
 func (c *KeeperABCIClient) PanelRevealWindow(ctx context.Context, taskID string) (uint64, error) {
+	_, reveal, err := c.PanelVoteWindows(ctx, taskID)
+	return reveal, err
+}
+
+// PanelVoteWindows reads a task's frozen panel windows: vote is
+// anchor_panel_vote_window_blocks, the blocks from a round's draw to its vote
+// deadline, and reveal is PanelRevealWindow. The commit phase of a drawn round
+// is vote - reveal blocks long.
+func (c *KeeperABCIClient) PanelVoteWindows(ctx context.Context, taskID string) (vote, reveal uint64, err error) {
 	_, key, err := canonicalTaskKey(taskID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	var response taskv1.QueryTaskFrozenParamsResponse
 	if err := c.query(ctx, taskQuery+"TaskFrozenParams", 0, &taskv1.QueryTaskFrozenParamsRequest{TaskId: key}, &response); err != nil {
 		if unsupportedQuery(err) {
-			return 0, fmt.Errorf("%w: %sTaskFrozenParams", ErrQueryUnsupported, taskQuery)
+			return 0, 0, fmt.Errorf("%w: %sTaskFrozenParams", ErrQueryUnsupported, taskQuery)
 		}
-		return 0, err
+		return 0, 0, err
 	}
 	params := response.GetParams()
 	if params.GetDeadlines() == nil || params.GetVerification() == nil {
-		return 0, fmt.Errorf("Keeper TaskFrozenParams answered without deadlines or verification parameters for task %s", taskID)
+		return 0, 0, fmt.Errorf("Keeper TaskFrozenParams answered without deadlines or verification parameters for task %s", taskID)
 	}
-	return PanelRevealWindowOf(params.GetDeadlines().GetRevealWindowBlocks(), params.GetVerification().GetAnchorPanelVoteWindowBlocks()), nil
+	vote = params.GetVerification().GetAnchorPanelVoteWindowBlocks()
+	return vote, PanelRevealWindowOf(params.GetDeadlines().GetRevealWindowBlocks(), vote), nil
 }
 
 // PanelRevealWindowOf is the chain's rule for the reveal window of a panel
