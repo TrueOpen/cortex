@@ -211,3 +211,16 @@ specs (imgvid-check docs: SDXL ~7.9 MB, Sana ~2.6 MB, Wan 1.3B 480p ~108 MB,
 producer, as for text), `manifest_uri` on the first pass, and every economic
 value left at its default (prices, stake, resource tier, timeouts,
 registration fee).
+
+A speech entry (`kind` `speech`, wire `docs/ANCHOR_SPEECH_GENERATION_V1.md`
+§1–2) is built by the same command. The profile declares `SPEECH_GENERATION`
+alone with modality `AUDIO`; `--config-file` names the model's config
+(default `config.json`) and `--tokenizer-file` the vocabulary file whose
+bundle hash becomes `tokenizer_hash` (default: the config file, where a
+Kokoro model keeps its vocabulary). The `schema_hash` to supply covers one
+JSON input component and one AUDIO/WAV output component. The opening file of
+a speech order is small; `--max-opening-bytes` of 1048576 is ample.
+
+```bash
+./tools/modelprofilebuilder/build_diffusion_profile.py --selftest-speech
+```

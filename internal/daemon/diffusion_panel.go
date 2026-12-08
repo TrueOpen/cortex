@@ -67,6 +67,8 @@ func (o DiffusionPanelOrders) DiffusionOrder(ctx context.Context, taskID string)
 		order.TaskType = imgvid.ImageGeneration
 	case 7:
 		order.TaskType = imgvid.VideoGeneration
+	case 8:
+		order.TaskType = imgvid.SpeechGeneration
 	}
 	return order, nil
 }

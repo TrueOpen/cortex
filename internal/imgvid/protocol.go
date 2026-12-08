@@ -115,7 +115,9 @@ func ClassifyVerdict(vote, kind string) (Outcome, error) {
 		}
 	case "FAIL":
 		switch kind {
-		case "opening", "structure", "steps", "frames", "file":
+		case "opening", "structure", "steps", "frames", "file", "audio", "codes":
+			// "audio" and "codes" are a speech checker's: the PCM of a chunk, or a committed code, differs from
+			// the member's own recomputation (wire ANCHOR_SPEECH_GENERATION_V1 §7).
 			return WorkerFailed, nil
 		}
 	case "ABSTAIN":

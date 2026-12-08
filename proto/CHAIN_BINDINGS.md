@@ -1,5 +1,39 @@
 # Wire Bindings
 
+## Speech generation candidate (not a release)
+
+go.mod pins `github.com/TrueOpen/wire v0.6.4-0.20261207075707-00c40512c069`,
+the pseudo-version of commit `00c40512c069a47dbfbdfb830dd0564c81328064`
+(branch `feat/speech-generation`, the wire pull request that adds
+`TASK_TYPE_SPEECH_GENERATION = 8`, reserves `TASK_TYPE_AUDIO_GENERATION = 9`
+and publishes `docs/ANCHOR_SPEECH_GENERATION_V1.md`). There is no `replace`
+line. **It moves to the merged commit or the release tag before this is
+merged.**
+
+The pin is needed for one line: `github.com/TrueOpen/wire/dispatch` decodes
+`TaskOrderV3.task_type` against the set of declared enum values, and v0.6.3
+refuses 8. Against v0.6.3 the dispatch package differs in that table only.
+
+The generated bindings are **not** regenerated and still come from
+`proto/testdata/wire-v0.6.3.binpb`: the candidate adds two enum values and no
+message, field or rpc. Cortex carries task types as numbers on every path it
+signs or hashes, so the only visible effect is that the generated
+`TaskType(8).String()` is `"8"` until the bindings are regenerated from the
+released descriptor. The released vectors in
+`internal/wirevectors/testdata/v0.6.3` are unchanged; the candidate's one new
+vector file, `task/anchor_speech_v1.json`, is vendored under
+`internal/wirevectors/testdata/candidate-00c4051` with its SHA-256 pinned in
+`internal/wirevectors/candidate.go`, and moves into the release fixture
+directory with the tag.
+
+The Qwen3-TTS vectors in `internal/imgvid/testdata/anchor_speech_qwen3tts_v1.json`
+are the audio checker's own file (imgvid-check `tests/audio/vectors/`, pull
+request #2). They differ from wire `00c4051`'s copy in the `notes` string only:
+the checker moved `voice_prompt_malformed` to where every implementation
+checks it. The cases are byte-for-byte the same.
+
+## Released contract
+
 Cortex consumes the descriptor of wire commit
 `30d1b61e8c000532a02b5f48f923414c1999e4bb`, the **v0.6.3 release candidate**:
 v0.6.2 plus the display-only node inventory report (`IngressAPI.ReportNodeInventory`,

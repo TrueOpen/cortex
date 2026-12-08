@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/builderdirectory"
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -120,6 +121,11 @@ type Runtime struct {
 	// anchorAdmission is the ADR-0040 admission gate, built on first use.
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
+
+	// panelCapacity counts the audit capability's open panel duties, shared
+	// by the panel hand-raiser, the audit duty Runner and /metrics.
+	panelCapacityOnce sync.Once
+	panelCapacity     *auditduty.PanelCapacity
 
 	// diffusionProbe is the ivc worker service's health check
 	// (SetDiffusionProbe); nil until the DiffusionWorker is built.
@@ -372,8 +378,13 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	var workloadTxFactory func(string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
 		if confirmationReader, ok := keeperClient.(txclient.KeeperConfirmationReader); ok {
+			// The broadcaster reads the chain height before it signs a
+			// transaction with a deadline, so one whose window closed is
+			// dropped instead of broadcast to be refused (txclient/deadline.go).
+			heights, _ := keeperClient.(txclient.HeightReader)
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
 				return txclient.NewBroadcaster(txclient.BroadcasterConfig{
+					Heights: heights,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit,
 					Signer: txSigner, RPC: txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport}),

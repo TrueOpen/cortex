@@ -75,9 +75,11 @@ func TaskOrderV3Hash(order TaskOrderV3) (codec.Hash, error) {
 	if err != nil {
 		return codec.Hash{}, err
 	}
-	// 1..7 is the shared.v1.TaskType enum; VIDEO_GENERATION (7) is declared
-	// by a diffusion profile only (ANCHOR_DIFFUSION_STEP_SAMPLING_V1).
-	if order.TaskType == 0 || order.TaskType > 7 {
+	// 1..8 is the shared.v1.TaskType enum without its reserved last value;
+	// VIDEO_GENERATION (7) and SPEECH_GENERATION (8) are declared by a
+	// diffusion profile only (ANCHOR_DIFFUSION_STEP_SAMPLING_V1,
+	// ANCHOR_SPEECH_GENERATION_V1).
+	if order.TaskType == 0 || order.TaskType > 8 {
 		return codec.Hash{}, fmt.Errorf("TaskOrderV3 task_type is invalid")
 	}
 	if order.LatencyClass == 0 || order.LatencyClass > 4 {
