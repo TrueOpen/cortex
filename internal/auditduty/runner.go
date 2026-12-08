@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/verifier"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 	"google.golang.org/protobuf/proto"
@@ -87,16 +89,58 @@ type Config struct {
 	// program exactly as before.
 	Judge     Judge
 	PollEvery time.Duration
-	Logger    *slog.Logger
+	// BlockInterval is the expected time between blocks. It turns a round's
+	// commit deadline, a height, into the wall-clock deadline by which a
+	// judge of the round must have finished; a judge still running then is
+	// stopped (its checker process group killed). Zero: measured from the
+	// heights this Runner reads, DefaultBlockInterval until it has a
+	// measurement.
+	BlockInterval time.Duration
+	// Capacity counts this node's open panel duties for the hand-raiser, so
+	// it holds back its hand while the node cannot take more work (see
+	// capacity.go). The Runner reports the assigned rounds into it at every
+	// poll. Nil: not counted.
+	Capacity *PanelCapacity
+	Logger   *slog.Logger
 }
 
 // Judge decides one panel round locally.
 type Judge interface {
 	// Judge returns the verdict for the round. ok is false when this judge
 	// does not handle the round's kind of audit, which is not an error: the
-	// round is then left to whatever program does.
+	// round is then left to whatever program does. ctx carries the round's
+	// deadline: the judge must give up when it passes.
 	Judge(ctx context.Context, assignment AssignmentFile) (verdict VerdictFile, ok bool, err error)
 }
+
+// JudgeClaims is implemented by a Judge that can tell, without judging, that a
+// round is its own to decide (no external program will write its verdict). A
+// round it claims that has no time left to be judged and committed is closed
+// at once instead of waiting out its deadline.
+type JudgeClaims interface {
+	Claims(assignment AssignmentFile) bool
+}
+
+// JudgeLanes is implemented by a Judge that runs more than one checker
+// program. Rounds of one lane are judged one at a time, earliest commit
+// deadline first; rounds of different lanes are judged side by side. A Judge
+// without it has a single lane.
+type JudgeLanes interface {
+	Lane(assignment AssignmentFile) string
+}
+
+// DefaultBlockInterval is the block time assumed until the Runner has
+// measured one (Config.BlockInterval unset).
+const DefaultBlockInterval = time.Second
+
+// judgeCommitMarginBlocks is how many blocks before a round's commit deadline
+// its judge must have finished: the commit still has to be signed, sent and
+// included.
+const judgeCommitMarginBlocks = 3
+
+// maxJudgeBackoff bounds the delay before a round whose judge failed (the
+// checker crashed, ran out of GPU memory, timed out) is judged again.
+const maxJudgeBackoff = 5 * time.Minute
 
 // DefaultPollEvery paces the assignment poll.
 const DefaultPollEvery = 10 * time.Second
@@ -111,6 +155,14 @@ const (
 	closedCommitMissed = "commit_not_accepted_by_commit_deadline"
 	closedRevealMissed = "result_not_accepted_by_round_end"
 	closedByChain      = "round_closed_by_chain"
+	// closedNoJudgeTime: the round reached this node's own judge with too
+	// little time left before its commit deadline to judge it and commit.
+	closedNoJudgeTime = "no_time_to_judge_before_commit_deadline"
+	// closedCommitExpired and closedRevealExpired: the signed transaction
+	// could no longer be included before the deadline (the chain height was
+	// at the commit or reveal deadline, or the chain refused it with code 30).
+	closedCommitExpired = "commit_tx_past_commit_deadline"
+	closedRevealExpired = "result_tx_past_reveal_deadline"
 )
 
 // Runner moves assignments into the spool and commits to and reveals the
@@ -134,6 +186,53 @@ type Runner struct {
 	sendAfter map[string]time.Time
 	failures  map[string]int
 	now       func() time.Time
+
+	// The rounds this node judges itself run off the poll loop, so a long
+	// checker run neither holds up the commits and reveals of other rounds
+	// nor the next poll. judgeMu guards the fields below.
+	judgeMu sync.Mutex
+	// judging holds the rounds whose judge runs now, busy the lanes in use.
+	judging map[string]bool
+	busy    map[string]bool
+	// judgeAfter and judgeFails back off a round whose judge failed.
+	judgeAfter map[string]time.Time
+	judgeFails map[string]int
+	// notMine are the rounds the Judge does not handle (ok false).
+	notMine map[string]bool
+	// wanted collects, during one Step, the rounds to hand to the Judge.
+	wanted  []judgeRequest
+	judges  sync.WaitGroup
+	heights blockClock
+}
+
+// judgeRequest is one round waiting for this node's own judge.
+type judgeRequest struct {
+	key            string
+	assignment     AssignmentFile
+	commitDeadline uint64
+}
+
+// blockClock estimates the block interval from the heights the Runner reads.
+type blockClock struct {
+	firstHeight, lastHeight uint64
+	firstAt, lastAt         time.Time
+}
+
+func (c *blockClock) observe(height uint64, at time.Time) {
+	if c.firstHeight == 0 || height < c.lastHeight {
+		*c = blockClock{firstHeight: height, lastHeight: height, firstAt: at, lastAt: at}
+		return
+	}
+	c.lastHeight, c.lastAt = height, at
+}
+
+// interval is the measured time per block, or 0 without enough blocks.
+func (c *blockClock) interval() time.Duration {
+	blocks := c.lastHeight - c.firstHeight
+	if blocks < 5 || !c.lastAt.After(c.firstAt) {
+		return 0
+	}
+	return c.lastAt.Sub(c.firstAt) / time.Duration(blocks)
 }
 
 // relayRecheck is how long a relayed commit or result is given to appear on
@@ -226,6 +325,8 @@ func NewRunner(cfg Config) (*Runner, error) {
 		cfg: cfg, log: cfg.Logger.With("component", "audit-duty"), ledger: ledger{Rounds: map[string]*ledgerEntry{}},
 		wake: make(chan struct{}, 1), refused: map[string]string{},
 		sendAfter: map[string]time.Time{}, failures: map[string]int{}, now: time.Now,
+		judging: map[string]bool{}, busy: map[string]bool{}, judgeAfter: map[string]time.Time{},
+		judgeFails: map[string]int{}, notMine: map[string]bool{},
 	}
 	body, err := os.ReadFile(r.ledgerPath())
 	switch {
@@ -252,6 +353,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		"and commits to and reveals the verdicts the program writes", "spool_dir", r.cfg.Spool.dir)
 	t := time.NewTicker(r.cfg.PollEvery)
 	defer t.Stop()
+	// A judge still running when the node stops is cancelled with ctx; its
+	// round is judged again after a restart if there is time left.
+	defer r.judges.Wait()
 	for {
 		if err := r.Step(ctx); err != nil && ctx.Err() == nil {
 			r.log.Warn("audit duty step failed", "error", err)
@@ -331,6 +435,10 @@ func (r *Runner) Step(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read the chain height: %w", err)
 	}
+	r.judgeMu.Lock()
+	r.heights.observe(height, r.now())
+	r.wanted = r.wanted[:0]
+	r.judgeMu.Unlock()
 	open := map[string]bool{}
 	var firstErr error
 	for _, row := range rows {
@@ -346,19 +454,69 @@ func (r *Runner) Step(ctx context.Context) error {
 			}
 		}
 	}
+	r.startJudges(ctx, height)
+	r.pruneJudges(open)
+	r.reportCapacity(ctx, open, height)
 	if err := r.clearFinished(ctx, open); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
 }
 
-// judgeRound lets this node decide a round it can check itself, by writing the
-// verdict file an external program would have written. It never replaces a
-// file already there, so a verdict is still decided once per round, and a
-// judge that fails is logged and left to the deadline rather than turned into
-// a vote: a verdict this node could not reach is its own miss, not a claim
-// about the Worker.
-func (r *Runner) judgeRound(ctx context.Context, key string, row chainclient.PanelAssignment) {
+// reportCapacity tells the hand-raiser which listed rounds still need this
+// node's judge and commit, and settles the hand-raises whose rounds were drawn
+// without it.
+func (r *Runner) reportCapacity(ctx context.Context, open map[string]bool, height uint64) {
+	if r.cfg.Capacity == nil {
+		return
+	}
+	needWork := map[string]bool{}
+	r.mu.Lock()
+	for key := range open {
+		e := r.ledger.Rounds[key]
+		if e == nil || (e.Closed == "" && !e.CommitSent && (e.CommitDeadline == 0 || height <= e.CommitDeadline)) {
+			needWork[key] = true
+		}
+	}
+	r.mu.Unlock()
+	r.cfg.Capacity.setAssigned(open, needWork, height)
+	r.judgeMu.Lock()
+	interval := r.blockInterval()
+	r.judgeMu.Unlock()
+	r.cfg.Capacity.noteBlockInterval(interval)
+	r.settleRaises(ctx, height)
+}
+
+// JudgeBudget is how long this node's judge of a round drawn now has, for a
+// commit phase of commitBlocks at interval per block: the time to its commit
+// deadline less judgeCommitMarginBlocks, less one poll for the round to reach
+// the judge. Zero when nothing is left.
+func JudgeBudget(commitBlocks uint64, interval, poll time.Duration) time.Duration {
+	if commitBlocks <= judgeCommitMarginBlocks || interval <= 0 {
+		return 0
+	}
+	blocks := commitBlocks - judgeCommitMarginBlocks
+	if blocks > uint64(math.MaxInt64/int64(interval)) {
+		return time.Duration(math.MaxInt64)
+	}
+	return max(time.Duration(blocks)*interval-poll, 0)
+}
+
+// freshHeight re-reads the chain height before something is signed and sent:
+// a poll that spent time on other rounds must not sign with a stale view of
+// the deadline. A failed read keeps the height the poll started with.
+func (r *Runner) freshHeight(ctx context.Context, height uint64) uint64 {
+	if h, err := r.cfg.Chain.CommittedHeight(ctx); err == nil && h > height {
+		return h
+	}
+	return height
+}
+
+// wantJudge notes a round this node may decide itself, by writing the
+// verdict file an external program would have written. It is judged after the
+// poll (startJudges), off the poll loop. A round that already has a verdict
+// file is never judged again, so a verdict is still decided once per round.
+func (r *Runner) wantJudge(key string, row chainclient.PanelAssignment, commitDeadline uint64) {
 	if r.cfg.Judge == nil {
 		return
 	}
@@ -372,23 +530,162 @@ func (r *Runner) judgeRound(ctx context.Context, key string, row chainclient.Pan
 		ModelID: row.ModelID, ProfileVersion: row.ProfileVersion, RegistrationHash: row.RegistrationHash,
 		AuditB64: EncodeAudit(row.Audit),
 	}
-	verdict, ok, err := r.cfg.Judge.Judge(ctx, assignment)
-	if err != nil {
+	r.judgeMu.Lock()
+	r.wanted = append(r.wanted, judgeRequest{key: key, assignment: assignment, commitDeadline: commitDeadline})
+	r.judgeMu.Unlock()
+}
+
+// blockInterval is the configured block time, else the measured one, else
+// DefaultBlockInterval. The caller holds judgeMu.
+func (r *Runner) blockInterval() time.Duration {
+	if r.cfg.BlockInterval > 0 {
+		return r.cfg.BlockInterval
+	}
+	if measured := r.heights.interval(); measured > 0 {
+		return measured
+	}
+	return DefaultBlockInterval
+}
+
+// judgeBudget is how long a judge of a round may run from now: until
+// judgeCommitMarginBlocks before its commit deadline, at the block interval in
+// effect. ok is false when no time is left.
+func (r *Runner) judgeBudget(commitDeadline, height uint64) (budget time.Duration, ok bool) {
+	if commitDeadline <= height+judgeCommitMarginBlocks {
+		return 0, false
+	}
+	blocks := commitDeadline - height - judgeCommitMarginBlocks
+	return time.Duration(blocks) * r.blockInterval(), true
+}
+
+func (r *Runner) laneOf(assignment AssignmentFile) string {
+	if lanes, ok := r.cfg.Judge.(JudgeLanes); ok {
+		return lanes.Lane(assignment)
+	}
+	return ""
+}
+
+// startJudges hands the rounds wanted in this poll to the Judge: in each lane
+// that is free, the one with the earliest commit deadline. A judge runs in
+// its own goroutine under a deadline tied to its round's commit deadline, so
+// one long checker run (a speech order is recomputed whole) cannot make the
+// node miss the vote window of every round behind it; a round whose judge
+// failed waits a growing delay before it is judged again instead of being
+// re-run at every poll. A judge that fails is logged and left to the
+// deadline rather than turned into a vote: a verdict this node could not
+// reach is its own miss, not a claim about the Worker.
+func (r *Runner) startJudges(ctx context.Context, height uint64) {
+	r.judgeMu.Lock()
+	defer r.judgeMu.Unlock()
+	wanted := append([]judgeRequest(nil), r.wanted...)
+	sort.SliceStable(wanted, func(i, j int) bool { return wanted[i].commitDeadline < wanted[j].commitDeadline })
+	now := r.now()
+	for _, w := range wanted {
+		if r.judging[w.key] || r.notMine[w.key] || now.Before(r.judgeAfter[w.key]) {
+			continue
+		}
+		lane := r.laneOf(w.assignment)
+		if r.busy[lane] {
+			continue
+		}
+		budget, ok := r.judgeBudget(w.commitDeadline, height)
+		if !ok {
+			// No time left to judge and commit. A round only this node's
+			// judge decides is closed now rather than started and abandoned;
+			// any other round closes at its deadline unless a program writes
+			// its verdict in time.
+			if claims, is := r.cfg.Judge.(JudgeClaims); is && claims.Claims(w.assignment) {
+				r.closeUnjudged(w, height)
+			}
+			continue
+		}
+		r.judging[w.key], r.busy[lane] = true, true
+		r.judges.Add(1)
+		go r.judge(ctx, w, lane, budget)
+	}
+}
+
+// closeUnjudged closes a round this node's own judge cannot finish before the
+// commit deadline. Its caller holds judgeMu.
+func (r *Runner) closeUnjudged(w judgeRequest, height uint64) {
+	if _, err := r.update(w.key, func(e *ledgerEntry) bool {
+		if e.Closed != "" || e.Verdict != nil {
+			return false
+		}
+		r.log.Warn("panel round not judged: its commit deadline is too close to judge and commit in time; nothing is sent for it",
+			"task_id", w.assignment.TaskID, "panel_round", w.assignment.PanelRound,
+			"commit_deadline_height", w.commitDeadline, "height", height, "margin_blocks", judgeCommitMarginBlocks)
+		e.Closed = closedNoJudgeTime
+		return true
+	}); err != nil {
+		r.log.Error("could not close an unjudged panel round in the ledger", "task_id", w.assignment.TaskID, "error", err)
+	}
+}
+
+func (r *Runner) judge(ctx context.Context, w judgeRequest, lane string, budget time.Duration) {
+	defer r.judges.Done()
+	jctx, cancel := context.WithTimeout(ctx, budget)
+	started := r.now()
+	verdict, ok, err := r.cfg.Judge.Judge(jctx, w.assignment)
+	timedOut := errors.Is(jctx.Err(), context.DeadlineExceeded)
+	cancel()
+	row := w.assignment
+	if err == nil && ok {
+		written, perr := r.cfg.Spool.PutVerdict(verdict)
+		switch {
+		case perr != nil:
+			err = fmt.Errorf("write the verdict this node judged: %w", perr)
+		case written:
+			r.log.Info("round judged by this node", "task_id", row.TaskID, "panel_round", row.PanelRound,
+				"vote", verdict.Vote, "abstain_reason", verdict.AbstainReason, "took", r.now().Sub(started).Round(time.Millisecond))
+		}
+	}
+	r.judgeMu.Lock()
+	delete(r.judging, w.key)
+	delete(r.busy, lane)
+	switch {
+	case err != nil:
+		r.judgeFails[w.key]++
+		delay := r.cfg.PollEvery << min(r.judgeFails[w.key]-1, 6)
+		if delay > maxJudgeBackoff {
+			delay = maxJudgeBackoff
+		}
+		r.judgeAfter[w.key] = r.now().Add(delay)
 		r.log.Error("this node could not judge the round itself; nothing is sent for it unless a program writes a verdict",
-			"task_id", row.TaskID, "panel_round", row.PanelRound, "error", err)
-		return
+			"task_id", row.TaskID, "panel_round", row.PanelRound, "error", err, "attempt", r.judgeFails[w.key],
+			"retry_after", delay, "budget", budget, "deadline_exceeded", timedOut)
+	case !ok:
+		r.notMine[w.key] = true
+	default:
+		delete(r.judgeAfter, w.key)
+		delete(r.judgeFails, w.key)
 	}
-	if !ok {
-		return
+	r.judgeMu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default:
 	}
-	written, err := r.cfg.Spool.PutVerdict(verdict)
-	if err != nil {
-		r.log.Error("writing the verdict this node judged failed", "task_id", row.TaskID, "panel_round", row.PanelRound, "error", err)
-		return
+}
+
+// pruneJudges drops what the Runner remembers of the judging of rounds that
+// are no longer open.
+func (r *Runner) pruneJudges(open map[string]bool) {
+	r.judgeMu.Lock()
+	defer r.judgeMu.Unlock()
+	for key := range r.judgeAfter {
+		if !open[key] {
+			delete(r.judgeAfter, key)
+		}
 	}
-	if written {
-		r.log.Info("round judged by this node", "task_id", row.TaskID, "panel_round", row.PanelRound,
-			"vote", verdict.Vote, "abstain_reason", verdict.AbstainReason)
+	for key := range r.judgeFails {
+		if !open[key] {
+			delete(r.judgeFails, key)
+		}
+	}
+	for key := range r.notMine {
+		if !open[key] {
+			delete(r.notMine, key)
+		}
 	}
 }
 
@@ -408,7 +705,6 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 		r.log.Info("panel assignment handed to the Verifier program", "task_id", row.TaskID, "panel_round", row.PanelRound,
 			"vote_deadline_height", row.VoteDeadlineHeight)
 	}
-	r.judgeRound(ctx, key, row)
 	e, err := r.update(key, func(e *ledgerEntry) bool {
 		if e.Issued && e.AssignmentHeight == row.AssignmentHeight && e.VoteDeadlineHeight == row.VoteDeadlineHeight {
 			return false
@@ -442,6 +738,9 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 	if err := proto.Unmarshal(row.Audit, &audit); err != nil {
 		return fmt.Errorf("decode the audit row: %w", err)
 	}
+	if e.Verdict == nil && height <= e.CommitDeadline {
+		r.wantJudge(key, row, e.CommitDeadline)
+	}
 	if e.Verdict == nil {
 		if e, err = r.takeVerdict(ctx, key, row, &audit, e, height); err != nil || e.Verdict == nil {
 			return err
@@ -456,6 +755,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 		return fmt.Errorf("ledger task hash: %w", err)
 	}
 	if !e.CommitAccepted && r.due("c:"+key) {
+		height = r.freshHeight(ctx, height)
 		e, err = r.commit(ctx, key, round, e, height)
 		r.noteSend("c:"+key, err, e.CommitSent && !e.CommitAccepted)
 		if err != nil {
@@ -465,7 +765,7 @@ func (r *Runner) stepRound(ctx context.Context, key string, row chainclient.Pane
 	if !e.CommitSent || e.Closed != "" || !r.due("r:"+key) {
 		return nil
 	}
-	e, err = r.reveal(ctx, key, round, &audit, e, height)
+	e, err = r.reveal(ctx, key, round, &audit, e, r.freshHeight(ctx, height))
 	r.noteSend("r:"+key, err, e.RevealSent && !e.RevealAccepted)
 	return err
 }
@@ -605,6 +905,13 @@ func (r *Runner) commit(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelCommit(ctx, round, *e.Commit)
+	if txclient.IsDeadlinePassed(err) {
+		// The commit can no longer land: resending it would only be refused
+		// again (tx timeout height). The round is closed once, here.
+		r.log.Warn("the commit transaction can no longer be included before the commit deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "commit_deadline_height", e.CommitDeadline, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedCommitExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		return e, fmt.Errorf("deliver the commit: %w", err)
 	}
@@ -701,6 +1008,11 @@ func (r *Runner) reveal(ctx context.Context, key string, round verifier.PanelRou
 		}
 	}
 	delivery, err := v.DeliverPanelResult(ctx, round, *e.Receipt)
+	if txclient.IsDeadlinePassed(err) {
+		r.log.Warn("the result transaction can no longer be included before the reveal deadline: nothing more is sent for this round",
+			"task_id", round.TaskID, "panel_round", round.VerifyRound, "reveal_deadline_height", last, "height", height, "error", err)
+		return r.update(key, func(e *ledgerEntry) bool { e.Closed = closedRevealExpired; return true })
+	}
 	if err != nil && !alreadyOnChain(err) {
 		// Not marked sent: the next poll tries again while the round is open.
 		return e, fmt.Errorf("deliver the result: %w", err)

@@ -159,6 +159,13 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	if ev.diffusion != "" {
+		// The input is read and checked first; the answer follows the check
+		// (offerInputCheck), the lease held meanwhile.
+		if started, err := d.startOfferInputCheck(ctx, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
+			return err
+		}
+	}
 	return d.accept(ctx, enq, rec, t, ev.nonce)
 }
 
@@ -201,6 +208,9 @@ type offerEval struct {
 	// anchor: the Profile requires WORKER_ANCHOR_OPENING; accepting takes on
 	// an audit obligation and, under a slot signal, an admission slot.
 	anchor bool
+	// diffusion is the registration_hash of an image, video or speech
+	// order's profile: its input is read and checked before the accept.
+	diffusion string
 }
 
 // evaluateOffer runs check 1, the rotation stop (issue #83) and checks 2–7
@@ -325,7 +335,7 @@ func (d *Dispatcher) evaluateOfferAt(ctx context.Context, builder string, t *tas
 		return ev, nil, nil
 	}
 	// Checks 2, 2a, 3, 4, 6, 7.
-	ev.verdict, ev.anchor, err = d.prechecks(ctx, t, so, ev.oraw, session, height)
+	ev.verdict, ev.anchor, ev.diffusion, err = d.prechecks(ctx, t, so, ev.oraw, session, height)
 	return ev, nil, err
 }
 
@@ -671,6 +681,15 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 		}
 	}
 	if rec.InputRequestSeq == 0 {
+		if input := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
+			// The offer-stage read already brought the input, checked
+			// against input_hash: no second transfer.
+			err := d.commitVerifiedInput(ctx, rec, input)
+			if err == nil {
+				return nil
+			}
+			d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", rec.TicketHash.String(), "err", err)
+		}
 		// W5: the first input request rides right behind the accept and
 		// expires with it, so it never goes out without the accept.
 		return d.requestInput(ctx, enq, rec, deadline)

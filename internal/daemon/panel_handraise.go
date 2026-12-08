@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/dispatchwire"
@@ -55,7 +56,18 @@ type PanelHandraiserConfig struct {
 	Sign    dispatchwire.DigestSigner
 	Sender  PanelHandraiseSender
 	// Every paces the retries of rounds whose window is not READY yet.
-	Every  time.Duration
+	Every time.Duration
+	// Capacity holds the hand back while this node's open panel duties are at
+	// verifier.audit.max_open_panel_duties (ADR-0046 decision 1: a node raises
+	// its hand only for rounds it can verify within the vote window). A round
+	// held back stays pending and is raised if a place frees before its window
+	// closes. Nil admits every round.
+	Capacity *auditduty.PanelCapacity
+	// Fit, when set, is asked before a place is reserved: a round this node
+	// holds no checker registration for, or whose check cannot finish inside
+	// the commit phase, gets no hand-raise (audit 3 finding 2). Nil raises a
+	// hand for every round the window lists this node in.
+	Fit    PanelFit
 	Logger *slog.Logger
 }
 
@@ -68,6 +80,12 @@ const maxPanelAttempts = 600
 // maxPanelPending bounds the rounds waiting for their window.
 const maxPanelPending = 4096
 
+// reopenClosedAttempts is how many passes a round that came back (a second
+// OPEN_VERIFY for a round already answered) waits while the chain still shows
+// a closed window: the Builder may have seen the chain's next candidate window
+// before this node's view of the chain has.
+const reopenClosedAttempts = 30
+
 type panelOpen struct {
 	taskID, worker   string
 	round            uint32
@@ -76,6 +94,23 @@ type panelOpen struct {
 	outputHash       []byte
 	inferReceiptHash []byte
 	attempts         int
+	// heldBack is set once the round was held back at capacity, so that is
+	// logged and counted once per round, not at every pass.
+	heldBack bool
+	// reopened is a round answered before and announced again; raisedWindow
+	// is the candidate window this node already raised its hand in for it
+	// ("" when it raised none), and sentWindow the window raised in now.
+	reopened     bool
+	raisedWindow string
+	sentWindow   string
+}
+
+// panelWindowID names one candidate window of a round. A first panel round
+// that could not form a panel gets a new window for the same round (a new
+// handraise close height, slot list and snapshot), and a hand-raise is valid
+// only in the window it names, so the hand-raise is per window, not per round.
+func panelWindowID(member chainclient.VerifierCandidateMemberSnapshot) string {
+	return fmt.Sprintf("%x/%d/%d/%d", []byte(member.CandidatePoolSnapshotID), member.Slot, member.SlotVersion, member.ExpiryHeight)
 }
 
 // PanelHandraiser answers OPEN_VERIFY for panel rounds.
@@ -85,7 +120,8 @@ type PanelHandraiser struct {
 
 	mu      sync.Mutex
 	pending map[string]*panelOpen
-	done    map[string]struct{}
+	// done holds the rounds answered, with the window raised in ("" for none).
+	done map[string]string
 }
 
 // NewPanelHandraiser checks the configuration.
@@ -100,7 +136,7 @@ func NewPanelHandraiser(cfg PanelHandraiserConfig) (*PanelHandraiser, error) {
 		cfg.Logger = slog.Default()
 	}
 	return &PanelHandraiser{cfg: cfg, log: cfg.Logger.With("component", "panel-handraise"),
-		pending: map[string]*panelOpen{}, done: map[string]struct{}{}}, nil
+		pending: map[string]*panelOpen{}, done: map[string]string{}}, nil
 }
 
 func panelKey(taskID string, round uint32) string { return fmt.Sprintf("%s/%d", taskID, round) }
@@ -127,12 +163,13 @@ func (p *PanelHandraiser) OpenVerify(m *nexusv1.OpenVerifyV1) error {
 	key := panelKey(taskID, m.GetVerifyRound())
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.done[key]; ok {
-		return nil
-	}
 	if _, ok := p.pending[key]; ok {
 		return nil
 	}
+	// A round answered before is looked at again: the chain may have opened a
+	// new candidate window for it. Raise picks a new window and drops a repeat
+	// of the one already answered.
+	raisedWindow, reopened := p.done[key]
 	if len(p.pending) >= maxPanelPending {
 		return builderclient.Retryable(errors.New("panel handraiser: too many rounds are waiting for their window"))
 	}
@@ -140,6 +177,7 @@ func (p *PanelHandraiser) OpenVerify(m *nexusv1.OpenVerifyV1) error {
 		taskID: taskID, worker: m.GetWorkerOperatorAddress(), round: m.GetVerifyRound(),
 		modelID: append([]byte(nil), m.GetModelId()...), profileVersion: m.GetProfileVersion(),
 		outputHash: append([]byte(nil), m.GetOutputHash()...), inferReceiptHash: append([]byte(nil), m.GetInferReceiptHash()...),
+		reopened: reopened, raisedWindow: raisedWindow,
 	}
 	return nil
 }
@@ -182,9 +220,13 @@ func (p *PanelHandraiser) Step(ctx context.Context) {
 		open.attempts++
 		if finished {
 			delete(p.pending, key)
-			p.done[key] = struct{}{}
+			window := open.sentWindow
+			if window == "" {
+				window = open.raisedWindow // nothing new raised: keep the one raised before
+			}
+			p.done[key] = window
 			if len(p.done) > 4*maxPanelPending {
-				p.done = map[string]struct{}{key: {}}
+				p.done = map[string]string{key: window}
 			}
 		}
 		p.mu.Unlock()
@@ -205,6 +247,13 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	case errors.Is(err, chainclient.ErrVerifierWindowNotReady):
 		return false, err
 	case errors.Is(err, chainclient.ErrVerifierWindowClosed):
+		if open.reopened {
+			// Announced again: the next window may not be visible here yet.
+			if open.attempts < reopenClosedAttempts {
+				return false, err
+			}
+			return true, nil
+		}
 		p.log.Info("panel round closed before this node raised its hand", "task_id", open.taskID, "panel_round", open.round)
 		return true, nil
 	case errors.Is(err, chainclient.ErrNotVerifierCandidate):
@@ -231,6 +280,46 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 		p.log.Warn("panel OPEN_VERIFY names another infer receipt than the chain's window; no hand-raise", "task_id", open.taskID, "panel_round", open.round)
 		return true, nil
 	}
+	window := panelWindowID(member)
+	if open.reopened && window == open.raisedWindow {
+		return true, nil // the window this node already raised its hand in
+	}
+	// A hand-raise is a promise to judge and commit in time: a round this
+	// node cannot judge, or not before the commit deadline, gets none.
+	if p.cfg.Fit != nil {
+		fits, why, err := p.cfg.Fit.Fits(ctx, open.taskID, open.modelID, open.profileVersion)
+		switch {
+		case err != nil && open.attempts >= maxPanelAttempts:
+			return true, fmt.Errorf("could not tell whether this node can judge the round: %w", err)
+		case err != nil:
+			return false, err
+		case !fits:
+			p.log.Info("no panel handraise: this node cannot judge the round in time", "task_id", open.taskID, "panel_round", open.round, "why", why)
+			return true, nil
+		}
+	}
+	// Only now, with this node a candidate of an open window, does capacity
+	// decide: a hand-raise is a promise to judge and commit in time.
+	admitted, taken, openDuties, capacity := p.cfg.Capacity.TryReserve(open.taskID, open.round)
+	if !admitted {
+		if !open.heldBack {
+			open.heldBack = true
+			p.cfg.Capacity.NoteSkipped()
+			p.log.Info("panel handraise held back: this node's open panel duties are at capacity; it is raised if a place frees before the window closes",
+				"task_id", open.taskID, "panel_round", open.round, "open_duties", openDuties, "max_open_panel_duties", capacity,
+				"expiry_height", member.ExpiryHeight)
+		}
+		return false, nil
+	}
+	// A hand-raise not sent gives back only a place this call took: a round
+	// raised again in a new window may still hold the place of its earlier
+	// hand-raise, and that one is not this call's to give back.
+	sent := false
+	defer func() {
+		if !sent && taken {
+			p.cfg.Capacity.Release(open.taskID, open.round)
+		}
+	}()
 	snapshotID := []byte(member.CandidatePoolSnapshotID)
 	taskID, _ := hex.DecodeString(open.taskID)
 	nonce, err := p.cfg.Binding(ctx)
@@ -266,6 +355,10 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 		}
 		return false, err
 	}
-	p.log.Info("panel handraise sent", "task_id", open.taskID, "panel_round", open.round, "slot", member.Slot, "expiry_height", member.ExpiryHeight)
+	sent = true
+	open.sentWindow = window
+	p.cfg.Capacity.Raised(open.taskID, open.round, member.ExpiryHeight, member.AssignmentDeadlineHeight)
+	p.log.Info("panel handraise sent", "task_id", open.taskID, "panel_round", open.round, "slot", member.Slot, "expiry_height", member.ExpiryHeight,
+		"new_window", open.reopened, "open_duties", openDuties, "max_open_panel_duties", capacity)
 	return true, nil
 }

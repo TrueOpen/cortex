@@ -57,8 +57,10 @@ func newAuditDuty(cfg config.Config, rt *daemon.Runtime, host auditduty.Host) (*
 	}
 	runnerCfg := auditduty.Config{
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Spool: spool,
-		Verifier:  auditVerifier(cfg, rt, keys),
-		PollEvery: time.Duration(audit.PollMS) * time.Millisecond, Logger: slog.Default(),
+		Verifier:      auditVerifier(cfg, rt, keys),
+		PollEvery:     time.Duration(audit.PollMS) * time.Millisecond,
+		BlockInterval: time.Duration(audit.BlockIntervalMS) * time.Millisecond,
+		Capacity:      rt.PanelCapacity(), Logger: slog.Default(),
 	}
 	if judge != nil {
 		runnerCfg.Judge = judge
@@ -153,14 +155,31 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 	if !ok {
 		return nil, fmt.Errorf("verifier.audit.checker needs a Keeper client that reads profiles")
 	}
+	var more []auditduty.DiffusionChecker
+	for _, extra := range cfg.Verifier.Audit.MoreCheckers {
+		extraRegistry, err := daemon.LoadDiffusionRegistry(extra.RegistryFile, extra.RegistrySHA256)
+		if err != nil {
+			return nil, err
+		}
+		more = append(more, auditduty.DiffusionChecker{Registry: extraRegistry, Checker: newChecker(extra)})
+	}
 	return &auditduty.DiffusionJudge{
+		More:     more,
 		Order:    daemon.DiffusionPanelOrders{Chain: orders, Profiles: daemon.NewRegisteredProfileCache(profiles)},
 		Registry: registry,
 		Material: daemon.DiffusionPanelMaterial{Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints,
 			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth},
 		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material")},
-		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
+		Checker: newChecker(checker),
 	}, nil
+}
+
+// newChecker is the checker program of one checker configuration, with its
+// run estimate.
+func newChecker(c config.CheckerConfig) *imgvid.Checker {
+	checker := imgvid.NewChecker(c.Program, c.Args, c.RegistryDir, c.WorkDir)
+	checker.Estimate = imgvid.CheckEstimate{Base: time.Duration(c.CheckTimeBaseMS) * time.Millisecond, WorkFactor: c.CheckTimeWorkFactor}
+	return checker
 }
 
 var _ daemon.DiffusionOrderChain = (*chainclient.KeeperABCIClient)(nil)

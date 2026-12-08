@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -52,6 +53,10 @@ type DiffusionWorker struct {
 	// repeats every poll.
 	mu     sync.Mutex
 	warned map[string]bool
+	// clock measures the block interval from the heights the audit pass
+	// reads, to turn the time left to an inference deadline into wall-clock
+	// time when BlockInterval is not configured. Guarded by mu.
+	clock blockClock
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -88,8 +93,17 @@ type DiffusionWorkerConfig struct {
 	// receipt never landed, or the audit was cleaned up before this node read
 	// it); zero means 14 days.
 	RecordTTL time.Duration
-	Now       func() time.Time
-	Logger    *slog.Logger
+	// GenerateTimeouts bounds one generate call by the order's W; it is
+	// capped further by the time left to the task's inference deadline.
+	GenerateTimeouts imgvid.GenerateTimeouts
+	// BlockInterval converts the blocks left to an inference deadline into
+	// time, together with the interval measured from the heights this worker
+	// reads: the larger of the two is used. With neither known the deadline
+	// does not shorten the bound (the task runner still stops the task at its
+	// deadline).
+	BlockInterval time.Duration
+	Now           func() time.Time
+	Logger        *slog.Logger
 }
 
 const (
@@ -148,7 +162,70 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		cfg.Logger = slog.Default()
 	}
 	return &DiffusionWorker{cfg: cfg, tasks: diffusionTaskStore{dir: filepath.Join(cfg.StateDir, "tasks")}, files: files,
-		log: cfg.Logger.With("component", "diffusion"), warned: map[string]bool{}}, nil
+		log: cfg.Logger.With("component", "diffusion"), warned: map[string]bool{}, clock: blockClock{maxAge: diffusionClockMaxAge}}, nil
+}
+
+// diffusionClockMaxAge bounds the samples of the block interval estimate, so
+// a chain halt does not inflate it for long.
+const diffusionClockMaxAge = 15 * time.Minute
+
+// minGenerateTimeout is the shortest bound a generate call gets, even with
+// the inference deadline about to pass: the service answers a request it
+// already committed at once, and that answer is still worth having.
+const minGenerateTimeout = time.Minute
+
+func (d *DiffusionWorker) observeHeight(height uint64) {
+	d.mu.Lock()
+	d.clock.observe(height, d.cfg.Now())
+	d.mu.Unlock()
+}
+
+// blockInterval is the larger of the configured and the measured block
+// interval, 0 when neither is known. It turns the blocks left to an inference
+// deadline into the longest a generate call may run, so it errs long: a chain
+// that slowed down after a short measurement, or below the configured
+// interval, pushes the deadline later in wall-clock time, and a bound taken
+// from the shorter figure would cancel a generation that could still be
+// delivered in time.
+func (d *DiffusionWorker) blockInterval() time.Duration {
+	d.mu.Lock()
+	measured, _ := d.clock.interval()
+	d.mu.Unlock()
+	return max(measured, d.cfg.BlockInterval)
+}
+
+// generateTimeout bounds one generate call: GenerateTimeouts for the order's
+// W, never past the time left to the task's inference deadline when that
+// deadline and the block interval are known.
+func (d *DiffusionWorker) generateTimeout(ctx context.Context, workUnits, inferDeadline uint64) time.Duration {
+	if inferDeadline == 0 || d.cfg.Chain == nil {
+		return generateBound(d.cfg.GenerateTimeouts, workUnits, 0, 0, 0)
+	}
+	height, err := d.cfg.Chain.CommittedHeight(ctx)
+	if err != nil {
+		return generateBound(d.cfg.GenerateTimeouts, workUnits, 0, 0, 0)
+	}
+	d.observeHeight(height)
+	return generateBound(d.cfg.GenerateTimeouts, workUnits, height, inferDeadline, d.blockInterval())
+}
+
+// generateBound is GenerateTimeouts.For(W) capped by the time from height to
+// inferDeadline at interval per block. A zero inferDeadline, height or
+// interval leaves the bound uncapped.
+func generateBound(timeouts imgvid.GenerateTimeouts, workUnits, height, inferDeadline uint64, interval time.Duration) time.Duration {
+	bound := timeouts.For(workUnits)
+	if inferDeadline == 0 || height == 0 || interval <= 0 {
+		return bound
+	}
+	left := time.Duration(0)
+	if inferDeadline > height {
+		blocks := inferDeadline - height
+		if blocks > uint64(math.MaxInt64/int64(interval)) {
+			return bound
+		}
+		left = time.Duration(blocks) * interval
+	}
+	return min(bound, max(left, minGenerateTimeout))
 }
 
 // --- offers -----------------------------------------------------------------
@@ -195,12 +272,55 @@ func (d *DiffusionWorker) CheckOrder(profile chainclient.CurrentProfileSnapshot,
 	return err
 }
 
+// InputRefusal is the step checker service refusing an order's input: its own
+// input rules or request check give no full request. Like *imgvid.InputError
+// and *imgvid.RequestError it is the dispatch Builder's fault.
+type InputRefusal struct{ Reason string }
+
+func (e *InputRefusal) Error() string { return "the ivc service refuses the order input: " + e.Reason }
+
+// IsInputRefusal reports an error of CheckInput that refuses the input (an
+// *imgvid.InputError, an *imgvid.RequestError or an *InputRefusal), as
+// opposed to a check that could not run.
+func IsInputRefusal(err error) bool {
+	var input *imgvid.InputError
+	var request *imgvid.RequestError
+	var service *InputRefusal
+	return errors.As(err, &input) || errors.As(err, &request) || errors.As(err, &service)
+}
+
+// CheckInput is sections 4.2-4.3 on an order's input before the accept (wire
+// PHASE1_CONTRACT "Offer-stage input read"): the full request this node would
+// build, then the step checker service's own rules on the same bytes (POST
+// /v1/assemble), the rules generation will apply. An error IsInputRefusal
+// accepts is a refusal; any other error means the service could not answer,
+// which says nothing about the input.
+func (d *DiffusionWorker) CheckInput(ctx context.Context, registration string, workUnits uint64, taskType uint32, taskID string, input []byte) error {
+	kind, ok := diffusionTaskType(taskType)
+	if !ok {
+		return &imgvid.RequestError{Reason: imgvid.ReasonSpecTaskTypeMismatch}
+	}
+	if _, err := imgvid.BuildRequest(d.cfg.Registry, registration, workUnits, kind, taskID, input); err != nil {
+		return err
+	}
+	reason, err := d.cfg.Service.Assemble(ctx, registration, workUnits, taskType, taskID, input)
+	if err != nil {
+		return fmt.Errorf("the ivc service could not check the order input: %w", err)
+	}
+	if reason != "" {
+		return &InputRefusal{Reason: reason}
+	}
+	return nil
+}
+
 func diffusionTaskType(taskType uint32) (imgvid.TaskType, bool) {
 	switch taskType {
 	case 5:
 		return imgvid.ImageGeneration, true
 	case 7:
 		return imgvid.VideoGeneration, true
+	case 8:
+		return imgvid.SpeechGeneration, true
 	}
 	return 0, false
 }
@@ -232,15 +352,18 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if !ok {
 		return worker.DiffusionDelivery{}, fmt.Errorf("task type %d is not a diffusion task type", task.Generation.TaskType)
 	}
-	input, err := imgvid.ParseInput(task.Input)
+	request, err := imgvid.BuildRequest(g.d.cfg.Registry, g.registration, task.WorkUnits(), kind, task.TaskID, task.Input)
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
-	request, err := imgvid.AssembleRequest(g.d.cfg.Registry, g.registration, task.WorkUnits(), kind, task.TaskID, input)
-	if err != nil {
-		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
+	var recorded uint64
+	if task.InferDeadlineRecorded {
+		recorded = task.InferDeadlineHeight
 	}
-	commitment, err := g.d.cfg.Service.Generate(ctx, request, task.Input)
+	timeout := g.d.generateTimeout(ctx, task.WorkUnits(), recorded)
+	g.d.log.Info("generating a diffusion order", "task_id", task.TaskID, "work_units", task.WorkUnits(),
+		"infer_deadline_height", recorded, "timeout", timeout)
+	commitment, err := g.d.cfg.Service.GenerateWithTimeout(ctx, request, task.Input, timeout)
 	if err != nil {
 		if imgvid.IsServiceRefusal(err) {
 			return worker.DiffusionDelivery{}, err
@@ -478,6 +601,12 @@ func (d *DiffusionWorker) Step(ctx context.Context) error {
 	if d.cfg.Chain == nil {
 		return errors.New("diffusion needs a Keeper client that reads anchor audits")
 	}
+	// The pass reads the height anyway (an opening's deadline); reading it
+	// here as well keeps the block interval estimate fresh for the generate
+	// bound.
+	if height, err := d.cfg.Chain.CommittedHeight(ctx); err == nil {
+		d.observeHeight(height)
+	}
 	records, err := d.tasks.list()
 	if err != nil {
 		return err
@@ -643,6 +772,13 @@ func (d *DiffusionWorker) submitOpening(ctx context.Context, record diffusionTas
 		GasPayer: submitter, FeeCap: d.cfg.FeeCap, DeadlineHeight: deadline,
 		MaterialDigest: codec.HashWithDomain("TRUEOPEN_DIFFUSION_ANCHOR_OPENING_V1", []byte(record.TaskID), payload),
 	})
+	if txclient.IsDeadlinePassed(err) {
+		// The window closed while the opening was being prepared: the
+		// transaction was dropped, and sending it again cannot help.
+		d.warnOnce(record.TaskID, "deadline", "the opening deadline of a sampled diffusion task passed before it was recorded",
+			"deadline", deadline, "error", err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("submit the anchor opening: %w", err)
 	}

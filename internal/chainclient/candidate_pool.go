@@ -48,6 +48,9 @@ type VerifierCandidateMemberSnapshot struct {
 	CandidateMemberRefSnapshot
 	InferReceiptHash ProtoBytes32
 	ExpiryHeight     uint64
+	// AssignmentDeadlineHeight is the window's last draw height: a round still
+	// undrawn past it was not drawn from this window.
+	AssignmentDeadlineHeight uint64
 }
 
 func (c *KeeperABCIClient) CurrentCandidateMember(ctx context.Context, operatorAddress string) (CandidateMemberRefSnapshot, error) {
@@ -203,6 +206,7 @@ func (c *KeeperABCIClient) verifierWindowMember(ctx context.Context, taskID stri
 				Slot:                    member.Slot, SlotVersion: member.SlotVersion, OperatorAddress: member.OperatorAddress,
 			},
 			InferReceiptHash: ProtoBytes32(window.InferReceiptHash), ExpiryHeight: window.HandraiseCloseHeight,
+			AssignmentDeadlineHeight: window.AssignmentDeadlineHeight,
 		}, nil
 	}
 	return VerifierCandidateMemberSnapshot{}, &notVerifierCandidateError{

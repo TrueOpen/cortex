@@ -47,6 +47,8 @@ func MediaTypeFor(taskType TaskType) (string, error) {
 		return "image/png", nil
 	case VideoGeneration:
 		return "video/mp4", nil
+	case SpeechGeneration:
+		return MediaTypeWAV, nil
 	}
 	return "", fmt.Errorf("task type %s has no diffusion media type", taskType)
 }
@@ -65,8 +67,8 @@ func Generate(ctx context.Context, checker *Checker, registry Registry, request 
 	if err != nil {
 		return Generated{}, err
 	}
-	if (request.Frames == nil) != (taskType == ImageGeneration) {
-		return Generated{}, fmt.Errorf("a %s request has frames=%v", taskType, request.Frames)
+	if err := entry.checkRequestKind(request, taskType); err != nil {
+		return Generated{}, err
 	}
 	commitments, err := checker.Generate(ctx, request.Model, []Request{request})
 	if err != nil {
@@ -80,7 +82,7 @@ func Generate(ctx context.Context, checker *Checker, registry Registry, request 
 	if err != nil {
 		return Generated{}, fmt.Errorf("read the delivered file: %w", err)
 	}
-	path, err := checker.FilePath(ctx, commitment, file, request.Steps, entry.CallsPerStep)
+	path, err := checker.FilePath(ctx, commitment, file, entry, request)
 	if err != nil {
 		return Generated{}, err
 	}

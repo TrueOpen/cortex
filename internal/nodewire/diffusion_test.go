@@ -56,8 +56,9 @@ func TestDiffusionGenerationParamsVectors(t *testing.T) {
 	if seen != len(want) {
 		t.Fatalf("found %d of %d generation params vectors", seen, len(want))
 	}
-	// The task types no profile serves stay refused.
-	for _, taskType := range []uint32{3, 4, 6, 8} {
+	// The task types no profile serves stay refused; 9 is wire's reserved
+	// AUDIO_GENERATION.
+	for _, taskType := range []uint32{3, 4, 6, 9, 10} {
 		if nodewire.IsDiffusionTaskType(taskType) {
 			t.Errorf("task type %d reported as diffusion", taskType)
 		}
@@ -110,5 +111,44 @@ func TestInferReceiptPreimageAcceptsTheDiffusionShape(t *testing.T) {
 	// text Verifier never indexes a list it does not expect.
 	if err := nodewire.RequireWorkerEvidenceCommitmentsV3(diffusion.RequiredEvidenceCommitments); err == nil {
 		t.Error("the text evidence check accepted a diffusion receipt")
+	}
+}
+
+// SPEECH_GENERATION (8) is a task type a diffusion profile declares (wire
+// ANCHOR_SPEECH_GENERATION_V1 section 4): its generation params are written by
+// the same canonical JSON rule, pinned here to wire's candidate vector.
+func TestSpeechGenerationParamsVector(t *testing.T) {
+	raw, err := wirevectors.CandidateFile("task/anchor_speech_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name        string `json:"name"`
+			PayloadUTF8 string `json:"payload_utf8"`
+			DigestHex   string `json:"digest_hex"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Vectors) != 1 || file.Vectors[0].Name != "generation_params_speech" {
+		t.Fatalf("vectors = %+v", file.Vectors)
+	}
+	v := file.Vectors[0]
+	g, err := nodewire.ParseCanonicalGenerationParams([]byte(v.PayloadUTF8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.TaskType != 8 || !nodewire.IsDiffusionTaskType(g.TaskType) {
+		t.Fatalf("task type %d, want 8", g.TaskType)
+	}
+	canonical, err := g.CanonicalJSON()
+	if err != nil || !bytes.Equal(canonical, []byte(v.PayloadUTF8)) {
+		t.Fatalf("re-encoded %s, %v", canonical, err)
+	}
+	digest, err := g.Digest()
+	if err != nil || digest.String() != v.DigestHex {
+		t.Fatalf("digest %s, want %s (%v)", digest, v.DigestHex, err)
 	}
 }

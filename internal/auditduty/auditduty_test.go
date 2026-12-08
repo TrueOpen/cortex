@@ -93,6 +93,11 @@ type fakeChain struct {
 	// commitErr answers every commit read, as a chain that cannot.
 	commits   map[string]map[string]uint64
 	commitErr error
+	// later, when set, are the heights the next height reads return, one per
+	// read, before height again: a chain that moves during one poll.
+	later []uint64
+	// audits overrides the audit row AnchorAudit serves for a task.
+	audits map[string]*taskv1.AnchorAuditState
 }
 
 type fakeRound struct {
@@ -143,7 +148,14 @@ func (c *fakeChain) PanelAssignments(context.Context, string) ([]chainclient.Pan
 	}
 	return out, nil
 }
-func (c *fakeChain) CommittedHeight(context.Context) (uint64, error)           { return c.height, nil }
+func (c *fakeChain) CommittedHeight(context.Context) (uint64, error) {
+	if len(c.later) > 0 {
+		h := c.later[0]
+		c.later = c.later[1:]
+		return h, nil
+	}
+	return c.height, nil
+}
 func (c *fakeChain) PanelRevealWindow(context.Context, string) (uint64, error) { return c.window, nil }
 func (c *fakeChain) TaskReceiptFacts(_ context.Context, taskID string) (chainclient.TaskReceiptFactsAnswer, error) {
 	return chainclient.TaskReceiptFactsAnswer{TaskID: taskID, TaskReceiptFactsSnapshot: chainclient.TaskReceiptFactsSnapshot{
@@ -178,21 +190,30 @@ func (c *fakeChain) AnchorAudit(_ context.Context, taskID string) (*taskv1.Ancho
 	if c.final[taskID] {
 		return &taskv1.AnchorAuditState{ResultHeight: 1}, nil
 	}
+	if audit, ok := c.audits[taskID]; ok {
+		if audit == nil {
+			return nil, chainclient.ErrNotFound
+		}
+		return audit, nil
+	}
 	return &taskv1.AnchorAuditState{}, nil
 }
 
 // exits records what the Verifier's two exits were handed.
 type exits struct {
-	commits   []txclient.SubmitVerifyCommitMessage
-	results   []txclient.SubmitVerifyResultMessage
-	commitErr error
-	resultErr error
-	relay     bool // deliver through the Builder relay instead of a transaction
-	relayed   []nodewire.VerifyCommitV1
-	relayedR  []nodewire.ResultReceiptV3
+	commitCalls int
+	resultCalls int
+	commits     []txclient.SubmitVerifyCommitMessage
+	results     []txclient.SubmitVerifyResultMessage
+	commitErr   error
+	resultErr   error
+	relay       bool // deliver through the Builder relay instead of a transaction
+	relayed     []nodewire.VerifyCommitV1
+	relayedR    []nodewire.ResultReceiptV3
 }
 
 func (x *exits) SubmitVerifyCommitDirect(_ context.Context, in verifier.DirectCommitInput) (verifier.SettlementObservation, error) {
+	x.commitCalls++
 	if x.commitErr != nil {
 		return verifier.SettlementObservation{}, x.commitErr
 	}
@@ -203,6 +224,7 @@ func (x *exits) SubmitVerifyCommitDirect(_ context.Context, in verifier.DirectCo
 	return verifier.SettlementObservation{Submitted: true, Tx: txclient.Observation{Accepted: true, TxHash: "C"}}, nil
 }
 func (x *exits) SubmitVerifyResultDirect(_ context.Context, in verifier.DirectResultInput) (verifier.SettlementObservation, error) {
+	x.resultCalls++
 	if x.resultErr != nil {
 		return verifier.SettlementObservation{}, x.resultErr
 	}
