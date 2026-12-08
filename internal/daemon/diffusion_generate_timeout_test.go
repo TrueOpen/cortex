@@ -33,3 +33,32 @@ func TestDiffusionGenerateBound(t *testing.T) {
 		}
 	}
 }
+
+// The bound is capped with the larger of the configured and the measured
+// block interval: a chain measured slower than configured, or configured
+// slower than measured, never cuts a generation short of its deadline.
+func TestDiffusionBlockIntervalIsTheLargerFigure(t *testing.T) {
+	start := time.Unix(1_000_000, 0)
+	measure := func(d *DiffusionWorker, per time.Duration) {
+		for i := uint64(0); i < 5; i++ {
+			d.clock.observe(100+i, start.Add(time.Duration(i)*per))
+		}
+	}
+	for _, c := range []struct {
+		configured, measured, want time.Duration
+	}{
+		{0, 0, 0},
+		{time.Second, 0, time.Second},
+		{0, 2 * time.Second, 2 * time.Second},
+		{500 * time.Millisecond, 2 * time.Second, 2 * time.Second}, // the chain slowed below the configured pace
+		{3 * time.Second, time.Second, 3 * time.Second},
+	} {
+		d := &DiffusionWorker{cfg: DiffusionWorkerConfig{BlockInterval: c.configured}, clock: blockClock{maxAge: diffusionClockMaxAge}}
+		if c.measured > 0 {
+			measure(d, c.measured)
+		}
+		if got := d.blockInterval(); got != c.want {
+			t.Fatalf("configured %v measured %v: %v, want %v", c.configured, c.measured, got, c.want)
+		}
+	}
+}

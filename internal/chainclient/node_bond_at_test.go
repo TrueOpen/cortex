@@ -25,7 +25,7 @@ func TestCortexNodeAndServiceBondAtPinTheGivenHeight(t *testing.T) {
 			}}, 0, ""
 		case hubQuery + "ServiceBond":
 			return &hubv1.QueryServiceBondResponse{Bond: &hubv1.ServiceBondState{
-				OperatorAddress: op, ActiveBond: 10, BondVersion: 2, Status: hubv1.ServiceBondStatus_SERVICE_BOND_STATUS_ACTIVE,
+				OperatorAddress: op, ActiveBond: 10, EffectiveActiveBond: 7, EffectiveBondEpoch: 9, BondVersion: 2, Status: hubv1.ServiceBondStatus_SERVICE_BOND_STATUS_ACTIVE,
 			}}, 0, ""
 		}
 		t.Fatalf("unexpected path %q", path)
@@ -38,7 +38,7 @@ func TestCortexNodeAndServiceBondAtPinTheGivenHeight(t *testing.T) {
 		t.Fatalf("CortexNodeAt = %+v %v", node, err)
 	}
 	bond, err := c.ServiceBondAt(context.Background(), op, 777)
-	if err != nil || bond.ActiveBond != 10 || bond.Status != "ACTIVE" {
+	if err != nil || bond.ActiveBond != 10 || bond.EffectiveActiveBond != 7 || bond.EffectiveBondEpoch != 9 || bond.Status != "ACTIVE" {
 		t.Fatalf("ServiceBondAt = %+v %v", bond, err)
 	}
 	if _, err := c.CortexNodeAt(context.Background(), op, 0); err == nil {

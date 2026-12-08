@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/imgvid"
 )
@@ -74,6 +75,18 @@ func (j *DiffusionJudge) Lane(assignment AssignmentFile) string {
 }
 
 var _ JudgeLanes = (*DiffusionJudge)(nil)
+
+// CheckTime is the estimated checker run for an order of the registration,
+// task type and W (imgvid.CheckEstimate of the checker that reads the
+// registration). held is false when no configured registration holds it: this
+// node cannot judge such a round at all.
+func (j *DiffusionJudge) CheckTime(registrationHash string, taskType imgvid.TaskType, workUnits uint64) (estimate time.Duration, held bool) {
+	_, checker, held := j.checkerFor(registrationHash)
+	if !held || checker == nil {
+		return 0, false
+	}
+	return checker.Estimate.For(taskType, workUnits), true
+}
 
 // Claims reports a round one of this node's checker registrations holds: no
 // external program writes its verdict, so if the node cannot judge it in time
@@ -167,6 +180,12 @@ func (j *DiffusionJudge) Judge(ctx context.Context, assignment AssignmentFile) (
 		// have raised its hand, and it must not vote.
 		return VerdictFile{}, false, fmt.Errorf("no configured checker registry (verifier.audit.checker or more_checkers) holds registration %s of %s: "+
 			"the round is left without a vote from this node", task.RegistrationHash, assignment.ModelID)
+	}
+	// The fetch of the material ends early enough to leave the checker its
+	// estimated run before the judge's deadline: material the Worker has not
+	// served by then is an UNAVAILABLE vote, cast in time to be committed.
+	if deadline, ok := ctx.Deadline(); ok {
+		task.FetchDeadline = imgvid.FetchDeadline(time.Now(), deadline, checker.Estimate.For(task.TaskType, task.WorkUnits))
 	}
 	vote, err := imgvid.Decide(ctx, task, registry, material, j.Store, checker)
 	if err != nil {
