@@ -281,7 +281,7 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	}
 	// Only now, with this node a candidate of an open window, does capacity
 	// decide: a hand-raise is a promise to judge and commit in time.
-	admitted, openDuties, capacity := p.cfg.Capacity.Reserve(open.taskID, open.round)
+	admitted, taken, openDuties, capacity := p.cfg.Capacity.TryReserve(open.taskID, open.round)
 	if !admitted {
 		if !open.heldBack {
 			open.heldBack = true
@@ -292,9 +292,12 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 		}
 		return false, nil
 	}
+	// A hand-raise not sent gives back only a place this call took: a round
+	// raised again in a new window may still hold the place of its earlier
+	// hand-raise, and that one is not this call's to give back.
 	sent := false
 	defer func() {
-		if !sent {
+		if !sent && taken {
 			p.cfg.Capacity.Release(open.taskID, open.round)
 		}
 	}()
@@ -335,7 +338,7 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	}
 	sent = true
 	open.sentWindow = window
-	p.cfg.Capacity.Raised(open.taskID, open.round, member.ExpiryHeight)
+	p.cfg.Capacity.Raised(open.taskID, open.round, member.ExpiryHeight, member.AssignmentDeadlineHeight)
 	p.log.Info("panel handraise sent", "task_id", open.taskID, "panel_round", open.round, "slot", member.Slot, "expiry_height", member.ExpiryHeight,
 		"new_window", open.reopened, "open_duties", openDuties, "max_open_panel_duties", capacity)
 	return true, nil

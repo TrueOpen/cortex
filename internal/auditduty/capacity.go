@@ -29,7 +29,16 @@ import (
 // The same round is counted once. A hand-raise stops counting when the chain
 // lists the round as this node's assignment (it is then counted as one), when
 // the audit row shows the round drawn without this node, closed or superseded
-// by a later round, or when the audit is gone or final.
+// by a later round, when the candidate window it was raised in has passed its
+// assignment deadline with the round still undrawn, or when the audit is gone
+// or final.
+//
+// The last is what keeps a first panel round that cannot form from holding
+// the place: the chain opens a new candidate window for the same round number
+// until the round's formation deadline, and a hand-raise is valid only in the
+// window it names. The place is accounted by window, not by round number: once
+// the window raised in is over without a draw, the place frees, and raising a
+// hand again in the round's next window takes one anew.
 
 // DefaultMaxOpenPanelDuties is verifier.audit.max_open_panel_duties when it
 // is unset: the judge runs one round at a time.
@@ -56,6 +65,10 @@ type raisedRound struct {
 	taskID string
 	round  uint32
 	expiry uint64 // the hand-raise's expiry_height; 0 while only reserved
+	// drawBy is the assignment deadline of the candidate window raised in:
+	// the last height the chain draws the round from that window. 0 when
+	// unknown.
+	drawBy uint64
 }
 
 // NewPanelCapacity returns a tracker that admits at most max open panel duties;
@@ -101,21 +114,30 @@ func (c *PanelCapacity) openLocked() int {
 // counted (reserved, raised or assigned) is admitted again without taking a
 // second place.
 func (c *PanelCapacity) Reserve(taskID string, round uint32) (ok bool, open, max int) {
+	ok, _, open, max = c.TryReserve(taskID, round)
+	return ok, open, max
+}
+
+// TryReserve is Reserve that also reports whether this call took a new place
+// (taken). Only a call that took one may give it back with Release when its
+// hand-raise is not sent: a round already counted keeps the place an earlier
+// hand-raise holds.
+func (c *PanelCapacity) TryReserve(taskID string, round uint32) (ok, taken bool, open, max int) {
 	if c == nil {
-		return true, 0, 0
+		return true, false, 0, 0
 	}
 	key := roundKey(taskID, round)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	open = c.openLocked()
 	if c.assigned[key] || c.raised[key] != nil {
-		return true, open, c.max
+		return true, false, open, c.max
 	}
 	if open >= c.max {
-		return false, open, c.max
+		return false, false, open, c.max
 	}
 	c.raised[key] = &raisedRound{taskID: taskID, round: round}
-	return true, open + 1, c.max
+	return true, true, open + 1, c.max
 }
 
 // NoteSkipped counts one round whose hand-raise was held back at capacity.
@@ -128,7 +150,8 @@ func (c *PanelCapacity) NoteSkipped() {
 	c.mu.Unlock()
 }
 
-// Release gives back the place of a hand-raise that was not sent.
+// Release gives back the place of a hand-raise that was not sent. Call it only
+// for a place TryReserve reported taken.
 func (c *PanelCapacity) Release(taskID string, round uint32) {
 	if c == nil {
 		return
@@ -138,8 +161,10 @@ func (c *PanelCapacity) Release(taskID string, round uint32) {
 	c.mu.Unlock()
 }
 
-// Raised records the expiry height of a hand-raise that was sent.
-func (c *PanelCapacity) Raised(taskID string, round uint32, expiryHeight uint64) {
+// Raised records a hand-raise that was sent: its expiry height and the
+// assignment deadline of the candidate window it names (0 when unknown), past
+// which an undrawn round no longer holds the place.
+func (c *PanelCapacity) Raised(taskID string, round uint32, expiryHeight, drawByHeight uint64) {
 	if c == nil {
 		return
 	}
@@ -147,9 +172,9 @@ func (c *PanelCapacity) Raised(taskID string, round uint32, expiryHeight uint64)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r := c.raised[key]; r != nil {
-		r.expiry = expiryHeight
+		r.expiry, r.drawBy = expiryHeight, drawByHeight
 	} else {
-		c.raised[key] = &raisedRound{taskID: taskID, round: round, expiry: expiryHeight}
+		c.raised[key] = &raisedRound{taskID: taskID, round: round, expiry: expiryHeight, drawBy: drawByHeight}
 	}
 }
 
@@ -185,10 +210,15 @@ func (c *PanelCapacity) pendingRaises() []raisedRound {
 	return out
 }
 
-func (c *PanelCapacity) forget(taskID string, round uint32) {
+// forget drops a settled hand-raise, unless a hand-raise in a later window of
+// the round replaced it since it was read (its expiry differs).
+func (c *PanelCapacity) forget(taskID string, round uint32, expiry uint64) {
 	c.mu.Lock()
-	delete(c.raised, roundKey(taskID, round))
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	key := roundKey(taskID, round)
+	if r := c.raised[key]; r != nil && r.expiry == expiry {
+		delete(c.raised, key)
+	}
 }
 
 // settleRaises drops the hand-raises whose rounds will not become this node's
@@ -197,7 +227,7 @@ func (r *Runner) settleRaises(ctx context.Context, height uint64) {
 	c := r.cfg.Capacity
 	for _, raised := range c.pendingRaises() {
 		if drop, why := r.raiseSettled(ctx, raised, height); drop {
-			c.forget(raised.taskID, raised.round)
+			c.forget(raised.taskID, raised.round, raised.expiry)
 			r.log.Debug("a panel hand-raise no longer counts as an open duty", "task_id", raised.taskID, "panel_round", raised.round, "why", why)
 		}
 	}
@@ -231,6 +261,12 @@ func (r *Runner) raiseSettled(ctx context.Context, raised raisedRound, height ui
 			}
 			return true, "drawn without this node"
 		}
+	}
+	// Undrawn. Past the assignment deadline of the window raised in, that
+	// window drew nobody: the chain retries the round in a new window (or
+	// closes it), and this hand-raise is valid in none.
+	if raised.drawBy != 0 && height > raised.drawBy {
+		return true, "the candidate window raised in closed without a draw"
 	}
 	return false, ""
 }
