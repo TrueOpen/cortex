@@ -695,6 +695,20 @@ func (s *Session) handleFrame(ctx context.Context, c *conn, envelope []byte) (bu
 		s.cfg.Logger.Info("OPEN_VERIFY received again; handing it to the Verifier (a re-frozen panel window repeats it)", "cursor", cursor)
 		done = false
 	}
+	// A DispatchInputResponseV1 chunk is the same signed message every time
+	// the Builder serves the input, so a re-send after a lost staging has the
+	// digest of the chunk handled before. Suppressing it lost the input for
+	// good: the chunks of an offer-stage read that does not finish in time are
+	// kept only in memory and dropped at the accept, and a staging reset (N1)
+	// forgets chunks too; each re-request then brought back only the chunks
+	// never seen, and the ticket stalled until the infer deadline (devnet
+	// 2026-12-08, task e9bd3c87, 2 of 3 chunks staged). The input handler is
+	// idempotent (an identical staged chunk is a no-op, a committed input is
+	// ignored), so a repeat is always handed over.
+	if done && v == variantInputResponse {
+		s.cfg.Logger.Debug("input chunk received again; handing it to the dispatcher", "cursor", cursor)
+		done = false
+	}
 	if done {
 		s.cfg.Logger.Debug("dispatch frame already handled; acking replay", "variant", v, "cursor", cursor)
 	} else {

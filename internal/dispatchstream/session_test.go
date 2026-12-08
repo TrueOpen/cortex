@@ -117,6 +117,29 @@ func openVerifyFrame(nonce []byte, cursor uint64, m *nexusv1.OpenVerifyV1) *nexu
 	return &nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: cursor, Message: &nexusv1.DispatchStreamFrameV1_OpenVerify{OpenVerify: m}}
 }
 
+// inputChunk is a Builder-signed DispatchInputResponseV1 chunk of generation 1.
+func inputChunk(t *testing.T, tag byte, index, count uint32, keyHex string) *nexusv1.DispatchInputResponseV1 {
+	t.Helper()
+	m := &nexusv1.DispatchInputResponseV1{
+		TaskId: h32(tag), DispatchTicketHash: h32(tag + 1), InputHash: h32(tag + 2), InputSizeBytes: uint64(count) * 4,
+		Input: bytes.Repeat([]byte{byte(index) + 1}, 4), ChunkIndex: index, ChunkCount: count, ServiceAuthorizationNonce: 1,
+	}
+	d, err := dispatchwire.Digest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signer.SignDigestWithPrivateKeyHex(keyHex, codec.Hash(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BuilderServiceSignature = sig
+	return m
+}
+
+func inputChunkFrame(nonce []byte, cursor uint64, m *nexusv1.DispatchInputResponseV1) *nexusv1.DispatchStreamFrameV1 {
+	return &nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: cursor, Message: &nexusv1.DispatchStreamFrameV1_InputResponse{InputResponse: m}}
+}
+
 func revokeFrame(nonce []byte, cursor uint64, m *nexusv1.DispatchRevokeV1) *nexusv1.DispatchStreamFrameV1 {
 	return &nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: cursor, Message: &nexusv1.DispatchStreamFrameV1_Revoke{Revoke: m}}
 }
@@ -549,6 +572,38 @@ func TestSession(t *testing.T) {
 		}
 		if opens != 2 || revokes != 1 {
 			t.Fatalf("handler saw %d OPEN_VERIFY and %d revokes, want 2 and 1", opens, revokes)
+		}
+	})
+
+	t.Run("an identical input chunk after done still reaches the handler", func(t *testing.T) {
+		// The Builder serves the same signed chunks on every input request.
+		// A chunk the Worker handled once but no longer holds (an offer-stage
+		// read dropped at the accept, a staging reset) comes back only as such
+		// a repeat; suppressing it stalled the ticket for good.
+		h := startSession(t, nil)
+		c, nonce := h.bind(t)
+		ch := inputChunk(t, 7, 0, 3, builderKeyHex)
+		a := revoke(t, 1, builderKeyHex)
+		c.send(inputChunkFrame(nonce, 1, ch))
+		c.send(revokeFrame(nonce, 2, a))
+		c.send(inputChunkFrame(nonce, 3, ch))
+		c.send(revokeFrame(nonce, 4, a))
+		for want := uint64(1); want <= 4; want++ {
+			if f := c.recvSkippingKeepalive(); f.GetAck().GetAckedCursor() != want {
+				t.Fatalf("want ack %d, got %v", want, f)
+			}
+		}
+		var chunks, revokes int
+		for _, f := range h.handler.calls() {
+			switch {
+			case f.GetInputResponse() != nil:
+				chunks++
+			case f.GetRevoke() != nil:
+				revokes++
+			}
+		}
+		if chunks != 2 || revokes != 1 {
+			t.Fatalf("handler saw %d input chunks and %d revokes, want 2 and 1", chunks, revokes)
 		}
 	})
 
