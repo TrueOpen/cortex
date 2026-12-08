@@ -124,9 +124,10 @@ type DiffusionWorkerConfig struct {
 	// capped further by the time left to the task's inference deadline.
 	GenerateTimeouts imgvid.GenerateTimeouts
 	// BlockInterval converts the blocks left to an inference deadline into
-	// time; zero measures it from the heights this worker reads, and until
-	// it has a measurement the deadline does not shorten the bound (the task
-	// runner still stops the task at its deadline).
+	// time, together with the interval measured from the heights this worker
+	// reads: the larger of the two is used. With neither known the deadline
+	// does not shorten the bound (the task runner still stops the task at its
+	// deadline).
 	BlockInterval time.Duration
 	Now           func() time.Time
 	Logger        *slog.Logger
@@ -212,16 +213,18 @@ func (d *DiffusionWorker) observeHeight(height uint64) {
 	d.mu.Unlock()
 }
 
-// blockInterval is the configured block interval, else the measured one, else
-// 0 (unknown).
+// blockInterval is the larger of the configured and the measured block
+// interval, 0 when neither is known. It turns the blocks left to an inference
+// deadline into the longest a generate call may run, so it errs long: a chain
+// that slowed down after a short measurement, or below the configured
+// interval, pushes the deadline later in wall-clock time, and a bound taken
+// from the shorter figure would cancel a generation that could still be
+// delivered in time.
 func (d *DiffusionWorker) blockInterval() time.Duration {
-	if d.cfg.BlockInterval > 0 {
-		return d.cfg.BlockInterval
-	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	interval, _ := d.clock.interval()
-	return interval
+	measured, _ := d.clock.interval()
+	d.mu.Unlock()
+	return max(measured, d.cfg.BlockInterval)
 }
 
 // generateTimeout bounds one generate call: GenerateTimeouts for the order's

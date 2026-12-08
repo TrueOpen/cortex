@@ -167,12 +167,6 @@ type LoraSource struct {
 // ErrLoraUnavailable is returned when no source served a LoRA file that hashes to its name within the size bound.
 var ErrLoraUnavailable = errors.New("no source served the LoRA file")
 
-// localIOError is a failure of this node's own disk, which says nothing about the sources.
-type localIOError struct{ err error }
-
-func (e *localIOError) Error() string { return "local LoRA directory: " + e.err.Error() }
-func (e *localIOError) Unwrap() error { return e.err }
-
 // FetchLoraFile makes <dir>/<sha256>.safetensors hold the LoRA file named sha256Hex, trying the sources in order
 // and keeping the first body that is at most maxBytes long and hashes to the name. A file already there with the
 // right hash and size is kept and no source is asked. The file is written to a temporary name and renamed, so a

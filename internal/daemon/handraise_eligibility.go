@@ -141,7 +141,16 @@ func (e keeperHandraiseEligibility) facts(ctx context.Context, modelID string, p
 	// hand-raises, which is the only way it ever becomes ACTIVE. Relaxing readiness
 	// alone would move the deadlock here rather than remove it. The stake floor
 	// below is the substantive test and is unchanged.
-	if bond.OperatorAddress != e.cfg.OperatorAddress || !bond.CandidateEligible() || bond.ActiveBond.Uint64() < projection.Profile.MinStake.Uint64() {
+	// The stake floor is tested against the bond in force this epoch, as the
+	// chain does, when the committed scope gives the epoch length. A Keeper
+	// reader without the committed scope gives no epoch length, and there the
+	// active bond is used as before: a hand-raise the chain refuses is no
+	// fault.
+	inForce := bond.ActiveBond.Uint64()
+	if epochLength > 0 {
+		inForce = bond.EffectiveBond(height, epochLength)
+	}
+	if bond.OperatorAddress != e.cfg.OperatorAddress || !bond.CandidateEligible() || inForce < projection.Profile.MinStake.Uint64() {
 		return 0, chainclient.ModelSupportSnapshot{}, "", 0, "", 0, fmt.Errorf("Keeper service bond is not eligible for handraise")
 	}
 	if !committedScope {

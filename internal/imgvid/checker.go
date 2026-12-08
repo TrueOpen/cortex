@@ -38,6 +38,10 @@ type Checker struct {
 	// Worker's durable evidence until an audit ends, so it is never a temp dir
 	// the operating system may clear.
 	WorkDir string
+	// Estimate is how long one run takes for an order's W, which a panel
+	// member keeps back from the fetch of the material and checks against the
+	// commit phase before it raises its hand. Zero fields take the defaults.
+	Estimate CheckEstimate
 	// Run executes the checker. Tests replace it; it is never nil in
 	// production because New fills it in.
 	Run func(ctx context.Context, program string, args []string) (stdout []byte, exitCode int, err error)

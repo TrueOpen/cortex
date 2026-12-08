@@ -248,11 +248,16 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 	if !haveScope {
 		return bond, nil, nil // check 4 refuses the profile
 	}
-	active, reserved := bond.ActiveBond.Uint64(), bond.ReservedLiability.Uint64()
-	available := uint64(0)
-	if active > reserved {
-		available = active - reserved
-	}
+	// The chain judges the winner's bond at the record by the bond in force
+	// in that epoch (EffectiveActiveBond), not active_bond: a top-up counts
+	// only from the next epoch. Measured at height, before the record, that
+	// figure can only be lower than the chain's, barring a slash in between.
+	// The slash leg of the task liability is taken from active_bond, the
+	// larger figure, so the liability the chain asks once the top-up is in
+	// force is covered too.
+	active := bond.ActiveBond.Uint64()
+	effective := bond.EffectiveBond(height, scope.EpochLengthBlocks)
+	available := bond.AvailableBond(height, scope.EpochLengthBlocks)
 	if stake := scope.Profile.Profile.MinStake.Uint64(); available < stake {
 		return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d is below min_stake %d", available, stake), nil
 	}
@@ -273,12 +278,23 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 		if err != nil {
 			return bond, refuse(reasonInvalid, classOrderInvalid, "order value: %v", err), nil
 		}
-		if required := value.Mul(value, big.NewInt(int64(k))); required.Cmp(new(big.Int).SetUint64(active)) > 0 {
-			return bond, refuse(reasonLiability, classBondBelowOrderMultiple, "bond %d is below worker_bond_order_value_multiple %d x the order's value (%s)", active, k, required), nil
+		required := value.Mul(value, big.NewInt(int64(k)))
+		// A small margin over the chain's rule, so a bond that only just
+		// meets it is not taken to the record on a rounding of the order value.
+		margin := new(big.Int).Mul(required, big.NewInt(bondOrderMultipleMarginBPS))
+		margin.Add(margin, big.NewInt(9_999)).Quo(margin, big.NewInt(10_000))
+		if need := new(big.Int).Add(required, margin); need.Cmp(new(big.Int).SetUint64(effective)) > 0 {
+			return bond, refuse(reasonLiability, classBondBelowOrderMultiple, "bond in force %d (active %d, effective from epoch %d) is below worker_bond_order_value_multiple %d x the order's value (%s) plus a %d bps margin",
+				effective, active, bond.EffectiveBondEpoch.Uint64(), k, required, bondOrderMultipleMarginBPS), nil
 		}
 	}
 	return bond, nil, nil
 }
+
+// bondOrderMultipleMarginBPS is the margin, in basis points of k x the order
+// value, a bond must clear above the chain's worker_bond_order_value_multiple
+// rule before this node accepts the order.
+const bondOrderMultipleMarginBPS = 100
 
 // orderValue is worker_max + verify_max: worker_max =
 // floor(max_output_tokens*price_bid/1e6), verify_max =
