@@ -117,8 +117,15 @@ func TestDiffusionDataEndpointReads(t *testing.T) {
 	if code := member.read(t, h.worker, hrCortex, input, method, h.f.taskID, h.f.taskID); code != http.StatusOK {
 		t.Fatalf("a panel member's signed read: %d", code)
 	}
-	if code := outsider.read(t, h.worker, hrCortex, input, method, h.f.taskID, h.f.taskID); code != http.StatusForbidden {
-		t.Fatalf("a non-member's signed read: %d", code)
+	// A requester this node's chain view does not list as a member may be a
+	// member drawn a block ago: it is told to come back (audit 3 finding 7).
+	if code := outsider.read(t, h.worker, hrCortex, input, method, h.f.taskID, h.f.taskID); code != http.StatusServiceUnavailable {
+		t.Fatalf("a read by a requester not (yet) listed as a member: %d, want 503", code)
+	}
+	// Once the view lists it, the same read is served.
+	h.chain.audits[h.f.taskID].PanelRounds[0].Members = append(h.chain.audits[h.f.taskID].PanelRounds[0].Members, outsider.operator)
+	if code := outsider.read(t, h.worker, hrCortex, input, method, h.f.taskID, h.f.taskID); code != http.StatusOK {
+		t.Fatalf("a member's read once the view caught up: %d", code)
 	}
 	if code := member.read(t, h.worker, "trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe", input, method, h.f.taskID, h.f.taskID); code != http.StatusForbidden {
 		t.Fatalf("a read addressed to another Worker: %d", code)
@@ -139,5 +146,51 @@ func TestDiffusionDataEndpointReads(t *testing.T) {
 	// A LoRA name the task's order did not name is not served, whoever asks.
 	if code := member.read(t, h.worker, hrCortex, "/ivc/lora/"+h.f.taskID, builderclient.ServiceRequestWorkerLora, h.f.taskID, h.f.taskID); code != http.StatusNotFound {
 		t.Fatalf("a LoRA the order did not name: %d", code)
+	}
+}
+
+// A read this node's chain view is behind on (a requester not listed yet, a
+// nonce newer than the view, no audit visible yet) is a 503 with Retry-After,
+// which a member retries; a signature for another method stays a 403.
+func TestDiffusionDataEndpointLagIsRetryable(t *testing.T) {
+	h := newDiffusionDaemonHarness(t)
+	keys := dataReadKeys{}
+	h.worker.cfg.ChainID, h.worker.cfg.ServiceKeys = dataReadChainID, keys
+	h.generate(t)
+	member := newDataReadMember(t, 0x41, "trueopen1j5me037hs26kmqz7xy6s5f0y224trsphlqjfd2", keys)
+	h.chain.audits[h.f.taskID] = &taskv1.AnchorAuditState{WinnerWorker: hrCortex, Selected: true, SampleHeight: 400,
+		Positions: []uint64{1, 2}, OpeningDeadlineHeight: 600}
+	if err := h.worker.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	input := "/ivc/input/" + h.f.taskID
+	method := builderclient.ServiceRequestWorkerInput
+	request := httptest.NewRequest(http.MethodGet, input, nil)
+	header, err := signedHeader(context.Background(), member.auth, hrCortex, method, builderclient.WorkerDataBodyDigest(method, h.f.taskID, h.f.taskID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range header {
+		request.Header[k] = v
+	}
+	recorder := httptest.NewRecorder()
+	h.worker.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Retry-After") == "" {
+		t.Fatalf("a read before the draw is visible here: %d, Retry-After %q", recorder.Code, recorder.Header().Get("Retry-After"))
+	}
+	// The member rotated its key: it signs with nonce 3 (its own view) while
+	// this node's view still holds nonce 2.
+	h.chain.audits[h.f.taskID].PanelRounds = []*taskv1.AnchorPanelRoundState{{PanelRound: 2, Members: []string{member.operator}}}
+	signerView := dataReadKeys{}
+	rotated := newDataReadMember(t, 0x41, member.operator, signerView)
+	stale := rotated.binding
+	stale.AuthorizationNonce = chainclient.NewUint64String(2)
+	keys[member.operator] = stale
+	if code := rotated.read(t, h.worker, hrCortex, input, method, h.f.taskID, h.f.taskID); code != http.StatusServiceUnavailable {
+		t.Fatalf("a nonce newer than this view: %d, want 503", code)
+	}
+	keys[member.operator] = member.binding
+	if code := member.read(t, h.worker, hrCortex, input, builderclient.ServiceRequestWorkerLora, h.f.taskID, h.f.taskID); code != http.StatusForbidden {
+		t.Fatalf("a read signed for another method: %d", code)
 	}
 }
