@@ -63,7 +63,12 @@ type PanelHandraiserConfig struct {
 	// held back stays pending and is raised if a place frees before its window
 	// closes. Nil admits every round.
 	Capacity *auditduty.PanelCapacity
-	Logger   *slog.Logger
+	// Fit, when set, is asked before a place is reserved: a round this node
+	// holds no checker registration for, or whose check cannot finish inside
+	// the commit phase, gets no hand-raise (audit 3 finding 2). Nil raises a
+	// hand for every round the window lists this node in.
+	Fit    PanelFit
+	Logger *slog.Logger
 }
 
 // firstPanelRound is the lowest verify round that is a panel round.
@@ -279,9 +284,23 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	if open.reopened && window == open.raisedWindow {
 		return true, nil // the window this node already raised its hand in
 	}
+	// A hand-raise is a promise to judge and commit in time: a round this
+	// node cannot judge, or not before the commit deadline, gets none.
+	if p.cfg.Fit != nil {
+		fits, why, err := p.cfg.Fit.Fits(ctx, open.taskID, open.modelID, open.profileVersion)
+		switch {
+		case err != nil && open.attempts >= maxPanelAttempts:
+			return true, fmt.Errorf("could not tell whether this node can judge the round: %w", err)
+		case err != nil:
+			return false, err
+		case !fits:
+			p.log.Info("no panel handraise: this node cannot judge the round in time", "task_id", open.taskID, "panel_round", open.round, "why", why)
+			return true, nil
+		}
+	}
 	// Only now, with this node a candidate of an open window, does capacity
 	// decide: a hand-raise is a promise to judge and commit in time.
-	admitted, openDuties, capacity := p.cfg.Capacity.Reserve(open.taskID, open.round)
+	admitted, taken, openDuties, capacity := p.cfg.Capacity.TryReserve(open.taskID, open.round)
 	if !admitted {
 		if !open.heldBack {
 			open.heldBack = true
@@ -292,9 +311,12 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 		}
 		return false, nil
 	}
+	// A hand-raise not sent gives back only a place this call took: a round
+	// raised again in a new window may still hold the place of its earlier
+	// hand-raise, and that one is not this call's to give back.
 	sent := false
 	defer func() {
-		if !sent {
+		if !sent && taken {
 			p.cfg.Capacity.Release(open.taskID, open.round)
 		}
 	}()
@@ -335,7 +357,7 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	}
 	sent = true
 	open.sentWindow = window
-	p.cfg.Capacity.Raised(open.taskID, open.round, member.ExpiryHeight)
+	p.cfg.Capacity.Raised(open.taskID, open.round, member.ExpiryHeight, member.AssignmentDeadlineHeight)
 	p.log.Info("panel handraise sent", "task_id", open.taskID, "panel_round", open.round, "slot", member.Slot, "expiry_height", member.ExpiryHeight,
 		"new_window", open.reopened, "open_duties", openDuties, "max_open_panel_duties", capacity)
 	return true, nil

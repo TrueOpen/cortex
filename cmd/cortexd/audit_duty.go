@@ -161,8 +161,7 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 		if err != nil {
 			return nil, err
 		}
-		more = append(more, auditduty.DiffusionChecker{Registry: extraRegistry,
-			Checker: imgvid.NewChecker(extra.Program, extra.Args, extra.RegistryDir, extra.WorkDir)})
+		more = append(more, auditduty.DiffusionChecker{Registry: extraRegistry, Checker: newChecker(extra)})
 	}
 	return &auditduty.DiffusionJudge{
 		More:     more,
@@ -173,8 +172,16 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}},
 		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material"), LoraCacheBytes: cfg.Verifier.Audit.LoraCacheBytes},
-		Checker: imgvid.NewChecker(checker.Program, checker.Args, checker.RegistryDir, checker.WorkDir),
+		Checker: newChecker(checker),
 	}, nil
+}
+
+// newChecker is the checker program of one checker configuration, with its
+// run estimate.
+func newChecker(c config.CheckerConfig) *imgvid.Checker {
+	checker := imgvid.NewChecker(c.Program, c.Args, c.RegistryDir, c.WorkDir)
+	checker.Estimate = imgvid.CheckEstimate{Base: time.Duration(c.CheckTimeBaseMS) * time.Millisecond, WorkFactor: c.CheckTimeWorkFactor}
+	return checker
 }
 
 var _ daemon.DiffusionOrderChain = (*chainclient.KeeperABCIClient)(nil)

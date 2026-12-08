@@ -53,8 +53,15 @@ type HTTPMaterial struct {
 // Input prefers the Task Builders and falls back to the Worker's address. The
 // caller checks the bytes against the order's input_hash, so taking the first
 // source that answers is safe and keeps one slow source from costing the vote.
+// A pass that the Worker's answer says may succeed later is repeated until
+// the context's deadline (retryRead), asking the Builders again each time.
 func (m HTTPMaterial) Input(ctx context.Context) ([]byte, error) {
+	return retryRead(ctx, m.inputOnce)
+}
+
+func (m HTTPMaterial) inputOnce(ctx context.Context) ([]byte, error) {
 	var failures []string
+	var workerErr error
 	if m.BuilderInput != nil {
 		body, err := m.BuilderInput(ctx)
 		if err == nil {
@@ -72,21 +79,27 @@ func (m HTTPMaterial) Input(ctx context.Context) ([]byte, error) {
 			// This member could not even ask: its own failure, not the Worker's.
 			return nil, err
 		}
+		workerErr = err
 		failures = append(failures, "anchor_commit_uri: "+err.Error())
 	}
 	if len(failures) == 0 {
-		return nil, errors.New("no source for the order input")
+		return nil, finalRead("no source for the order input")
+	}
+	if workerErr != nil {
+		// The Worker's answer decides whether another pass may help.
+		return nil, fmt.Errorf("no source served the order input (%s): %w", strings.Join(failures, "; "), workerErr)
 	}
 	return nil, errors.New("no source served the order input (" + strings.Join(failures, "; ") + ")")
 }
 
 // Opening reads the Worker's address. No Builder serves it, so a failure here
-// is the Worker's and the member votes UNAVAILABLE.
+// is the Worker's and the member votes UNAVAILABLE, once repeated reads have
+// failed until the context's deadline (retryRead).
 func (m HTTPMaterial) Opening(ctx context.Context) ([]byte, error) {
 	if m.OpeningURI == "" {
 		return nil, errors.New("the opening submission records no opening_uri")
 	}
-	return m.get(ctx, m.OpeningURI)
+	return retryRead(ctx, func(ctx context.Context) ([]byte, error) { return m.get(ctx, m.OpeningURI) })
 }
 
 // Delivered reads the Task Builders' copy.
@@ -189,7 +202,7 @@ func (m HTTPMaterial) read(ctx context.Context, address string, header http.Head
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%s served more than the %d bytes a member will read", address, limit)
+		return nil, finalRead("%s served more than the %d bytes a member will read", address, limit)
 	}
 	return raw, nil
 }
@@ -198,12 +211,12 @@ func (m HTTPMaterial) read(ctx context.Context, address string, header http.Head
 func (m HTTPMaterial) open(ctx context.Context, address string, header http.Header) (io.ReadCloser, error) {
 	parsed, err := url.Parse(address)
 	if err != nil {
-		return nil, fmt.Errorf("parse %q: %w", address, err)
+		return nil, finalRead("parse %q: %v", address, err)
 	}
 	// The address comes from the Worker's own submission, so it is attacker
 	// controlled: only the two schemes the contract allows are dialled.
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return nil, fmt.Errorf("%q is not an http or https address", address)
+		return nil, finalRead("%q is not an http or https address", address)
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
@@ -222,7 +235,7 @@ func (m HTTPMaterial) open(ctx context.Context, address string, header http.Head
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
-		return nil, fmt.Errorf("%s answered %s", address, response.Status)
+		return nil, statusError(address, response)
 	}
 	return response.Body, nil
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -479,7 +480,26 @@ func (r *Runner) reportCapacity(ctx context.Context, open map[string]bool, heigh
 	}
 	r.mu.Unlock()
 	r.cfg.Capacity.setAssigned(open, needWork, height)
+	r.judgeMu.Lock()
+	interval := r.blockInterval()
+	r.judgeMu.Unlock()
+	r.cfg.Capacity.noteBlockInterval(interval)
 	r.settleRaises(ctx, height)
+}
+
+// JudgeBudget is how long this node's judge of a round drawn now has, for a
+// commit phase of commitBlocks at interval per block: the time to its commit
+// deadline less judgeCommitMarginBlocks, less one poll for the round to reach
+// the judge. Zero when nothing is left.
+func JudgeBudget(commitBlocks uint64, interval, poll time.Duration) time.Duration {
+	if commitBlocks <= judgeCommitMarginBlocks || interval <= 0 {
+		return 0
+	}
+	blocks := commitBlocks - judgeCommitMarginBlocks
+	if blocks > uint64(math.MaxInt64/int64(interval)) {
+		return time.Duration(math.MaxInt64)
+	}
+	return max(time.Duration(blocks)*interval-poll, 0)
 }
 
 // freshHeight re-reads the chain height before something is signed and sent:

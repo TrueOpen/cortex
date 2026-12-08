@@ -45,7 +45,7 @@ func TestARaisedRoundCountsUntilItsDrawSettles(t *testing.T) {
 	if ok, _, _ := c.Reserve(taskJ, 2); !ok {
 		t.Fatal("reserve")
 	}
-	c.Raised(taskJ, 2, 120)
+	c.Raised(taskJ, 2, 120, 0)
 	g.chain.audits = map[string]*taskv1.AnchorAuditState{taskJ: {}} // not drawn yet
 	g.step()
 	if s := c.State(); s.Open != 1 {
@@ -61,7 +61,7 @@ func TestARaisedRoundCountsUntilItsDrawSettles(t *testing.T) {
 
 	// Drawn with this node: the hand-raise and then the assignment count once.
 	c.Reserve(taskA, 2)
-	c.Raised(taskA, 2, 120)
+	c.Raised(taskA, 2, 120, 0)
 	g.chain.audits[taskA] = &taskv1.AnchorAuditState{PanelRounds: []*taskv1.AnchorPanelRoundState{
 		{PanelRound: 2, Members: []string{g.operator, address(t, 0x51), address(t, 0x52)}}}}
 	g.step()
@@ -134,10 +134,43 @@ func TestANilCapacityAdmitsEveryRound(t *testing.T) {
 	if ok, _, _ := c.Reserve(taskA, 2); !ok {
 		t.Fatal("nil capacity refused")
 	}
-	c.Raised(taskA, 2, 1)
+	c.Raised(taskA, 2, 1, 0)
 	c.Release(taskA, 2)
 	c.NoteSkipped()
 	if s := c.State(); s != (PanelCapacityState{}) {
 		t.Fatalf("state %+v", s)
+	}
+}
+
+// A first panel round that does not form keeps its round number while the
+// chain opens new candidate windows for it. A hand-raise counts only until the
+// window it was raised in has passed its assignment deadline undrawn; then the
+// place frees (audit 3 finding 8). Before that, it still counts.
+func TestARaisedRoundFreesItsPlaceWhenItsWindowClosesUndrawn(t *testing.T) {
+	g := newRig(t)
+	c := g.withCapacity(1)
+	if ok, taken, _, _ := c.TryReserve(taskJ, 2); !ok || !taken {
+		t.Fatal("reserve")
+	}
+	c.Raised(taskJ, 2, 105, 108)
+	g.chain.audits = map[string]*taskv1.AnchorAuditState{taskJ: {PanelRounds: []*taskv1.AnchorPanelRoundState{{PanelRound: 2}}}}
+	g.chain.height = 108
+	g.step()
+	if s := c.State(); s.Open != 1 {
+		t.Fatalf("at the window's assignment deadline the hand-raise must still count: %+v", s)
+	}
+	g.chain.height = 109
+	g.step()
+	if s := c.State(); s.Open != 0 {
+		t.Fatalf("a hand-raise whose window closed undrawn still counts: %+v", s)
+	}
+	// Raised again in the next window: a new place is taken, and a failed
+	// send of that one may give it back.
+	if ok, taken, _, _ := c.TryReserve(taskJ, 2); !ok || !taken {
+		t.Fatal("the next window's hand-raise took no new place")
+	}
+	// A round already counted is admitted without a new place.
+	if ok, taken, _, _ := c.TryReserve(taskJ, 2); !ok || taken {
+		t.Fatalf("a counted round took a second place: ok %v taken %v", ok, taken)
 	}
 }
