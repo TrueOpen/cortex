@@ -173,6 +173,20 @@ var ErrLoraUnavailable = errors.New("no source served the LoRA file")
 // reader never sees a partial file. It returns the path, an error wrapping ErrLoraUnavailable when no source
 // served the file, or another error for this node's own failure (its disk, a cancelled ctx).
 func FetchLoraFile(ctx context.Context, dir, sha256Hex string, maxBytes int64, sources []LoraSource) (string, error) {
+	return fetchLoraFile(ctx, dir, sha256Hex, maxBytes, sources, false)
+}
+
+// FetchLoraFileRetrying is FetchLoraFile for a panel member: when no source
+// served the file and a source's failure may pass (a refusal while the
+// Worker's chain view catches up, a 503, a dropped connection), the sources
+// are asked again with backoff until ctx's deadline, leaving out those that
+// failed for good (a 404, bytes of another hash, too many bytes). Without a
+// deadline it asks once.
+func FetchLoraFileRetrying(ctx context.Context, dir, sha256Hex string, maxBytes int64, sources []LoraSource) (string, error) {
+	return fetchLoraFile(ctx, dir, sha256Hex, maxBytes, sources, true)
+}
+
+func fetchLoraFile(ctx context.Context, dir, sha256Hex string, maxBytes int64, sources []LoraSource, retry bool) (string, error) {
 	if !IsLoraHash(sha256Hex) {
 		return "", fmt.Errorf("%q is not a LoRA file name", sha256Hex)
 	}
@@ -193,29 +207,54 @@ func FetchLoraFile(ctx context.Context, dir, sha256Hex string, maxBytes int64, s
 		return path, nil
 	}
 	var failures []string
-	for i, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	_, bounded := ctx.Deadline()
+	delay := readRetryFirst
+	for pass := 1; ; pass++ {
+		failures = failures[:0]
+		var again []LoraSource
+		for i, source := range sources {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			// Under a deadline each source gets an equal share of what is left, so
+			// one slow source cannot spend the time the others would have needed.
+			sourceCtx, cancel := ctx, context.CancelFunc(func() {})
+			if deadline, ok := ctx.Deadline(); ok && len(sources)-i > 1 {
+				sourceCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(sources)-i))
+			}
+			err := fetchLoraFrom(sourceCtx, source, dir, path, sha256Hex, maxBytes)
+			cancel()
+			if err == nil {
+				return path, nil
+			}
+			var local *localIOError
+			if errors.As(err, &local) {
+				return "", err
+			}
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			failures = append(failures, source.Name+": "+err.Error())
+			if retryableRead(err) {
+				again = append(again, source)
+			}
 		}
-		// Under a deadline each source gets an equal share of what is left, so
-		// one slow source cannot spend the time the others would have needed.
-		sourceCtx, cancel := ctx, context.CancelFunc(func() {})
-		if deadline, ok := ctx.Deadline(); ok && len(sources)-i > 1 {
-			sourceCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(sources)-i))
+		if !retry || !bounded || len(again) == 0 {
+			break
 		}
-		err := fetchLoraFrom(sourceCtx, source, dir, path, sha256Hex, maxBytes)
-		cancel()
-		if err == nil {
-			return path, nil
+		if deadline, _ := ctx.Deadline(); time.Until(deadline) <= delay {
+			failures = append(failures, fmt.Sprintf("gave up at the fetch deadline after %d passes", pass))
+			break
 		}
-		var local *localIOError
-		if errors.As(err, &local) {
-			return "", err
-		}
-		if ctx.Err() != nil {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
 			return "", ctx.Err()
+		case <-timer.C:
 		}
-		failures = append(failures, source.Name+": "+err.Error())
+		delay = min(2*delay, readRetryMax)
+		sources = again
 	}
 	if len(failures) == 0 {
 		return "", fmt.Errorf("%w %s: no source to ask", ErrLoraUnavailable, sha256Hex)
@@ -254,7 +293,7 @@ func (l localWriter) Write(p []byte) (int, error) {
 
 func fetchLoraFrom(ctx context.Context, source LoraSource, dir, path, sha256Hex string, maxBytes int64) error {
 	if source.Open == nil {
-		return errors.New("source has no reader")
+		return finalRead("source has no reader")
 	}
 	body, err := source.Open(ctx, sha256Hex)
 	if err != nil {
@@ -275,11 +314,11 @@ func fetchLoraFrom(ctx context.Context, source LoraSource, dir, path, sha256Hex 
 	}
 	if n > maxBytes {
 		tmp.Close()
-		return fmt.Errorf("served more than the entry's %d bytes", maxBytes)
+		return finalRead("served more than the entry's %d bytes", maxBytes)
 	}
 	if got := hex.EncodeToString(digest.Sum(nil)); got != sha256Hex {
 		tmp.Close()
-		return fmt.Errorf("served %d bytes hashing to %s", n, got)
+		return finalRead("served %d bytes hashing to %s", n, got)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
