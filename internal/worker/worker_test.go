@@ -1210,6 +1210,7 @@ type countingModel struct {
 }
 
 type recordingPersistence struct {
+	mu                 sync.Mutex
 	evidenceWriteError func(EvidenceRecord) error
 	evidence           []EvidenceRecord
 	jobs               []ModelJobCheckpoint
@@ -1228,6 +1229,8 @@ type recordedBundle struct {
 }
 
 func (r *recordingPersistence) PublishWorkerBundle(_ context.Context, taskID string, kind nodewire.EvidenceKind, manifest []byte, artifacts [][]byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if errs := r.publishErrors[kind]; len(errs) > 0 {
 		r.publishErrors[kind] = errs[1:]
 		return errs[0]
@@ -1260,6 +1263,8 @@ func (r *recordingPersistence) PublishWorkerBundle(_ context.Context, taskID str
 }
 
 func (r *recordingPersistence) WorkerBundle(_ context.Context, taskID string, kind nodewire.EvidenceKind) ([]byte, map[string][]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	bundle, ok := r.bundles[fmt.Sprintf("%s/%d", taskID, kind)]
 	if !ok {
 		return nil, nil, ErrCheckpointNotFound
@@ -1268,15 +1273,19 @@ func (r *recordingPersistence) WorkerBundle(_ context.Context, taskID string, ki
 }
 
 func (r *recordingPersistence) ReadArtifact(_ context.Context, taskID, kind string) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := len(r.evidence) - 1; i >= 0; i-- {
 		if r.evidence[i].TaskID == taskID && r.evidence[i].Kind == kind {
-			return r.evidence[i].Data, nil
+			return append([]byte(nil), r.evidence[i].Data...), nil
 		}
 	}
 	return nil, ErrCheckpointNotFound
 }
 
 func (r *recordingPersistence) OutputStreamFrames(_ context.Context, taskID string) ([]builderclient.OutputChunk, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	bySequence := make(map[uint64]builderclient.OutputChunk)
 	for _, record := range r.evidence {
 		if record.TaskID != taskID || !strings.HasPrefix(record.Kind, OutputStreamFramePrefix) {
@@ -1317,17 +1326,26 @@ func (r *recordingTxClient) Submit(_ context.Context, req txclient.Request) (txc
 }
 
 func (r *recordingPersistence) WriteEvidence(_ context.Context, record EvidenceRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.evidenceWriteError != nil {
 		if err := r.evidenceWriteError(record); err != nil {
 			return err
 		}
 	}
-	r.evidence = append(r.evidence, record)
+	r.evidence = append(r.evidence, EvidenceRecord{
+		TaskID: record.TaskID,
+		Kind:   record.Kind,
+		Data:   append([]byte(nil), record.Data...),
+		Ref:    record.Ref,
+	})
 	r.record("evidence:" + record.Kind)
 	return nil
 }
 
 func (r *recordingPersistence) CheckpointInferOutput(_ context.Context, taskID string, output, tokenIDs, positionValues []byte, cp InferOutputCheckpoint) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.evidence = append(r.evidence, EvidenceRecord{TaskID: taskID, Kind: "worker-output", Data: append([]byte(nil), output...)})
 	r.evidence = append(r.evidence, EvidenceRecord{TaskID: taskID, Kind: "worker-token-ids-material", Data: append([]byte(nil), tokenIDs...)})
 	r.evidence = append(r.evidence, EvidenceRecord{TaskID: taskID, Kind: "worker-position-values-material", Data: append([]byte(nil), positionValues...)})
@@ -1337,6 +1355,8 @@ func (r *recordingPersistence) CheckpointInferOutput(_ context.Context, taskID s
 }
 
 func (r *recordingPersistence) CheckpointInferReceipt(_ context.Context, record InferReceiptCheckpoint) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, existing := range r.receipts {
 		if existing.TaskID != record.TaskID {
 			continue
@@ -1353,12 +1373,14 @@ func (r *recordingPersistence) CheckpointInferReceipt(_ context.Context, record 
 }
 
 func (r *recordingPersistence) InferReceipts(_ context.Context, _ string) ([]InferReceiptCheckpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return append([]InferReceiptCheckpoint(nil), r.receipts...), nil
 }
 
 func (r *recordingPersistence) CheckpointStorageConfirmation(_ context.Context, record StorageConfirmationCheckpoint) error {
-	taskDataFakeMu.Lock()
-	defer taskDataFakeMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	record.Signature = append([]byte(nil), record.Signature...)
 	r.confirmations = append(r.confirmations, record)
 	r.record("confirmation:persist")
@@ -1371,6 +1393,8 @@ type nondeterministicModel struct {
 }
 
 func (r *recordingPersistence) StorageConfirmations(_ context.Context, taskID string) ([]StorageConfirmationCheckpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var records []StorageConfirmationCheckpoint
 	for _, record := range r.confirmations {
 		if record.TaskID == taskID {
@@ -1388,6 +1412,8 @@ func (r *recordingPersistence) InferInput(_ context.Context, taskID string) (Inf
 	return InferInputCheckpoint{}, ErrCheckpointNotFound
 }
 func (r *recordingPersistence) CheckpointModelJob(_ context.Context, record ModelJobCheckpoint) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.jobs = append(r.jobs, record)
 	r.record("job:" + record.Status)
 	return nil

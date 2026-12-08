@@ -39,6 +39,7 @@ type FakeClient struct {
 	finalizedTaskResults      map[string]FinalizeTaskResultResponse
 	finalizedVerifierEvidence map[string]FinalizeVerifierEvidenceResponse
 	finalizedDigests          map[string]codec.Hash
+	eventsMu                  sync.Mutex
 	Events                    *[]string
 }
 
@@ -83,8 +84,13 @@ func (f *FakeClient) ValidateOutputPackage(_ context.Context, pkg OutputPackage)
 	if material.ReceiptResultHash != pkg.ReceiptHash {
 		return fmt.Errorf("receipt material hash does not match package receipt hash")
 	}
+	f.taskDataMu.Lock()
 	f.ValidatedPackages = append(f.ValidatedPackages, pkg)
-	f.PutOutputPackageForTest(pkg.OutputRef, pkg)
+	if f.OutputPackages == nil {
+		f.OutputPackages = map[string]OutputPackage{}
+	}
+	f.OutputPackages[outputPackageKey(pkg.OutputRef, pkg.PackageHash)] = pkg
+	f.taskDataMu.Unlock()
 	f.record("validate")
 	return nil
 }
@@ -93,7 +99,9 @@ func (f *FakeClient) ValidateOutputPackage(_ context.Context, pkg OutputPackage)
 // by ValidateOutputPackage, so one fake can stand in for both the Worker's
 // produce side and the Verifier's output-confirmation loader.
 func (f *FakeClient) LoadOutputPackage(_ context.Context, cid string, expected codec.Hash) (OutputPackage, error) {
+	f.taskDataMu.Lock()
 	pkg, ok := f.OutputPackages[outputPackageKey(cid, expected)]
+	f.taskDataMu.Unlock()
 	if !ok {
 		return OutputPackage{}, fmt.Errorf("output package %q not found", cid)
 	}
@@ -103,6 +111,8 @@ func (f *FakeClient) LoadOutputPackage(_ context.Context, cid string, expected c
 
 // PutOutputPackageForTest stores pkg under the reference a caller will present.
 func (f *FakeClient) PutOutputPackageForTest(cid string, pkg OutputPackage) {
+	f.taskDataMu.Lock()
+	defer f.taskDataMu.Unlock()
 	if f.OutputPackages == nil {
 		f.OutputPackages = map[string]OutputPackage{}
 	}
@@ -269,6 +279,8 @@ func (f *FakeClient) FinalizeTaskResult(_ context.Context, _ string, req Finaliz
 	if req.Auth.Requester != req.Receipt.WorkerOperatorAddress || req.Auth.ChainID != req.Receipt.ChainID {
 		return FinalizeTaskResultResponse{}, fmt.Errorf("finalize requester does not match worker receipt")
 	}
+	f.taskDataMu.Lock()
+	defer f.taskDataMu.Unlock()
 	scope := fmt.Sprintf("%s|%s|worker|%s|%d", req.Auth.BuilderAddress, req.Receipt.ChainID, req.TaskHash, req.EvidenceKind)
 	if previous, ok := f.finalizedDigests[scope]; ok {
 		if previous != digest {
@@ -514,6 +526,8 @@ func (f *FakeClient) SubmitVerifyResult(_ context.Context, _ string, req SubmitV
 }
 
 func (f *FakeClient) record(event string) {
+	f.eventsMu.Lock()
+	defer f.eventsMu.Unlock()
 	if f.Events != nil {
 		*f.Events = append(*f.Events, "builder:"+event)
 	}

@@ -21,6 +21,12 @@ func (w *Worker) taskGeneration(ctx context.Context, event chainclient.Assignmen
 	if w.cfg.FakeOutput && w.cfg.GenerationReader == nil {
 		return nil, nil, nil
 	}
+	exec := taskExecutionFromContext(ctx)
+	if exec != nil && exec.taskID == event.TaskID {
+		if gen, digest, ok := exec.cachedGeneration(event.ModelID, event.ProfileVersion); ok {
+			return gen, digest, nil
+		}
+	}
 	facts, err := w.taskFacts(ctx, event.TaskID)
 	if err != nil {
 		return nil, nil, err
@@ -30,7 +36,7 @@ func (w *Worker) taskGeneration(ctx context.Context, event chainclient.Assignmen
 	}
 	generationStartedAt := time.Now()
 	generation, err := w.cfg.GenerationReader.TaskGeneration(ctx, event.TaskID, codec.Hash(facts.AcceptedTaskHash))
-	w.prepare.observe(&w.prepare.generationParams, generationStartedAt)
+	prepareFromContext(ctx).observeGenerationParams(generationStartedAt)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read frozen task generation parameters: %w", err)
 	}
@@ -38,7 +44,11 @@ func (w *Worker) taskGeneration(ctx context.Context, event chainclient.Assignmen
 		return nil, nil, err
 	}
 	generation = generation.Clone()
-	return &generation, append([]byte(nil), facts.GenerationParamsDigest...), nil
+	digest := append([]byte(nil), facts.GenerationParamsDigest...)
+	if exec != nil && exec.taskID == event.TaskID {
+		exec.setCachedGeneration(event.ModelID, event.ProfileVersion, &generation, digest)
+	}
+	return &generation, digest, nil
 }
 
 // validateGenerationOutput re-checks the retained model material of a prepared

@@ -18,6 +18,12 @@ const maxNexusResponseBytes = 64 << 20
 // calls whose contexts can otherwise live for the lifetime of the daemon.
 const nexusDataTimeout = 60 * time.Second
 
+const (
+	nexusMaxIdleConns        = 128
+	nexusMaxIdleConnsPerHost = 32
+	nexusIdleConnTimeout     = 90 * time.Second
+)
+
 // errNexusRedirect marks a refused redirect: a policy rejection, never a
 // transport failure.
 var errNexusRedirect = errors.New("nexus endpoint redirect refused")
@@ -43,10 +49,27 @@ var errNexusRedirect = errors.New("nexus endpoint redirect refused")
 func nexusTLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
 		// Stated rather than inherited: hostname verification is the whole
 		// binding to the descriptor identity, so switching it off has to be an
 		// edit to this line rather than an omission somewhere else.
 		InsecureSkipVerify: false,
+	}
+}
+
+func configureNexusTransport(transport *http.Transport) {
+	if transport == nil {
+		return
+	}
+	transport.ForceAttemptHTTP2 = true
+	if transport.MaxIdleConns < nexusMaxIdleConns {
+		transport.MaxIdleConns = nexusMaxIdleConns
+	}
+	if transport.MaxIdleConnsPerHost < nexusMaxIdleConnsPerHost {
+		transport.MaxIdleConnsPerHost = nexusMaxIdleConnsPerHost
+	}
+	if transport.IdleConnTimeout < nexusIdleConnTimeout {
+		transport.IdleConnTimeout = nexusIdleConnTimeout
 	}
 }
 
@@ -70,6 +93,7 @@ func newNexusHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 	if client.Transport == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.TLSClientConfig = nexusTLSConfig()
+		configureNexusTransport(transport)
 		// Requests carrying a tls_pubkey_hash in their context are routed to a
 		// per-pin transport whose dial verifies the presented public key
 		// instead of the CA chain; requests without one use this transport

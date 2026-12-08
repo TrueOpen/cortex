@@ -187,6 +187,7 @@ type evidenceSchemaRequirement struct {
 	Kind                    string
 	CommitmentSchemaVersion uint32
 	MaxEncodedSizeBytes     uint64
+	RegistrationHash        []byte
 }
 
 func evidenceSchemaHash(profile evidenceSchemaProfile) (codec.Hash, error) {
@@ -259,10 +260,14 @@ func evidenceSchemaHash(profile evidenceSchemaProfile) (codec.Hash, error) {
 			return codec.Hash{}, fmt.Errorf("required_infer_evidence must be known, sorted, unique, and bounded")
 		}
 		previous = kind
-		elements = append(elements, hfields.Frame(
+		reqFields := []hfields.Field{
 			hfields.Uint32(kind), hfields.Uint32(requirement.CommitmentSchemaVersion),
 			hfields.Uint64(requirement.MaxEncodedSizeBytes),
-		))
+		}
+		if len(requirement.RegistrationHash) > 0 {
+			reqFields = append(reqFields, hfields.Bytes(requirement.RegistrationHash))
+		}
+		elements = append(elements, hfields.Frame(reqFields...))
 	}
 	fields = append(fields, hfields.Frame(elements...))
 	return hfields.Digest(evidenceSchemaDomain, fields...)
@@ -359,10 +364,19 @@ func evidenceSchemaProfileFromCurrentModelProfile(profile chainclient.CurrentMod
 	schema := profile.Profile.VerificationProfile.EvidenceSchema
 	requirements := make([]evidenceSchemaRequirement, len(schema.RequiredInferEvidence))
 	for i, req := range schema.RequiredInferEvidence {
+		var regBytes []byte
+		if trimmed := strings.TrimPrefix(strings.TrimSpace(req.RegistrationHash), "0x"); trimmed != "" {
+			decoded, err := hex.DecodeString(trimmed)
+			if err != nil || len(decoded) != 32 {
+				return evidenceSchemaProfile{}, fmt.Errorf("registration_hash must be empty or Hash32")
+			}
+			regBytes = decoded
+		}
 		requirements[i] = evidenceSchemaRequirement{
 			Kind:                    evidenceKindStringFromInt32(req.EvidenceKind),
 			CommitmentSchemaVersion: req.CommitmentSchemaVersion,
 			MaxEncodedSizeBytes:     req.MaxEncodedSizeBytes.Uint64(),
+			RegistrationHash:        regBytes,
 		}
 	}
 	return evidenceSchemaProfile{

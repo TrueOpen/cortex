@@ -117,21 +117,20 @@ type workerValueEvidenceInputs struct {
 }
 
 type Worker struct {
-	outputStream       builderclient.TaskOutputStream
-	outputStreamTaskID string
-	// outputStreamCancel cancels the context outputStream was opened under,
-	// when it was opened beside the generation; nil otherwise.
-	outputStreamCancel context.CancelFunc
-	cfg                Config
-	receipts           map[string]ReceiptState
-	results            map[string]InferResult
-	snapshot           chainclient.TaskSnapshot
-	// prepare times the span before the engine. A Worker is built per task, so
-	// this accumulates one task's preparation and nothing else.
-	prepare preparationTiming
-	// taskFactsCache retains the immutable facts of each task this Worker has
-	// read them for. See taskFacts.
-	taskFactsCache map[string]taskfacts.Facts
+	cfg Config
+
+	// streamsMu guards streams handed over outside HandleAssignmentFinalized
+	// (package-private test helpers such as prepareOutput / newOutputRecorder).
+	// HandleAssignmentFinalized keeps its stream on its execution-local context.
+	streamsMu sync.Mutex
+	streams   map[string]handedOverStream
+
+	receiptsMu sync.Mutex
+	receipts   map[string]ReceiptState
+
+	results        boundedCache[InferResult]
+	taskFactsCache boundedCache[taskfacts.Facts]
+
 	// confirmationsMu serializes the storage-confirmation checkpoints of the
 	// Task Builders this Worker finalizes on concurrently, so the persistence
 	// layer sees one writer at a time, as it did when the Builders were
@@ -303,8 +302,17 @@ func (w *Worker) crashAt(point string) error {
 
 func New(cfg Config) *Worker {
 	return &Worker{
-		cfg: cfg, receipts: make(map[string]ReceiptState), results: make(map[string]InferResult),
+		cfg:            cfg,
+		receipts:       make(map[string]ReceiptState),
+		results:        newBoundedCache[InferResult](maxRetainedWorkerResults),
+		taskFactsCache: newBoundedCache[taskfacts.Facts](maxRetainedTaskFacts),
 	}
+}
+
+// Result returns the retained InferResult for taskID, if still within the
+// bounded in-memory ring cache.
+func (w *Worker) Result(taskID string) (InferResult, bool) {
+	return w.results.get(taskID)
 }
 
 func (w *Worker) HandleAssignmentAccepted(_ context.Context, _ chainclient.AssignmentAccepted) error {
@@ -312,8 +320,9 @@ func (w *Worker) HandleAssignmentAccepted(_ context.Context, _ chainclient.Assig
 }
 
 func (w *Worker) HandleAssignmentFinalized(ctx context.Context, event chainclient.AssignmentFinalized) (InferResult, error) {
-	defer w.closeOutputStream()
-	return w.handleAssignmentFinalized(ctx, event)
+	exec := newTaskExecution(event.TaskID)
+	defer exec.closeOutputStream()
+	return w.handleAssignmentFinalized(withTaskExecution(ctx, exec), event)
 }
 
 // handleAssignmentFinalized processes an assignment using presence-driven recovery.
@@ -327,36 +336,82 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 	// Preparation starts here rather than at the function entry: the two checks
 	// above are local, and the clock is meant to measure what this node waits on
 	// other services for.
-	w.prepare.startedAt = time.Now()
+	exec := taskExecutionFromContext(ctx)
+	prepareFromContext(ctx).start(time.Now())
+
+	var snapshot chainclient.TaskSnapshot
 	if !w.cfg.FakeOutput {
-		if _, _, err := w.taskGeneration(ctx, event); err != nil {
+		if result, ok := w.Result(event.TaskID); !ok && w.cfg.Persistence != nil && w.requireInferDependencies() == nil {
+			var (
+				genErr  error
+				snapErr error
+				wg      sync.WaitGroup
+			)
+			wg.Go(func() {
+				_, _, genErr = w.taskGeneration(ctx, event)
+			})
+			wg.Go(func() {
+				snapshotStartedAt := time.Now()
+				snapshot, snapErr = w.cfg.SnapshotReader.TaskSnapshot(ctx, event.TaskID)
+				prepareFromContext(ctx).observeTaskSnapshot(snapshotStartedAt)
+			})
+			wg.Wait()
+			if genErr != nil {
+				return InferResult{}, genErr
+			}
+			if snapErr != nil {
+				return InferResult{}, fmt.Errorf("read task snapshot: %w", snapErr)
+			}
+		} else {
+			if _, _, err := w.taskGeneration(ctx, event); err != nil {
+				return InferResult{}, err
+			}
+			if ok {
+				return result, nil
+			}
+			if w.cfg.Persistence == nil {
+				return InferResult{}, fmt.Errorf("worker output persistence is required")
+			}
+			if err := w.requireInferDependencies(); err != nil {
+				return InferResult{}, err
+			}
+			snapshotStartedAt := time.Now()
+			var err error
+			snapshot, err = w.cfg.SnapshotReader.TaskSnapshot(ctx, event.TaskID)
+			prepareFromContext(ctx).observeTaskSnapshot(snapshotStartedAt)
+			if err != nil {
+				return InferResult{}, fmt.Errorf("read task snapshot: %w", err)
+			}
+		}
+	} else {
+		if result, ok := w.Result(event.TaskID); ok {
+			return result, nil
+		}
+		if w.cfg.Persistence == nil {
+			return InferResult{}, fmt.Errorf("worker output persistence is required")
+		}
+		if err := w.requireInferDependencies(); err != nil {
 			return InferResult{}, err
 		}
-	}
-	if result, ok := w.results[event.TaskID]; ok {
-		return result, nil
-	}
-	if w.cfg.Persistence == nil {
-		return InferResult{}, fmt.Errorf("worker output persistence is required")
-	}
-	if err := w.requireInferDependencies(); err != nil {
-		return InferResult{}, err
-	}
-	snapshotStartedAt := time.Now()
-	snapshot, err := w.cfg.SnapshotReader.TaskSnapshot(ctx, event.TaskID)
-	w.prepare.observe(&w.prepare.taskSnapshot, snapshotStartedAt)
-	if err != nil {
-		return InferResult{}, fmt.Errorf("read task snapshot: %w", err)
+		snapshotStartedAt := time.Now()
+		var err error
+		snapshot, err = w.cfg.SnapshotReader.TaskSnapshot(ctx, event.TaskID)
+		prepareFromContext(ctx).observeTaskSnapshot(snapshotStartedAt)
+		if err != nil {
+			return InferResult{}, fmt.Errorf("read task snapshot: %w", err)
+		}
 	}
 	if err := w.validateSnapshot(event, snapshot); err != nil {
 		return InferResult{}, err
 	}
-	w.snapshot = snapshot
+	if exec != nil {
+		exec.setSnapshot(snapshot)
+	}
 
 	// Ensure input: fetch if not present.
 	inputStartedAt := time.Now()
 	input, err := w.ensureInput(ctx, event)
-	w.prepare.observe(&w.prepare.input, inputStartedAt)
+	prepareFromContext(ctx).observeInput(inputStartedAt)
 	if err != nil {
 		return InferResult{}, err
 	}
@@ -399,7 +454,7 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 		return InferResult{}, err
 	}
 
-	w.results[event.TaskID] = result
+	w.results.set(event.TaskID, result)
 	return result, nil
 }
 
@@ -483,8 +538,8 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 	defer recorder.release()
 	// Preparation ends here: everything the node had to ask another service for
 	// is done, and what follows is the engine.
-	recorder.prepareStartedAt = w.prepare.startedAt
-	w.tracePreparationCompleted(event.TaskID)
+	recorder.prepareStartedAt = prepareFromContext(ctx).started()
+	w.tracePreparationCompleted(ctx, event.TaskID)
 	if savedErr != nil {
 		// The clock the two first-output latencies are measured from starts here,
 		// at the last instant before the generation request leaves this node, so
@@ -525,7 +580,7 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 			decode,
 			tasktrace.Uint("generated_token_count", resp.GeneratedTokenCount),
 			tasktrace.Uint("output_bytes", recorder.total),
-			tasktrace.Int("frames", len(recorder.frames)),
+			tasktrace.Int("frames", recorder.frameCount()),
 			tasktrace.Int("finish_reason", int(resp.FinishReason)))
 	}
 	if generation != nil {
@@ -548,7 +603,7 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 		}
 	}
 	if savedErr != nil {
-		completed, err := json.Marshal(completedModelInference{RequestDigest: requestDigest, TaskHash: recorder.taskHash, Response: resp, FrameCount: uint64(len(recorder.frames)), Pending: append([]byte(nil), recorder.pending...), ObservedBytes: recorder.total})
+		completed, err := json.Marshal(completedModelInference{RequestDigest: requestDigest, TaskHash: recorder.taskHash, Response: resp, FrameCount: uint64(recorder.frameCount()), Pending: append([]byte(nil), recorder.pending...), ObservedBytes: recorder.total})
 		if err != nil {
 			return nil, nil, nil, outputDescriptor{}, err
 		}
@@ -1347,11 +1402,23 @@ func (w *Worker) verifyReceiptSignature(ctx context.Context, receipt builderclie
 }
 
 func (w *Worker) RecordReceipt(state ReceiptState) {
+	w.receiptsMu.Lock()
+	if w.receipts == nil {
+		w.receipts = make(map[string]ReceiptState)
+	}
 	w.receipts[state.TaskID] = state
+	w.receiptsMu.Unlock()
 }
 
 func (w *Worker) CheckReceiptOnlySelfRescue(ctx context.Context, currentHeight uint64) (bool, error) {
+	w.receiptsMu.Lock()
+	snapshot := make(map[string]ReceiptState, len(w.receipts))
 	for taskID, state := range w.receipts {
+		snapshot[taskID] = state
+	}
+	w.receiptsMu.Unlock()
+
+	for taskID, state := range snapshot {
 		if state.SelfRescueSubmitted || !state.InferReceiptAccepted || state.OpenVerifyAccepted {
 			continue
 		}
@@ -1384,7 +1451,12 @@ func (w *Worker) CheckReceiptOnlySelfRescue(ctx context.Context, currentHeight u
 		}
 		state.SelfRescueTx = obs
 		state.SelfRescueSubmitted = true
+		w.receiptsMu.Lock()
+		if w.receipts == nil {
+			w.receipts = make(map[string]ReceiptState)
+		}
 		w.receipts[taskID] = state
+		w.receiptsMu.Unlock()
 		return true, nil
 	}
 	return false, nil
@@ -1503,9 +1575,9 @@ func (w *Worker) ensureInput(ctx context.Context, event chainclient.AssignmentFi
 		}
 		input = read
 	}
-	if !w.snapshot.Assignment.AcceptedOrderPayloadHash.IsZero() {
+	if snapshot, ok := taskSnapshotFromContext(ctx); ok && !snapshot.Assignment.AcceptedOrderPayloadHash.IsZero() {
 		inputHash := codec.HashBytes(input)
-		if !bytes.Equal(inputHash[:], w.snapshot.Assignment.AcceptedOrderPayloadHash[:]) {
+		if !bytes.Equal(inputHash[:], snapshot.Assignment.AcceptedOrderPayloadHash[:]) {
 			return nil, fmt.Errorf("input digest does not match accepted input hash for task %s", event.TaskID)
 		}
 	}
