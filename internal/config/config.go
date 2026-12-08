@@ -250,6 +250,16 @@ type CheckerConfig struct {
 	// rounds are left to the spool program.
 	RegistryFile   string `yaml:"registry_file"`
 	RegistrySHA256 string `yaml:"registry_sha256"`
+	// CheckTimeBaseMS and CheckTimeWorkFactor estimate one check of an order:
+	// base + W x 10 ms x factor. A panel member raises its hand only for a
+	// round whose estimated check, plus a minute for the material, fits the
+	// commit phase, and once drawn it keeps the estimate back from the time it
+	// gives the fetch of the material. 0 takes the defaults: 120000 ms, and a
+	// factor of 0.25 for image and video (two sampled steps) or 1.0 for
+	// speech (the whole order is recomputed). Set them from measured runs on
+	// this machine, including any wait for a shared GPU.
+	CheckTimeBaseMS     uint64  `yaml:"check_time_base_ms"`
+	CheckTimeWorkFactor float64 `yaml:"check_time_work_factor"`
 }
 
 // Enabled reports whether the node is configured to run the step checker.
@@ -270,6 +280,9 @@ func (c CheckerConfig) Validate() error {
 	}
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); digest != "" && (len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "") {
 		return fmt.Errorf("verifier.audit.checker.registry_sha256 must be 64 hex characters")
+	}
+	if f := c.CheckTimeWorkFactor; f < 0 || math.IsNaN(f) || math.IsInf(f, 0) || f > 1000 {
+		return fmt.Errorf("verifier.audit.checker.check_time_work_factor must be between 0 and 1000")
 	}
 	return nil
 }

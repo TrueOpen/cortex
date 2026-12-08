@@ -44,6 +44,12 @@ func (a *Authenticator) SignServiceRequest(ctx context.Context, audience, method
 // read that failed.
 var ErrServiceRequestRefused = errors.New("service request refused")
 
+// ErrServiceRequestAhead marks a refusal this node's own chain view may be
+// behind on: the requester has no service key yet in that view, or signs with
+// an authorization nonce newer than the one the view holds. It wraps
+// ErrServiceRequestRefused; a server may answer it as retryable.
+var ErrServiceRequestAhead = errors.New("the request is ahead of this node's chain view")
+
 // VerifyServiceRequest checks a service request addressed to this node (audience): bound to
 // chainID, method and bodyDigest, signed by the requester's current ACTIVE Cortex service key under
 // its current service_authorization_nonce, and not expired (expiry within maxExpiryBlocks of the
@@ -66,7 +72,7 @@ func VerifyServiceRequest(ctx context.Context, keys CurrentServiceKeyReader, cha
 	}
 	binding, height, err := keys.CommittedCurrentServiceKey(ctx, chainclient.ParticipantTypeCortexNode, auth.Requester)
 	if errors.Is(err, chainclient.ErrNotFound) {
-		return refuse("%s has no Cortex service key", auth.Requester)
+		return "", fmt.Errorf("%w: %w: %s has no Cortex service key", ErrServiceRequestRefused, ErrServiceRequestAhead, auth.Requester)
 	}
 	if err != nil {
 		return "", err
@@ -77,6 +83,9 @@ func VerifyServiceRequest(ctx context.Context, keys CurrentServiceKeyReader, cha
 	case binding.RevokedHeight.Uint64() != 0 && binding.RevokedHeight.Uint64() <= height,
 		binding.RevokedHeight.Uint64() == 0 && !strings.EqualFold(binding.Status, "ACTIVE"):
 		return refuse("%s's service key is not active", auth.Requester)
+	case auth.ServiceAuthorizationNonce > binding.AuthorizationNonce.Uint64():
+		return "", fmt.Errorf("%w: %w: service_authorization_nonce %d is newer than %d", ErrServiceRequestRefused, ErrServiceRequestAhead,
+			auth.ServiceAuthorizationNonce, binding.AuthorizationNonce.Uint64())
 	case auth.ServiceAuthorizationNonce == 0 || auth.ServiceAuthorizationNonce != binding.AuthorizationNonce.Uint64():
 		return refuse("stale service_authorization_nonce")
 	case auth.ExpiresAtHeight < height || auth.ExpiresAtHeight-height > maxExpiryBlocks:

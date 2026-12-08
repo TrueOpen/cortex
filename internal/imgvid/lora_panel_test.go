@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // loraTestRegistry is the LoRA vectors' entry, with calls_per_step, and its registration hash.
@@ -194,6 +196,77 @@ echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null,"sampled":[1,
 			t.Fatalf("voted %+v", vote)
 		}
 	})
+
+	t.Run("a Worker refusing at first is asked again", func(t *testing.T) {
+		fastRetries(t)
+		var calls int
+		var mu sync.Mutex
+		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			if n < 3 {
+				http.Error(w, "not a panel member yet", http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write(loraBody)
+		}))
+		defer worker.Close()
+		checker := fakeChecker(t, `echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null,"sampled":[1,2],"replay":{"1":true,"2":true}}'`)
+		m := loraTestMaterial{fakeMaterial: fakeMaterial{input: input, opening: opening, delivered: delivered},
+			http: HTTPMaterial{OpeningURI: worker.URL + "/opening/" + validRequestID}}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		bounded := task
+		bounded.FetchDeadline = time.Now().Add(10 * time.Second)
+		vote, err := Decide(ctx, bounded, registry, m, &loraFileStore{fileStore: fileStore{t.TempDir()}}, checker)
+		if err != nil || vote.Verdict != Passed || calls != 3 {
+			t.Fatalf("vote %+v %v after %d reads", vote, err, calls)
+		}
+	})
+
+	t.Run("a Worker stalling its LoRA past the fetch deadline is UNAVAILABLE in time", func(t *testing.T) {
+		stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+		defer stall.Close()
+		m := loraTestMaterial{fakeMaterial: fakeMaterial{input: input, opening: opening, delivered: delivered},
+			http: HTTPMaterial{OpeningURI: stall.URL + "/opening/" + validRequestID}}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		bounded := task
+		bounded.FetchDeadline = time.Now().Add(300 * time.Millisecond)
+		store := &loraFileStore{fileStore: fileStore{t.TempDir()}}
+		started := time.Now()
+		vote, err := Decide(ctx, bounded, registry, m, store, never)
+		if err != nil || vote.Verdict != OpeningUnavailable {
+			t.Fatalf("vote %+v %v, want UNAVAILABLE", vote, err)
+		}
+		if took := time.Since(started); took > 10*time.Second {
+			t.Fatalf("took %v", took)
+		}
+		if len(store.released) != 1 {
+			t.Fatalf("the LoRA directory was not released: %v", store.released)
+		}
+	})
+
+	t.Run("a failed fetch still releases the LoRA directory", func(t *testing.T) {
+		store := &loraFileStore{fileStore: fileStore{t.TempDir()}}
+		m := failingLoraMaterial{fakeMaterial: fakeMaterial{input: input, opening: opening, delivered: delivered}}
+		vote, err := Decide(context.Background(), task, registry, m, store, never)
+		if err == nil {
+			t.Fatalf("a member whose own disk failed voted %+v", vote)
+		}
+		if len(store.released) != 1 {
+			t.Fatalf("the LoRA directory reference leaked on an error: released %v", store.released)
+		}
+	})
+}
+
+// failingLoraMaterial fails every LoRA fetch with the member's own disk error.
+type failingLoraMaterial struct{ fakeMaterial }
+
+func (failingLoraMaterial) Lora(context.Context, string, int64, string) error {
+	return &localIOError{errors.New("disk full")}
 }
 
 // loraTestMaterial is the fake's three files plus HTTPMaterial's LoRA fetch.

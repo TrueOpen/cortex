@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // The panel member's side of §7. A member reads the order input, the opening
@@ -56,6 +57,12 @@ type PanelTask struct {
 	OutputHash       [32]byte
 	// AnchorRoot is the receipt's root, which the opening must rebuild.
 	AnchorRoot [32]byte
+	// FetchDeadline ends the fetch of the material, well before the judge's
+	// own deadline (ctx's), which also has to hold the checker run (see
+	// FetchDeadline the function). Material the Worker has not served by then
+	// is UNAVAILABLE, a vote cast in time. Zero lets the fetch run to ctx's
+	// deadline.
+	FetchDeadline time.Time
 }
 
 // Material is the member's access to the three files of a task. Each returns
@@ -111,7 +118,26 @@ var ErrRegistrationNotHeld = errors.New("the registry this node judges with does
 // Decide runs §7 for one task and returns the reveal. It never returns an
 // outcome it did not reach: an error here means the member could not vote at
 // all, which is its own miss and not a verdict.
+//
+// The material is fetched under task.FetchDeadline. Material the Worker serves
+// (the opening, the input when no Builder has it) that has not arrived by then
+// is UNAVAILABLE, so a Worker that stalls its own data endpoint gets the vote
+// it earned in time to commit it, not a silent member: a member left silent
+// by the Worker is a member faulted for the Worker's doing.
 func Decide(ctx context.Context, task PanelTask, registry Registry, material Material, store Store, checker *Checker) (Vote, error) {
+	fetchCtx, cancel := ctx, context.CancelFunc(func() {})
+	if !task.FetchDeadline.IsZero() {
+		fetchCtx, cancel = context.WithDeadline(ctx, task.FetchDeadline)
+	}
+	defer cancel()
+	// stopped is the member's own end (shutdown, or its judge deadline when
+	// the fetch had a deadline of its own), which is no vote.
+	stopped := func() error {
+		if errors.Is(ctx.Err(), context.Canceled) || (!task.FetchDeadline.IsZero() && ctx.Err() != nil) {
+			return ctx.Err()
+		}
+		return nil
+	}
 	// 0. A registry that does not hold the profile's registration is this
 	// node's configuration, not the order: the member cannot judge the round
 	// and must not vote on it, so the round is left without its vote rather
@@ -123,9 +149,12 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// 1. The input decides what was asked. Without it the member cannot build
 	// the request, and the input is the Worker's own material too, so a member
 	// that cannot get it from either source votes UNAVAILABLE.
-	input, err := material.Input(ctx)
+	input, err := material.Input(fetchCtx)
 	if local := (*localIOError)(nil); errors.As(err, &local) {
 		return Vote{}, err
+	}
+	if err != nil && stopped() != nil {
+		return Vote{}, stopped()
 	}
 	if err != nil || sha256.Sum256(input) != task.InputHash {
 		return Vote{Verdict: OpeningUnavailable}, nil
@@ -144,7 +173,10 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// 3. The storage checked the opening's hash when the Worker uploaded it,
 	// so an opening the member cannot obtain, or whose bytes are not the ones
 	// recorded, is the Worker's own material: UNAVAILABLE, never a REJECT.
-	opening, err := material.Opening(ctx)
+	opening, err := material.Opening(fetchCtx)
+	if err != nil && stopped() != nil {
+		return Vote{}, stopped()
+	}
 	if err != nil || uint64(len(opening)) != task.OpeningSizeBytes || sha256.Sum256(opening) != task.OpeningHash {
 		return Vote{Verdict: OpeningUnavailable}, nil
 	}
@@ -154,12 +186,14 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// breaks the file rules is the checker's to refuse (REQUEST_INVALID).
 	loraDir := ""
 	if len(request.Loras) > 0 {
-		dir, release, unavailable, err := fetchLoras(ctx, task.TaskID, registry, request, material, store)
-		if err != nil {
-			return Vote{}, err
-		}
+		dir, release, unavailable, err := fetchLoras(ctx, fetchCtx, task.TaskID, registry, request, material, store)
+		// The cache is released whatever happened: a fetch that failed holds
+		// it too, and a reference never given back stops it being pruned.
 		if release != nil {
 			defer release()
+		}
+		if err != nil {
+			return Vote{}, err
 		}
 		if unavailable {
 			return Vote{Verdict: OpeningUnavailable}, nil
@@ -194,7 +228,7 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
 	// step, frame and receipt hash checks have passed. Only a file matching
 	// output_hash is handed over.
-	if delivered, err := material.Delivered(ctx); err == nil && sha256.Sum256(delivered) == task.OutputHash {
+	if delivered, err := material.Delivered(fetchCtx); err == nil && sha256.Sum256(delivered) == task.OutputHash {
 		path, err := store.Put(task.TaskID+".bin", delivered)
 		if err != nil {
 			return Vote{}, err
@@ -219,11 +253,12 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	return PanelVote(result, task.Positions, request.Steps)
 }
 
-// fetchLoras obtains the request's LoRA files into the task's LoRA directory.
-// unavailable is true when a file could not be obtained from any source; an
-// error is the member's own failure (no LoRA support, its disk, a cancelled
-// ctx), which is no vote at all.
-func fetchLoras(ctx context.Context, taskID string, registry Registry, request Request, material Material, store Store) (dir string, release func(), unavailable bool, err error) {
+// fetchLoras obtains the request's LoRA files into the task's LoRA directory,
+// under fetchCtx. unavailable is true when a file could not be obtained from
+// any source by the fetch deadline (fetchCtx's); an error is the member's own
+// failure (no LoRA support, its disk, ctx itself ending), which is no vote at
+// all. release, when not nil, must be called whatever the outcome.
+func fetchLoras(ctx, fetchCtx context.Context, taskID string, registry Registry, request Request, material Material, store Store) (dir string, release func(), unavailable bool, err error) {
 	source, ok := material.(LoraMaterial)
 	if !ok {
 		return "", nil, false, errors.New("the request names LoRA files and this member's material source cannot fetch them")
@@ -245,12 +280,19 @@ func fetchLoras(ctx context.Context, taskID string, registry Registry, request R
 	}
 	release = func() { loraStore.ReleaseLoraDir(taskID) }
 	for _, lora := range request.Loras {
-		err := source.Lora(ctx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, dir)
+		err := source.Lora(fetchCtx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, dir)
+		var local *localIOError
 		switch {
 		case err == nil:
+		case errors.As(err, &local):
+			return "", release, false, err
+		case errors.Is(err, ErrLoraUnavailable):
+			return "", release, true, nil
 		case ctx.Err() != nil:
 			return "", release, false, ctx.Err()
-		case errors.Is(err, ErrLoraUnavailable):
+		case fetchCtx.Err() != nil:
+			// The fetch deadline passed with the file not served: the Worker
+			// (the last source) did not serve what it used in time.
 			return "", release, true, nil
 		default:
 			return "", release, false, err

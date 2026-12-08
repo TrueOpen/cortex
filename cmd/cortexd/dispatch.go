@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
@@ -112,6 +113,10 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 		return nil, fmt.Errorf("verifier.audit needs the node's service key on chain and its Builder streams (dispatch.builders)")
 	}
 	operator := cfg.LocalIdentity.OperatorAddress
+	fit, err := newPanelFit(cfg, rt)
+	if err != nil {
+		return nil, err
+	}
 	return daemon.NewPanelHandraiser(daemon.PanelHandraiserConfig{
 		ChainID: cfg.ChainID, Operator: operator, Members: members,
 		// The node's own current service key, from one committed read.
@@ -125,6 +130,37 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 			}
 			return key.AuthorizationNonce.Uint64(), nil
 		},
-		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: rt.PanelCapacity(), Logger: slog.Default(),
+		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: rt.PanelCapacity(), Fit: fit, Logger: slog.Default(),
 	})
+}
+
+// newPanelFit is the hand-raiser's check that this node can judge a round in
+// time: a diffusion round needs a checker registration that holds its
+// profile and an estimated check that fits the commit phase. Nil (every round
+// raised) when the Keeper client cannot answer the reads it needs.
+func newPanelFit(cfg config.Config, rt *daemon.Runtime) (daemon.PanelFit, error) {
+	profiles, okProfiles := rt.Dependencies.Keeper.(daemon.KeeperProfileReader)
+	orders, okOrders := rt.Dependencies.Keeper.(daemon.DiffusionOrderChain)
+	windows, okWindows := rt.Dependencies.Keeper.(daemon.PanelWindowReader)
+	if !okProfiles || !okOrders || !okWindows {
+		slog.Warn("verifier.audit: the Keeper client cannot read profiles, orders and panel windows; panel hand-raises are not checked against this node's checkers")
+		return nil, nil
+	}
+	judge, err := newDiffusionJudge(cfg, rt)
+	if err != nil {
+		return nil, err
+	}
+	poll := time.Duration(cfg.Verifier.Audit.PollMS) * time.Millisecond
+	if poll <= 0 {
+		poll = auditduty.DefaultPollEvery
+	}
+	fit := daemon.DiffusionPanelFit{
+		Profiles: daemon.NewRegisteredProfileCache(profiles), Orders: orders, Windows: windows,
+		Interval: rt.PanelCapacity().BlockInterval, FallbackInterval: time.Duration(cfg.Verifier.Audit.BlockIntervalMS) * time.Millisecond,
+		Poll: poll,
+	}
+	if judge != nil {
+		fit.Checks = judge
+	}
+	return fit, nil
 }

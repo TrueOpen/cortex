@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -124,9 +125,10 @@ type DiffusionWorkerConfig struct {
 	// capped further by the time left to the task's inference deadline.
 	GenerateTimeouts imgvid.GenerateTimeouts
 	// BlockInterval converts the blocks left to an inference deadline into
-	// time; zero measures it from the heights this worker reads, and until
-	// it has a measurement the deadline does not shorten the bound (the task
-	// runner still stops the task at its deadline).
+	// time, together with the interval measured from the heights this worker
+	// reads: the larger of the two is used. With neither known the deadline
+	// does not shorten the bound (the task runner still stops the task at its
+	// deadline).
 	BlockInterval time.Duration
 	Now           func() time.Time
 	Logger        *slog.Logger
@@ -212,16 +214,18 @@ func (d *DiffusionWorker) observeHeight(height uint64) {
 	d.mu.Unlock()
 }
 
-// blockInterval is the configured block interval, else the measured one, else
-// 0 (unknown).
+// blockInterval is the larger of the configured and the measured block
+// interval, 0 when neither is known. It turns the blocks left to an inference
+// deadline into the longest a generate call may run, so it errs long: a chain
+// that slowed down after a short measurement, or below the configured
+// interval, pushes the deadline later in wall-clock time, and a bound taken
+// from the shorter figure would cancel a generation that could still be
+// delivered in time.
 func (d *DiffusionWorker) blockInterval() time.Duration {
-	if d.cfg.BlockInterval > 0 {
-		return d.cfg.BlockInterval
-	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	interval, _ := d.clock.interval()
-	return interval
+	measured, _ := d.clock.interval()
+	d.mu.Unlock()
+	return max(measured, d.cfg.BlockInterval)
 }
 
 // generateTimeout bounds one generate call: GenerateTimeouts for the order's
@@ -773,6 +777,10 @@ func (d *DiffusionWorker) Handler() http.Handler {
 			// signed by their service key. The opening is public.
 			name := strings.TrimPrefix(clone.URL.Path, matched)
 			if status, err := d.authorizeDataRead(r, matched, name); err != nil {
+				if status == http.StatusServiceUnavailable {
+					// Retryable: the member reads again after this delay.
+					w.Header().Set("Retry-After", strconv.Itoa(dataReadRetryAfterSeconds))
+				}
 				http.Error(w, err.Error(), status)
 				return
 			}
@@ -789,10 +797,22 @@ func (d *DiffusionWorker) Handler() http.Handler {
 // endpoint may expire.
 const dataReadMaxExpiryBlocks = 200
 
+// dataReadRetryAfterSeconds is the Retry-After of a read refused for now (503):
+// this node's chain view does not list the requester as a member yet, or the
+// chain could not be read.
+const dataReadRetryAfterSeconds = 3
+
 // authorizeDataRead admits a read of /input/<task> or /lora/<sha256> signed by
 // the service key of a member of a panel round of the task (the audit row's
 // panel_rounds), for a LoRA file the task's order named. It returns the HTTP
 // status of a refusal.
+//
+// Membership is judged on this node's own chain view, which can be a few
+// blocks behind the member's: a requester not (yet) listed, an audit not (yet)
+// visible, a service key or nonce newer than the view, and a failed chain read
+// are 503 with Retry-After, which a member retries until its fetch deadline,
+// never a final 403 that would turn this Worker's lag into an UNAVAILABLE
+// vote against it (audit 3 finding 7).
 func (d *DiffusionWorker) authorizeDataRead(r *http.Request, route, name string) (int, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return http.StatusMethodNotAllowed, errors.New("method not allowed")
@@ -823,6 +843,9 @@ func (d *DiffusionWorker) authorizeDataRead(r *http.Request, route, name string)
 	defer cancel()
 	requester, err := taskdataauth.VerifyServiceRequest(ctx, d.cfg.ServiceKeys, d.cfg.ChainID, d.cfg.Operator, method,
 		builderclient.WorkerDataBodyDigest(method, taskID, name), auth, dataReadMaxExpiryBlocks)
+	if errors.Is(err, taskdataauth.ErrServiceRequestAhead) {
+		return http.StatusServiceUnavailable, err
+	}
 	if errors.Is(err, taskdataauth.ErrServiceRequestRefused) {
 		return http.StatusForbidden, err
 	}
@@ -831,7 +854,7 @@ func (d *DiffusionWorker) authorizeDataRead(r *http.Request, route, name string)
 	}
 	audit, err := d.cfg.Chain.AnchorAudit(ctx, taskID)
 	if errors.Is(err, chainclient.ErrNotFound) {
-		return http.StatusForbidden, errors.New("the task has no audit")
+		return http.StatusServiceUnavailable, errors.New("this node's chain view holds no audit of the task yet")
 	}
 	if err != nil {
 		return http.StatusServiceUnavailable, fmt.Errorf("read the task's audit: %w", err)
@@ -841,7 +864,7 @@ func (d *DiffusionWorker) authorizeDataRead(r *http.Request, route, name string)
 			return http.StatusOK, nil
 		}
 	}
-	return http.StatusForbidden, fmt.Errorf("%s is not a panel member of the task", requester)
+	return http.StatusServiceUnavailable, fmt.Errorf("this node's chain view does not list %s as a panel member of the task (yet)", requester)
 }
 
 // ServeData runs the data endpoint on listen until ctx ends.
