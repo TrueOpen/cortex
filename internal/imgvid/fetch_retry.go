@@ -83,7 +83,8 @@ var (
 
 // retryRead calls read until it succeeds, fails in a way a repeat cannot fix,
 // or ctx has no time left for another attempt. Without a deadline on ctx it
-// reads once. The error returned is the last read's.
+// reads once. The error returned is the last read's, except that a read the
+// deadline cuts short does not replace the answer before it.
 func retryRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
 	value, err := read(ctx)
 	if _, bounded := ctx.Deadline(); !bounded {
@@ -107,7 +108,13 @@ func retryRead[T any](ctx context.Context, read func(context.Context) (T, error)
 		case <-timer.C:
 		}
 		delay = min(2*delay, readRetryMax)
-		value, err = read(ctx)
+		next, nextErr := read(ctx)
+		if nextErr != nil && retryableRead(nextErr) && ctx.Err() != nil {
+			// The deadline cut this read short: it is not an answer, so the
+			// last answer stands. A final or local failure is still returned.
+			return value, fmt.Errorf("%w (gave up at the fetch deadline after %d attempts)", err, attempt+1)
+		}
+		value, err = next, nextErr
 	}
 	return value, err
 }
