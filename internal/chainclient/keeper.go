@@ -207,6 +207,7 @@ func (c *KeeperABCIClient) serviceBondAt(ctx context.Context, operatorAddress st
 	snapshot := ServiceBondSnapshot{
 		OperatorAddress:       response.Bond.OperatorAddress,
 		ActiveBond:            Uint64String(response.Bond.ActiveBond),
+		EffectiveActiveBond:   Uint64String(response.Bond.EffectiveActiveBond),
 		ReservedLiability:     Uint64String(response.Bond.ReservedLiability),
 		PendingUnbondingTotal: Uint64String(response.Bond.PendingUnbondingTotal),
 		BondVersion:           Uint64String(response.Bond.BondVersion),

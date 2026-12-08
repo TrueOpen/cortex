@@ -438,8 +438,10 @@ func scopeSupportProblem(scope chainclient.CommittedModelSupportScope, bond chai
 	if (modelStatus != "REGISTERED" && modelStatus != "ACTIVE") || (profileStatus != "REGISTERED" && profileStatus != "ACTIVE") {
 		return fmt.Errorf("model %s / profile %s is not accepting work", modelStatus, profileStatus)
 	}
-	if floor := prof.Profile.MinStake.Uint64(); floor == 0 || bond.ActiveBond.Uint64() < floor {
-		return fmt.Errorf("active bond %d is below min_stake %d", bond.ActiveBond.Uint64(), floor)
+	// The bond in force this epoch, as the chain counts it: a top-up made in
+	// the current epoch does not count yet.
+	if floor, effective := prof.Profile.MinStake.Uint64(), bond.EffectiveBond(scope.Height, scope.EpochLengthBlocks); floor == 0 || effective < floor {
+		return fmt.Errorf("bond in force %d (active %d) is below min_stake %d", effective, bond.ActiveBond.Uint64(), floor)
 	}
 	if err := scope.Capability.Validate(); err != nil {
 		return err
