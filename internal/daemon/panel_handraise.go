@@ -63,7 +63,12 @@ type PanelHandraiserConfig struct {
 	// held back stays pending and is raised if a place frees before its window
 	// closes. Nil admits every round.
 	Capacity *auditduty.PanelCapacity
-	Logger   *slog.Logger
+	// Fit, when set, is asked before a place is reserved: a round this node
+	// holds no checker registration for, or whose check cannot finish inside
+	// the commit phase, gets no hand-raise (audit 3 finding 2). Nil raises a
+	// hand for every round the window lists this node in.
+	Fit    PanelFit
+	Logger *slog.Logger
 }
 
 // firstPanelRound is the lowest verify round that is a panel round.
@@ -278,6 +283,20 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 	window := panelWindowID(member)
 	if open.reopened && window == open.raisedWindow {
 		return true, nil // the window this node already raised its hand in
+	}
+	// A hand-raise is a promise to judge and commit in time: a round this
+	// node cannot judge, or not before the commit deadline, gets none.
+	if p.cfg.Fit != nil {
+		fits, why, err := p.cfg.Fit.Fits(ctx, open.taskID, open.modelID, open.profileVersion)
+		switch {
+		case err != nil && open.attempts >= maxPanelAttempts:
+			return true, fmt.Errorf("could not tell whether this node can judge the round: %w", err)
+		case err != nil:
+			return false, err
+		case !fits:
+			p.log.Info("no panel handraise: this node cannot judge the round in time", "task_id", open.taskID, "panel_round", open.round, "why", why)
+			return true, nil
+		}
 	}
 	// Only now, with this node a candidate of an open window, does capacity
 	// decide: a hand-raise is a promise to judge and commit in time.

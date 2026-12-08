@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 )
@@ -59,6 +60,9 @@ type PanelCapacity struct {
 	raised   map[string]*raisedRound
 	height   uint64
 	skipped  uint64
+	// interval is the block interval the Runner judges with, 0 until it
+	// reported one.
+	interval time.Duration
 }
 
 type raisedRound struct {
@@ -192,6 +196,29 @@ func (c *PanelCapacity) setAssigned(listed map[string]bool, needWork map[string]
 	for key := range listed {
 		delete(c.raised, key)
 	}
+}
+
+// noteBlockInterval records the block interval the Runner turns commit
+// deadlines into judge budgets with.
+func (c *PanelCapacity) noteBlockInterval(interval time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.interval = interval
+	c.mu.Unlock()
+}
+
+// BlockInterval is the block interval the Runner judges with (configured, else
+// measured), 0 before the Runner reported one. The hand-raiser estimates from
+// it whether a round's check fits its commit phase.
+func (c *PanelCapacity) BlockInterval() time.Duration {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.interval
 }
 
 // pendingRaises returns the raised rounds waiting for their draw.
