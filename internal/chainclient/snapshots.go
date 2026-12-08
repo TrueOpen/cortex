@@ -45,8 +45,12 @@ func (s CortexNodeSnapshot) Validate() error {
 }
 
 type ServiceBondSnapshot struct {
-	OperatorAddress       string       `json:"operator_address"`
-	ActiveBond            Uint64String `json:"active_bond"`
+	OperatorAddress string       `json:"operator_address"`
+	ActiveBond      Uint64String `json:"active_bond"`
+	// EffectiveActiveBond is the stored bond in force before
+	// EffectiveBondEpoch (a top-up only takes effect from that epoch); read it
+	// through EffectiveBond.
+	EffectiveActiveBond   Uint64String `json:"effective_active_bond"`
 	ReservedLiability     Uint64String `json:"reserved_liability"`
 	PendingUnbondingTotal Uint64String `json:"pending_unbonding_total"`
 	BondVersion           Uint64String `json:"bond_version"`
@@ -63,6 +67,37 @@ func (s ServiceBondSnapshot) Validate() error {
 		return fmt.Errorf("Keeper service bond version is required")
 	}
 	return nil
+}
+
+// EffectiveBond is the bond the chain counts at height: the chain's
+// EffectiveActiveBond (node x/hub/types bond_exposure.go and bond_epoch.go).
+// From effective_bond_epoch on it is active_bond; before it, the stored
+// effective_active_bond, never above active_bond. The chain uses this figure,
+// not active_bond, for the min_stake floor, the available bond
+// (effective - reserved), the task liability and the
+// worker_bond_order_value_multiple rule, so a top-up made in the current epoch
+// does not count yet.
+//
+// With epochLength 0 (unknown) the epoch cannot be told, and the lower of the
+// two figures is returned: the chain's figure is never below it. A missing
+// effective_active_bond reads as 0, so an answer without it refuses rather
+// than admits.
+func (s ServiceBondSnapshot) EffectiveBond(height, epochLength uint64) uint64 {
+	active, stored := s.ActiveBond.Uint64(), s.EffectiveActiveBond.Uint64()
+	if epochLength > 0 && height/epochLength >= s.EffectiveBondEpoch.Uint64() {
+		return active
+	}
+	return min(stored, active)
+}
+
+// AvailableBond is EffectiveBond less the reserved task liability, at least 0:
+// the chain's available_bond.
+func (s ServiceBondSnapshot) AvailableBond(height, epochLength uint64) uint64 {
+	effective, reserved := s.EffectiveBond(height, epochLength), s.ReservedLiability.Uint64()
+	if reserved >= effective {
+		return 0
+	}
+	return effective - reserved
 }
 
 // candidateEligibleBondStatuses mirrors the chain's IsCandidateEligibleBondStatus
