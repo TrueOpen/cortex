@@ -3,11 +3,16 @@ package builderclient
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -152,5 +157,159 @@ func TestWithTLSPubkeyHashRejectsMalformedValues(t *testing.T) {
 	}
 	if got, ok := TLSPubkeyHashFromContext(WithTLSPubkeyHash(context.Background(), strings.Repeat("0a", 32))); !ok || got != strings.Repeat("0a", 32) {
 		t.Fatalf("well-formed pin dropped: %q %v", got, ok)
+	}
+}
+
+func TestPinnedTLSNegotiatesHTTP2AndReusesConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func() *http.Client
+	}{
+		{
+			name: "nexusHTTPClient",
+			build: func() *http.Client {
+				return newNexusHTTPClient(nil, nexusDataTimeout)
+			},
+		},
+		{
+			name: "outputStreamHTTPClient",
+			build: func() *http.Client {
+				return newOutputHTTPClient(newNexusHTTPClient(nil, nexusDataTimeout)).(*http.Client)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				hits          atomic.Int32
+				handshakes    atomic.Int32
+				acceptedConns atomic.Int32
+				missingH2ALPN atomic.Int32
+				nonH2Requests atomic.Int32
+			)
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.ProtoMajor != 2 {
+					nonH2Requests.Add(1)
+				}
+				_, _ = w.Write([]byte("ok"))
+			}))
+			srv.TLS = &tls.Config{
+				GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					handshakes.Add(1)
+					if !slices.Contains(hello.SupportedProtos, "h2") {
+						missingH2ALPN.Add(1)
+					}
+					return nil, nil
+				},
+			}
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					acceptedConns.Add(1)
+				}
+			}
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+
+			client := tc.build()
+			t.Cleanup(client.CloseIdleConnections)
+			matchingPin := WithTLSPubkeyHash(context.Background(), TLSPubkeyHash(srv.Certificate()))
+
+			doRequest := func(ctx context.Context) (*http.Response, error) {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/healthz", nil)
+				if err != nil {
+					return nil, err
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					return nil, err
+				}
+				_, readErr := io.Copy(io.Discard, resp.Body)
+				closeErr := resp.Body.Close()
+				if readErr != nil {
+					return nil, readErr
+				}
+				if closeErr != nil {
+					return nil, closeErr
+				}
+				return resp, nil
+			}
+
+			// Warm the pinned HTTP/2 connection with request 1 of 16, then multiplex
+			// 11 concurrent requests and 4 sequential follow-up requests over the
+			// single warm HTTP/2 TLS connection (16 total requests, 1 TLS handshake).
+			firstResp, err := doRequest(matchingPin)
+			if err != nil {
+				t.Fatalf("initial pinned HTTP/2 request: %v", err)
+			}
+			if firstResp.ProtoMajor != 2 || firstResp.StatusCode != http.StatusOK {
+				t.Fatalf("initial response proto=%s status=%d, want HTTP/2 200", firstResp.Proto, firstResp.StatusCode)
+			}
+
+			const concurrentReqs = 11
+			errs := make(chan error, concurrentReqs)
+			protos := make(chan int, concurrentReqs)
+			var wg sync.WaitGroup
+			for range concurrentReqs {
+				wg.Go(func() {
+					resp, err := doRequest(matchingPin)
+					if err != nil {
+						errs <- err
+						return
+					}
+					protos <- resp.ProtoMajor
+				})
+			}
+			wg.Wait()
+			close(errs)
+			close(protos)
+			for err := range errs {
+				t.Fatalf("concurrent pinned HTTP/2 request: %v", err)
+			}
+			for major := range protos {
+				if major != 2 {
+					t.Fatalf("concurrent response ProtoMajor = %d, want 2", major)
+				}
+			}
+
+			const sequentialReqs = 4
+			for i := range sequentialReqs {
+				resp, err := doRequest(matchingPin)
+				if err != nil {
+					t.Fatalf("sequential pinned HTTP/2 request %d: %v", i, err)
+				}
+				if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
+					t.Fatalf("sequential response %d proto=%s status=%d, want HTTP/2 200", i, resp.Proto, resp.StatusCode)
+				}
+			}
+
+			const wantRequests = 1 + concurrentReqs + sequentialReqs
+			if got := hits.Load(); got != wantRequests {
+				t.Fatalf("server handled %d requests, want %d", got, wantRequests)
+			}
+			if got := missingH2ALPN.Load(); got != 0 {
+				t.Fatalf("TLS ClientHello omitted h2 ALPN %d times", got)
+			}
+			if got := nonH2Requests.Load(); got != 0 {
+				t.Fatalf("server observed %d non-HTTP/2 requests, want 0", got)
+			}
+			if got := handshakes.Load(); got != 1 {
+				t.Fatalf("TLS handshakes across %d pinned HTTP/2 requests = %d, want 1", wantRequests, got)
+			}
+			if got := acceptedConns.Load(); got != 1 {
+				t.Fatalf("accepted server connections = %d, want 1", got)
+			}
+
+			// A mismatched pin must be rejected immediately during VerifyPeerCertificate
+			// without reusing the warm HTTP/2 connection or delivering a single HTTP byte.
+			mismatchedPin := WithTLSPubkeyHash(context.Background(), strings.Repeat("ab", 32))
+			if _, err := doRequest(mismatchedPin); err == nil || !errors.Is(err, ErrTLSPubkeyMismatch) {
+				t.Fatalf("mismatched pin err = %v, want ErrTLSPubkeyMismatch", err)
+			}
+			if got := hits.Load(); got != wantRequests {
+				t.Fatalf("server handled %d requests after mismatched pin, want %d (0 new)", got, wantRequests)
+			}
+		})
 	}
 }

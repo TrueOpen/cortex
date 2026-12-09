@@ -14,7 +14,7 @@ func NewDispatchStreamHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = nexusTLSConfig()
 	transport.TLSClientConfig.NextProtos = []string{"h2"}
-	transport.ForceAttemptHTTP2 = true
+	configureNexusTransport(transport)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	protocols.SetUnencryptedHTTP2(true)

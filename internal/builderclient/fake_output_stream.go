@@ -71,7 +71,9 @@ func (s *fakeOutputStream) SendChunk(chunk OutputChunk) error {
 	if err := s.append(chunk); err != nil {
 		return err
 	}
+	s.client.outputStreamsMu.Lock()
 	s.client.outputStreams[s.scope] = append([]OutputChunk(nil), s.chunks...)
+	s.client.outputStreamsMu.Unlock()
 	s.client.record("output_chunk")
 	return nil
 }
@@ -86,7 +88,9 @@ func (s *fakeOutputStream) Finish(fin OutputFin) (OutputStreamResult, error) {
 		return OutputStreamResult{}, err
 	}
 	fin.WorkerSignature = append([]byte(nil), fin.WorkerSignature...)
+	s.client.outputStreamsMu.Lock()
 	s.client.UploadedOutputFins = append(s.client.UploadedOutputFins, fin)
+	s.client.outputStreamsMu.Unlock()
 	key := TaskDataKey{TaskHash: s.request.TaskHash, SessionID: s.request.SessionID, TaskID: s.request.TaskID, Kind: DataKindOutput, ContentHash: root.String()}
 	var data []byte
 	lengths := make([]uint32, 0, len(s.chunks))
@@ -94,6 +98,7 @@ func (s *fakeOutputStream) Finish(fin OutputFin) (OutputStreamResult, error) {
 		data = append(data, chunk.Text...)
 		lengths = append(lengths, uint32(len(chunk.Text)))
 	}
+	s.client.taskDataMu.Lock()
 	if s.client.TaskData == nil {
 		s.client.TaskData = map[TaskDataKey][]byte{}
 	}
@@ -102,6 +107,7 @@ func (s *fakeOutputStream) Finish(fin OutputFin) (OutputStreamResult, error) {
 	}
 	for existing := range s.client.TaskDataMetadata {
 		if existing.TaskHash == key.TaskHash && existing.SessionID == key.SessionID && existing.TaskID == key.TaskID && existing.Kind == DataKindOutput && existing != key {
+			s.client.taskDataMu.Unlock()
 			return OutputStreamResult{}, fmt.Errorf("output stream conflicts with stored output")
 		}
 	}
@@ -109,6 +115,7 @@ func (s *fakeOutputStream) Finish(fin OutputFin) (OutputStreamResult, error) {
 	if existing, ok := s.client.TaskDataMetadata[key]; !ok || existing.Readiness != TaskDataReady {
 		s.client.TaskDataMetadata[key] = TaskDataMetadata{Key: key, SizeBytes: uint64(len(data)), Readiness: TaskDataStored, ChunkLengths: lengths, OutputLeafCount: uint64(len(lengths))}
 	}
+	s.client.taskDataMu.Unlock()
 	s.client.record("output_fin")
 	return OutputStreamResult{LastSeq: s.mmr.LeafCount() - 1, LeafCount: s.mmr.LeafCount(), OutputMMRRoot: root}, nil
 }

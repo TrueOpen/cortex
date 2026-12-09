@@ -270,8 +270,7 @@ func (r *outputStreamRecorder) openStreamConcurrently(ctx context.Context) {
 	r.cancelOpen = cancel
 	r.openPending = true
 	r.openDone = make(chan struct{})
-	r.w.prepare.streamConcurrent = true
-	prepareStartedAt := r.w.prepare.startedAt
+	prepareStartedAt := prepareFromContext(ctx).markStreamConcurrent()
 	go func() {
 		defer close(r.openDone)
 		var timing streamOpenTiming
@@ -321,6 +320,13 @@ func (r *outputStreamRecorder) openStreamConcurrently(ctx context.Context) {
 	}()
 }
 
+// frameCount returns the number of signed output frames recorded so far.
+func (r *outputStreamRecorder) frameCount() int {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	return len(r.frames)
+}
+
 // awaitOpen waits for a concurrent stream open to land. The open runs under a
 // context derived from the attempt's, so it cannot outlive the attempt.
 // Afterwards the stream fields are only used by the attempt's goroutine.
@@ -367,11 +373,7 @@ func (r *outputStreamRecorder) sendLocked(chunk builderclient.OutputChunk) {
 func (w *Worker) openOutputStream(ctx context.Context, event chainclient.AssignmentFinalized, taskHash codec.Hash, frames []builderclient.OutputChunk) (builderclient.TaskOutputStream, error) {
 	var timing streamOpenTiming
 	stream, err := w.openOutputStreamTimed(ctx, event, taskHash, frames, &timing)
-	w.prepare.resolveBuilders += timing.resolveBuilders
-	w.prepare.openStream += timing.openStream
-	if timing.resolved {
-		w.prepare.builders = timing.builders
-	}
+	prepareFromContext(ctx).observeStreamOpen(timing)
 	return stream, err
 }
 
@@ -653,9 +655,8 @@ func (r *outputStreamRecorder) finish(ctx context.Context, output []byte, genera
 	if r.stream != nil {
 		// The signed receipt is relayed before waiting for the Builder's Fin
 		// acknowledgement. Transfer this stream to that later finalization step.
-		r.w.closeOutputStream()
-		r.w.outputStream, r.w.outputStreamTaskID = r.stream, r.event.TaskID
-		r.w.outputStreamCancel, r.cancelOpen = r.cancelOpen, nil
+		r.w.handOverOutputStream(ctx, r.event.TaskID, r.stream, r.cancelOpen)
+		r.cancelOpen = nil
 		r.stream = nil
 	}
 	lengths := make([]uint64, len(r.frames))
@@ -769,19 +770,15 @@ func (w *Worker) ensureOutputStreamStored(ctx context.Context, event chainclient
 	if w.deliveryPaused(ctx) {
 		return fmt.Errorf("%w: the Fin stays local", ErrDeliveryPaused)
 	}
-	stream := w.outputStream
-	if stream != nil {
-		if w.outputStreamTaskID != event.TaskID {
-			return fmt.Errorf("active output stream belongs to another task")
-		}
-		w.outputStream, w.outputStreamTaskID = nil, ""
-	} else {
+	stream, cleanupStream := w.takeOutputStream(ctx, event.TaskID)
+	if stream == nil {
 		stream, err = w.openOutputStream(ctx, event, taskHash, frames)
 		if err != nil {
 			return err
 		}
+		cleanupStream = func() { _ = stream.Close() }
 	}
-	defer stream.Close()
+	defer cleanupStream()
 	result, err := stream.Finish(fin)
 	if err != nil {
 		return err
@@ -840,14 +837,53 @@ func (w *Worker) loadOrCreateOutputFin(ctx context.Context, taskID string, taskH
 	return validate(saved)
 }
 
-func (w *Worker) closeOutputStream() {
-	if w.outputStream != nil {
-		_ = w.outputStream.Close()
-		w.outputStream, w.outputStreamTaskID = nil, ""
+func (w *Worker) handOverOutputStream(ctx context.Context, taskID string, stream builderclient.TaskOutputStream, cancel context.CancelFunc) {
+	if exec := taskExecutionFromContext(ctx); exec != nil && exec.taskID == taskID {
+		exec.handOverStream(stream, cancel)
+		return
 	}
-	if w.outputStreamCancel != nil {
-		w.outputStreamCancel()
-		w.outputStreamCancel = nil
+	w.streamsMu.Lock()
+	if w.streams == nil {
+		w.streams = make(map[string]handedOverStream)
+	}
+	old := w.streams[taskID]
+	w.streams[taskID] = handedOverStream{stream: stream, cancel: cancel}
+	w.streamsMu.Unlock()
+	old.close()
+}
+
+func (w *Worker) takeOutputStream(ctx context.Context, taskID string) (builderclient.TaskOutputStream, func()) {
+	if exec := taskExecutionFromContext(ctx); exec != nil && exec.taskID == taskID {
+		return exec.takeStream()
+	}
+	w.streamsMu.Lock()
+	defer w.streamsMu.Unlock()
+	handed, ok := w.streams[taskID]
+	if !ok || handed.stream == nil {
+		return nil, func() {}
+	}
+	delete(w.streams, taskID)
+	return handed.stream, func() {
+		_ = handed.stream.Close()
+		if handed.cancel != nil {
+			handed.cancel()
+		}
+	}
+}
+
+func (w *Worker) activeOutputStream(taskID string) builderclient.TaskOutputStream {
+	w.streamsMu.Lock()
+	defer w.streamsMu.Unlock()
+	return w.streams[taskID].stream
+}
+
+func (w *Worker) closeOutputStream() {
+	w.streamsMu.Lock()
+	streams := w.streams
+	w.streams = nil
+	w.streamsMu.Unlock()
+	for _, handed := range streams {
+		handed.close()
 	}
 }
 

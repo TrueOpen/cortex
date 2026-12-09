@@ -163,8 +163,8 @@ func TestAFailedConcurrentOpenKeepsGeneratingAndJournaling(t *testing.T) {
 	if !errors.Is(recorder.transportErr, refused) {
 		t.Fatalf("transport error = %v, want the refused open", recorder.transportErr)
 	}
-	if len(recorder.frames) != 2 || h.worker.outputStream != nil {
-		t.Fatalf("frames = %d, handed-over stream = %v; want two frames and no stream", len(recorder.frames), h.worker.outputStream)
+	if len(recorder.frames) != 2 || h.worker.activeOutputStream(event.TaskID) != nil {
+		t.Fatalf("frames = %d, handed-over stream = %v; want two frames and no stream", len(recorder.frames), h.worker.activeOutputStream(event.TaskID))
 	}
 }
 

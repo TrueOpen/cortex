@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"sync"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/tasktrace"
@@ -28,6 +30,7 @@ import (
 // once is itself the finding -- see taskFactsCalls. total is wall clock, so the
 // difference between it and the sum of the parts is this node's own work.
 type preparationTiming struct {
+	mu        sync.Mutex
 	startedAt time.Time
 	// taskFacts is every read of the task's immutable facts, counted across all
 	// of its callers: the value cannot change for a task, so a count above one
@@ -59,14 +62,86 @@ type preparationTiming struct {
 	streamConcurrent bool
 }
 
-// observe adds one step's duration to total. It takes the instant the step
-// started rather than returning a closure, so the measured span is visible at
-// the call site instead of depending on where a defer happens to run.
-func (p *preparationTiming) observe(total *time.Duration, startedAt time.Time) {
+func (p *preparationTiming) start(at time.Time) {
 	if p == nil {
 		return
 	}
-	*total += time.Since(startedAt)
+	p.mu.Lock()
+	p.startedAt = at
+	p.mu.Unlock()
+}
+
+func (p *preparationTiming) started() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.startedAt
+}
+
+func (p *preparationTiming) markStreamConcurrent() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.streamConcurrent = true
+	return p.startedAt
+}
+
+func (p *preparationTiming) observeTaskFacts(startedAt time.Time) {
+	if p == nil {
+		return
+	}
+	elapsed := time.Since(startedAt)
+	p.mu.Lock()
+	p.taskFactsCalls++
+	p.taskFacts += elapsed
+	p.mu.Unlock()
+}
+
+func (p *preparationTiming) observeGenerationParams(startedAt time.Time) {
+	if p == nil {
+		return
+	}
+	elapsed := time.Since(startedAt)
+	p.mu.Lock()
+	p.generationParams += elapsed
+	p.mu.Unlock()
+}
+
+func (p *preparationTiming) observeTaskSnapshot(startedAt time.Time) {
+	if p == nil {
+		return
+	}
+	elapsed := time.Since(startedAt)
+	p.mu.Lock()
+	p.taskSnapshot += elapsed
+	p.mu.Unlock()
+}
+
+func (p *preparationTiming) observeInput(startedAt time.Time) {
+	if p == nil {
+		return
+	}
+	elapsed := time.Since(startedAt)
+	p.mu.Lock()
+	p.input += elapsed
+	p.mu.Unlock()
+}
+
+func (p *preparationTiming) observeStreamOpen(timing streamOpenTiming) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.resolveBuilders += timing.resolveBuilders
+	p.openStream += timing.openStream
+	if timing.resolved {
+		p.builders = timing.builders
+	}
+	p.mu.Unlock()
 }
 
 // sincePrepareStarted is the second baseline for a first-output milestone: how
@@ -81,7 +156,7 @@ func (r *outputStreamRecorder) sincePrepareStarted(at time.Time) tasktrace.Field
 	return tasktrace.Millis("since_prepare_started_ms", at.Sub(r.prepareStartedAt))
 }
 
-// emit reports the breakdown once, at the end of preparation. It is emitted for
+// tracePreparationCompleted reports the breakdown once, at the end of preparation. It is emitted for
 // a resumed task too: the preparation ran either way, and a resume that was
 // slow is worth seeing even though no generation follows it.
 //
@@ -91,20 +166,37 @@ func (r *outputStreamRecorder) sincePrepareStarted(at time.Time) tasktrace.Field
 // are on output_stream_opened, and total_ms no longer includes the Builder
 // handshakes. When it is false (a resumed task) the stream was opened before
 // this line and the three fields keep their earlier meaning.
-func (w *Worker) tracePreparationCompleted(taskID string) {
-	if w.prepare.startedAt.IsZero() {
+func (w *Worker) tracePreparationCompleted(ctx context.Context, taskID string) {
+	p := prepareFromContext(ctx)
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	startedAt := p.startedAt
+	taskFacts := p.taskFacts
+	taskFactsCalls := p.taskFactsCalls
+	generationParams := p.generationParams
+	taskSnapshot := p.taskSnapshot
+	input := p.input
+	resolveBuilders := p.resolveBuilders
+	openStream := p.openStream
+	builders := p.builders
+	streamConcurrent := p.streamConcurrent
+	p.mu.Unlock()
+
+	if startedAt.IsZero() {
 		return
 	}
 	w.cfg.Trace.Event("infer_prepare_completed",
 		tasktrace.Str("task", taskID),
-		tasktrace.Millis("total_ms", time.Since(w.prepare.startedAt)),
-		tasktrace.Millis("task_facts_ms", w.prepare.taskFacts),
-		tasktrace.Int("task_facts_calls", w.prepare.taskFactsCalls),
-		tasktrace.Millis("generation_params_ms", w.prepare.generationParams),
-		tasktrace.Millis("task_snapshot_ms", w.prepare.taskSnapshot),
-		tasktrace.Millis("input_ms", w.prepare.input),
-		tasktrace.Millis("resolve_builders_ms", w.prepare.resolveBuilders),
-		tasktrace.Millis("open_stream_ms", w.prepare.openStream),
-		tasktrace.Int("builders", w.prepare.builders),
-		tasktrace.Bool("output_stream_concurrent", w.prepare.streamConcurrent))
+		tasktrace.Millis("total_ms", time.Since(startedAt)),
+		tasktrace.Millis("task_facts_ms", taskFacts),
+		tasktrace.Int("task_facts_calls", taskFactsCalls),
+		tasktrace.Millis("generation_params_ms", generationParams),
+		tasktrace.Millis("task_snapshot_ms", taskSnapshot),
+		tasktrace.Millis("input_ms", input),
+		tasktrace.Millis("resolve_builders_ms", resolveBuilders),
+		tasktrace.Millis("open_stream_ms", openStream),
+		tasktrace.Int("builders", builders),
+		tasktrace.Bool("output_stream_concurrent", streamConcurrent))
 }

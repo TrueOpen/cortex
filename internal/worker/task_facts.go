@@ -47,7 +47,7 @@ func (w *Worker) taskFacts(ctx context.Context, taskID string) (taskfacts.Facts,
 	// per task today, but answering for the wrong task would put another task's
 	// accepted hash into a signed receipt, and that must not depend on a
 	// lifetime this function cannot see.
-	if facts, ok := w.taskFactsCache[taskID]; ok {
+	if facts, ok := w.taskFactsCache.get(taskID); ok {
 		return facts, nil
 	}
 	// Timed here rather than at each caller: every read of these facts goes
@@ -55,8 +55,7 @@ func (w *Worker) taskFacts(ctx context.Context, taskID string) (taskfacts.Facts,
 	// how many times a value that cannot change was asked for.
 	startedAt := time.Now()
 	facts, err := w.cfg.TaskFacts.TaskFacts(ctx, taskID)
-	w.prepare.taskFactsCalls++
-	w.prepare.observe(&w.prepare.taskFacts, startedAt)
+	prepareFromContext(ctx).observeTaskFacts(startedAt)
 	if err != nil {
 		return taskfacts.Facts{}, fmt.Errorf("read Keeper task %s receipt facts: %w", taskID, err)
 	}
@@ -66,10 +65,7 @@ func (w *Worker) taskFacts(ctx context.Context, taskID string) (taskfacts.Facts,
 	// Retained only once it has been read and checked, so a chain that was
 	// briefly unreachable, or an answer that did not survive Validate, does not
 	// become this task's permanent answer.
-	if w.taskFactsCache == nil {
-		w.taskFactsCache = map[string]taskfacts.Facts{}
-	}
-	w.taskFactsCache[taskID] = facts
+	w.taskFactsCache.set(taskID, facts)
 	return facts, nil
 }
 

@@ -301,6 +301,10 @@ func newOutputHTTPClient(base connect.HTTPClient) connect.HTTPClient {
 	client.Timeout = 0
 	configure := func(base *http.Transport) *http.Transport {
 		t := base.Clone()
+		configureNexusTransport(t)
+		if t.TLSClientConfig != nil && len(t.TLSClientConfig.NextProtos) == 0 {
+			t.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+		}
 		t.Protocols = new(http.Protocols)
 		t.Protocols.SetHTTP2(true)
 		t.Protocols.SetUnencryptedHTTP2(true)

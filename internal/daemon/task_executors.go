@@ -11,6 +11,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/metric"
@@ -33,10 +34,126 @@ import (
 // worker_values under when no locked Profile is read.
 const fakeRequiredTopK = 16
 
+const (
+	maxCachedLockedProfiles = 256
+	defaultStreamLimitsTTL  = 2 * time.Second
+)
+
+type lockedProfileCacheKey struct {
+	modelID        string
+	profileVersion uint32
+}
+
 type productionInferExecutor struct {
 	cfg     TaskRunnerConfig
 	persist func(context.Context, codec.Hash, store.InferTask, layout.Evidence) error
+
+	now       func() time.Time
+	limitsTTL time.Duration
+
+	profileMu     sync.RWMutex
+	profileLoadMu sync.Mutex
+	profiles      map[lockedProfileCacheKey]chainclient.CurrentModelProfileSnapshot
+	profileRing   []lockedProfileCacheKey
+	profileCursor int
+
+	limitsMu        sync.RWMutex
+	limitsLoadMu    sync.Mutex
+	limits          chainclient.OutputStreamLimitsSnapshot
+	limitsExpiresAt time.Time
+	hasLimits       bool
 }
+
+func (e *productionInferExecutor) clock() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+func (e *productionInferExecutor) streamLimitsTTL() time.Duration {
+	if e.limitsTTL > 0 {
+		return e.limitsTTL
+	}
+	return defaultStreamLimitsTTL
+}
+
+func (e *productionInferExecutor) cachedModelProfile(modelID string, profileVersion uint32) (chainclient.CurrentModelProfileSnapshot, bool) {
+	e.profileMu.RLock()
+	defer e.profileMu.RUnlock()
+	if e.profiles == nil {
+		return chainclient.CurrentModelProfileSnapshot{}, false
+	}
+	profile, ok := e.profiles[lockedProfileCacheKey{modelID: modelID, profileVersion: profileVersion}]
+	return profile, ok
+}
+
+func (e *productionInferExecutor) queryLockedModelProfile(ctx context.Context, modelID string, profileVersion uint32) (chainclient.CurrentModelProfileSnapshot, error) {
+	if profile, ok := e.cachedModelProfile(modelID, profileVersion); ok {
+		return profile, nil
+	}
+	e.profileLoadMu.Lock()
+	defer e.profileLoadMu.Unlock()
+	if profile, ok := e.cachedModelProfile(modelID, profileVersion); ok {
+		return profile, nil
+	}
+	profile, err := e.cfg.ProfileReader.CurrentModelProfile(ctx, modelID, fmt.Sprintf("%d", profileVersion))
+	if err != nil {
+		return chainclient.CurrentModelProfileSnapshot{}, err
+	}
+	key := lockedProfileCacheKey{modelID: modelID, profileVersion: profileVersion}
+	e.profileMu.Lock()
+	if e.profiles == nil {
+		e.profiles = make(map[lockedProfileCacheKey]chainclient.CurrentModelProfileSnapshot, 16)
+	}
+	if _, exists := e.profiles[key]; exists {
+		e.profiles[key] = profile
+	} else if len(e.profileRing) < maxCachedLockedProfiles {
+		e.profileRing = append(e.profileRing, key)
+		e.profiles[key] = profile
+	} else {
+		evict := e.profileRing[e.profileCursor]
+		delete(e.profiles, evict)
+		e.profileRing[e.profileCursor] = key
+		e.profileCursor = (e.profileCursor + 1) % maxCachedLockedProfiles
+		e.profiles[key] = profile
+	}
+	e.profileMu.Unlock()
+	return profile, nil
+}
+
+func (e *productionInferExecutor) cachedOutputStreamLimits() (chainclient.OutputStreamLimitsSnapshot, bool) {
+	now := e.clock()
+	e.limitsMu.RLock()
+	defer e.limitsMu.RUnlock()
+	if e.hasLimits && now.Before(e.limitsExpiresAt) {
+		return e.limits, true
+	}
+	return chainclient.OutputStreamLimitsSnapshot{}, false
+}
+
+func (e *productionInferExecutor) queryOutputStreamLimits(ctx context.Context, reader chainclient.OutputStreamLimitsReader) (chainclient.OutputStreamLimitsSnapshot, error) {
+	if limits, ok := e.cachedOutputStreamLimits(); ok {
+		return limits, nil
+	}
+	e.limitsLoadMu.Lock()
+	defer e.limitsLoadMu.Unlock()
+	if limits, ok := e.cachedOutputStreamLimits(); ok {
+		return limits, nil
+	}
+	limits, err := reader.OutputStreamLimits(ctx)
+	if err != nil {
+		return chainclient.OutputStreamLimitsSnapshot{}, err
+	}
+	expiresAt := e.clock().Add(e.streamLimitsTTL())
+	e.limitsMu.Lock()
+	e.limits = limits
+	e.limitsExpiresAt = expiresAt
+	e.hasLimits = true
+	e.limitsMu.Unlock()
+	return limits, nil
+}
+
 type productionVerifyExecutor struct{ cfg TaskRunnerConfig }
 
 func newProductionVerifyExecutor(cfg TaskRunnerConfig) VerifyExecutor {
@@ -62,6 +179,11 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	if err != nil {
 		return task, false, err
 	}
+	var (
+		hasPrefetchedLimits bool
+		prefetchedLimits    chainclient.OutputStreamLimitsSnapshot
+		prefetchedLimitsErr error
+	)
 	if e.cfg.ProfileReader == nil {
 		if !e.cfg.FakeOutput {
 			return task, false, builderclient.Retryable(fmt.Errorf("Keeper profile reader is required"))
@@ -71,11 +193,30 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 		requirements = builderclient.WorkerEvidenceRequirementsV3()
 		requiredTopK = fakeRequiredTopK
 	} else {
-		profileStartedAt := time.Now()
-		profile, err := e.cfg.ProfileReader.CurrentModelProfile(ctx, task.ModelID, fmt.Sprintf("%d", task.ProfileVersion))
-		profileTime = time.Since(profileStartedAt)
-		if err != nil {
-			return task, false, builderclient.Retryable(fmt.Errorf("query locked model profile: %w", err))
+		var profile chainclient.CurrentModelProfileSnapshot
+		var profileErr error
+		_, profileCached := e.cachedModelProfile(task.ModelID, task.ProfileVersion)
+		limitsReader, hasLimitsReader := e.cfg.TaskReader.(chainclient.OutputStreamLimitsReader)
+		_, limitsCached := e.cachedOutputStreamLimits()
+		if !profileCached && hasLimitsReader && !limitsCached && e.cfg.Model != nil && e.cfg.Diffusion == nil {
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				profileStartedAt := time.Now()
+				profile, profileErr = e.queryLockedModelProfile(ctx, task.ModelID, task.ProfileVersion)
+				profileTime = time.Since(profileStartedAt)
+			})
+			wg.Go(func() {
+				prefetchedLimits, prefetchedLimitsErr = e.queryOutputStreamLimits(ctx, limitsReader)
+				hasPrefetchedLimits = true
+			})
+			wg.Wait()
+		} else {
+			profileStartedAt := time.Now()
+			profile, profileErr = e.queryLockedModelProfile(ctx, task.ModelID, task.ProfileVersion)
+			profileTime = time.Since(profileStartedAt)
+		}
+		if profileErr != nil {
+			return task, false, builderclient.Retryable(fmt.Errorf("query locked model profile: %w", profileErr))
 		}
 		evidenceSchemaHash = profile.Profile.VerificationProfile.EvidenceSchemaHash.Hex()
 		requiredTopK = profile.Profile.RequiredTopK
@@ -153,8 +294,14 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	} else if err == nil {
 		if reader, ok := e.cfg.TaskReader.(chainclient.OutputStreamLimitsReader); ok {
 			var limits chainclient.OutputStreamLimitsSnapshot
-			limits, err = reader.OutputStreamLimits(ctx)
-			wcfg.StreamLimits = &limits
+			if hasPrefetchedLimits {
+				limits, err = prefetchedLimits, prefetchedLimitsErr
+			} else {
+				limits, err = e.queryOutputStreamLimits(ctx, reader)
+			}
+			if err == nil {
+				wcfg.StreamLimits = &limits
+			}
 		} else {
 			err = fmt.Errorf("Keeper output stream limits reader is required")
 		}

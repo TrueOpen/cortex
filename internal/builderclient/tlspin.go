@@ -70,7 +70,15 @@ func TLSPubkeyHash(leaf *x509.Certificate) string {
 // public key hash against expected instead of the CA chain.
 func pinnedDialTLSContext(base *tls.Config, expected string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		config := base.Clone()
+		var config *tls.Config
+		if base != nil {
+			config = base.Clone()
+		} else {
+			config = nexusTLSConfig()
+		}
+		if len(config.NextProtos) == 0 {
+			config.NextProtos = []string{"h2", "http/1.1"}
+		}
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
 			host = addr
@@ -110,6 +118,7 @@ type pinRouter struct {
 }
 
 func newPinRouter(base *http.Transport) *pinRouter {
+	configureNexusTransport(base)
 	return &pinRouter{base: base, pinned: make(map[string]*http.Transport)}
 }
 
@@ -128,6 +137,7 @@ func (r *pinRouter) transportFor(pin string) *http.Transport {
 		return transport
 	}
 	transport := r.base.Clone()
+	configureNexusTransport(transport)
 	transport.DialTLSContext = pinnedDialTLSContext(transport.TLSClientConfig, pin)
 	r.pinned[pin] = transport
 	return transport
