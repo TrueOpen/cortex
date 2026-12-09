@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -119,28 +120,50 @@ func (*inputTaskDataClient) SubmitInferReceipt(context.Context, string, builderc
 	return errors.New("unexpected receipt relay")
 }
 
+var (
+	cachedLocalInputSignerOnce    sync.Once
+	cachedLocalInputSigner        signer.Signer
+	cachedLocalInputSignerBinding chainclient.ServiceKeySnapshot
+	cachedLocalInputSignerErr     error
+)
+
 func localInputServiceSigner(t *testing.T) (signer.Signer, chainclient.ServiceKeySnapshot) {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, inputTestKeyRef), []byte(runtimeTestKeystore), 0o600); err != nil {
-		t.Fatalf("write keystore: %v", err)
+	cachedLocalInputSignerOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "cortex-daemon-test-keystore-*")
+		if err != nil {
+			cachedLocalInputSignerErr = fmt.Errorf("create temp keystore dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(dir)
+		if err := os.WriteFile(filepath.Join(dir, inputTestKeyRef), []byte(runtimeTestKeystore), 0o600); err != nil {
+			cachedLocalInputSignerErr = fmt.Errorf("write keystore: %w", err)
+			return
+		}
+		signing, err := signer.NewLocalSigner(dir, []byte(runtimeTestKeystorePassword), "trueopen", []signer.KeyRef{{Ref: inputTestKeyRef}})
+		if err != nil {
+			cachedLocalInputSignerErr = fmt.Errorf("NewLocalSigner: %w", err)
+			return
+		}
+		keys := signing.Keys()
+		if len(keys) != 1 {
+			cachedLocalInputSignerErr = fmt.Errorf("Keys() = %#v", keys)
+			return
+		}
+		cachedLocalInputSigner = signing
+		cachedLocalInputSignerBinding = chainclient.ServiceKeySnapshot{
+			ParticipantType:    chainclient.ParticipantTypeCortexNode,
+			OperatorAddress:    inputTestOperator,
+			ServiceAddress:     keys[0].Address,
+			ServicePubkey:      keys[0].CompressedPubkey,
+			AuthorizationNonce: chainclient.NewUint64String(1),
+			Status:             "ACTIVE",
+		}
+	})
+	if cachedLocalInputSignerErr != nil {
+		t.Fatal(cachedLocalInputSignerErr)
 	}
-	signing, err := signer.NewLocalSigner(dir, []byte(runtimeTestKeystorePassword), "trueopen", []signer.KeyRef{{Ref: inputTestKeyRef}})
-	if err != nil {
-		t.Fatalf("NewLocalSigner: %v", err)
-	}
-	keys := signing.Keys()
-	if len(keys) != 1 {
-		t.Fatalf("Keys() = %#v", keys)
-	}
-	return signing, chainclient.ServiceKeySnapshot{
-		ParticipantType:    chainclient.ParticipantTypeCortexNode,
-		OperatorAddress:    inputTestOperator,
-		ServiceAddress:     keys[0].Address,
-		ServicePubkey:      keys[0].CompressedPubkey,
-		AuthorizationNonce: chainclient.NewUint64String(1),
-		Status:             "ACTIVE",
-	}
+	return cachedLocalInputSigner, cachedLocalInputSignerBinding
 }
 
 func newInputResolver(t *testing.T, client *inputTaskDataClient, rangeBytes, maxBytes uint64) (*NexusTaskInputResolver, *inputServiceKeys) {

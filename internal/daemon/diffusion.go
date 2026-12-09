@@ -485,10 +485,17 @@ func (d *DiffusionWorker) lorasReady(task worker.DiffusionTask, request imgvid.R
 	if p, ok := d.prefetch[task.TaskID]; ok {
 		select {
 		case <-p.done:
-			// The last download failed; start another and report why.
 			delete(d.prefetch, task.TaskID)
+			if p.err == nil && d.lorasHeld(request) {
+				return nil
+			}
+			err := p.err
+			if err == nil {
+				err = errors.New("fetched LoRA files are no longer in the LoRA directory")
+			}
+			// The last download failed; start another and report why.
 			d.startPrefetchLocked(task, request)
-			return builderclient.Retryable(fmt.Errorf("fetch the order's LoRA files: %w", p.err))
+			return builderclient.Retryable(fmt.Errorf("fetch the order's LoRA files: %w", err))
 		default:
 			return builderclient.Retryable(errLoraPending)
 		}

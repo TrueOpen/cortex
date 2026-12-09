@@ -13,9 +13,9 @@ import (
 // until wire tags a release that carries it. The released set above stays on
 // WireVersion: the candidate adds one file and changes none of the released
 // ones, so only that file is vendored here.
-const CandidateWireCommit = "00c40512c069a47dbfbdfb830dd0564c81328064"
+const CandidateWireCommit = "53cd64045a5937233755e2383f20bf145b1a6f5b"
 
-//go:embed testdata/candidate-00c4051
+//go:embed testdata/candidate-53cd640
 var candidate embed.FS
 
 // candidateSums are the SHA-256 of each candidate fixture, as the candidate
@@ -32,7 +32,7 @@ func CandidateFile(path string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("wire candidate %s fixture %s is not registered", CandidateWireCommit[:12], path)
 	}
-	data, err := candidate.ReadFile("testdata/candidate-00c4051/" + path)
+	data, err := candidate.ReadFile("testdata/candidate-53cd640/" + path)
 	if err != nil {
 		return nil, err
 	}

@@ -745,6 +745,7 @@ func newTaskDataHarness(t *testing.T, options harnessOptions) *taskDataHarness {
 	if len(options.servedInput) == 0 {
 		options.servedInput = append([]byte(nil), options.keeperInput...)
 	}
+	stepAuthHeight := options.authHeight == 0
 	if options.authHeight == 0 {
 		options.authHeight = 100
 	}
@@ -762,7 +763,7 @@ func newTaskDataHarness(t *testing.T, options harnessOptions) *taskDataHarness {
 		t.Fatalf("derive deterministic service address: %v", err)
 	}
 	builderPrivate := secp256k1.PrivKeyFromBytes(bytes.Repeat([]byte{0x31}, 32))
-	authHeight := newHeightSource(options.authHeight, true)
+	authHeight := newHeightSource(options.authHeight, stepAuthHeight)
 	runnerHeight := newHeightSource(options.runnerHeight, false)
 	testSigner := deterministicSigner{private: servicePrivate, address: serviceAddress, keyRef: proofServiceKeyRef}
 	serviceKey := chainclient.ServiceKeySnapshot{

@@ -1103,7 +1103,7 @@ func (w *Worker) relayReceiptAndUpload(ctx context.Context, event chainclient.As
 	if err != nil {
 		return err
 	}
-	confirmations, err := w.cfg.Persistence.StorageConfirmations(ctx, event.TaskID)
+	confirmations, err := w.storageConfirmations(ctx, event.TaskID)
 	if err != nil {
 		return err
 	}
@@ -1833,7 +1833,7 @@ func (w *Worker) ensureOutputUploaded(ctx context.Context, event chainclient.Ass
 
 	// Repeat staging and finalization idempotently unless both complete signed
 	// confirmations still verify under their retained service identities.
-	confirmations, err := w.cfg.Persistence.StorageConfirmations(ctx, event.TaskID)
+	confirmations, err := w.storageConfirmations(ctx, event.TaskID)
 	if err != nil {
 		return err
 	}
@@ -1851,4 +1851,10 @@ func (w *Worker) ensureOutputUploaded(ctx context.Context, event chainclient.Ass
 		tasktrace.Hash("output_hash", outputHash),
 		tasktrace.Bool("already_confirmed", confirmed))
 	return nil
+}
+
+func (w *Worker) storageConfirmations(ctx context.Context, taskID string) ([]StorageConfirmationCheckpoint, error) {
+	w.confirmationsMu.Lock()
+	defer w.confirmationsMu.Unlock()
+	return w.cfg.Persistence.StorageConfirmations(ctx, taskID)
 }

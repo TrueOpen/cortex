@@ -94,12 +94,19 @@ func diffusionMediaType(taskType uint32) (string, error) {
 // a Task Builder whose confirmation is already recorded is not uploaded to
 // twice.
 func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclient.AssignmentFinalized, generator DiffusionGenerator) (InferResult, error) {
+	exec := newTaskExecution(event.TaskID)
+	defer exec.closeOutputStream()
+	return w.handleDiffusionAssignment(withTaskExecution(ctx, exec), event, generator)
+}
+
+func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclient.AssignmentFinalized, generator DiffusionGenerator) (InferResult, error) {
 	if event.Winner != w.cfg.WorkerAddress {
 		return InferResult{}, nil
 	}
 	if err := validateAssignmentIdentity(event); err != nil {
 		return InferResult{}, err
 	}
+	prepareFromContext(ctx).start(time.Now())
 	switch {
 	case generator == nil:
 		return InferResult{}, errors.New("a diffusion task needs the step checker, and none is configured")
@@ -174,11 +181,13 @@ func (w *Worker) HandleDiffusionAssignment(ctx context.Context, event chainclien
 	if err := w.deliverDiffusion(ctx, event, receipt, delivery, mediaType); err != nil {
 		return InferResult{}, err
 	}
-	return InferResult{
+	result := InferResult{
 		Started: true, InferDeadlineHeight: event.InferDeadlineHeight,
 		Receipt:         InferReceipt{TaskID: event.TaskID, OutputHash: outputHash, ReceiptResultHash: digest},
 		TaskDataReceipt: receipt,
-	}, nil
+	}
+	w.results.set(event.TaskID, result)
+	return result, nil
 }
 
 // checkDiffusionDelivery refuses a delivery the Builders or the chain would
@@ -434,7 +443,7 @@ func (w *Worker) uploadDiffusionAt(ctx context.Context, event chainclient.Assign
 // recorded with.
 func (w *Worker) confirmedDiffusionBuilders(ctx context.Context, event chainclient.AssignmentFinalized, receipt builderclient.SignedInferReceipt) (map[string]bool, error) {
 	done := map[string]bool{}
-	records, err := w.cfg.Persistence.StorageConfirmations(ctx, event.TaskID)
+	records, err := w.storageConfirmations(ctx, event.TaskID)
 	if err != nil || len(records) == 0 {
 		return done, err
 	}

@@ -3,6 +3,8 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -377,5 +379,149 @@ func TestWorkerConcurrentAssignmentsRaceFree(t *testing.T) {
 	newestID := fmt.Sprintf("fifo-task-%04d", overflowEntries-1)
 	if res, ok := sharedWorker.Result(newestID); !ok || res.OutputRef != newestID {
 		t.Fatalf("newest entry %s missing from bounded cache: ok=%v res=%+v", newestID, ok, res)
+	}
+}
+
+type perTaskDiffusionGenerator struct {
+	deliveries map[string]DiffusionDelivery
+}
+
+func (g perTaskDiffusionGenerator) GenerateDiffusion(_ context.Context, task DiffusionTask) (DiffusionDelivery, error) {
+	d, ok := g.deliveries[task.TaskID]
+	if !ok {
+		return DiffusionDelivery{}, fmt.Errorf("missing delivery for %s", task.TaskID)
+	}
+	return d, nil
+}
+
+type perTaskDiffusionFacts struct {
+	generations map[string]nodewire.GenerationContext
+}
+
+func (f perTaskDiffusionFacts) acceptedHash(taskID string) codec.Hash {
+	return codec.HashWithDomain("CONCURRENT_DIFFUSION_ACCEPTED_TASK_V1", []byte(taskID))
+}
+
+func (f perTaskDiffusionFacts) TaskFacts(_ context.Context, taskID string) (taskfacts.Facts, error) {
+	gen, ok := f.generations[taskID]
+	if !ok {
+		return taskfacts.Facts{}, fmt.Errorf("missing generation for %s", taskID)
+	}
+	digest, err := gen.Digest()
+	if err != nil {
+		return taskfacts.Facts{}, err
+	}
+	accepted := f.acceptedHash(taskID)
+	return taskfacts.Facts{
+		TaskID: taskID,
+		TaskReceiptFactsSnapshot: chainclient.TaskReceiptFactsSnapshot{
+			AcceptedTaskHash:       chainclient.ProtoBytes32(accepted[:]),
+			GenerationParamsDigest: chainclient.ProtoBytes32(digest[:]),
+		},
+	}, nil
+}
+
+func TestWorkerConcurrentDiffusionAndSpeechRaceFree(t *testing.T) {
+	const numTasks = 12
+	h := newDiffusionHarness(t)
+	sessionID := "94097828fc31a8c8d29210df48901a85de7fd013f686b17be77d1be29cb7a98b"
+
+	generations := make(map[string]nodewire.GenerationContext, numTasks)
+	deliveries := make(map[string]DiffusionDelivery, numTasks)
+	events := make([]chainclient.AssignmentFinalized, numTasks)
+	wantMedia := make([]string, numTasks)
+
+	for i := range numTasks {
+		seq := uint64(300 + i)
+		ev := finalizedTask()
+		ev.SessionID = sessionID
+		ev.OrderSequence = seq
+		ev.TaskID = canonicalTaskID(sessionID, seq)
+		ev.OrderDigest = codec.HashWithDomain("TEST_CONCURRENT_DIFFUSION_ORDER", []byte(ev.TaskID))
+		ev.Input = []byte(fmt.Sprintf(`{"prompt":"multimodal-order-%02d"}`, i))
+
+		gen := diffusionTestGeneration()
+		var file []byte
+		var mediaType string
+		switch i % 3 {
+		case 0:
+			gen.TaskType = 5
+			gen.Params.MaxOutputTokens = uint64(400 + i)
+			mediaType = "image/png"
+			file = []byte(fmt.Sprintf("\x89PNG\r\n\x1a\nimage-payload-%02d", i))
+		case 1:
+			gen.TaskType = 7
+			gen.Params.MaxOutputTokens = uint64(900 + i)
+			mediaType = "video/mp4"
+			file = []byte(fmt.Sprintf("\x00\x00\x00\x18ftypmp42video-payload-%02d", i))
+		default:
+			gen.TaskType = 8
+			gen.Params.MaxOutputTokens = uint64(80 + i)
+			mediaType = "audio/wav"
+			file = append([]byte("RIFF\x2a\x00\x00\x00WAVEfmt "), []byte(fmt.Sprintf("speech-payload-%02d-padded-wav", i))...)
+		}
+		generations[ev.TaskID] = gen
+		deliveries[ev.TaskID] = DiffusionDelivery{
+			File:             file,
+			MediaType:        mediaType,
+			AnchorRoot:       sha256.Sum256([]byte(fmt.Sprintf("anchor-root-%02d", i))),
+			FilePath:         [][32]byte{sha256.Sum256([]byte("sib-a")), sha256.Sum256([]byte("sib-b"))},
+			OpeningHash:      sha256.Sum256([]byte(fmt.Sprintf("opening-%02d", i))),
+			OpeningSizeBytes: uint64(2048 + i),
+		}
+		events[i] = ev
+		wantMedia[i] = mediaType
+	}
+
+	factsReader := perTaskDiffusionFacts{generations: generations}
+	h.worker.cfg.TaskFacts = factsReader
+	h.worker.cfg.GenerationReader = generationReaderFunc(func(_ context.Context, taskID string, accepted codec.Hash) (nodewire.GenerationContext, error) {
+		if accepted != factsReader.acceptedHash(taskID) {
+			return nodewire.GenerationContext{}, fmt.Errorf("accepted hash mismatch for %s", taskID)
+		}
+		gen, ok := generations[taskID]
+		if !ok {
+			return nodewire.GenerationContext{}, fmt.Errorf("missing generation for %s", taskID)
+		}
+		return gen.Clone(), nil
+	})
+	generator := perTaskDiffusionGenerator{deliveries: deliveries}
+
+	sharedWorker := h.worker
+	results := make([]InferResult, numTasks)
+	errs := make([]error, numTasks)
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range numTasks {
+		wg.Go(func() {
+			<-startGate
+			results[i], errs[i] = sharedWorker.HandleDiffusionAssignment(context.Background(), events[i], generator)
+		})
+	}
+	close(startGate)
+	wg.Wait()
+
+	for i := range numTasks {
+		if errs[i] != nil {
+			t.Fatalf("multimodal task %d (%s, media %s) failed: %v", i, events[i].TaskID, wantMedia[i], errs[i])
+		}
+		taskID := events[i].TaskID
+		retained, ok := sharedWorker.Result(taskID)
+		if !ok {
+			t.Fatalf("sharedWorker.Result(%s) missing after HandleDiffusionAssignment", taskID)
+		}
+		sum := sha256.Sum256(deliveries[taskID].File)
+		if results[i].TaskDataReceipt.OutputHash != hex.EncodeToString(sum[:]) || retained.Receipt.OutputHash != codec.Hash(sum) {
+			t.Fatalf("task %d output hash mismatch: receipt=%s retained=%s", i, results[i].TaskDataReceipt.OutputHash, retained.Receipt.OutputHash)
+		}
+		if results[i].TaskDataReceipt.GeneratedTokenCount != generations[taskID].Params.MaxOutputTokens {
+			t.Fatalf("task %d work units = %d, want %d", i, results[i].TaskDataReceipt.GeneratedTokenCount, generations[taskID].Params.MaxOutputTokens)
+		}
+	}
+	taskDataFakeMu.Lock()
+	totalUploads := len(h.taskData.uploads)
+	taskDataFakeMu.Unlock()
+	if totalUploads != numTasks*3 {
+		t.Fatalf("total Task Builder uploads = %d, want %d", totalUploads, numTasks*3)
 	}
 }

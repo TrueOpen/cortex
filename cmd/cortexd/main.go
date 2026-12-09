@@ -75,6 +75,9 @@ func run(ctx context.Context, args []string) error {
 
 func normalizeLegacyDaemonArgs(args []string) []string {
 	normalized := append([]string(nil), args...)
+	if len(normalized) == 1 && normalized[0] == "version" {
+		return []string{"--version"}
+	}
 	for i, arg := range normalized {
 		if arg == "-config" {
 			normalized[i] = "--config"

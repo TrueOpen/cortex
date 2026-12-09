@@ -2,6 +2,7 @@
 .idea/
 .worktrees/
 bin/
+build/
 dist/
 /cortexd
 deploy/devnet/.env

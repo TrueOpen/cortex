@@ -107,7 +107,11 @@ func retryRead[T any](ctx context.Context, read func(context.Context) (T, error)
 		case <-timer.C:
 		}
 		delay = min(2*delay, readRetryMax)
-		value, err = read(ctx)
+		nextValue, nextErr := read(ctx)
+		if nextErr != nil && ctx.Err() != nil {
+			return value, fmt.Errorf("%w (gave up at the fetch deadline after %d attempts)", err, attempt)
+		}
+		value, err = nextValue, nextErr
 	}
 	return value, err
 }
