@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // A panel member is drawn only from the nodes that raised their hand for the
@@ -58,6 +59,8 @@ type PanelCapacity struct {
 	max      int
 	assigned map[string]bool
 	raised   map[string]*raisedRound
+	workByID map[string]uint64
+	maxWork  uint64
 	height   uint64
 	skipped  uint64
 	// interval is the block interval the Runner judges with, 0 until it
@@ -81,7 +84,47 @@ func NewPanelCapacity(max int) *PanelCapacity {
 	if max <= 0 {
 		max = DefaultMaxOpenPanelDuties
 	}
-	return &PanelCapacity{max: max, assigned: map[string]bool{}, raised: map[string]*raisedRound{}}
+	return &PanelCapacity{
+		max:      max,
+		assigned: map[string]bool{},
+		raised:   map[string]*raisedRound{},
+		workByID: map[string]uint64{},
+	}
+}
+
+// SetMaxEpochVerifyCapacityUnits enables ADR-0047's 60% in-flight verification
+// work-unit admission gate (dispatch.ShouldVerifierHandraise) when maxUnits > 0.
+func (c *PanelCapacity) SetMaxEpochVerifyCapacityUnits(maxUnits uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.maxWork = maxUnits
+	c.mu.Unlock()
+}
+
+func (c *PanelCapacity) inFlightWorkUnitsLocked() uint64 {
+	var total uint64
+	for key := range c.assigned {
+		total += c.workByID[key]
+	}
+	for key := range c.raised {
+		if !c.assigned[key] {
+			total += c.workByID[key]
+		}
+	}
+	return total
+}
+
+// InFlightVerifyWorkUnits returns the sum of verification work units across
+// currently open assigned or raised rounds.
+func (c *PanelCapacity) InFlightVerifyWorkUnits() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inFlightWorkUnitsLocked()
 }
 
 // PanelCapacityState is what /metrics reports.
@@ -127,6 +170,13 @@ func (c *PanelCapacity) Reserve(taskID string, round uint32) (ok bool, open, max
 // hand-raise is not sent: a round already counted keeps the place an earlier
 // hand-raise holds.
 func (c *PanelCapacity) TryReserve(taskID string, round uint32) (ok, taken bool, open, max int) {
+	return c.TryReserveWorkUnits(taskID, round, 0)
+}
+
+// TryReserveWorkUnits enforces both open-duty count capacity and, when configured via
+// SetMaxEpochVerifyCapacityUnits, ADR-0047's 60% in-flight verification work-unit gate
+// (dispatch.ShouldVerifierHandraise).
+func (c *PanelCapacity) TryReserveWorkUnits(taskID string, round uint32, candidateWorkUnits uint64) (ok, taken bool, open, max int) {
 	if c == nil {
 		return true, false, 0, 0
 	}
@@ -140,7 +190,15 @@ func (c *PanelCapacity) TryReserve(taskID string, round uint32) (ok, taken bool,
 	if open >= c.max {
 		return false, false, open, c.max
 	}
+	if c.maxWork > 0 {
+		if !dispatch.ShouldVerifierHandraise(c.inFlightWorkUnitsLocked(), candidateWorkUnits, c.maxWork) {
+			return false, false, open, c.max
+		}
+	}
 	c.raised[key] = &raisedRound{taskID: taskID, round: round}
+	if candidateWorkUnits > 0 {
+		c.workByID[key] = candidateWorkUnits
+	}
 	return true, true, open + 1, c.max
 }
 
@@ -160,8 +218,12 @@ func (c *PanelCapacity) Release(taskID string, round uint32) {
 	if c == nil {
 		return
 	}
+	key := roundKey(taskID, round)
 	c.mu.Lock()
-	delete(c.raised, roundKey(taskID, round))
+	delete(c.raised, key)
+	if !c.assigned[key] {
+		delete(c.workByID, key)
+	}
 	c.mu.Unlock()
 }
 
@@ -195,6 +257,11 @@ func (c *PanelCapacity) setAssigned(listed map[string]bool, needWork map[string]
 	c.height = height
 	for key := range listed {
 		delete(c.raised, key)
+	}
+	for key := range c.workByID {
+		if !c.assigned[key] && c.raised[key] == nil {
+			delete(c.workByID, key)
+		}
 	}
 }
 
@@ -245,6 +312,9 @@ func (c *PanelCapacity) forget(taskID string, round uint32, expiry uint64) {
 	key := roundKey(taskID, round)
 	if r := c.raised[key]; r != nil && r.expiry == expiry {
 		delete(c.raised, key)
+		if !c.assigned[key] {
+			delete(c.workByID, key)
+		}
 	}
 }
 

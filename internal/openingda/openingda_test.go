@@ -1,0 +1,242 @@
+package openingda
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/TrueOpen/wire/dispatch"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+)
+
+func TestFivePartyKCTagQuorumDAReceiptAndAuthenticatedRelayChunkPull(t *testing.T) {
+	const chainID = "trueopen-devnet-1"
+	taskID := sha256.Sum256([]byte("task-h-plus-2-opening-da"))
+	segDigest := sha256.Sum256([]byte("segment-256-tok-sampled"))
+	openingPlaintext := bytes.Repeat([]byte("SELF_CONTAINED_SEGMENT_OPENING_146MB_SIM_"), 1200) // ~49.2 KB multi-chunk test payload
+
+	workerPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPub := workerPriv.PubKey().SerializeCompressed()
+
+	var partyPrivs [dispatch.FivePartyCount]*secp256k1.PrivateKey
+	var partyPubs [dispatch.FivePartyCount][]byte
+	var servers [dispatch.FivePartyCount]*RelayCustodyServer
+	var httpSrvs [dispatch.FivePartyCount]*httptest.Server
+
+	for i := 0; i < dispatch.FivePartyCount; i++ {
+		pk, err := secp256k1.GeneratePrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		partyPrivs[i] = pk
+		partyPubs[i] = pk.PubKey().SerializeCompressed()
+		srv, err := NewRelayCustodyServer(chainID, i, pk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers[i] = srv
+		httpSrvs[i] = httptest.NewServer(srv.Handler())
+		defer httpSrvs[i].Close()
+	}
+
+	for i := 0; i < dispatch.FivePartyCount; i++ {
+		servers[i].AuthorizeSegmentPeers(taskID, segDigest, partyPubs, workerPub)
+	}
+
+	// Simulate V3 (index 4 -> panel index 2) and Backup Prover P2 (index 1) offline during Worker's initial push!
+	transport := &HTTPOpeningTransport{
+		SenderPrivKey: workerPriv,
+		PanelEndpoints: [3]string{
+			httpSrvs[dispatch.PartyIndexVerifier1].URL,
+			httpSrvs[dispatch.PartyIndexVerifier2].URL,
+			"http://127.0.0.1:1", // V3 offline; 2/3 {V1, V2} quorum MUST still succeed immediately!
+		},
+		ProverEndpoints: [2]string{
+			httpSrvs[dispatch.PartyIndexPrimaryProv].URL,
+			"http://127.0.0.1:1", // Backup Prover P2 offline during initial push; will pull from relay_peers!
+		},
+	}
+
+	var discharged atomic.Bool
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := DistributeSampledOpening(
+		ctx,
+		SampledOpeningJob{
+			ChainID:       chainID,
+			TaskID:        taskID,
+			SegmentDigest: segDigest,
+			FivePartyPubs: partyPubs,
+			OpeningBlob:   openingPlaintext,
+		},
+		transport,
+		transport,
+		func(r dispatch.OpeningDAReceipt) {
+			discharged.Store(true)
+		},
+	)
+	if err != nil {
+		t.Fatalf("DistributeSampledOpening failed despite 2/3 staked panel online: %v", err)
+	}
+	if !discharged.Load() {
+		t.Fatalf("expected Worker timeout liability discharged callback on 2/3 OpeningDAReceipt")
+	}
+	panelPubs := ExtractPanelPubKeys(partyPubs)
+	if err := res.DAReceipt.VerifyQuorum(panelPubs); err != nil {
+		t.Fatalf("OpeningDAReceipt VerifyQuorum: %v", err)
+	}
+	if res.PrimaryAck == nil {
+		t.Fatalf("expected Primary Prover P1 ProverCustodyAck")
+	}
+	if err := res.PrimaryAck.Verify(partyPubs[dispatch.PartyIndexPrimaryProv]); err != nil {
+		t.Fatalf("PrimaryAck Verify: %v", err)
+	}
+	if !IsPrimaryProverMissSlashEligible(chainID, taskID, res.Envelope, res.PrimaryAck, &res.DAReceipt, partyPubs[0], panelPubs) {
+		t.Fatalf("expected ProverMissSlash eligible once P1 acked and >=2/3 Panel signed")
+	}
+
+	// Now Worker is gone. Backup Prover P2 pulls the envelope in 8 KiB chunks across relay_peers
+	// (with first relay peer dead to test failover to V1/V2!).
+	relayPeers := []string{
+		"http://127.0.0.1:1",
+		httpSrvs[dispatch.PartyIndexVerifier1].URL,
+		httpSrvs[dispatch.PartyIndexVerifier2].URL,
+	}
+	pulledEnv, decryptedBlob, p2Ack, err := PullEnvelopeFromRelayPeers(
+		ctx,
+		nil,
+		relayPeers,
+		chainID,
+		taskID,
+		segDigest,
+		dispatch.PartyIndexBackupProv,
+		partyPrivs[dispatch.PartyIndexBackupProv],
+		8192, // 8 KiB ranged chunks -> ~7 authenticated chunk requests
+	)
+	if err != nil {
+		t.Fatalf("Backup Prover P2 PullEnvelopeFromRelayPeers: %v", err)
+	}
+	if pulledEnv.KCTag != res.Envelope.KCTag || !bytes.Equal(decryptedBlob, openingPlaintext) {
+		t.Fatalf("Backup Prover P2 reassembled opening mismatch")
+	}
+	if err := ValidateProverCustodyAck(p2Ack, chainID, taskID, res.Envelope, true, partyPubs[dispatch.PartyIndexBackupProv]); err != nil {
+		t.Fatalf("Backup Prover P2 CustodyAck invalid: %v", err)
+	}
+
+	// Unauthorized / unstaked 3rd-party node attempting to pull chunks from V1 MUST get 403 Forbidden!
+	roguePriv, _ := secp256k1.GeneratePrivateKey()
+	_, _, _, rogueErr := PullEnvelopeFromRelayPeers(
+		ctx,
+		nil,
+		[]string{httpSrvs[dispatch.PartyIndexVerifier1].URL},
+		chainID,
+		taskID,
+		segDigest,
+		dispatch.PartyIndexBackupProv,
+		roguePriv,
+		8192,
+	)
+	if rogueErr == nil {
+		t.Fatalf("CRITICAL: unauthorized unstaked peer succeeded in pulling opening chunks!")
+	}
+}
+
+func TestMaliciousWorkerFakeHPKEWrapTriggers96ByteDLEQFaultProof(t *testing.T) {
+	const chainID = "trueopen-devnet-1"
+	taskID := sha256.Sum256([]byte("task-malicious-worker-wrap"))
+	segDigest := sha256.Sum256([]byte("segment-bad-prover-wrap"))
+
+	workerPriv, _ := secp256k1.GeneratePrivateKey()
+	workerPub := workerPriv.PubKey().SerializeCompressed()
+
+	var partyPrivs [dispatch.FivePartyCount]*secp256k1.PrivateKey
+	var partyPubs [dispatch.FivePartyCount][]byte
+	for i := 0; i < dispatch.FivePartyCount; i++ {
+		pk, _ := secp256k1.GeneratePrivateKey()
+		partyPrivs[i] = pk
+		partyPubs[i] = pk.PubKey().SerializeCompressed()
+	}
+
+	p1Srv, err := NewRelayCustodyServer(chainID, dispatch.PartyIndexPrimaryProv, partyPrivs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1Srv.AuthorizeSegmentPeers(taskID, segDigest, partyPubs, workerPub)
+	httpP1 := httptest.NewServer(p1Srv.Handler())
+	defer httpP1.Close()
+
+	// Seal a valid envelope first, then maliciously flip a bit in P1's WrappedCEK to frame P1!
+	env, err := SealSampledSegmentOpening(SampledOpeningJob{
+		ChainID:       chainID,
+		TaskID:        taskID,
+		SegmentDigest: segDigest,
+		FivePartyPubs: partyPubs,
+		OpeningBlob:   []byte("valid opening plaintext"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.Recipients[dispatch.PartyIndexPrimaryProv].WrappedCEK[0] ^= 0xFF
+
+	transport := &HTTPOpeningTransport{
+		SenderPrivKey:   workerPriv,
+		ProverEndpoints: [2]string{httpP1.URL, ""},
+	}
+	_, pushErr := transport.PushToProver(context.Background(), false, chainID, taskID, env)
+	if pushErr == nil {
+		t.Fatalf("expected P1 to reject tampered WrappedCEK")
+	}
+	var df *DecryptionFaultError
+	if !errors.As(pushErr, &df) {
+		t.Fatalf("expected DecryptionFaultError carrying 96B DLEQ proof, got %T: %v", pushErr, pushErr)
+	}
+
+	// Verify L5 Chain & Panel objectively confirm the 96-byte Chaum-Pedersen DLEQ fault proof -> slash Worker 25%!
+	if err := dispatch.VerifyDLEQDecryptionFault(env, dispatch.PartyIndexPrimaryProv, partyPubs[0], df.DLEQProof); err != nil {
+		t.Fatalf("VerifyDLEQDecryptionFault failed on objective Worker wrap fault (proof=%s): %v", hex.EncodeToString(df.DLEQProof[:]), err)
+	}
+
+	// Verify ProverMissSlash is NOT eligible when neither P1 acked nor >=2/3 Panel signed!
+	panelPubs := ExtractPanelPubKeys(partyPubs)
+	if IsPrimaryProverMissSlashEligible(chainID, taskID, env, nil, nil, partyPubs[0], panelPubs) {
+		t.Fatalf("ProverMissSlash must be false when no custody ack or panel quorum exists")
+	}
+}
+
+func TestUnstakedPanelVoteForgeryRejected(t *testing.T) {
+	var panelPubs [3][]byte
+	for i := 0; i < 3; i++ {
+		pk, _ := secp256k1.GeneratePrivateKey()
+		panelPubs[i] = pk.PubKey().SerializeCompressed()
+	}
+	rogue1, _ := secp256k1.GeneratePrivateKey()
+	rogue2, _ := secp256k1.GeneratePrivateKey()
+
+	r := dispatch.OpeningDAReceipt{
+		ChainID:          "trueopen-devnet-1",
+		TaskID:           sha256.Sum256([]byte("t1")),
+		SegmentDigest:    sha256.Sum256([]byte("s1")),
+		CiphertextSHA256: sha256.Sum256([]byte("c1")),
+		KCTag:            sha256.Sum256([]byte("k1")),
+	}
+	d := r.Digest()
+	r.Votes = []dispatch.PanelCustodyVote{
+		{VerifierIndex: 0, Signature: dispatch.SignDigest(rogue1, d)},
+		{VerifierIndex: 1, Signature: dispatch.SignDigest(rogue2, d)},
+	}
+	if err := r.VerifyQuorum(panelPubs); err == nil {
+		t.Fatalf("expected unstaked non-panel signatures to fail VerifyQuorum")
+	}
+	_ = http.StatusOK
+}

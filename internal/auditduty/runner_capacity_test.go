@@ -174,3 +174,25 @@ func TestARaisedRoundFreesItsPlaceWhenItsWindowClosesUndrawn(t *testing.T) {
 		t.Fatalf("a counted round took a second place: ok %v taken %v", ok, taken)
 	}
 }
+
+func TestPanelCapacity60PercentVerifyWorkUnitsGate(t *testing.T) {
+	c := NewPanelCapacity(8)
+	c.SetMaxEpochVerifyCapacityUnits(1000) // 60% cap = 600 work units
+
+	if ok, taken, _, _ := c.TryReserveWorkUnits(taskA, 2, 400); !ok || !taken {
+		t.Fatal("expected 400/600 work units admitted")
+	}
+	if ok, taken, _, _ := c.TryReserveWorkUnits(taskJ, 2, 200); !ok || !taken {
+		t.Fatal("expected 600/600 (exact 60%) work units admitted")
+	}
+	if got := c.InFlightVerifyWorkUnits(); got != 600 {
+		t.Fatalf("InFlightVerifyWorkUnits = %d, want 600", got)
+	}
+	if ok, _, _, _ := c.TryReserveWorkUnits("task-over-60pct", 2, 1); ok {
+		t.Fatal("expected 601/1000 (>60%) handraise suppressed")
+	}
+	c.Release(taskA, 2)
+	if ok, taken, _, _ := c.TryReserveWorkUnits("task-after-release", 2, 300); !ok || !taken {
+		t.Fatal("expected 300 units admitted after releasing 400 units")
+	}
+}
