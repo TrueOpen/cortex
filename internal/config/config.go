@@ -65,6 +65,74 @@ type Config struct {
 	Verifier          VerifierConfig          `yaml:"verifier"`
 	Inventory         InventoryConfig         `yaml:"inventory"`
 	Diffusion         DiffusionConfig         `yaml:"diffusion"`
+	ADR0047           ADR0047Config           `yaml:"adr0047"`
+}
+
+// ADR0047Config groups the ADR-0047 v4.0 streaming evidence ring, dual host KV mirror,
+// private MediaCAS (TVP1 + TRUEOPEN_CAS_AUTH_V1), OpeningDA relay custody, and profile
+// precision / capability gates wired into cortexd.
+type ADR0047Config struct {
+	SegmentRing ADR0047SegmentRingConfig   `yaml:"segment_ring"`
+	KVMirror    ADR0047KVMirrorConfig      `yaml:"kv_mirror"`
+	MediaCAS    ADR0047MediaCASConfig      `yaml:"media_cas"`
+	OpeningDA   ADR0047OpeningDAConfig     `yaml:"opening_da"`
+	Profiles    []ADR0047ProfileGateConfig `yaml:"profiles"`
+}
+
+type ADR0047SegmentRingConfig struct {
+	MaxRAMBytes       uint64 `yaml:"max_ram_bytes"`
+	MaxNVMeSpoolBytes uint64 `yaml:"max_nvme_spool_bytes"`
+	SpoolDir          string `yaml:"spool_dir"`
+	HighWatermarkBps  uint64 `yaml:"high_watermark_bps"`
+	BrakeWatermarkBps uint64 `yaml:"brake_watermark_bps"`
+	WindowFlushMS     uint64 `yaml:"window_flush_ms"`
+}
+
+type ADR0047KVMirrorConfig struct {
+	InFlightMaxPayloadBytes uint64 `yaml:"inflight_max_payload_bytes"`
+	KVBytesPerToken         uint64 `yaml:"kv_bytes_per_token"`
+	InFlightMaxTokens       uint64 `yaml:"inflight_max_tokens"`
+	SharedPrefixMaxBytes    uint64 `yaml:"shared_prefix_max_bytes"`
+	MaxGDNSnapshots         int    `yaml:"max_gdn_snapshots"`
+}
+
+type ADR0047MediaCASConfig struct {
+	P2PNeighborEndpoints []string `yaml:"p2p_neighbor_endpoints"`
+	RegionalCASEndpoint  string   `yaml:"regional_cas_endpoint"`
+	MaxLoRABytes         uint64   `yaml:"max_lora_bytes"`
+	MaxVoicePromptBytes  uint64   `yaml:"max_voice_prompt_bytes"`
+}
+
+type ADR0047OpeningDAConfig struct {
+	PartyIndex        *int     `yaml:"party_index"`
+	ServicePrivKeyHex string   `yaml:"service_privkey_hex"`
+	PanelEndpoints    []string `yaml:"panel_endpoints"`
+	ProverEndpoints   []string `yaml:"prover_endpoints"`
+	RelayChunkBytes   uint64   `yaml:"relay_chunk_bytes"`
+}
+
+type ADR0047ProfileGateConfig struct {
+	ModelID            string `yaml:"model_id"`
+	ModelName          string `yaml:"model_name"`
+	ProfileVersion     uint32 `yaml:"profile_version"`
+	FromHeight         uint64 `yaml:"from_height"`
+	DeprecatedAtHeight uint64 `yaml:"deprecated_at_height"`
+	QuantSphere        string `yaml:"quant_sphere"`
+	Track              string `yaml:"track"`
+	RequiredEnvClassID string `yaml:"required_env_class_id"`
+	RequireBF16KVCache bool   `yaml:"require_bf16_kv_cache"`
+}
+
+// SegmentRingSpoolDir returns adr0047.segment_ring.spool_dir when configured,
+// or "<store.path>/adr0047_segment_spool" when store.path is set.
+func (c Config) SegmentRingSpoolDir() string {
+	if dir := strings.TrimSpace(c.ADR0047.SegmentRing.SpoolDir); dir != "" {
+		return dir
+	}
+	if strings.TrimSpace(c.Store.Path) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(c.Store.Path), "adr0047_segment_spool")
 }
 
 // DiffusionConfig lets the node work orders of an image or video profile
@@ -317,6 +385,10 @@ type AuditDutyConfig struct {
 	// when the checker runs rounds side by side (several lanes or GPUs) and a
 	// round is judged well inside its commit window.
 	MaxOpenPanelDuties uint32 `yaml:"max_open_panel_duties"`
+	// MaxEpochVerifyCapacityUnits bounds per-epoch verification work units so
+	// PanelCapacity enforces ADR-0047's 60% in-flight hand-raise admission gate
+	// (dispatch.ShouldVerifierHandraise). 0 takes auditduty.DefaultMaxEpochVerifyCapacityUnits (100,000).
+	MaxEpochVerifyCapacityUnits uint64 `yaml:"max_epoch_verify_capacity_units"`
 	// NodeHomes are additional chain node home directories to check for a
 	// block producer's key material. The node refuses to start with the audit
 	// capability on a machine where any is found.
@@ -796,6 +868,22 @@ type ModelManagementConfig struct {
 	// sampled order generated with any other. On, the engine must declare
 	// the rule or the Profile is not offered.
 	AnchorSeedRule string `yaml:"anchor_seed_rule"`
+	// ADR-0047 lossless precision & capability gate settings for the backing engine:
+	// ModelName / BackendModelID / ServedModelWeights enforce ValidateHonestModelMapping
+	// (refusing dishonest *-FP8 -> nvfp4 or 27B -> 9B aliasing at startup), and
+	// QuantSphere / KVCacheDtype / EngineLaunchArgs enforce EnforceLosslessBF16KVCache
+	// (refusing implicit/auto or fp8 KV cache on lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tiers).
+	ModelName              string            `yaml:"model_name"`
+	BackendModelID         string            `yaml:"backend_model_id"`
+	QuantSphere            string            `yaml:"quant_sphere"`
+	KVCacheDtype           string            `yaml:"kv_cache_dtype"`
+	EngineLaunchArgs       []string          `yaml:"engine_launch_args"`
+	EnvClassID             string            `yaml:"env_class_id"`
+	TPSize                 int               `yaml:"tp_size"`
+	FP32AllGatherReduction bool              `yaml:"fp32_all_gather_reduction"`
+	ServedModelWeights     map[string]string `yaml:"served_model_weights"`
+	QuantSpheres           []string          `yaml:"quant_spheres"`
+	Tracks                 []string          `yaml:"tracks"`
 }
 
 // AnchorSeedRuleV2 is the one value of model_management.anchor_seed_rule

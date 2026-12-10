@@ -73,25 +73,22 @@ func IsLosslessTier(modelName, quantSphere string) bool {
 }
 
 // ValidateHonestModelMapping enforces ADR-0047 §1.2 Iron Rule 1:
-// forbids aliasing a lossless *-FP8 or larger parameter model (e.g. 27B / 30B) to NVFP4/INT4 or a smaller model (e.g. 9B / 4B).
+// forbids aliasing a lossless *-FP8 / W8A16 / W8A8 / BF16 / FP16 or larger parameter model
+// (e.g. 27B / 30B / 35B) to NVFP4/FP4/INT4 or a smaller parameter backend (e.g. 9B / 8B / 4B).
 func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
-	adv := strings.ToUpper(strings.TrimSpace(advertisedModel))
-	srv := strings.ToUpper(strings.TrimSpace(servedWeights))
+	adv := strings.TrimSpace(advertisedModel)
+	srv := strings.TrimSpace(servedWeights)
 	if adv == "" || srv == "" {
 		return nil
 	}
-	if (strings.Contains(adv, "-FP8") || strings.Contains(adv, "W8A8") || strings.Contains(adv, "W8A16")) &&
-		(strings.Contains(srv, "NVFP4") || strings.Contains(srv, "INT4") || strings.Contains(srv, "AWQ") || strings.Contains(srv, "GPTQ")) {
-		return fmt.Errorf("%w: advertised lossless %q mapped to %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
+	if err := dispatch.ValidateHonestModelMapping(adv, srv); err != nil {
+		return fmt.Errorf("%w: %v", ErrDishonestModelAlias, err)
 	}
-	for _, sizeTag := range []string{"27B", "30B", "14B"} {
-		if strings.Contains(adv, sizeTag) && !strings.Contains(srv, sizeTag) {
-			for _, smaller := range []string{"4B", "7B", "8B", "9B"} {
-				if strings.Contains(srv, smaller) {
-					return fmt.Errorf("%w: advertised %q mapped to smaller %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
-				}
-			}
-		}
+	advUpper := strings.ToUpper(adv)
+	srvUpper := strings.ToUpper(srv)
+	if (strings.Contains(advUpper, "-FP8") || strings.Contains(advUpper, "W8A8") || strings.Contains(advUpper, "W8A16")) &&
+		(strings.Contains(srvUpper, "NVFP4") || strings.Contains(srvUpper, "FP4") || strings.Contains(srvUpper, "INT4") || strings.Contains(srvUpper, "AWQ") || strings.Contains(srvUpper, "GPTQ")) {
+		return fmt.Errorf("%w: advertised lossless %q mapped to %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
 	}
 	return nil
 }
@@ -192,6 +189,16 @@ func cloneNodeCapabilities(in LocalNodeCapabilities) LocalNodeCapabilities {
 		}
 	}
 	return out
+}
+
+// Capabilities returns a deep copy of the gate's configured LocalNodeCapabilities.
+func (g *NodeCapabilityGate) Capabilities() LocalNodeCapabilities {
+	if g == nil {
+		return LocalNodeCapabilities{}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return cloneNodeCapabilities(g.caps)
 }
 
 // ValidateStartup checks all configured profiles at daemon boot, refusing startup immediately

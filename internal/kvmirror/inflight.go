@@ -217,6 +217,14 @@ func (r *InFlightKVRing) MaxCapacityTokens() uint64 {
 	return r.maxTokens
 }
 
+// KVBytesPerToken returns the configured per-token bf16 K||V byte width.
+func (r *InFlightKVRing) KVBytesPerToken() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.kvBytesPerToken
+}
+
 // FreeTokens returns currently unreserved token capacity.
 func (r *InFlightKVRing) FreeTokens() uint64 {
 	r.mu.Lock()
@@ -598,4 +606,31 @@ func (r *InFlightKVRing) refreshBrakeLocked() {
 	if r.allocatedTokenSlots < r.maxTokens {
 		r.setBrakeLocked(false)
 	}
+}
+
+// Close deterministically zeroizes all resident bf16 KV slices and BLS12-381 row commitments
+// across every active or pending stream on graceful daemon shutdown.
+func (r *InFlightKVRing) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, st := range r.streams {
+		for i := range st.tokens {
+			if !st.tokens[i].released {
+				segmentring.Zeroize(st.tokens[i].kvBF16)
+				st.tokens[i].kvBF16 = nil
+				segmentring.Zeroize(st.tokens[i].commitCt[:])
+				st.tokens[i].released = true
+				r.totalZeroizedTokens++
+			}
+		}
+		st.tokens = nil
+		delete(r.streams, id)
+	}
+	r.allocatedTokenSlots = 0
+	r.residentLiveTokens = 0
+	r.setBrakeLocked(false)
+	return nil
 }

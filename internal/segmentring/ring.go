@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -142,6 +143,7 @@ func NewSegmentRingBuffer(cfg RingConfig) (*SegmentRingBuffer, error) {
 		if err := os.MkdirAll(cfg.SpoolDir, 0o700); err != nil {
 			return nil, fmt.Errorf("segmentring: create encrypted nvme spool dir: %w", err)
 		}
+		ScrubSpoolDir(cfg.SpoolDir)
 		if cfg.MaxNVMeSpoolBytes == 0 {
 			cfg.MaxNVMeSpoolBytes = DefaultRingMaxNVMeSpoolBytes
 		}
@@ -232,7 +234,34 @@ func (r *SegmentRingBuffer) Close() error {
 		r.zeroizeAndDeleteSlotLocked(d, sl)
 	}
 	r.fifo = nil
+	if r.cfg.SpoolDir != "" {
+		ScrubSpoolDir(r.cfg.SpoolDir)
+	}
 	return nil
+}
+
+// ScrubSpoolDir securely zero-overwrites and removes any residual `.segenc` or `.segenc.tmp`
+// files in spoolDir on daemon startup and graceful shutdown.
+func ScrubSpoolDir(spoolDir string) int {
+	if spoolDir == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(spoolDir)
+	if err != nil {
+		return 0
+	}
+	var scrubbed int
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasSuffix(name, ".segenc") || strings.HasSuffix(name, ".segenc.tmp") {
+			secureOverwriteAndRemoveFile(filepath.Join(spoolDir, name))
+			scrubbed++
+		}
+	}
+	return scrubbed
 }
 
 // CommitSegment encrypts opening at rest using a fresh one-time CSPRNG ChaCha20-Poly1305 key,

@@ -14,6 +14,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/dispatchstream"
 	"github.com/TrueOpen/cortex/internal/dispatchwire"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -72,7 +73,9 @@ type StandingHandraiseConfig struct {
 	AuditOnly bool
 	// Diffusion serves image and video profiles; nil leaves every such
 	// Profile out.
-	Diffusion *DiffusionWorker
+	Diffusion      *DiffusionWorker
+	CapabilityGate *handraise.NodeCapabilityGate
+	ProfileSpecs   map[string]handraise.ProfileSpec
 }
 
 // StandingHandraiser keeps one current StandingHandraiseV1 per Builder and
@@ -174,6 +177,7 @@ func NewStandingHandraiser(ctx context.Context, cfg StandingHandraiseConfig) (*S
 		return nil, err
 	}
 	gates.anchor, gates.admission, gates.diffusion = cfg.Anchor, cfg.AnchorAdmission, cfg.Diffusion
+	gates.capGate, gates.profileSpecs = cfg.CapabilityGate, cfg.ProfileSpecs
 	h := &StandingHandraiser{
 		cfg: cfg, gates: gates, db: handraiseStore{st: cfg.Store},
 		builders: slices.Sorted(maps.Keys(cfg.Builders)), wake: make(chan struct{}, 1),

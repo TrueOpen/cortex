@@ -14,18 +14,25 @@ import (
 	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/builderdirectory"
+	"github.com/TrueOpen/cortex/internal/casclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/diagnostics"
+	"github.com/TrueOpen/cortex/internal/handraise"
+	"github.com/TrueOpen/cortex/internal/kvmirror"
+	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/observability"
+	"github.com/TrueOpen/cortex/internal/openingda"
+	"github.com/TrueOpen/cortex/internal/segmentring"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
 	"github.com/TrueOpen/cortex/internal/taskdataauth"
 	"github.com/TrueOpen/cortex/internal/tasktrace"
 	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/worker"
 )
 
 // keeperReadCacheMaxAge bounds how long the daemon's Keeper client reuses a
@@ -131,6 +138,20 @@ type Runtime struct {
 	// (SetDiffusionProbe); nil until the DiffusionWorker is built.
 	diffusionProbeMu sync.RWMutex
 	diffusionProbe   ReadinessProbe
+
+	// ADR-0047 v4.0 live runtime subsystems (0 dead code):
+	adr0047Mu           sync.RWMutex
+	CapabilityGate      *handraise.NodeCapabilityGate
+	ProfileGates        map[string]handraise.ProfileSpec
+	KVMirror            *kvmirror.DualHostKVMirror
+	SegmentRing         *segmentring.SegmentRingBuffer
+	StreamAcceptor      *worker.PreDispatchStreamAcceptor
+	RelayCustody        *openingda.RelayCustodyServer
+	MediaCAS            *casclient.Client
+	LoRAShadow          *lorahotswap.CleanBaseWeightShadow
+	openingPanelTarget  openingda.PanelPushTarget
+	openingProverTarget openingda.ProverPushTarget
+	segmentVRFObserver  *segmentVRFObserverSlot
 }
 
 // ObserveChainProgress records what the last Keeper poll saw. The poller calls
@@ -240,6 +261,12 @@ type readinessProbeFunc func(context.Context) error
 func (f readinessProbeFunc) Probe(ctx context.Context) error { return f(ctx) }
 
 func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts RuntimeOptions) (*Runtime, error) {
+	// Fail closed immediately before opening state if any configured lossless *-FP8 / W8A16 / W8A8_E4M3_G128
+	// model lacks explicit --kv-cache-dtype bfloat16 or maps dishonestly to NVFP4 / smaller weights.
+	if _, _, _, err := ValidateADR0047ModelStartup(cfg); err != nil {
+		return nil, err
+	}
+
 	db, err := store.Open(ctx, cfg.Store.Path)
 	if err != nil {
 		return nil, err
@@ -418,6 +445,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 
 	var reconciler *Reconciler
 	verifyRoundObserver := &verifyRoundObserverSlot{}
+	segmentVRFObserver := &segmentVRFObserverSlot{}
 	if cfg.UsesRealDependencies() && deps.Keeper != nil {
 		taskReader, _ := deps.Keeper.(KeeperTaskReader)
 		modelReader, _ := deps.Keeper.(KeeperModelRegistryReader)
@@ -425,6 +453,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			TaskReader:         taskReader,
 			ModelReader:        modelReader,
 			OnVerifyRoundEvent: verifyRoundObserver.observe,
+			OnSegmentVRFEvent:  segmentVRFObserver.observe,
 			// Quarantined events are skipped so the cursor can advance past
 			// permanent chain history the node cannot parse. Skipping silently
 			// would hide a contract mismatch, so log every one.
@@ -610,6 +639,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 
 	runtime := &Runtime{
 		verifyRoundObserver:         verifyRoundObserver,
+		segmentVRFObserver:          segmentVRFObserver,
 		Store:                       db,
 		Dependencies:                deps,
 		KeeperEvents:                keeperEvents,
@@ -634,6 +664,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		builderMembers:              builderMembers,
 		BuilderEndpoints:            builderEndpointResolver,
 		SelectedTaskBuilders:        selectedTaskBuildersReader(keeperClient),
+	}
+	if err := initADR0047Subsystems(cfg, runtime); err != nil {
+		_ = runtime.Close()
+		return nil, err
 	}
 	if cfg.UsesRealDependencies() {
 		gate, err := newManifestGate(cfg, keeperClient)

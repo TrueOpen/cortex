@@ -284,11 +284,11 @@ func (s *StreamSegmenter) FinalizeEOS(finalStep *StepInput, now time.Time, curre
 func (s *StreamSegmenter) flushLocked(hasEOS bool, currentHeight uint64) (SegmentOpening, error) {
 	span := uint32(len(s.bufColumns))
 	endPos := s.bufStartPos + span
-	startGDN := s.bufCapsule.GDNCkptHash()
-	startConv := s.bufCapsule.ConvTailHash()
-	endGDN := s.bufEndCapsule.GDNCkptHash()
-	endConv := s.bufEndCapsule.ConvTailHash()
-	capRoot := s.bufCapsule.CapsuleRoot(s.taskID, s.nextSegIdx, s.bufStartPos)
+	startGDN := s.bufCapsule.GDNCkptHash(s.bufStartPos)
+	startConv := s.bufCapsule.ConvTailHash(s.bufStartPos)
+	endGDN := s.bufEndCapsule.GDNCkptHash(endPos)
+	endConv := s.bufEndCapsule.ConvTailHash(endPos)
+	capRoot := s.bufCapsule.BoundaryCapsuleRoot(s.bufStartPos)
 
 	opening := SegmentOpening{
 		Header: dispatch.SubStreamSegmentHeader{

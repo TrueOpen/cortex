@@ -8,8 +8,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,14 +28,7 @@ func allZero(b []byte) bool {
 	return true
 }
 
-func TestMediaCASP2PFallbackLeastPrivilegeAuthAndVoicePromptZeroization(t *testing.T) {
-	const (
-		chainID    = "trueopen-devnet-1"
-		nexusAddr  = "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut"
-		workerAddr = "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc"
-	)
-
-	nexusPriv, _ := secp256k1.GeneratePrivateKey()
+func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	workerPriv, _ := secp256k1.GeneratePrivateKey()
 	roguePriv, _ := secp256k1.GeneratePrivateKey()
 
@@ -45,85 +40,118 @@ func TestMediaCASP2PFallbackLeastPrivilegeAuthAndVoicePromptZeroization(t *testi
 		panelPubs[i] = pk.PubKey().SerializeCompressed()
 	}
 
-	taskID := sha256.Sum256([]byte("qwen3-tts-voice-clone-task-01"))
-	ticket := dispatch.PreDispatchTicket{
-		ChainID:            chainID,
-		SessionID:          sha256.Sum256([]byte("sess-voice")),
-		SubLeaseDigest:     sha256.Sum256([]byte("sublease-voice")),
-		NexusOperator:      nexusAddr,
-		WorkerOperator:     workerAddr,
-		TicketSeq:          77,
-		MaxFeeMicro:        12_000,
-		MaxAuditWorkTokens: 1024,
-		IssuedHeight:       100,
-		ExpiryHeight:       200,
-		InputPromptHash:    sha256.Sum256([]byte("tts-input-with-only-voice_prompt_sha256")),
-	}
-	if err := ticket.Sign(nexusPriv); err != nil {
-		t.Fatal(err)
-	}
-	ticketDig, err := ticket.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
+	taskID := sha256.Sum256([]byte("qwen3-tts-voice-clone-task-tvp1"))
 
-	// Seal private biometric voice_prompt (2048-d spk_emb + ref_codes) & private user LoRA.
-	voiceKey := sha256.Sum256([]byte("voice-cek-01"))
+	// 1. Seal voice_prompt with TVP1 alg=1 (ChaCha20-Poly1305) and private LoRA with TVP1 alg=2 (AES-256-GCM)!
+	voiceKey := sha256.Sum256([]byte("voice-cek-tvp1"))
 	voicePlain := []byte("PRIVATE_BIOMETRIC_2048D_SPK_EMB_AND_REF_CODES_DO_NOT_LEAK")
-	encVoiceBlob, voiceSHA256, err := SealPrivateCASBlob(voiceKey, KindVoice, voicePlain)
+	wantVoicePlainSHA := sha256.Sum256(voicePlain)
+	encVoiceTVP1, voicePlainSHA, err := SealPrivateCASBlobWithAlg(dispatch.TVP1AlgChaCha20Poly1305, voiceKey, KindVoice, voicePlain)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if voicePlainSHA != wantVoicePlainSHA {
+		t.Fatalf("expected CAS address to equal canonical plaintext SHA-256")
+	}
+	if string(encVoiceTVP1[:4]) != dispatch.TVP1EnvelopeMagic || encVoiceTVP1[4] != dispatch.TVP1AlgChaCha20Poly1305 {
+		t.Fatalf("unexpected voice TVP1 header: %x", encVoiceTVP1[:5])
+	}
 
-	loraKey := sha256.Sum256([]byte("lora-cek-01"))
+	loraKey := sha256.Sum256([]byte("lora-cek-tvp1-aesgcm"))
 	loraPlain := bytes.Repeat([]byte("USER_PRIVATE_FLUX_LORA_SAFETENSORS_"), 128)
-	encLoRABlob, loraSHA256, err := SealPrivateCASBlob(loraKey, KindLoRA, loraPlain)
+	wantLoRAPlainSHA := sha256.Sum256(loraPlain)
+	encLoRATVP1, loraPlainSHA, err := SealPrivateCASBlobWithAlg(dispatch.TVP1AlgAES256GCM, loraKey, KindLoRA, loraPlain)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if loraPlainSHA != wantLoRAPlainSHA {
+		t.Fatalf("expected LoRA CAS address to equal canonical plaintext SHA-256")
+	}
+	if string(encLoRATVP1[:4]) != dispatch.TVP1EnvelopeMagic || encLoRATVP1[4] != dispatch.TVP1AlgAES256GCM {
+		t.Fatalf("unexpected LoRA TVP1 header: %x", encLoRATVP1[:5])
 	}
 
 	acl := TaskAccessACL{
-		ChainID:               chainID,
-		TaskID:                taskID,
-		WinnerWorkerPubKey:    workerPriv.PubKey().SerializeCompressed(),
-		AllowedTicketDigests:  map[[32]byte]bool{ticketDig: true},
-		PanelPubKeys:          panelPubs,
-		AuthorizedPanelRounds: map[uint32]bool{2: true},
+		ChainID:            "trueopen-devnet-1",
+		TaskID:             taskID,
+		WinnerWorkerPubKey: workerPriv.PubKey().SerializeCompressed(),
+		PanelPubKeys:       panelPubs,
 	}
 
-	objects := map[string][]byte{
-		"/cas/voice/" + hex.EncodeToString(voiceSHA256[:]): encVoiceBlob,
-		"/cas/lora/" + hex.EncodeToString(loraSHA256[:]):   encLoRABlob,
+	blobsByKey := map[string][]byte{
+		"voice/" + hex.EncodeToString(voicePlainSHA[:]): encVoiceTVP1,
+		"lora/" + hex.EncodeToString(loraPlainSHA[:]):   encLoRATVP1,
 	}
 
-	makeCASHandler := func(corruptBytes bool) http.HandlerFunc {
+	var v1Requests atomic.Uint64
+	var legacyFallbackRequests atomic.Uint64
+
+	// makeCASHandler supports either `/v1/cas/{kind}/{sha256}` (`serveV1=true`)
+	// or legacy-only `/cas/{kind}/{sha256}` returning 404 on `/v1/cas/...` (`serveV1=false`) to prove 404 fallback!
+	makeCASHandler := func(serveV1 bool, corruptBytes bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-			if len(parts) != 3 || parts[0] != "cas" {
+			trimmed := strings.Trim(r.URL.Path, "/")
+			var kindStr, hashHex string
+			switch {
+			case strings.HasPrefix(trimmed, "v1/cas/"):
+				v1Requests.Add(1)
+				if !serveV1 {
+					http.NotFound(w, r)
+					return
+				}
+				parts := strings.Split(trimmed, "/")
+				if len(parts) != 4 {
+					http.NotFound(w, r)
+					return
+				}
+				kindStr, hashHex = parts[2], parts[3]
+			case strings.HasPrefix(trimmed, "cas/"):
+				legacyFallbackRequests.Add(1)
+				parts := strings.Split(trimmed, "/")
+				if len(parts) != 3 {
+					http.NotFound(w, r)
+					return
+				}
+				kindStr, hashHex = parts[1], parts[2]
+			default:
 				http.NotFound(w, r)
 				return
 			}
-			kind := ObjectKind(parts[1])
-			rawHash, err := hex.DecodeString(parts[2])
+
+			if hashHex != strings.ToLower(hashHex) || len(hashHex) != 64 {
+				http.Error(w, "sha256 must be 64 lowercase hex", http.StatusBadRequest)
+				return
+			}
+			rawHash, err := hex.DecodeString(hashHex)
 			if err != nil || len(rawHash) != 32 {
 				http.Error(w, "bad sha256", http.StatusBadRequest)
 				return
 			}
-			var objHash [32]byte
-			copy(objHash[:], rawHash)
+			var plainHash [32]byte
+			copy(plainHash[:], rawHash)
 
-			if err := VerifyMediaCASReadRequest(r, kind, objHash, acl, 5*time.Minute, time.Now()); err != nil {
+			// Verify exact wire/dispatch TRUEOPEN_CAS_AUTH_V1 headers directly!
+			pub, _ := hex.DecodeString(r.Header.Get(dispatch.HeaderCASPubKey))
+			sig, _ := hex.DecodeString(r.Header.Get(dispatch.HeaderCASSignature))
+			tsSec, _ := strconv.ParseUint(r.Header.Get(dispatch.HeaderCASTimestamp), 10, 64)
+			roleHdr := r.Header.Get(dispatch.HeaderCASRole)
+			if err := dispatch.VerifyCASParticipantAuth(pub, kindStr, plainHash, taskID, roleHdr, tsSec, sig); err != nil {
+				http.Error(w, "dispatch auth failed: "+err.Error(), http.StatusForbidden)
+				return
+			}
+			if err := VerifyMediaCASReadRequest(r, ObjectKind(kindStr), plainHash, acl, 5*time.Minute, time.Now()); err != nil {
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
-			blob, ok := objects[r.URL.Path]
+
+			blob, ok := blobsByKey[kindStr+"/"+hashHex]
 			if !ok {
 				http.NotFound(w, r)
 				return
 			}
 			if corruptBytes {
 				bad := append([]byte(nil), blob...)
-				bad[0] ^= 0xFF
+				bad[len(bad)-1] ^= 0xFF // corrupt AEAD tag inside TVP1 envelope
 				_, _ = w.Write(bad)
 				return
 			}
@@ -131,101 +159,105 @@ func TestMediaCASP2PFallbackLeastPrivilegeAuthAndVoicePromptZeroization(t *testi
 		}
 	}
 
-	// P2P Peer 1 serves corrupted bytes (must fail SHA-256 check and fallback!);
-	// P2P Peer 2 is offline; Regional MediaCAS serves authentic encrypted blobs!
-	corruptP2P := httptest.NewServer(makeCASHandler(true))
+	// P2P Peer 1 serves `/v1/cas/...` with corrupted TVP1 AEAD tag -> must fail OpenTVP1Envelope and fall back!
+	// Regional MediaCAS intentionally serves ONLY legacy `/cas/...` (404 on `/v1/cas/...`) -> proves 404 path fallback!
+	corruptP2P := httptest.NewServer(makeCASHandler(true, true))
 	defer corruptP2P.Close()
-	regionalCAS := httptest.NewServer(makeCASHandler(false))
-	defer regionalCAS.Close()
+	legacyRegionalCAS := httptest.NewServer(makeCASHandler(false, false))
+	defer legacyRegionalCAS.Close()
 
 	client := NewClient(ClientConfig{
 		P2PNeighborEndpoints: []string{corruptP2P.URL, "http://127.0.0.1:1"},
-		RegionalCASEndpoint:  regionalCAS.URL,
+		RegionalCASEndpoint:  legacyRegionalCAS.URL,
 	})
 
-	// 1. Rogue / unauthorized miner without valid WinnerWorker or 3-Verifier Panel identity MUST be rejected (403)!
+	// 2. Rogue / unauthorized miner MUST be rejected (403)!
 	rogueCred := AuthCredential{
-		Role:              RoleWinnerWorker,
-		ChainID:           chainID,
-		TaskID:            taskID,
-		PreDispatchTicket: &ticket,
-		SignerPrivKey:     roguePriv,
+		Role:          RoleWinnerWorker,
+		TaskID:        taskID,
+		SignerPrivKey: roguePriv,
 	}
-	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA256, voiceKey, rogueCred); err == nil {
+	if _, err := client.FetchVoicePrompt(context.Background(), voicePlainSHA, voiceKey, rogueCred); err == nil {
 		t.Fatalf("CRITICAL: unauthorized miner fetched private voice_prompt!")
 	}
 
-	// 2. Authorized WinnerWorker holding PreDispatchTicket fetches & decrypts voice_prompt in RAM,
-	// seamlessly rejecting corruptP2P's tampered bytes and falling back to Regional MediaCAS!
+	// 3. Authorized WinnerWorker fetches voice_prompt (ChaCha20-Poly1305 alg=1), rejects corruptP2P,
+	// hits 404 on `/v1/cas/voice/...` at legacyRegionalCAS and automatically falls back to `/cas/voice/...`!
 	workerCred := AuthCredential{
-		Role:              RoleWinnerWorker,
-		ChainID:           chainID,
-		TaskID:            taskID,
-		PreDispatchTicket: &ticket,
-		SignerPrivKey:     workerPriv,
+		Role:          RoleWinnerWorker,
+		TaskID:        taskID,
+		SignerPrivKey: workerPriv,
 	}
-	voiceSecret, err := client.FetchVoicePrompt(context.Background(), voiceSHA256, voiceKey, workerCred)
+	voiceSecret, err := client.FetchVoicePrompt(context.Background(), voicePlainSHA, voiceKey, workerCred)
 	if err != nil {
 		t.Fatalf("WinnerWorker FetchVoicePrompt: %v", err)
+	}
+	if legacyFallbackRequests.Load() == 0 {
+		t.Fatalf("expected automatic 404 fallback from /v1/cas/... to /cas/...")
 	}
 	if client.ActiveVoicePromptCount() != 1 {
 		t.Fatalf("expected ActiveVoicePromptCount == 1 while TTS task running")
 	}
 	gotVoice, err := voiceSecret.Bytes()
 	if err != nil || !bytes.Equal(gotVoice, voicePlain) {
-		t.Fatalf("decrypted voice_prompt mismatch: err=%v", err)
+		t.Fatalf("decrypted TVP1 alg=1 voice_prompt mismatch: err=%v", err)
 	}
-	// Hold raw backing reference to prove literal 0x00 memory wipe on Close().
+
 	backingVoiceSlice := voiceSecret.rawRef
 	if err := voiceSecret.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if client.ActiveVoicePromptCount() != 0 {
-		t.Fatalf("expected ActiveVoicePromptCount == 0 after task completion")
+		t.Fatalf("expected ActiveVoicePromptCount == 0 after Close()")
 	}
 	if _, err := voiceSecret.Bytes(); !errors.Is(err, ErrSecretAlreadyErased) {
 		t.Fatalf("expected ErrSecretAlreadyErased after Close(), got %v", err)
 	}
 	if !allZero(backingVoiceSlice) {
-		t.Fatalf("CRITICAL: biometric voice_prompt plaintext left residual non-zero bytes in RAM after Close()!")
+		t.Fatalf("CRITICAL: biometric voice_prompt plaintext left non-zero bytes in RAM after Close()!")
 	}
 
-	// 3. Now stand up an authentic datacenter P2P cache peer and test 3-Verifier Panel member V2 pulling private LoRA via P2P hit!
-	goodP2P := httptest.NewServer(makeCASHandler(false))
-	defer goodP2P.Close()
+	// 4. Stand up `/v1/cas/...` P2P peer and verify concurrent `-race` reads of AES-256-GCM (`alg=2`) TVP1 LoRA by Panel Verifier V2!
+	v1P2P := httptest.NewServer(makeCASHandler(true, false))
+	defer v1P2P.Close()
 	p2pFirstClient := NewClient(ClientConfig{
-		P2PNeighborEndpoints: []string{goodP2P.URL},
-		RegionalCASEndpoint:  regionalCAS.URL,
+		P2PNeighborEndpoints: []string{v1P2P.URL},
+		RegionalCASEndpoint:  legacyRegionalCAS.URL,
 	})
 	panelCred := AuthCredential{
 		Role:          RolePanelVerifier,
-		ChainID:       chainID,
 		TaskID:        taskID,
-		PanelRound:    2,
-		VerifierIndex: 1, // V2
+		VerifierIndex: 1,
 		SignerPrivKey: panelPrivs[1],
 	}
 
-	// Run concurrent -race reads by Panel Verifier V2.
+	beforeLegacy := legacyFallbackRequests.Load()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			loraSecret, err := p2pFirstClient.FetchPrivateLoRA(context.Background(), loraSHA256, loraKey, panelCred)
+			loraSecret, err := p2pFirstClient.FetchPrivateLoRA(context.Background(), loraPlainSHA, loraKey, panelCred)
 			if err != nil {
-				t.Errorf("Panel Verifier FetchPrivateLoRA: %v", err)
+				t.Errorf("Panel Verifier FetchPrivateLoRA (TVP1 alg=2 AES-GCM): %v", err)
 				return
 			}
 			b, err := loraSecret.Bytes()
 			if err != nil || !bytes.Equal(b, loraPlain) {
-				t.Errorf("decrypted LoRA mismatch")
+				t.Errorf("decrypted TVP1 alg=2 LoRA mismatch")
 			}
+			rawLoRARef := loraSecret.rawRef
 			_ = loraSecret.Close()
+			if !allZero(rawLoRARef) {
+				t.Errorf("decrypted LoRA backing buffer was not zeroized on Close()")
+			}
 		}()
 	}
 	wg.Wait()
 
+	if legacyFallbackRequests.Load() != beforeLegacy {
+		t.Fatalf("expected /v1/cas/lora/... primary path to succeed without /cas/... fallback when v1 is mounted")
+	}
 	p2pHits, regFallbacks := p2pFirstClient.Metrics()
 	if p2pHits != 8 || regFallbacks != 0 {
 		t.Fatalf("expected 8 datacenter P2P hits and 0 regional fallbacks, got p2p=%d regional=%d", p2pHits, regFallbacks)

@@ -79,6 +79,7 @@ func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.Task
 		Profiles: profiles, Dispatch: cfg.Dispatch, Capacity: capacity,
 		Local: rt.HandraiseLocal(), Anchor: daemon.AnchorProberOf(rt.Dependencies.Model), AnchorAdmission: rt.AnchorAdmission(), ChainPause: pause,
 		Panel: panel, AuditOnly: cfg.AuditOnly(), Diffusion: diffusion,
+		CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates,
 		Sign: rt.DispatchSigner(), Submitter: submitter,
 		HandraiseChain: chain, DispatchChain: chain, VerifierChain: chain, OmissionChain: chain,
 		Rosters: rt.DispatchRosters(),
@@ -117,6 +118,8 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 	if err != nil {
 		return nil, err
 	}
+	panelCap := rt.EnsurePanelCapacity(cfg.Verifier.Audit)
+	ordersReader, _ := rt.Dependencies.Keeper.(daemon.DiffusionOrderChain)
 	return daemon.NewPanelHandraiser(daemon.PanelHandraiserConfig{
 		ChainID: cfg.ChainID, Operator: operator, Members: members,
 		// The node's own current service key, from one committed read.
@@ -130,7 +133,28 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 			}
 			return key.AuthorizationNonce.Uint64(), nil
 		},
-		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: rt.PanelCapacity(), Fit: fit, Logger: slog.Default(),
+		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: panelCap, Fit: fit,
+		CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates,
+		CurrentHeight: func(ctx context.Context) uint64 {
+			if h := rt.ChainTipHeight(); h > 0 {
+				return h
+			}
+			if rt.Dependencies.Keeper != nil {
+				if h, err := rt.Dependencies.Keeper.ChainHeight(ctx); err == nil {
+					return h
+				}
+			}
+			return 0
+		},
+		WorkUnits: func(ctx context.Context, taskID string, _ []byte, _ uint32) uint64 {
+			if ordersReader != nil {
+				if facts, err := ordersReader.DiffusionOrderFacts(ctx, taskID); err == nil && facts.WorkUnits > 0 {
+					return facts.WorkUnits
+				}
+			}
+			return daemon.DefaultCandidatePanelVerifyWorkUnits
+		},
+		Logger: slog.Default(),
 	})
 }
 
@@ -156,7 +180,7 @@ func newPanelFit(cfg config.Config, rt *daemon.Runtime) (daemon.PanelFit, error)
 	}
 	fit := daemon.DiffusionPanelFit{
 		Profiles: daemon.NewRegisteredProfileCache(profiles), Orders: orders, Windows: windows,
-		Interval: rt.PanelCapacity().BlockInterval, FallbackInterval: time.Duration(cfg.Verifier.Audit.BlockIntervalMS) * time.Millisecond,
+		Interval: rt.EnsurePanelCapacity(cfg.Verifier.Audit).BlockInterval, FallbackInterval: time.Duration(cfg.Verifier.Audit.BlockIntervalMS) * time.Millisecond,
 		Poll: poll,
 	}
 	if judge != nil {

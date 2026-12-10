@@ -14,7 +14,9 @@ import (
 	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/dispatchwire"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	nexusv1 "github.com/TrueOpen/cortex/proto/nexus/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -67,8 +69,12 @@ type PanelHandraiserConfig struct {
 	// holds no checker registration for, or whose check cannot finish inside
 	// the commit phase, gets no hand-raise (audit 3 finding 2). Nil raises a
 	// hand for every round the window lists this node in.
-	Fit    PanelFit
-	Logger *slog.Logger
+	Fit            PanelFit
+	CapabilityGate *handraise.NodeCapabilityGate
+	ProfileSpecs   map[string]handraise.ProfileSpec
+	CurrentHeight  func(ctx context.Context) uint64
+	WorkUnits      func(ctx context.Context, taskID string, modelID []byte, profileVersion uint32) uint64
+	Logger         *slog.Logger
 }
 
 // firstPanelRound is the lowest verify round that is a panel round.
@@ -298,9 +304,33 @@ func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished 
 			return true, nil
 		}
 	}
+	if p.cfg.CapabilityGate != nil {
+		evalHeight := member.ExpiryHeight
+		if p.cfg.CurrentHeight != nil {
+			if h := p.cfg.CurrentHeight(ctx); h > 0 {
+				evalHeight = h
+			}
+		}
+		modelHex := hex.EncodeToString(open.modelID)
+		spec, ok := p.cfg.ProfileSpecs[config.MinPriceBidKey(modelHex, open.profileVersion)]
+		if !ok {
+			spec = handraise.ProfileSpec{ModelID: modelHex, ProfileVersion: open.profileVersion}
+		}
+		if gateErr := p.cfg.CapabilityGate.CanHandraiseOrAccept(evalHeight, spec); gateErr != nil {
+			if errors.Is(gateErr, handraise.ErrAdmissionBrakeEngaged) {
+				return false, nil
+			}
+			p.log.Info("no panel handraise: ADR-0047 capability gate refused profile", "task_id", open.taskID, "panel_round", open.round, "error", gateErr)
+			return true, nil
+		}
+	}
 	// Only now, with this node a candidate of an open window, does capacity
 	// decide: a hand-raise is a promise to judge and commit in time.
-	admitted, taken, openDuties, capacity := p.cfg.Capacity.TryReserve(open.taskID, open.round)
+	var candidateWorkUnits uint64
+	if p.cfg.WorkUnits != nil {
+		candidateWorkUnits = p.cfg.WorkUnits(ctx, open.taskID, open.modelID, open.profileVersion)
+	}
+	admitted, taken, openDuties, capacity := p.cfg.Capacity.TryReserveWorkUnits(open.taskID, open.round, candidateWorkUnits)
 	if !admitted {
 		if !open.heldBack {
 			open.heldBack = true

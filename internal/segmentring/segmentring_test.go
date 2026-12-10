@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -180,25 +183,44 @@ func TestSelfContainedBoundaryCapsuleAndUnifiedSegmentChain(t *testing.T) {
 func TestThreeWatermarksNVMeSpoolAdmissionBrakeAndChainHalt(t *testing.T) {
 	spoolDir := t.TempDir()
 
-	// Build one sample segment to measure exact encrypted slot byte size.
-	taskID := sha256.Sum256([]byte("watermark-test-task"))
-	probeSeg := NewStreamSegmenter(taskID, 2*time.Second, nil)
-	step0 := makeStepInput(0, 5)
-	_, _ = probeSeg.PushDecodeStep(step0, time.Now(), 1)
-	probeOut, err := probeSeg.FlushWindow(time.Now().Add(3*time.Second), 1)
-	if err != nil || probeOut == nil {
-		t.Fatalf("probe segment build failed: %v", err)
+	makeIndependentSeg := func(idx int) SegmentOpening {
+		tid := sha256.Sum256([]byte(fmt.Sprintf("stream-%d", idx)))
+		sb := NewStreamSegmenter(tid, 2*time.Second, nil)
+		st := makeStepInput(0, 10)
+		_, _ = sb.PushDecodeStep(st, time.Unix(1000, 0), uint64(100+idx))
+		segs, err := sb.FinalizeEOS(nil, time.Unix(1001, 0), uint64(100+idx))
+		if err != nil {
+			t.Fatalf("FinalizeEOS(%d): %v", idx, err)
+		}
+		return segs[0]
 	}
-	rawPlain, err := probeOut.MarshalBinary()
-	if err != nil {
-		t.Fatalf("MarshalBinary: %v", err)
-	}
-	// ChaCha20-Poly1305 overhead is 16 bytes.
-	slotBytes := uint64(len(rawPlain) + 16)
 
-	// Configure RAM for 4 slots, NVMe spool for 6 slots -> Total = 10 slots!
-	// 75% of 4 RAM slots = 3 slots -> committing 3rd/4th slot triggers async spill to NVMe!
-	// 90% of 10 total slots = 9 slots -> committing 9th unresolved slot engages AdmissionBrake!
+	// Collect 11 independent segments with identical encrypted SLPOPN\x02\n byte size so
+	// 4 RAM slots + 6 NVMe slots = 10 exact slots (75% RAM = 3 slots, 90% Total = 9 slots, 100% = 10 slots).
+	bySize := make(map[uint64][]SegmentOpening)
+	var chosen []SegmentOpening
+	var slotBytes uint64
+	for idx := 0; idx < 128 && len(chosen) < 11; idx++ {
+		op := makeIndependentSeg(idx)
+		rawPlain, err := op.MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary(%d): %v", idx, err)
+		}
+		if !bytes.Equal(rawPlain[:8], SLPOPNMagicV2[:]) {
+			t.Fatalf("segment %d did not serialize as SLPOPN\\x02\\n", idx)
+		}
+		eb := uint64(len(rawPlain) + 16) // ChaCha20-Poly1305 AEAD tag is 16B
+		bySize[eb] = append(bySize[eb], op)
+		if len(bySize[eb]) == 11 {
+			slotBytes = eb
+			chosen = bySize[eb]
+			break
+		}
+	}
+	if len(chosen) < 11 {
+		t.Fatalf("failed to find 11 equal-sized SLPOPN segments within 128 trials")
+	}
+
 	var brakeTransitions []bool
 	var brakeMu sync.Mutex
 	ring, err := NewSegmentRingBuffer(RingConfig{
@@ -218,23 +240,10 @@ func TestThreeWatermarksNVMeSpoolAdmissionBrakeAndChainHalt(t *testing.T) {
 	}
 	defer ring.Close()
 
-	makeIndependentSeg := func(idx int) SegmentOpening {
-		tid := sha256.Sum256([]byte(fmt.Sprintf("stream-%d", idx)))
-		sb := NewStreamSegmenter(tid, 2*time.Second, nil)
-		st := makeStepInput(0, 10)
-		_, _ = sb.PushDecodeStep(st, time.Unix(1000, 0), uint64(100+idx))
-		segs, err := sb.FinalizeEOS(nil, time.Unix(1001, 0), uint64(100+idx))
-		if err != nil {
-			t.Fatalf("FinalizeEOS(%d): %v", idx, err)
-		}
-		return segs[0]
-	}
-
 	var digests [][32]byte
 	// Commit 4 segments -> crosses 75% RAM watermark (3/4 = 75%, 4/4 = 100% RAM) -> async NVMe spill!
 	for i := 0; i < 4; i++ {
-		op := makeIndependentSeg(i)
-		d, err := ring.CommitSegment(op, uint64(200+i))
+		d, err := ring.CommitSegment(chosen[i], uint64(200+i))
 		if err != nil {
 			t.Fatalf("CommitSegment(%d): %v", i, err)
 		}
@@ -270,8 +279,7 @@ func TestThreeWatermarksNVMeSpoolAdmissionBrakeAndChainHalt(t *testing.T) {
 
 	// Commit segments 4..8 (reaching 9/10 = 90% total RAM + NVMe capacity) -> AdmissionBrake MUST engage!
 	for i := 4; i < 9; i++ {
-		op := makeIndependentSeg(i)
-		d, err := ring.CommitSegment(op, uint64(200+i))
+		d, err := ring.CommitSegment(chosen[i], uint64(200+i))
 		if err != nil {
 			t.Fatalf("CommitSegment(%d): %v", i, err)
 		}
@@ -282,14 +290,14 @@ func TestThreeWatermarksNVMeSpoolAdmissionBrakeAndChainHalt(t *testing.T) {
 	}
 
 	// Commit 10th segment (10/10 = 100% capacity, e.g. last in-flight stream finishing) -> succeeds.
-	d9, err := ring.CommitSegment(makeIndependentSeg(9), 210)
+	d9, err := ring.CommitSegment(chosen[9], 210)
 	if err != nil {
 		t.Fatalf("CommitSegment(9): %v", err)
 	}
 	digests = append(digests, d9)
 
 	// Attempt 11th segment while all 10 are unresolved -> MUST fail with ErrRingCapacityExhausted, NEVER overwriting any of digests[0..9]!
-	if _, err := ring.CommitSegment(makeIndependentSeg(10), 211); !errors.Is(err, ErrRingCapacityExhausted) {
+	if _, err := ring.CommitSegment(chosen[10], 211); !errors.Is(err, ErrRingCapacityExhausted) {
 		t.Fatalf("expected ErrRingCapacityExhausted at 100%% unresolved, got %v", err)
 	}
 	for i, d := range digests {
@@ -450,5 +458,148 @@ func TestSegmentRingConcurrentRaceStress(t *testing.T) {
 	st := ring.Stats()
 	if st.UnresolvedSegments != 0 || st.UsedRAMBytes != 0 || st.UsedNVMeBytes != 0 {
 		t.Fatalf("expected all segments cleanly released & zeroized, got stats=%+v", st)
+	}
+}
+
+func TestCrossRepoGoVerifierCheckOpeningOnly64LayerSLPOPNAnd1ByteTamper(t *testing.T) {
+	// 1. Verify Segment 0 (startPos == 0) 3-field BoundaryCapsuleRoot vs startPos > 0 4-field BoundaryCapsuleRoot.
+	zeroCap := NewZeroBoundaryCapsule()
+	if zeroCap.GDNCkptHash(0) != dispatch.ZeroGDNStateHash {
+		t.Fatalf("GDNCkptHash(0) mismatch")
+	}
+	if zeroCap.ConvTailHash(0) != dispatch.ZeroConvTailHash {
+		t.Fatalf("ConvTailHash(0) mismatch")
+	}
+	wantZeroRoot := dispatch.HashFields(
+		DomainBoundaryCapsuleV1,
+		dispatch.Uint32(0),
+		dispatch.ZeroGDNStateHash[:],
+		dispatch.ZeroConvTailHash[:],
+	)
+	if got := zeroCap.BoundaryCapsuleRoot(0); got != wantZeroRoot {
+		t.Fatalf("3-field BoundaryCapsuleRoot(0) mismatch: got %x want %x", got, wantZeroRoot)
+	}
+
+	// 2. Build full 64-layer (48 linear GDN + 16 full attention) W8A8_E4M3_G128 segment opening [256, 260) + EOS
+	// via cortex/internal/segmentring, round-trip through SegmentRingBuffer (encrypted RAM/NVMe -> SLPOPN\x02\n),
+	// and adjudicate via compiled bls12_compute_1208/go_verifier --check-opening-only --require-eos!
+	tmpDir := t.TempDir()
+	fix, err := BuildSynthetic64LayerSLPOPNFixture(filepath.Join(tmpDir, "fixture"), 64, QuantSphereW8A8G128)
+	if err != nil {
+		t.Fatalf("BuildSynthetic64LayerSLPOPNFixture: %v", err)
+	}
+	if !bytes.Equal(fix.OpeningBytes[:8], SLPOPNMagicV2[:]) {
+		t.Fatalf("expected SLPOPN\\x02\\n header, got %q", fix.OpeningBytes[:8])
+	}
+	if bytes.HasPrefix(fix.OpeningBytes, []byte("TOSG")) {
+		t.Fatalf("legacy TOSG magic must be completely abolished")
+	}
+
+	ring, err := NewSegmentRingBuffer(RingConfig{
+		MaxRAMBytes:       32 << 20,
+		MaxNVMeSpoolBytes: 64 << 20,
+		SpoolDir:          filepath.Join(tmpDir, "spool"),
+	})
+	if err != nil {
+		t.Fatalf("NewSegmentRingBuffer: %v", err)
+	}
+	defer ring.Close()
+
+	segDigest, err := ring.CommitSegment(fix.Opening, 800)
+	if err != nil {
+		t.Fatalf("CommitSegment(64-layer SLPOPN): %v", err)
+	}
+	extracted, err := ring.ExtractSampledOpening(segDigest, 802)
+	if err != nil {
+		t.Fatalf("ExtractSampledOpening: %v", err)
+	}
+	if err := extracted.VerifyStandalone(); err != nil {
+		t.Fatalf("extracted 64-layer SLPOPN VerifyStandalone: %v", err)
+	}
+	roundTripSLPOPN, err := extracted.MarshalSLPOPNV2()
+	if err != nil {
+		t.Fatalf("extracted.MarshalSLPOPNV2: %v", err)
+	}
+	extractedPath := filepath.Join(tmpDir, "extracted.slpopn")
+	if err := os.WriteFile(extractedPath, roundTripSLPOPN, 0o644); err != nil {
+		t.Fatalf("WriteFile extracted.slpopn: %v", err)
+	}
+
+	// 3. Compile bls12_compute_1208/go_verifier in read-only mode into t.TempDir() (zero changes to bls12_compute_1208!).
+	goVerifierDir := filepath.Clean("/Users/xinchuanxueyuan/Documents/zkml/trueopen/bls12_compute_1208/go_verifier")
+	if _, err := os.Stat(filepath.Join(goVerifierDir, "go.mod")); err != nil {
+		t.Fatalf("required cross-repo go_verifier directory missing at %s: %v", goVerifierDir, err)
+	}
+	verifierBin := filepath.Join(tmpDir, "go_verifier_bin")
+	buildCmd := exec.Command("go", "build", "-C", goVerifierDir, "-mod=readonly", "-o", verifierBin, "./cmd/go_verifier")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build go_verifier (-mod=readonly): %v\n%s", err, string(out))
+	}
+
+	runCheckOpening := func(openingFile string) (int, string) {
+		cmd := exec.Command(
+			verifierBin,
+			"--check-opening-only",
+			"--registration", fix.RegDir,
+			"--commit", fix.CommitPath,
+			"--opening", openingFile,
+			"--require-eos",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), string(out)
+		}
+		t.Fatalf("unexpected exec error: %v (%s)", err, string(out))
+		return -1, ""
+	}
+
+	// Valid SLPOPN\x02\n from SegmentRingBuffer MUST return exit 0 (OPENING_VALID)!
+	code, out := runCheckOpening(extractedPath)
+	if code != 0 || !strings.Contains(out, "status=OPENING_VALID") {
+		t.Fatalf("expected exit 0 OPENING_VALID from go_verifier, got exit=%d out=%s", code, out)
+	}
+
+	// 4. Tamper Case A: 1-byte flip directly in raw SLPOPN\x02\n binary container -> MUST return exit 30 (DATA_FAULT)!
+	tamperedRaw := append([]byte(nil), roundTripSLPOPN...)
+	tamperedRaw[len(tamperedRaw)-17] ^= 0x01
+	tamperedRawPath := filepath.Join(tmpDir, "tampered_raw.slpopn")
+	if err := os.WriteFile(tamperedRawPath, tamperedRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	codeA, outA := runCheckOpening(tamperedRawPath)
+	if codeA != 30 || !strings.Contains(outA, "status=DATA_FAULT") {
+		t.Fatalf("expected exit 30 DATA_FAULT on 1-byte raw SLPOPN tamper, got exit=%d out=%s", codeA, outA)
+	}
+
+	// 5. Tamper Case B: 1-byte flip inside a BoundaryCapsule fp32 GDN state leaf (valid zlib container, forged tensor)
+	// -> MUST return exit 30 (DATA_FAULT)!
+	forgedDoc, err := DecodeSLPOPNV2(roundTripSLPOPN)
+	if err != nil {
+		t.Fatalf("DecodeSLPOPNV2: %v", err)
+	}
+	capObj := forgedDoc["boundary_capsule"].(map[string]any)
+	capLeaves := capObj["leaves"].([]any)
+	leaf0 := capLeaves[0].(map[string]any)
+	stBytes, err := base64.StdEncoding.DecodeString(leaf0["bytes_b64"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stBytes[0] ^= 0x80 // flip 1 bit in layer 0 GDN recurrent state
+	leaf0["bytes_b64"] = base64.StdEncoding.EncodeToString(stBytes)
+	forgedCapsuleSLPOPN, err := EncodeSLPOPNV2(forgedDoc, true)
+	if err != nil {
+		t.Fatalf("EncodeSLPOPNV2(forgedDoc): %v", err)
+	}
+	tamperedCapPath := filepath.Join(tmpDir, "tampered_capsule.slpopn")
+	if err := os.WriteFile(tamperedCapPath, forgedCapsuleSLPOPN, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	codeB, outB := runCheckOpening(tamperedCapPath)
+	if codeB != 30 || !strings.Contains(outB, "status=DATA_FAULT") {
+		t.Fatalf("expected exit 30 DATA_FAULT on 1-byte GDN capsule tamper, got exit=%d out=%s", codeB, outB)
 	}
 }

@@ -46,6 +46,11 @@ import (
 // is unset: the judge runs one round at a time.
 const DefaultMaxOpenPanelDuties = 1
 
+// DefaultMaxEpochVerifyCapacityUnits is the production default per-epoch
+// verification work-unit budget activating ADR-0047's 60% in-flight gate
+// (verifier.audit.max_epoch_verify_capacity_units when unset).
+const DefaultMaxEpochVerifyCapacityUnits uint64 = 100_000
+
 // raisedForgetBlocks bounds how long past its hand-raise expiry a raised round
 // is counted when the audit row never says what became of it, so a round
 // whose draw never happened cannot keep the node silent for ever.
@@ -101,6 +106,17 @@ func (c *PanelCapacity) SetMaxEpochVerifyCapacityUnits(maxUnits uint64) {
 	c.mu.Lock()
 	c.maxWork = maxUnits
 	c.mu.Unlock()
+}
+
+// MaxEpochVerifyCapacityUnits reports the configured per-epoch verification
+// work-unit budget governing ADR-0047's 60% hand-raise admission gate.
+func (c *PanelCapacity) MaxEpochVerifyCapacityUnits() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxWork
 }
 
 func (c *PanelCapacity) inFlightWorkUnitsLocked() uint64 {

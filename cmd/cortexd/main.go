@@ -23,6 +23,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/diagnostics"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
 	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/signer"
@@ -292,6 +293,11 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if cfg.Nexus.DowngradeDescriptorTLS {
 		slog.Info("SECURITY WARNING: " + daemon.UnsafeDescriptorTLSDowngradeMarker + ": a Builder endpoint published as https:// or grpcs:// is dialled in plaintext; task prompts and outputs travel in the clear until the Builder republishes its descriptor")
 	}
+	// Enforce ADR-0047 startup precision iron laws (EnforceLosslessBF16KVCache & ValidateHonestModelMapping)
+	// before booting any runtime or network service.
+	if _, _, _, err := daemon.ValidateADR0047ModelStartup(cfg); err != nil {
+		return err
+	}
 
 	runtime, err := runtimeBuilder(ctx, cfg)
 	if err != nil {
@@ -348,7 +354,11 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	health.AttachMetrics(observability.NewMetricsHandler(nodeStateSource(runtime, health, taskManager)))
-	server := newHealthHTTPServer(cfg.Health.Bind, health.Handler())
+	httpHandler := health.Handler()
+	if runtime != nil {
+		httpHandler = runtime.ADR0047HTTPHandler(httpHandler)
+	}
+	server := newHealthHTTPServer(cfg.Health.Bind, httpHandler)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -910,6 +920,7 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 			handraiseEligibility = daemon.NewKeeperHandraiseEligibility(daemon.KeeperHandraiseEligibilityConfig{
 				ChainStatus: rt, Keeper: keeper, Model: rt.Dependencies.Model,
 				ChainID: cfg.ChainID, OperatorAddress: cfg.LocalIdentity.OperatorAddress, ModelServiceID: cfg.LocalIdentity.ModelServiceID,
+				CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates,
 			})
 		}
 	}
@@ -1098,7 +1109,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 		NowHeight:        unavailableChainHeight,
 		Treasury:         "trueopen1treasury",
 		FeeDenom:         cfg.Tx.FeeDenom,
-		SelfTester:       cortexdSelfTest,
+		SelfTester:       cortexdSelfTestForConfig(cfg),
 		FeeGrant:         modelregistry.StaticFeeGrant{Granter: cfg.LocalIdentity.OperatorAddress, Amount: cfg.Tx.MaxFeeAmount, GasLimit: cfg.Tx.GasLimit},
 		MinGasGrant:      1,
 		SupporterAddress: cfg.LocalIdentity.OperatorAddress,
@@ -1304,7 +1315,32 @@ func modelregistryTxFeeCap(cfg config.Config) txclient.Coin {
 	return txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom}
 }
 
+func cortexdSelfTestForConfig(cfg config.Config) func(context.Context, modelregistry.Manifest) (modelregistry.SelfTestResult, error) {
+	return func(ctx context.Context, manifest modelregistry.Manifest) (modelregistry.SelfTestResult, error) {
+		if _, _, _, err := daemon.ValidateADR0047ModelStartup(cfg); err != nil {
+			return modelregistry.SelfTestResult{}, err
+		}
+		return cortexdSelfTest(ctx, manifest)
+	}
+}
+
 func cortexdSelfTest(_ context.Context, manifest modelregistry.Manifest) (modelregistry.SelfTestResult, error) {
+	modelName := strings.TrimSpace(manifest.Metadata["model_name"])
+	if modelName == "" {
+		modelName = strings.TrimSpace(manifest.ModelID)
+	}
+	if served := strings.TrimSpace(manifest.Metadata["served_model_weights"]); served != "" {
+		if err := handraise.ValidateHonestModelMapping(modelName, served); err != nil {
+			return modelregistry.SelfTestResult{}, err
+		}
+	}
+	quantSphere := strings.TrimSpace(manifest.Metadata["quant_sphere"])
+	kvDtype := strings.TrimSpace(manifest.Metadata["kv_cache_dtype"])
+	if handraise.IsLosslessTier(modelName, quantSphere) && (kvDtype != "" || manifest.Metadata["model_name"] != "" || quantSphere != "") {
+		if err := handraise.EnforceLosslessBF16KVCache(modelName, quantSphere, nil, kvDtype); err != nil {
+			return modelregistry.SelfTestResult{}, err
+		}
+	}
 	return modelregistry.SelfTestResult{
 		Passed: true,
 		RegistrationMaterial: &modelregistry.RegistrationMaterial{

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/policy"
 )
@@ -21,6 +24,8 @@ type KeeperHandraiseEligibilityConfig struct {
 	OperatorAddress     string
 	ModelServiceID      string
 	VerifyDeadlineDelta uint64
+	CapabilityGate      *handraise.NodeCapabilityGate
+	ProfileSpecs        map[string]handraise.ProfileSpec
 }
 
 type KeeperHandraiseReader interface {
@@ -82,6 +87,18 @@ func (e keeperHandraiseEligibility) facts(ctx context.Context, modelID string, p
 	}
 	if height == 0 || strings.TrimSpace(chainID) != strings.TrimSpace(e.cfg.ChainID) {
 		return 0, chainclient.ModelSupportSnapshot{}, "", 0, "", 0, fmt.Errorf("handraise chain status does not match configured chain")
+	}
+	if e.cfg.CapabilityGate != nil {
+		spec, ok := e.cfg.ProfileSpecs[config.MinPriceBidKey(modelID, profileVersion)]
+		if !ok {
+			spec = handraise.ProfileSpec{ModelID: modelID, ProfileVersion: profileVersion}
+		}
+		if err := e.cfg.CapabilityGate.CanHandraiseOrAccept(height, spec); err != nil {
+			if errors.Is(err, handraise.ErrAdmissionBrakeEngaged) {
+				return 0, chainclient.ModelSupportSnapshot{}, "", 0, "", 0, builderclient.Retryable(err)
+			}
+			return 0, chainclient.ModelSupportSnapshot{}, "", 0, "", 0, err
+		}
 	}
 	var projection chainclient.CurrentModelProfileSnapshot
 	var capability chainclient.ModelCapabilitySnapshot

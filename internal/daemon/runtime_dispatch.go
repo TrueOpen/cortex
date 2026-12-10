@@ -85,16 +85,14 @@ func (r *Runtime) AnchorAdmission() *AnchorAdmission {
 }
 
 // PanelCapacity is the count of this node's open panel duties that holds back
-// its panel hand-raises at verifier.audit.max_open_panel_duties; nil when the
+// its panel hand-raises at verifier.audit.max_open_panel_duties and activates
+// ADR-0047's 60% in-flight verification work-unit admission gate; nil when the
 // audit capability is off.
 func (r *Runtime) PanelCapacity() *auditduty.PanelCapacity {
 	if r == nil || !r.cfg.Verifier.Audit.Enabled {
 		return nil
 	}
-	r.panelCapacityOnce.Do(func() {
-		r.panelCapacity = auditduty.NewPanelCapacity(int(r.cfg.Verifier.Audit.MaxOpenPanelDuties))
-	})
-	return r.panelCapacity
+	return r.EnsurePanelCapacity(r.cfg.Verifier.Audit)
 }
 
 type rosterClient interface {

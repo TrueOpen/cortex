@@ -12,6 +12,7 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 )
 
@@ -140,6 +141,9 @@ type handraiseGates struct {
 	// diffusion serves image and video profiles (nil: every such Profile is
 	// left out).
 	diffusion *DiffusionWorker
+	// capGate enforces ADR-0047 from_height, env_class_id, bf16 KV, and 90% AdmissionBrake.
+	capGate      *handraise.NodeCapabilityGate
+	profileSpecs map[string]handraise.ProfileSpec
 
 	// Only the evaluating goroutine touches these.
 	facts        *chainFacts
@@ -194,6 +198,17 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 	for i := range res.profiles {
 		if drainProfiles[res.profiles[i].HandraiseProfile] {
 			res.profiles[i].class, res.profiles[i].why = profileExcluded, "draining"
+			continue
+		}
+		if g.capGate != nil && res.profiles[i].class == profileEligible {
+			modelHex := hex.EncodeToString(res.profiles[i].ModelID[:])
+			spec, ok := g.profileSpecs[config.MinPriceBidKey(modelHex, res.profiles[i].Version)]
+			if !ok {
+				spec = handraise.ProfileSpec{ModelID: modelHex, ProfileVersion: res.profiles[i].Version}
+			}
+			if err := g.capGate.CanHandraiseOrAccept(height, spec); err != nil {
+				res.profiles[i].class, res.profiles[i].why = profileExcluded, "ADR-0047 gate: "+err.Error()
+			}
 		}
 	}
 	// Logged before the admission gate is applied: the gate opens and closes

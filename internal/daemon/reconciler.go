@@ -46,6 +46,10 @@ type ReconcilerOptions struct {
 	// phase: such a round has no verifier assignment row the task runner could
 	// follow. An error stops the page, so the event is replayed.
 	OnVerifyRoundEvent func(context.Context, chainclient.KeeperEvent) error
+	// OnSegmentVRFEvent receives H+2 SubStreamSegment VRF draw resolution events
+	// (`segment_vrf_resolved` or any event carrying `segment_digest`) so the runtime
+	// zeroizes non-sampled segments or distributes sampled KC_tag openings via OpeningDA.
+	OnSegmentVRFEvent func(context.Context, chainclient.KeeperEvent) error
 }
 
 type KeeperTaskReader interface {
@@ -159,6 +163,16 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 			r.quarantine(&event, err.Error())
 			continue
 		}
+		if r.opts.OnSegmentVRFEvent != nil &&
+			(string(event.Type) == KeeperEventSegmentVRFResolved || event.RawType == KeeperEventSegmentVRFResolved || event.Attributes["segment_digest"] != "") {
+			if err := r.opts.OnSegmentVRFEvent(ctx, event); err != nil {
+				return nil, fmt.Errorf("segment VRF event observer: %w", err)
+			}
+			if string(event.Type) == KeeperEventSegmentVRFResolved || event.RawType == KeeperEventSegmentVRFResolved {
+				continue
+			}
+		}
+
 		if event.Known {
 			if _, ok := keeperEventDispositionFor(event.Type); !ok {
 				r.quarantine(&event, fmt.Sprintf("recognized Keeper event %s has no explicit disposition", event.Type))

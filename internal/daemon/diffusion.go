@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
+	"github.com/TrueOpen/cortex/internal/casclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/taskdataauth"
 	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/worker"
@@ -130,8 +132,12 @@ type DiffusionWorkerConfig struct {
 	// does not shorten the bound (the task runner still stops the task at its
 	// deadline).
 	BlockInterval time.Duration
-	Now           func() time.Time
-	Logger        *slog.Logger
+	// MediaCAS pulls encrypted TVP1 private LoRAs / voice_prompt_sha256 payloads in RAM.
+	MediaCAS *casclient.Client
+	// LoRAShadow manages <15ms 0-ulp clean base-weight restoration across user LoRA mounts.
+	LoRAShadow *lorahotswap.CleanBaseWeightShadow
+	Now        func() time.Time
+	Logger     *slog.Logger
 }
 
 const (

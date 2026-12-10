@@ -498,3 +498,47 @@ func NewDualHostKVMirror(inFlightCfg InFlightKVRingConfig, sharedCfg SharedPrefi
 		SharedPrefix: shared,
 	}, nil
 }
+
+// Close deterministically zeroizes all cached 16-token KV blocks and 512-token GDN hot snapshots.
+func (c *SharedPrefixKVCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, blk := range c.blocks {
+		segmentring.Zeroize(blk.kvBF16)
+		blk.kvBF16 = nil
+		for i := range blk.commitments {
+			segmentring.Zeroize(blk.commitments[i][:])
+		}
+		delete(c.blocks, k)
+	}
+	for k, snap := range c.gdnSnaps {
+		snap.capsule.Zeroize()
+		delete(c.gdnSnaps, k)
+	}
+	c.blockLRU.Init()
+	c.gdnLRU.Init()
+	c.usedBytes = 0
+	return nil
+}
+
+// Close deterministically zeroizes both InFlightKVRing and SharedPrefixKVCache on daemon shutdown.
+func (m *DualHostKVMirror) Close() error {
+	if m == nil {
+		return nil
+	}
+	var firstErr error
+	if m.InFlight != nil {
+		if err := m.InFlight.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if m.SharedPrefix != nil {
+		if err := m.SharedPrefix.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}

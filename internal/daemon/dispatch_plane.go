@@ -12,6 +12,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/dispatchwire"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -70,7 +71,9 @@ type DispatchPlaneConfig struct {
 	// in its standing handraise and refuses every offer.
 	AuditOnly bool
 	// Diffusion serves image and video profiles (nil: not offered, refused).
-	Diffusion *DiffusionWorker
+	Diffusion      *DiffusionWorker
+	CapabilityGate *handraise.NodeCapabilityGate
+	ProfileSpecs   map[string]handraise.ProfileSpec
 }
 
 // DispatchPlane is the Phase 1 business side over the Builder streams.
@@ -110,7 +113,7 @@ func NewDispatchPlane(ctx context.Context, cfg DispatchPlaneConfig) (*DispatchPl
 		ChainID: cfg.ChainID, Operator: cfg.Operator, Profiles: cfg.Profiles, MinPriceBid: d.MinPriceBid,
 		Heartbeat: ms(d.Handraise.HeartbeatMS), TTL: ms(d.Handraise.TTLMS), MinChange: ms(d.Handraise.MinChangeIntervalMS),
 		RetentionBlocks: d.EvidenceRetentionBlocks, RootHistory: d.Handraise.RootHistory, EvalEvery: cfg.EvalEvery,
-		Chain: cfg.HandraiseChain, Local: WithLeaseSlots(cfg.Local, leases), Anchor: cfg.Anchor, AnchorAdmission: cfg.AnchorAdmission, ChainPause: cfg.ChainPause, AuditOnly: cfg.AuditOnly, Diffusion: cfg.Diffusion, Sign: cfg.Sign, Store: cfg.Store,
+		Chain: cfg.HandraiseChain, Local: WithLeaseSlots(cfg.Local, leases), Anchor: cfg.Anchor, AnchorAdmission: cfg.AnchorAdmission, ChainPause: cfg.ChainPause, AuditOnly: cfg.AuditOnly, Diffusion: cfg.Diffusion, CapabilityGate: cfg.CapabilityGate, ProfileSpecs: cfg.ProfileSpecs, Sign: cfg.Sign, Store: cfg.Store,
 		Builders: hEnq, Retiring: s.retiring, Now: cfg.Now, Logger: cfg.Logger,
 	})
 	if err != nil {

@@ -1,0 +1,184 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/TrueOpen/cortex/internal/auditduty"
+	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/daemon"
+	"github.com/TrueOpen/cortex/internal/handraise"
+	"github.com/TrueOpen/cortex/internal/modelregistry"
+	"github.com/TrueOpen/cortex/internal/worker"
+	"github.com/TrueOpen/wire/dispatch"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+)
+
+func TestCortexdAuditDutyActivates60PercentWorkUnitGate(t *testing.T) {
+	rt := &daemon.Runtime{}
+	rt.Dependencies.Keeper = auditKeeper{}
+	cfg := auditConfig(t)
+	cfg.Verifier.Audit.MaxOpenPanelDuties = 10
+
+	r, err := newAuditDuty(cfg, rt, cleanHost())
+	if err != nil || r == nil {
+		t.Fatalf("newAuditDuty: %v %v", r, err)
+	}
+	cap := rt.EnsurePanelCapacity(cfg.Verifier.Audit)
+	if cap.MaxEpochVerifyCapacityUnits() != auditduty.DefaultMaxEpochVerifyCapacityUnits {
+		t.Fatalf("expected default MaxEpochVerifyCapacityUnits=%d, got %d",
+			auditduty.DefaultMaxEpochVerifyCapacityUnits, cap.MaxEpochVerifyCapacityUnits())
+	}
+	if ok, _, _, _ := cap.TryReserveWorkUnits("task-a", 2, 60_000); !ok {
+		t.Fatalf("expected 60%% work units admitted")
+	}
+	if ok, _, _, _ := cap.TryReserveWorkUnits("task-b", 2, 1); ok {
+		t.Fatalf("expected >60%% work units rejected by cortexd PanelCapacity gate")
+	}
+}
+
+func TestCortexdStartupAndSelfTestRejectFP8KVCacheAndDishonestModelAlias(t *testing.T) {
+	badCfg := config.Config{
+		Mode:    config.ModeFake,
+		ChainID: "trueopen-devnet-1",
+		Store:   config.StoreConfig{Path: filepath.Join(t.TempDir(), "store")},
+	}
+	badCfg.ModelManagement.ModelName = "Qwen3.8-27B-FP8"
+	badCfg.ModelManagement.QuantSphere = dispatch.QuantSphereW8A8G128
+	badCfg.ModelManagement.KVCacheDtype = "fp8"
+
+	if err := runDaemon(context.Background(), badCfg); !errors.Is(err, handraise.ErrImplicitOrFP8KVCacheForbidden) {
+		t.Fatalf("expected runDaemon to refuse fp8 KV cache on lossless *-FP8 model, got %v", err)
+	}
+
+	aliasCfg := config.Config{
+		Mode:    config.ModeFake,
+		ChainID: "trueopen-devnet-1",
+		Store:   config.StoreConfig{Path: filepath.Join(t.TempDir(), "store2")},
+	}
+	aliasCfg.ModelManagement.ModelName = "Qwen3.8-27B-FP8"
+	aliasCfg.ModelManagement.BackendModelID = "qwen3.8-27b-nvfp4"
+	aliasCfg.ModelManagement.KVCacheDtype = "bfloat16"
+	if err := runDaemon(context.Background(), aliasCfg); !errors.Is(err, handraise.ErrDishonestModelAlias) {
+		t.Fatalf("expected runDaemon to refuse dishonest *-FP8 -> nvfp4 mapping, got %v", err)
+	}
+
+	// Verify model registration self-test also rejects fp8 KV cache and dishonest aliasing.
+	if _, err := cortexdSelfTest(context.Background(), modelregistry.Manifest{
+		ModelID: "Qwen3.8-27B-FP8",
+		Hash:    strings.Repeat("a", 64),
+		Metadata: map[string]string{
+			"model_name":     "Qwen3.8-27B-FP8",
+			"quant_sphere":   dispatch.QuantSphereW8A8G128,
+			"kv_cache_dtype": "fp8",
+		},
+	}); !errors.Is(err, handraise.ErrImplicitOrFP8KVCacheForbidden) {
+		t.Fatalf("expected cortexdSelfTest to reject fp8 KV on lossless manifest, got %v", err)
+	}
+	if _, err := cortexdSelfTest(context.Background(), modelregistry.Manifest{
+		ModelID: "Qwen3.8-27B-FP8",
+		Hash:    strings.Repeat("b", 64),
+		Metadata: map[string]string{
+			"model_name":           "Qwen3.8-27B-FP8",
+			"served_model_weights": "Qwen3.8-27B-NVFP4",
+		},
+	}); !errors.Is(err, handraise.ErrDishonestModelAlias) {
+		t.Fatalf("expected cortexdSelfTest to reject dishonest NVFP4 alias, got %v", err)
+	}
+}
+
+func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
+	nexusPriv, _ := secp256k1.GeneratePrivateKey()
+	tmpDir := t.TempDir()
+	cfg := config.Config{
+		Mode:    config.ModeFake,
+		ChainID: "trueopen-devnet-1",
+		Admin:   config.AdminConfig{UDSPath: filepath.Join(tmpDir, "admin.sock")},
+		ModelManagement: config.ModelManagementConfig{
+			Transport: "fake",
+			Endpoint:  "http://127.0.0.1:9090",
+		},
+		Node:      config.NodeConfig{RPCEndpoint: "http://127.0.0.1:26657"},
+		Artifacts: config.ArtifactsConfig{Root: filepath.Join(tmpDir, "artifacts")},
+		Signer:    config.SignerConfig{URI: "http://127.0.0.1:9099"},
+		Store:     config.StoreConfig{Path: filepath.Join(tmpDir, "store")},
+		LocalIdentity: config.LocalIdentityConfig{
+			OperatorAddress: "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+		},
+	}
+	cfg.ADR0047.KVMirror.KVBytesPerToken = 256
+	cfg.ADR0047.KVMirror.InFlightMaxTokens = 2048
+
+	rt, err := buildDaemonRuntime(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("buildDaemonRuntime: %v", err)
+	}
+	defer rt.Close()
+
+	health := newRuntimeHealth(cfg)
+	mux := rt.ADR0047HTTPHandler(health.Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. /healthz continues working on the unified cortexd HTTP mux.
+	hResp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got %d", hResp.StatusCode)
+	}
+
+	// 2. POST /v1/predispatch/stream flushes X-TrueOpen-Stream-Accepted: 1 and emits segments into SegmentRingBuffer!
+	ticket := dispatch.PreDispatchTicket{
+		ChainID:            cfg.ChainID,
+		SessionID:          sha256.Sum256([]byte("cortexd-http-sess")),
+		SubLeaseDigest:     sha256.Sum256([]byte("cortexd-http-sublease")),
+		NexusOperator:      "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut",
+		WorkerOperator:     cfg.LocalIdentity.OperatorAddress,
+		TicketSeq:          9,
+		MaxFeeMicro:        10_000,
+		MaxAuditWorkTokens: 256,
+		IssuedHeight:       50,
+		ExpiryHeight:       150,
+		InputPromptHash:    sha256.Sum256([]byte("prompt")),
+	}
+	if err := ticket.Sign(nexusPriv); err != nil {
+		t.Fatal(err)
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"ticket":               ticket,
+		"nexus_pubkey_hex":     hex.EncodeToString(nexusPriv.PubKey().SerializeCompressed()),
+		"current_height":       100,
+		"synthetic_step_count": 3,
+		"finalize_eos":         true,
+	})
+	resp, err := http.Post(srv.URL+"/v1/predispatch/stream", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /v1/predispatch/stream 200, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get(worker.HeaderStreamAccepted) != "1" {
+		t.Fatalf("expected X-TrueOpen-Stream-Accepted: 1 on cortexd HTTP response")
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read stream response body: %v", err)
+	}
+	if rt.SegmentRing.Stats().UnresolvedSegments != 1 {
+		t.Fatalf("expected 1 committed EOS segment in rt.SegmentRing, got %+v", rt.SegmentRing.Stats())
+	}
+}
