@@ -101,6 +101,10 @@ type ADR0047MediaCASConfig struct {
 	RegionalCASEndpoint  string   `yaml:"regional_cas_endpoint"`
 	MaxLoRABytes         uint64   `yaml:"max_lora_bytes"`
 	MaxVoicePromptBytes  uint64   `yaml:"max_voice_prompt_bytes"`
+	MaxAudioInputBytes   uint64   `yaml:"max_audio_input_bytes"`
+	CASKeyHex            string   `yaml:"cas_key_hex"`
+	ServicePrivKeyHex    string   `yaml:"service_privkey_hex"`
+	SpoolDir             string   `yaml:"spool_dir"`
 }
 
 type ADR0047OpeningDAConfig struct {

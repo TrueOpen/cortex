@@ -51,6 +51,71 @@ func FileLeafHash(requestID string, file []byte) ([32]byte, error) {
 	return fileLeafHash("IVC1", requestID, file)
 }
 
+// Default ivc4 chunked 3D-VAE constants (ADR-0047 §3.4.1).
+const (
+	DefaultIVC4BLat      = 2
+	DefaultIVC4WWarmup   = 2
+	IVC4TemporalUpsample = 4
+)
+
+// IVC4NumChunks returns the number of bounded-warmup 3D-VAE chunks for frames pixel frames and target latent block bLat.
+func IVC4NumChunks(frames, bLat uint64) (uint64, error) {
+	if frames < 1 || (frames-1)%IVC4TemporalUpsample != 0 {
+		return 0, fmt.Errorf("ivc4 frames %d must satisfy frames >= 1 and (frames-1)%%4 == 0", frames)
+	}
+	tLat := 1 + (frames-1)/IVC4TemporalUpsample
+	if bLat == 0 {
+		bLat = DefaultIVC4BLat
+	}
+	firstLat := min(tLat, 1+bLat)
+	rem := tLat - firstLat
+	numChunks := uint64(1)
+	if rem > 0 {
+		numChunks += (rem + bLat - 1) / bLat
+	}
+	return numChunks, nil
+}
+
+// IVC4LeafCount returns the commitment tree leaf count of an ivc4 distilled video request:
+// steps*callsPerStep denoiser leaves + 1 compact latent z leaf + numChunks 3D-VAE chunk leaves + 1 file leaf.
+func IVC4LeafCount(steps, callsPerStep, frames, bLat uint64) (uint64, error) {
+	if steps < 2 {
+		return 0, fmt.Errorf("a registered spec has at least 2 steps, got %d", steps)
+	}
+	if callsPerStep == 0 {
+		return 0, errors.New("a registered entry has at least one denoiser call per step")
+	}
+	numChunks, err := IVC4NumChunks(frames, bLat)
+	if err != nil {
+		return 0, err
+	}
+	return steps*callsPerStep + 1 + numChunks + 1, nil
+}
+
+// IVC4FileLeafHash computes the IVC4 file leaf hash:
+//
+//	SHA-256(0x00 || "IVC4" || 0x04 || u32_be(len(request_id)) || request_id || u32_be(0) || SHA-256(file))
+func IVC4FileLeafHash(requestID string, file []byte) ([32]byte, error) {
+	return fileLeafHash("IVC4", requestID, file)
+}
+
+// IVC4RootFromFilePath recomputes the IVC4 anchor root from the delivered MP4 and its audit path.
+func IVC4RootFromFilePath(requestID string, file []byte, steps, callsPerStep, frames, bLat uint64, path [][32]byte) ([32]byte, uint64, error) {
+	leaves, err := IVC4LeafCount(steps, callsPerStep, frames, bLat)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	leaf, err := IVC4FileLeafHash(requestID, file)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	if len(path) > MaxFilePathLength {
+		return [32]byte{}, 0, fmt.Errorf("audit path has %d siblings, at most %d are accepted", len(path), MaxFilePathLength)
+	}
+	root, err := rootFromPath(leaf, leaves-1, leaves, path)
+	return root, leaves, err
+}
+
 func nodeHash(left, right [32]byte) [32]byte {
 	hasher := sha256.New()
 	hasher.Write([]byte{nodePrefix})

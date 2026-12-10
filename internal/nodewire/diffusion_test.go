@@ -57,8 +57,8 @@ func TestDiffusionGenerationParamsVectors(t *testing.T) {
 		t.Fatalf("found %d of %d generation params vectors", seen, len(want))
 	}
 	// The task types no profile serves stay refused; 9 is wire's reserved
-	// AUDIO_GENERATION.
-	for _, taskType := range []uint32{3, 4, 6, 9, 10} {
+	// AUDIO_GENERATION. SPEECH_TRANSCRIPTION (10) is an active ADR-0047 anchor-audited task type.
+	for _, taskType := range []uint32{3, 4, 6, 9} {
 		if nodewire.IsDiffusionTaskType(taskType) {
 			t.Errorf("task type %d reported as diffusion", taskType)
 		}
@@ -68,6 +68,20 @@ func TestDiffusionGenerationParamsVectors(t *testing.T) {
 		if _, err := g.Digest(); err == nil {
 			t.Errorf("task type %d has a generation params digest", taskType)
 		}
+	}
+	if !nodewire.IsDiffusionTaskType(10) {
+		t.Fatal("task type 10 (SPEECH_TRANSCRIPTION) must be reported as diffusion")
+	}
+	g10 := nodewire.GenerationContext{ModelID: "cfbddb216a4a8690107ab361219c3be1731240c6648051f4d30e58471ad688fa", ProfileVersion: 1,
+		TaskType: 10, OutputBudgetBucket: 1, Params: nodewire.GenerationParamsV1{SchemaVersion: 1, MaxOutputTokens: 420,
+			MaxOutputDuration: 4200, DecodingParams: nodewire.DecodingParamsV1{TopPPPM: 1000000, RepetitionPenaltyPPM: 1000000}}}
+	raw10, err := g10.CanonicalJSON()
+	if err != nil {
+		t.Fatalf("SPEECH_TRANSCRIPTION CanonicalJSON: %v", err)
+	}
+	parsed10, err := nodewire.ParseCanonicalGenerationParams(raw10)
+	if err != nil || parsed10.TaskType != 10 {
+		t.Fatalf("SPEECH_TRANSCRIPTION roundtrip: got %d, err %v", parsed10.TaskType, err)
 	}
 }
 

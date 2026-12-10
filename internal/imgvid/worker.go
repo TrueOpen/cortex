@@ -49,6 +49,8 @@ func MediaTypeFor(taskType TaskType) (string, error) {
 		return "video/mp4", nil
 	case SpeechGeneration:
 		return MediaTypeWAV, nil
+	case SpeechTranscription:
+		return MediaTypeJSON, nil
 	}
 	return "", fmt.Errorf("task type %s has no diffusion media type", taskType)
 }

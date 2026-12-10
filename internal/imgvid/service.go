@@ -164,6 +164,13 @@ func (s *Service) Generate(ctx context.Context, request Request, input []byte) (
 // fixed bound: a Worker passes GenerateTimeouts.For(W), capped by the time left
 // to the task's inference deadline.
 func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, input []byte, timeout time.Duration) (ServiceCommitment, error) {
+	return s.GenerateWithOptions(ctx, request, input, "", timeout)
+}
+
+// GenerateWithOptions is GenerateWithTimeout with an optional task-isolated CAS directory path
+// forwarded to local ivc_audio worker services when decrypted voice_prompt_sha256 / audio_sha256
+// payloads have been staged locally.
+func (s *Service) GenerateWithOptions(ctx context.Context, request Request, input []byte, casDir string, timeout time.Duration) (ServiceCommitment, error) {
 	if timeout <= 0 {
 		timeout = orDefault(s.GenerateTimeout, DefaultGenerateTimeout)
 	}
@@ -176,7 +183,8 @@ func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, inpu
 	payload, err := json.Marshal(struct {
 		Request  Request `json:"request"`
 		InputHex string  `json:"input_hex"`
-	}{request, hex.EncodeToString(input)})
+		CASDir   string  `json:"cas_dir,omitempty"`
+	}{request, hex.EncodeToString(input), casDir})
 	if err != nil {
 		return ServiceCommitment{}, fmt.Errorf("encode the generate request: %w", err)
 	}
@@ -237,6 +245,53 @@ func (s *Service) Assemble(ctx context.Context, registrationHash string, workUni
 		return "", errors.New("the ivc service assembled no request and gave no reason")
 	}
 	return *answer.Reason, nil
+}
+
+// ServiceVerifyRequest is the JSON payload sent to an ivc / ivc4 / ivc_audio
+// HTTP verifier service's POST /v1/verify endpoint.
+type ServiceVerifyRequest struct {
+	Request       Request  `json:"request"`
+	Root          string   `json:"root"`
+	OpeningURI    string   `json:"opening_uri,omitempty"`
+	OpeningPath   string   `json:"opening_path,omitempty"`
+	OpeningSHA256 string   `json:"opening_sha256"`
+	OpeningSize   uint64   `json:"opening_size"`
+	DeliveredURI  string   `json:"delivered_uri,omitempty"`
+	DeliveredPath string   `json:"delivered_path,omitempty"`
+	OutputHash    string   `json:"output_hash,omitempty"`
+	Steps         []uint64 `json:"steps,omitempty"`
+	Positions     []uint64 `json:"positions,omitempty"`
+	LoraDir       string   `json:"lora_dir,omitempty"`
+	CASDir        string   `json:"cas_dir,omitempty"`
+}
+
+// ServiceVerifyAnswer is the JSON response from POST /v1/verify.
+type ServiceVerifyAnswer struct {
+	Vote json.RawMessage `json:"vote"`
+	IVC  VerifyResult    `json:"ivc"`
+}
+
+// Verify posts a panel verification task (with both Steps and on-chain raw Positions)
+// to an HTTP verifier service (/v1/verify) and returns its checker verdict.
+func (s *Service) Verify(ctx context.Context, req ServiceVerifyRequest) (ServiceVerifyAnswer, error) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return ServiceVerifyAnswer{}, fmt.Errorf("encode the verify request: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, orDefault(s.GenerateTimeout, DefaultGenerateTimeout))
+	defer cancel()
+	body, err := s.do(ctx, http.MethodPost, "/v1/verify", bytes.NewReader(payload), maxServiceJSONBytes)
+	if err != nil {
+		return ServiceVerifyAnswer{}, err
+	}
+	var answer ServiceVerifyAnswer
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return ServiceVerifyAnswer{}, fmt.Errorf("decode the ivc service verify answer: %w", err)
+	}
+	if answer.IVC.RequestID == "" {
+		answer.IVC.RequestID = req.Request.RequestID
+	}
+	return answer, nil
 }
 
 // File reads the delivered file of a committed task.
@@ -394,7 +449,7 @@ func (c ServiceCommitment) Delivery(registry Registry, request Request, taskType
 	if err != nil {
 		return Generated{}, err
 	}
-	if entry.IsSpeech() {
+	if entry.IsSpeech() && !entry.IsTranscribe() {
 		// The Task Builder refuses a text-form WAV that is not whole frames within the spec's cap (§5); catching it
 		// here keeps the Worker from signing a receipt for a file no Builder takes.
 		frames, err := CanonicalWAVFrames(file, entry.Speech.Channels, entry.Speech.SampleRate)

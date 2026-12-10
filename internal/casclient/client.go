@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +56,8 @@ const (
 	DefaultMaxLoRABytes uint64 = 512 << 20
 	// DefaultMaxVoicePromptBytes bounds encrypted voice_prompt downloads (16 MiB cap).
 	DefaultMaxVoicePromptBytes uint64 = 16 << 20
+	// DefaultMaxAudioInputBytes bounds encrypted ASR audio_sha256 downloads (128 MiB cap).
+	DefaultMaxAudioInputBytes uint64 = 128 << 20
 )
 
 var (
@@ -74,26 +78,41 @@ type AuthCredential struct {
 	PanelRound        uint32
 	VerifierIndex     uint8 // 0, 1, or 2 within {V1, V2, V3}
 	SignerPrivKey     *secp256k1.PrivateKey
+	// SignDigest optionally delegates TRUEOPEN_CAS_AUTH_V1 signing to an external signer sidecar.
+	SignDigest func(ctx context.Context, digest [32]byte) (compressedPubKey []byte, sig64 []byte, err error)
 }
 
-func attachAuthHeaders(req *http.Request, cred AuthCredential, kind ObjectKind, expectedPlainSHA256 [32]byte, now time.Time) error {
-	if cred.SignerPrivKey == nil {
-		return fmt.Errorf("casclient: credential requires SignerPrivKey")
-	}
+func attachAuthHeaders(ctx context.Context, req *http.Request, cred AuthCredential, kind ObjectKind, expectedPlainSHA256 [32]byte, now time.Time) error {
 	role := strings.TrimSpace(cred.Role)
 	if role != RoleWinnerWorker && role != RolePanelVerifier {
 		return fmt.Errorf("casclient: unsupported auth role %q", cred.Role)
 	}
-	pub := cred.SignerPrivKey.PubKey().SerializeCompressed()
 	unixSec := uint64(now.Unix())
-	sig := dispatch.SignCASParticipantAuth(
-		cred.SignerPrivKey,
-		string(kind),
-		expectedPlainSHA256,
-		cred.TaskID,
-		role,
-		unixSec,
-	)
+	var pub, sig []byte
+	switch {
+	case cred.SignerPrivKey != nil:
+		pub = cred.SignerPrivKey.PubKey().SerializeCompressed()
+		sig = dispatch.SignCASParticipantAuth(
+			cred.SignerPrivKey,
+			string(kind),
+			expectedPlainSHA256,
+			cred.TaskID,
+			role,
+			unixSec,
+		)
+	case cred.SignDigest != nil:
+		digest := dispatch.CASParticipantAuthDigest(string(kind), expectedPlainSHA256, cred.TaskID, role, unixSec)
+		var err error
+		pub, sig, err = cred.SignDigest(ctx, digest)
+		if err != nil {
+			return fmt.Errorf("casclient: SignDigest failed: %w", err)
+		}
+		if len(pub) != 33 || len(sig) != 64 {
+			return fmt.Errorf("casclient: SignDigest returned pub=%dB sig=%dB, want 33B/64B", len(pub), len(sig))
+		}
+	default:
+		return fmt.Errorf("casclient: credential requires SignerPrivKey or SignDigest")
+	}
 
 	req.Header.Set(dispatch.HeaderCASPubKey, hex.EncodeToString(pub))
 	req.Header.Set(dispatch.HeaderCASTaskID, hex.EncodeToString(cred.TaskID[:]))
@@ -186,24 +205,31 @@ type ClientConfig struct {
 	// P2PNeighborEndpoints are local datacenter P2P cache peers queried first for low-latency / zero-egress hits.
 	P2PNeighborEndpoints []string
 	// RegionalCASEndpoint is the authoritative S3/R2 MediaCAS gateway fallback.
-	RegionalCASEndpoint string
-	P2PHTTPClient       *http.Client
-	RegionalHTTPClient  *http.Client
-	MaxLoRABytes        uint64
-	MaxVoicePromptBytes uint64
+	RegionalCASEndpoint  string
+	P2PHTTPClient        *http.Client
+	RegionalHTTPClient   *http.Client
+	MaxLoRABytes         uint64
+	MaxVoicePromptBytes  uint64
+	MaxAudioInputBytes   uint64
+	ChainID              string
+	DefaultCASKey        [32]byte
+	HasDefaultCASKey     bool
+	DefaultSignerPrivKey *secp256k1.PrivateKey
+	DefaultDigestSigner  func(ctx context.Context, digest [32]byte) (compressedPubKey []byte, sig64 []byte, err error)
 }
 
 // Client fetches content-addressed MediaCAS objects (`/v1/cas/<kind>/<plain_sha256>`, with 404 fallback
 // to `/cas/<kind>/<plain_sha256>`) from datacenter P2P neighbor caches with Regional CAS fallback,
 // authenticates via `TRUEOPEN_CAS_AUTH_V1`, decrypts `TVP1` envelopes (`alg=1` ChaCha20-Poly1305 &
 // `alg=2` AES-256-GCM) strictly in RAM, verifies canonical plaintext SHA-256, and tracks active
-// biometric voice_prompt / private LoRA zeroization.
+// biometric voice_prompt / private LoRA / ASR audio_in zeroization.
 type Client struct {
 	cfg                ClientConfig
 	p2pClient          *http.Client
 	regionalClient     *http.Client
 	activeVoicePrompts atomic.Int64
 	activePrivateLoRAs atomic.Int64
+	activeAudioInputs  atomic.Int64
 	p2pHits            atomic.Uint64
 	regionalFallbacks  atomic.Uint64
 }
@@ -215,6 +241,9 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	if cfg.MaxVoicePromptBytes == 0 {
 		cfg.MaxVoicePromptBytes = DefaultMaxVoicePromptBytes
+	}
+	if cfg.MaxAudioInputBytes == 0 {
+		cfg.MaxAudioInputBytes = DefaultMaxAudioInputBytes
 	}
 	p2pC := cfg.P2PHTTPClient
 	if p2pC == nil {
@@ -231,11 +260,73 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 }
 
+// HasEndpoints reports whether at least one P2P neighbor or Regional MediaCAS endpoint is configured.
+func (c *Client) HasEndpoints() bool {
+	if c == nil {
+		return false
+	}
+	if strings.TrimSpace(c.cfg.RegionalCASEndpoint) != "" {
+		return true
+	}
+	for _, ep := range c.cfg.P2PNeighborEndpoints {
+		if strings.TrimSpace(ep) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveAuthAndKey builds an AuthCredential for role and taskID and resolves the TVP1 DEK,
+// honoring per-call overrides and falling back to ClientConfig defaults.
+func (c *Client) ResolveAuthAndKey(role string, taskID [32]byte, overrideKey *[32]byte, overrideCred *AuthCredential) ([32]byte, AuthCredential, error) {
+	var zero [32]byte
+	if c == nil {
+		return zero, AuthCredential{}, errors.New("casclient: nil client")
+	}
+	var key [32]byte
+	switch {
+	case overrideKey != nil:
+		key = *overrideKey
+	case c.cfg.HasDefaultCASKey:
+		key = c.cfg.DefaultCASKey
+	default:
+		return zero, AuthCredential{}, errors.New("casclient: TVP1 decryption key is not configured")
+	}
+	var cred AuthCredential
+	if overrideCred != nil {
+		cred = *overrideCred
+	}
+	if strings.TrimSpace(cred.Role) == "" {
+		cred.Role = role
+	}
+	if cred.TaskID == zero {
+		cred.TaskID = taskID
+	}
+	if cred.ChainID == "" {
+		cred.ChainID = c.cfg.ChainID
+	}
+	if cred.SignerPrivKey == nil && cred.SignDigest == nil {
+		if c.cfg.DefaultSignerPrivKey != nil {
+			cred.SignerPrivKey = c.cfg.DefaultSignerPrivKey
+		} else if c.cfg.DefaultDigestSigner != nil {
+			cred.SignDigest = c.cfg.DefaultDigestSigner
+		}
+	}
+	if cred.SignerPrivKey == nil && cred.SignDigest == nil {
+		segmentring.Zeroize(key[:])
+		return zero, AuthCredential{}, errors.New("casclient: TRUEOPEN_CAS_AUTH_V1 signer is not configured")
+	}
+	return key, cred, nil
+}
+
 // ActiveVoicePromptCount returns the number of currently un-erased voice_prompt buffers in RAM.
 func (c *Client) ActiveVoicePromptCount() int64 { return c.activeVoicePrompts.Load() }
 
 // ActivePrivateLoRACount returns the number of currently un-erased private LoRA buffers in RAM.
 func (c *Client) ActivePrivateLoRACount() int64 { return c.activePrivateLoRAs.Load() }
+
+// ActiveAudioInputCount returns the number of currently un-erased ASR audio_sha256 buffers in RAM.
+func (c *Client) ActiveAudioInputCount() int64 { return c.activeAudioInputs.Load() }
 
 // Metrics returns (p2pHits, regionalFallbacks).
 func (c *Client) Metrics() (uint64, uint64) {
@@ -402,7 +493,7 @@ func (c *Client) fetchSingleURL(
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := attachAuthHeaders(req, cred, kind, expectedPlainSHA256, time.Now()); err != nil {
+	if err := attachAuthHeaders(ctx, req, cred, kind, expectedPlainSHA256, time.Now()); err != nil {
 		return nil, 0, err
 	}
 	resp, err := httpClient.Do(req)
@@ -474,6 +565,121 @@ func (c *Client) FetchPrivateLoRA(
 			c.activePrivateLoRAs.Add(-1)
 		},
 	}, nil
+}
+
+// FetchAudioInput pulls encrypted `/v1/cas/audio-in/<audio_plain_sha256>` (with `/cas/audio-in/...` 404 fallback),
+// opens the `TVP1` envelope strictly in RAM, verifies plaintext SHA-256 == audioPlainSHA256, and returns
+// a zeroizable EphemeralSecretBuffer.
+func (c *Client) FetchAudioInput(
+	ctx context.Context,
+	audioPlainSHA256 [32]byte,
+	casKey [32]byte,
+	cred AuthCredential,
+) (*EphemeralSecretBuffer, error) {
+	pt, _, err := c.FetchAndOpenTVP1(ctx, KindAudioIn, audioPlainSHA256, casKey, cred, c.cfg.MaxAudioInputBytes)
+	if err != nil {
+		return nil, err
+	}
+	c.activeAudioInputs.Add(1)
+	return &EphemeralSecretBuffer{
+		buf:    pt,
+		rawRef: pt,
+		onErase: func() {
+			c.activeAudioInputs.Add(-1)
+		},
+	}, nil
+}
+
+// ZeroizeFile overwrites the entire regular file at path with 0x00 bytes in-place and syncs it to storage.
+func ZeroizeFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("casclient: refusing to zeroize non-regular file %q", path)
+	}
+	size := info.Size()
+	if size <= 0 {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	zeroChunk := make([]byte, min(int64(64<<10), size))
+	var written int64
+	for written < size {
+		toWrite := min(int64(len(zeroChunk)), size-written)
+		n, wErr := f.WriteAt(zeroChunk[:toWrite], written)
+		written += int64(n)
+		if wErr != nil {
+			return wErr
+		}
+	}
+	return f.Sync()
+}
+
+// ZeroizeAndRemoveFile overwrites path with 0x00 bytes, syncs, and unlinks it.
+func ZeroizeAndRemoveFile(path string) error {
+	zErr := ZeroizeFile(path)
+	rErr := os.Remove(path)
+	if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+		if zErr != nil {
+			return errors.Join(zErr, rErr)
+		}
+		return rErr
+	}
+	return zErr
+}
+
+// StageDecryptedFile writes secret's verified plaintext into an isolated 0600 file at path for a local
+// child checker / service, returning an idempotent cleanup closure that zeroizes the file bytes on disk,
+// removes the file, and closes secret (wiping the in-RAM buffer).
+func StageDecryptedFile(path string, secret *EphemeralSecretBuffer) (func() error, error) {
+	if secret == nil {
+		return nil, errors.New("casclient: nil EphemeralSecretBuffer")
+	}
+	plain, err := secret.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.Write(plain); err != nil {
+		_ = f.Close()
+		_ = ZeroizeAndRemoveFile(path)
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = ZeroizeAndRemoveFile(path)
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = ZeroizeAndRemoveFile(path)
+		return nil, err
+	}
+	var once sync.Once
+	var cleanupErr error
+	cleanup := func() error {
+		once.Do(func() {
+			fErr := ZeroizeAndRemoveFile(path)
+			sErr := secret.Close()
+			cleanupErr = errors.Join(fErr, sErr)
+		})
+		return cleanupErr
+	}
+	return cleanup, nil
 }
 
 // TaskAccessACL defines least-privilege access control for one task's private LoRA / voice_prompt

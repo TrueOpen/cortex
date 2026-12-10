@@ -164,14 +164,26 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 		}
 		more = append(more, auditduty.DiffusionChecker{Registry: extraRegistry, Checker: newChecker(extra)})
 	}
+	spoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
+	if spoolDir == "" {
+		spoolDir = filepath.Join(checker.WorkDir, "cas-spool")
+	}
 	return &auditduty.DiffusionJudge{
 		More:     more,
 		Order:    daemon.DiffusionPanelOrders{Chain: orders, Profiles: daemon.NewRegisteredProfileCache(profiles)},
 		Registry: registry,
-		Material: daemon.DiffusionPanelMaterial{Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints,
-			TaskData: rt.Dependencies.TaskData, Auth: rt.TaskDataAuth,
+		Material: daemon.NewDiffusionPanelMaterial(daemon.DiffusionPanelConfig{
+			Chain:      orders,
+			Builders:   rt.SelectedTaskBuilders,
+			Endpoints:  rt.BuilderEndpoints,
+			TaskData:   rt.Dependencies.TaskData,
+			Auth:       rt.TaskDataAuth,
+			SpoolDir:   spoolDir,
+			MediaCAS:   rt.MediaCAS,
+			LoRAShadow: rt.CurrentLoRAShadow(),
 			Transport: builderclient.TaskDataTransport{
-				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}},
+				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS},
+		}),
 		Store:   daemon.DiffusionPanelStore{Dir: filepath.Join(checker.WorkDir, "material"), LoraCacheBytes: cfg.Verifier.Audit.LoraCacheBytes},
 		Checker: newChecker(checker),
 	}, nil

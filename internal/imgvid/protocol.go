@@ -115,9 +115,12 @@ func ClassifyVerdict(vote, kind string) (Outcome, error) {
 		}
 	case "FAIL":
 		switch kind {
-		case "opening", "structure", "steps", "frames", "file", "audio", "codes":
-			// "audio" and "codes" are a speech checker's: the PCM of a chunk, or a committed code, differs from
-			// the member's own recomputation (wire ANCHOR_SPEECH_GENERATION_V1 §7).
+		case "opening", "structure", "steps", "frames", "file", "audio", "codes",
+			"mel", "tokens", "encoder_anchor", "margin_anchor",
+			"denoise", "vae_chunk", "mp4_container", "yuv_psnr":
+			// "audio" and "codes" are a speech TTS checker's; "mel", "tokens",
+			// "encoder_anchor" and "margin_anchor" are SPEECH_TRANSCRIBE_V1 ASR's;
+			// "denoise", "vae_chunk", "mp4_container" and "yuv_psnr" are ivc4's.
 			return WorkerFailed, nil
 		}
 	case "ABSTAIN":

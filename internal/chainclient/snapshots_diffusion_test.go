@@ -73,3 +73,51 @@ func TestDiffusionRegistrationHashIsRead(t *testing.T) {
 		t.Fatalf("a text profile reported registration hash %q", got)
 	}
 }
+
+func TestSpeechTranscribeV1AndIVC4ProfilesNeedNoTokenMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		runtimeClass string
+		taskType     sharedv1.TaskType
+		wantTaskName string
+	}{
+		{RuntimeClassSpeechTranscribeV1, sharedv1.TaskType(10), "TASK_TYPE_SPEECH_TRANSCRIPTION"},
+		{RuntimeClassIVC4, sharedv1.TaskType_TASK_TYPE_VIDEO_GENERATION, "TASK_TYPE_VIDEO_GENERATION"},
+	} {
+		profile := &hubv1.ProfileState{
+			RuntimeClass: tc.runtimeClass,
+			TaskTypes:    []sharedv1.TaskType{tc.taskType},
+			VerificationProfile: &sharedv1.VerificationProfile{EvidenceSchema: &sharedv1.EvidenceSchemaV1{
+				SchemaVersion: 1,
+				RequiredInferEvidence: []*sharedv1.InferEvidenceRequirementV1{{
+					EvidenceKind:            sharedv1.EvidenceKind(5),
+					CommitmentSchemaVersion: 3,
+					MaxEncodedSizeBytes:     1 << 30,
+					RegistrationHash:        bytes.Repeat([]byte{0xcd}, 32),
+				}},
+			}},
+		}
+		snap := currentProfileSnapshotFromWire(profile)
+		snap.GenerationType = "DETERMINISTIC"
+		snap.ResourceTier = 1
+		snap.MinStake = NewUint64String(1)
+		snap.ChallengeOpenWindowBlocks = NewUint64String(10)
+
+		if !snap.IsDiffusion() {
+			t.Fatalf("%s must be treated as anchor-audited diffusion/multimodal profile", tc.runtimeClass)
+		}
+		if len(snap.TaskTypes) != 1 || snap.TaskTypes[0] != tc.wantTaskName {
+			t.Fatalf("%s task types = %v, want [%s]", tc.runtimeClass, snap.TaskTypes, tc.wantTaskName)
+		}
+		if got := snap.DiffusionRegistrationHash(); got != strings.Repeat("cd", 32) {
+			t.Fatalf("%s registration hash = %q", tc.runtimeClass, got)
+		}
+		if err := validateExecutionProjection(snap); err != nil {
+			t.Fatalf("%s with RequiredTopK=0 was refused: %v", tc.runtimeClass, err)
+		}
+		withTopK := snap
+		withTopK.RequiredTopK = 5
+		if err := validateExecutionProjection(withTopK); err == nil {
+			t.Fatalf("%s carrying RequiredTopK=5 must be refused", tc.runtimeClass)
+		}
+	}
+}

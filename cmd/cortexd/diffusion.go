@@ -64,7 +64,8 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		FeeCap:     txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
 		PollEvery:  time.Duration(d.OpeningPollMS) * time.Millisecond,
 		MediaCAS:   rt.MediaCAS,
-		LoRAShadow: rt.LoRAShadow,
+		CASDir:     cfg.ADR0047.MediaCAS.SpoolDir,
+		LoRAShadow: rt.CurrentLoRAShadow(),
 		Logger:     slog.Default(),
 	})
 	if err != nil {

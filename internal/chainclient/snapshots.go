@@ -444,7 +444,7 @@ func validateExecutionProjection(s CurrentProfileSnapshot) error {
 	// registers both as zero, so reading one through the text rule refused
 	// every image and video profile as incomplete.
 	switch s.RuntimeClass {
-	case RuntimeClassDiffusionStepSample:
+	case RuntimeClassDiffusionStepSample, RuntimeClassSpeechTranscribeV1, RuntimeClassIVC4:
 		if s.RequiredTopK != 0 || s.VerificationProfile.Metrics.ComparedTopK != 0 {
 			return fmt.Errorf("a diffusion profile has no token metrics, got required_top_k %d and compared_top_k %d",
 				s.RequiredTopK, s.VerificationProfile.Metrics.ComparedTopK)
@@ -463,12 +463,17 @@ func validateExecutionProjection(s CurrentProfileSnapshot) error {
 const (
 	RuntimeClassCausalLMPrefillLogprobs = "CAUSAL_LM_PREFILL_LOGPROBS_V1"
 	RuntimeClassDiffusionStepSample     = "DIFFUSION_STEP_SAMPLE_V1"
+	RuntimeClassSpeechTranscribeV1      = "SPEECH_TRANSCRIBE_V1"
+	RuntimeClassIVC4                    = "ivc4"
 )
 
-// IsDiffusion reports whether the profile is checked by diffusion step
-// sampling rather than by token log-probabilities.
+// IsDiffusion reports whether the profile is checked by whole-file / anchor
+// audit sampling (diffusion, speech TTS/ASR, or ivc4 distilled video) rather
+// than by token log-probabilities.
 func (s CurrentProfileSnapshot) IsDiffusion() bool {
-	return s.RuntimeClass == RuntimeClassDiffusionStepSample
+	return s.RuntimeClass == RuntimeClassDiffusionStepSample ||
+		s.RuntimeClass == RuntimeClassSpeechTranscribeV1 ||
+		s.RuntimeClass == RuntimeClassIVC4
 }
 
 type CurrentModelProfileSnapshot struct {

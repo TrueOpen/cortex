@@ -58,6 +58,21 @@ func NewChecker(program string, prefix []string, registryDir, workDir string) *C
 // -w) and exit instead of starting work that cannot finish in time.
 const DeadlineEnv = "CORTEX_CHECKER_DEADLINE_UNIX"
 
+// CASDirEnv is the environment variable pointing ivc_audio CLI/Verify at a
+// task-isolated decrypted MediaCAS spool directory.
+const CASDirEnv = "TRUEOPEN_CAS_DIR"
+
+type checkerEnvKey struct{}
+
+func withCheckerEnv(ctx context.Context, kv ...string) context.Context {
+	if len(kv) == 0 {
+		return ctx
+	}
+	prev, _ := ctx.Value(checkerEnvKey{}).([]string)
+	merged := append(append([]string(nil), prev...), kv...)
+	return context.WithValue(ctx, checkerEnvKey{}, merged)
+}
+
 // checkerWaitDelay bounds how long Wait keeps reading the output of a
 // checker whose process group was killed.
 const checkerWaitDelay = 10 * time.Second
@@ -66,8 +81,15 @@ func runProcess(ctx context.Context, program string, args []string) ([]byte, int
 	cmd := exec.CommandContext(ctx, program, args...)
 	killProcessGroup(cmd)
 	cmd.WaitDelay = checkerWaitDelay
-	if deadline, ok := ctx.Deadline(); ok {
-		cmd.Env = append(os.Environ(), DeadlineEnv+"="+strconv.FormatInt(deadline.Unix(), 10))
+	extraEnv, _ := ctx.Value(checkerEnvKey{}).([]string)
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline || len(extraEnv) > 0 {
+		env := append([]string(nil), os.Environ()...)
+		if hasDeadline {
+			env = append(env, DeadlineEnv+"="+strconv.FormatInt(deadline.Unix(), 10))
+		}
+		env = append(env, extraEnv...)
+		cmd.Env = env
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -213,6 +235,7 @@ type VerifyTask struct {
 	Delivered      string   `json:"delivered,omitempty"`
 	ReceiptFileSHA string   `json:"receipt_file_sha,omitempty"`
 	Steps          []uint64 `json:"steps"`
+	Positions      []uint64 `json:"positions,omitempty"`
 	Label          string   `json:"label,omitempty"`
 	// LoraDir is the member's directory holding every LoRA file the request
 	// names as <sha256>.safetensors, each already checked against its name
@@ -221,6 +244,10 @@ type VerifyTask struct {
 	// opening_unavailable, a file breaking the format its
 	// request_not_registered.
 	LoraDir string `json:"lora_dir,omitempty"`
+	// CASDir is the task-isolated local MediaCAS spool directory holding
+	// decrypted cas/voice/<sha256> or cas/audio-in/<sha256> payloads for
+	// ivc_audio verification, wiped and unlinked once Verify completes.
+	CASDir string `json:"cas_dir,omitempty"`
 }
 
 // VerifyResult is one row of the checker's verdict output.
@@ -243,6 +270,9 @@ type VerifyResult struct {
 // start-up, before it looks at any task, and the node must stop raising its
 // hand for the model rather than treat it as a verdict.
 func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (VerifyResult, error) {
+	if task.CASDir != "" {
+		ctx = withCheckerEnv(ctx, CASDirEnv+"="+task.CASDir)
+	}
 	tasks, err := c.writeJSON("tasks-"+task.Request.RequestID+".json", []VerifyTask{task})
 	if err != nil {
 		return VerifyResult{}, err

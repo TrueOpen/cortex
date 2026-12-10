@@ -84,8 +84,11 @@ func diffusionMediaType(taskType uint32) (string, error) {
 	case 8:
 		// wire ANCHOR_SPEECH_GENERATION_V1 section 5.
 		return "audio/wav", nil
+	case 10:
+		// ADR-0047 SPEECH_TRANSCRIBE_V1 canonical .transcript.json delivery.
+		return "application/json", nil
 	}
-	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION, VIDEO_GENERATION or SPEECH_GENERATION", taskType)
+	return "", fmt.Errorf("task type %d is not IMAGE_GENERATION, VIDEO_GENERATION, SPEECH_GENERATION or SPEECH_TRANSCRIPTION", taskType)
 }
 
 // HandleDiffusionAssignment runs one task of a diffusion profile through

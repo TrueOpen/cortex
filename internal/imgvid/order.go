@@ -25,6 +25,8 @@ const (
 	VideoGeneration
 	// SpeechGeneration is served by a registry entry of kind "speech" (wire ANCHOR_SPEECH_GENERATION_V1).
 	SpeechGeneration
+	// SpeechTranscription is served by an ASR registry entry of kind "speech" and speech.input "speech-transcribe-v1".
+	SpeechTranscription
 )
 
 func (t TaskType) String() string {
@@ -35,6 +37,8 @@ func (t TaskType) String() string {
 		return "VIDEO_GENERATION"
 	case SpeechGeneration:
 		return "SPEECH_GENERATION"
+	case SpeechTranscription:
+		return "SPEECH_TRANSCRIPTION"
 	}
 	return fmt.Sprintf("TaskType(%d)", uint8(t))
 }
@@ -77,6 +81,40 @@ var (
 // order §4.2 fixes, because the reason is reported and must not depend on which check a reader happens to run
 // first.
 func ParseInput(raw []byte) (Input, error) {
+	return parseInputWithGuidanceBounds(raw, false, 1000, 20000)
+}
+
+// ParseInputForEntry reads the order input bytes using the guidance bounds of
+// entry: ivc4 / cfg_rule="none" / guidance_milli_min=1000 profiles admit
+// guidance_milli >= 1000 ([1000, 20000] by default), while standard profiles
+// preserve the strict (1000, 20000] check of ParseInput.
+func ParseInputForEntry(raw []byte, entry Entry) (Input, error) {
+	if entry.IsIVC4() || entry.GuidanceMilliMin == 1000 || entry.CFGRule == "none" {
+		lo := int64(1000)
+		if entry.GuidanceMilliMin > 0 {
+			lo = int64(entry.GuidanceMilliMin)
+		}
+		hi := int64(20000)
+		if entry.GuidanceMilliMax > 0 {
+			hi = int64(entry.GuidanceMilliMax)
+		}
+		return parseInputWithGuidanceBounds(raw, true, lo, hi)
+	}
+	if entry.GuidanceMilliMin > 0 || entry.GuidanceMilliMax > 0 {
+		lo := int64(1001)
+		if entry.GuidanceMilliMin > 0 {
+			lo = int64(entry.GuidanceMilliMin)
+		}
+		hi := int64(20000)
+		if entry.GuidanceMilliMax > 0 {
+			hi = int64(entry.GuidanceMilliMax)
+		}
+		return parseInputWithGuidanceBounds(raw, true, lo, hi)
+	}
+	return ParseInput(raw)
+}
+
+func parseInputWithGuidanceBounds(raw []byte, minInclusive bool, minMilli, maxMilli int64) (Input, error) {
 	if !utf8.Valid(raw) {
 		return Input{}, &InputError{ReasonInvalidUTF8}
 	}
@@ -152,7 +190,11 @@ func ParseInput(raw []byte) (Input, error) {
 	input.Seed = value
 	// A guidance beyond 64 bits is still an integer: it fails the range, not the type.
 	milli, err := strconv.ParseInt(string(bytes.TrimSpace(guidance)), 10, 64)
-	if err != nil || milli <= 1000 || milli > 20000 {
+	belowMin := milli <= minMilli
+	if minInclusive {
+		belowMin = milli < minMilli
+	}
+	if err != nil || belowMin || milli > maxMilli {
 		return Input{}, &InputError{ReasonGuidanceRange}
 	}
 	input.GuidanceMilli = milli
@@ -263,11 +305,20 @@ const RegistryFormat = "ivc-registry-1"
 type Entry struct {
 	// Kind is "image", "video" or "speech". An entry without one is an image or video entry, told apart by its
 	// specs' frames, as before the member existed.
-	Kind         string `json:"kind"`
-	CallsPerStep uint64 `json:"calls_per_step"`
-	Specs        []Spec `json:"specs"`
+	Kind             string `json:"kind"`
+	Engine           string `json:"engine,omitempty"`
+	Profile          string `json:"profile,omitempty"`
+	CFGRule          string `json:"cfg_rule,omitempty"`
+	BLat             uint64 `json:"b_lat,omitempty"`
+	WWarmup          uint64 `json:"w_warmup,omitempty"`
+	GuidanceMilliMin uint64 `json:"guidance_milli_min,omitempty"`
+	GuidanceMilliMax uint64 `json:"guidance_milli_max,omitempty"`
+	CallsPerStep     uint64 `json:"calls_per_step"`
+	Specs            []Spec `json:"specs"`
 	// Speech is the speech block of a speech entry, which has no calls_per_step.
 	Speech *SpeechEntry `json:"speech"`
+	// Transcribe is the transcribe block of a speech-transcribe-v1 ASR entry.
+	Transcribe *TranscribeEntry `json:"transcribe,omitempty"`
 	// OrderInput is the order_input block of an entry whose orders carry reference images
 	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
 	OrderInput *OrderInputSpec `json:"order_input"`
@@ -277,6 +328,14 @@ type Entry struct {
 
 // IsSpeech reports whether the entry is a speech entry.
 func (e Entry) IsSpeech() bool { return e.Kind == KindSpeech }
+
+// IsIVC4 reports whether the entry uses the ADR-0047 ivc4 distilled video commitment profile.
+func (e Entry) IsIVC4() bool { return e.Profile == "ivc4" }
+
+// IsTranscribe reports whether the entry is an ADR-0047 SPEECH_TRANSCRIBE_V1 ASR entry.
+func (e Entry) IsTranscribe() bool {
+	return e.IsSpeech() && ((e.Speech != nil && e.Speech.Input == SpeechInputTranscribeV1) || e.Engine == "transcribe" || e.Transcribe != nil)
+}
 
 // Spec is one registered size. A spec without work_units is not open, and frames is null for an image.
 type Spec struct {
@@ -294,6 +353,8 @@ type Spec struct {
 	Loras uint64 `json:"loras"`
 	// MaxFrames is the frame cap of a text-form speech spec: the delivered file holds at most that many model frames.
 	MaxFrames uint64 `json:"max_frames"`
+	// MaxChunks is the 30-second chunk cap of a speech-transcribe-v1 ASR spec.
+	MaxChunks uint64 `json:"max_chunks,omitempty"`
 }
 
 // TaskType is the task type a spec serves: frames is null for an image and set for a video.
@@ -353,6 +414,14 @@ func (r Registry) Entry(name string) (Entry, error) {
 		if err := entry.Speech.validate(); err != nil {
 			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
 		}
+		if entry.IsTranscribe() {
+			if entry.Speech.Input != SpeechInputTranscribeV1 {
+				return Entry{}, fmt.Errorf("entry %q: transcribe entry registers speech.input %q, want %q", name, entry.Speech.Input, SpeechInputTranscribeV1)
+			}
+			if err := entry.Transcribe.validate(); err != nil {
+				return Entry{}, fmt.Errorf("entry %q: %w", name, err)
+			}
+		}
 		return entry, nil
 	}
 	if entry.CallsPerStep == 0 {
@@ -378,6 +447,15 @@ func (e Entry) SpecForWorkUnits(workUnits uint64, taskType TaskType) (Spec, erro
 	}
 	if len(hits) != 1 {
 		return Spec{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	if e.IsTranscribe() || taskType == SpeechTranscription {
+		if !e.IsTranscribe() || taskType != SpeechTranscription {
+			return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
+		}
+		if hits[0].MaxChunks == 0 {
+			return Spec{}, fmt.Errorf("transcribe spec of W=%d registers no max_chunks", workUnits)
+		}
+		return hits[0], nil
 	}
 	if e.IsSpeech() || taskType == SpeechGeneration {
 		// A speech order is served by a speech entry and by nothing else.
@@ -426,6 +504,7 @@ type Request struct {
 	Seed           uint64
 	Guidance       float64
 	Speech         *SpeechRequest
+	Transcribe     *TranscribeRequest
 	// ReferenceImages are the input's base64 reference images, in order; non-nil exactly for an entry with an
 	// order_input block (the request then carries the member, also when it is empty).
 	ReferenceImages []string

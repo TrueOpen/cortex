@@ -8,10 +8,23 @@ import (
 	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
 )
 
+func wireTaskTypeName(value sharedv1.TaskType) string {
+	switch int32(value) {
+	case 8:
+		return "TASK_TYPE_SPEECH_GENERATION"
+	case 9:
+		return "TASK_TYPE_AUDIO_GENERATION"
+	case 10:
+		return "TASK_TYPE_SPEECH_TRANSCRIPTION"
+	default:
+		return value.String()
+	}
+}
+
 func currentProfileSnapshotFromWire(profile *hubv1.ProfileState) CurrentProfileSnapshot {
 	taskTypes := make([]string, len(profile.GetTaskTypes()))
 	for index, value := range profile.GetTaskTypes() {
-		taskTypes[index] = sharedv1.TaskType(value).String()
+		taskTypes[index] = wireTaskTypeName(sharedv1.TaskType(value))
 	}
 	requirements := make([]CurrentInferEvidenceRequirementSnapshot, len(profile.GetVerificationProfile().GetEvidenceSchema().GetRequiredInferEvidence()))
 	for index, requirement := range profile.GetVerificationProfile().GetEvidenceSchema().GetRequiredInferEvidence() {

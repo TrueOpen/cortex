@@ -1205,7 +1205,7 @@ func ValidateModelProfileProjection(profile ModelProfileProjectionMessage) error
 	// supported; see chainclient.CurrentProfileSnapshot.IsDiffusion.
 	switch profile.RuntimeClass {
 	case chainclient.RuntimeClassCausalLMPrefillLogprobs:
-	case chainclient.RuntimeClassDiffusionStepSample:
+	case chainclient.RuntimeClassDiffusionStepSample, chainclient.RuntimeClassSpeechTranscribeV1, chainclient.RuntimeClassIVC4:
 		return fmt.Errorf("model profile runtime_class %s is registered outside Cortex; this node serves diffusion profiles but does not register them", profile.RuntimeClass)
 	default:
 		return fmt.Errorf("unsupported model profile runtime_class %q", profile.RuntimeClass)

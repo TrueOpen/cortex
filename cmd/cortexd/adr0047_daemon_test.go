@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -180,5 +181,88 @@ func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
 	}
 	if rt.SegmentRing.Stats().UnresolvedSegments != 1 {
 		t.Fatalf("expected 1 committed EOS segment in rt.SegmentRing, got %+v", rt.SegmentRing.Stats())
+	}
+}
+
+func TestCortexdWiresMediaCASAndLoRAShadowIntoDiffusionWorkerAndPanelJudge(t *testing.T) {
+	tmpDir := t.TempDir()
+	registry := `{"format":"ivc-registry-1","env_class_id":"e","env_class":{},"models":{"m":{"calls_per_step":1,"specs":[]}},"model_ids":{}}`
+	regSum := sha256.Sum256([]byte(registry))
+	regPath := filepath.Join(tmpDir, "registry.json")
+	if err := os.WriteFile(regPath, []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	casPriv, _ := secp256k1.GeneratePrivateKey()
+	casKey := sha256.Sum256([]byte("cortexd-cas-key"))
+
+	cfg := config.Config{
+		Mode:    config.ModeFake,
+		ChainID: "trueopen-devnet-1",
+		Admin:   config.AdminConfig{UDSPath: filepath.Join(tmpDir, "admin.sock")},
+		ModelManagement: config.ModelManagementConfig{
+			Transport: "fake",
+			Endpoint:  "http://127.0.0.1:9090",
+			ModelName: "Wan2.2-FastWan",
+		},
+		Node:      config.NodeConfig{RPCEndpoint: "http://127.0.0.1:26657"},
+		Artifacts: config.ArtifactsConfig{Root: filepath.Join(tmpDir, "artifacts")},
+		Signer:    config.SignerConfig{URI: "http://127.0.0.1:9099"},
+		Store:     config.StoreConfig{Path: filepath.Join(tmpDir, "store")},
+		LocalIdentity: config.LocalIdentityConfig{
+			OperatorAddress: "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+		},
+		Diffusion: config.DiffusionConfig{
+			ServiceURL:        "http://127.0.0.1:1",
+			RegistryPath:      regPath,
+			RegistrySHA256:    hex.EncodeToString(regSum[:]),
+			StateDir:          filepath.Join(tmpDir, "diff-state"),
+			DataListen:        "127.0.0.1:0",
+			DataPublicBaseURL: "https://worker.example/ivc",
+		},
+	}
+	cfg.Verifier.Audit.Enabled = true
+	cfg.Verifier.Audit.SpoolDir = filepath.Join(tmpDir, "audit-spool")
+	cfg.Verifier.Audit.Checker = config.CheckerConfig{
+		Program:        "ivc",
+		RegistryDir:    tmpDir,
+		WorkDir:        filepath.Join(tmpDir, "judge-work"),
+		RegistryFile:   regPath,
+		RegistrySHA256: hex.EncodeToString(regSum[:]),
+	}
+	cfg.ADR0047.MediaCAS = config.ADR0047MediaCASConfig{
+		RegionalCASEndpoint: "https://cas.trueopen.example",
+		CASKeyHex:           hex.EncodeToString(casKey[:]),
+		ServicePrivKeyHex:   hex.EncodeToString(casPriv.Serialize()),
+	}
+
+	rt, err := buildDaemonRuntime(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("buildDaemonRuntime: %v", err)
+	}
+	defer rt.Close()
+
+	if rt.MediaCAS == nil || !rt.MediaCAS.HasEndpoints() {
+		t.Fatal("expected buildDaemonRuntime to initialize active MediaCAS")
+	}
+	if rt.CurrentLoRAShadow() == nil {
+		t.Fatal("expected buildDaemonRuntime to initialize non-nil LoRAShadow")
+	}
+
+	rt.Dependencies.Keeper = judgeKeeper{}
+	dw, err := newDiffusionWorker(cfg, rt)
+	if err != nil || dw == nil {
+		t.Fatalf("newDiffusionWorker: %v, %v", dw, err)
+	}
+	judge, err := newDiffusionJudge(cfg, rt)
+	if err != nil || judge == nil {
+		t.Fatalf("newDiffusionJudge: %v, %v", judge, err)
+	}
+	panelMat, ok := judge.Material.(daemon.DiffusionPanelMaterial)
+	if !ok {
+		t.Fatalf("judge.Material = %T, want daemon.DiffusionPanelMaterial", judge.Material)
+	}
+	if panelMat.MediaCAS != rt.MediaCAS || panelMat.LoRAShadow != rt.CurrentLoRAShadow() {
+		t.Fatalf("DiffusionPanelMaterial did not receive rt.MediaCAS and rt.LoRAShadow: %+v", panelMat)
 	}
 }

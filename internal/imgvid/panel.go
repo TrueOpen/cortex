@@ -105,6 +105,22 @@ type LoraStore interface {
 	ReleaseLoraDir(taskID string)
 }
 
+// CASMaterial is the optional part of a Material that pulls and decrypts
+// TVP1-protected MediaCAS assets (voice_prompt_sha256, audio_sha256, and
+// private LoRA adapters) as RolePanelVerifier into a task-isolated directory,
+// returning a release closure that zeroizes and deletes temporary files and
+// closes the in-RAM secret buffers once verification finishes.
+type CASMaterial interface {
+	PrepareTaskCAS(ctx context.Context, taskID string, registry Registry, request Request) (casDir string, loraDir string, release func() error, unavailable bool, err error)
+}
+
+// LoRAShadowLifecycle is the optional part of a Material that mounts a task's
+// LoRA deltas onto CleanBaseWeightShadow prior to checker.Verify and unmounts
+// + verifies 0-ulp base weight restoration on completion.
+type LoRAShadowLifecycle interface {
+	MountTaskLoRAs(ctx context.Context, taskID string, request Request, loraDir string) (release func() error, err error)
+}
+
 // ErrOwnMaterial is Decide's refusal to vote when the checker cannot read the
 // files the member itself fetched and checked: the member's own failure.
 var ErrOwnMaterial = errors.New("the member's own material is unreadable")
@@ -180,12 +196,33 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if err != nil || uint64(len(opening)) != task.OpeningSizeBytes || sha256.Sum256(opening) != task.OpeningHash {
 		return Vote{Verdict: OpeningUnavailable}, nil
 	}
-	// 3a. Every LoRA file the request names, before the replay. The Worker
-	// must be able to serve what it used, so a file no source serves is
-	// UNAVAILABLE and the checker is not run. A file with the right hash that
-	// breaks the file rules is the checker's to refuse (REQUEST_INVALID).
+	// 3a. Private MediaCAS assets (voice_prompt_sha256, audio_sha256, and/or
+	// private TVP1 LoRAs) and public LoRA files, fetched before replay.
+	casDir := ""
 	loraDir := ""
-	if len(request.Loras) > 0 {
+	needsVoiceCAS := request.Speech != nil && request.Speech.VoicePromptSHA256 != ""
+	needsAudioCAS := request.Transcribe != nil && request.Transcribe.AudioSHA256 != ""
+	needsLoRA := len(request.Loras) > 0
+	if needsVoiceCAS || needsAudioCAS || needsLoRA {
+		if casMat, ok := material.(CASMaterial); ok {
+			cDir, cLoraDir, releaseCAS, unavailable, err := casMat.PrepareTaskCAS(fetchCtx, task.TaskID, registry, request)
+			if releaseCAS != nil {
+				defer func() { _ = releaseCAS() }()
+			}
+			if err != nil {
+				if stopped() != nil {
+					return Vote{}, stopped()
+				}
+				return Vote{}, err
+			}
+			if unavailable {
+				return Vote{Verdict: OpeningUnavailable}, nil
+			}
+			casDir = cDir
+			loraDir = cLoraDir
+		}
+	}
+	if needsLoRA && loraDir == "" {
 		dir, release, unavailable, err := fetchLoras(ctx, fetchCtx, task.TaskID, registry, request, material, store)
 		// The cache is released whatever happened: a fetch that failed holds
 		// it too, and a reference never given back stops it being pruned.
@@ -200,11 +237,21 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		}
 		loraDir = dir
 	}
+	if needsLoRA {
+		if shadowMat, ok := material.(LoRAShadowLifecycle); ok {
+			releaseShadow, err := shadowMat.MountTaskLoRAs(ctx, task.TaskID, request, loraDir)
+			if err != nil {
+				return Vote{}, err
+			}
+			if releaseShadow != nil {
+				defer func() { _ = releaseShadow() }()
+			}
+		}
+	}
 
-	// A speech checker recomputes the whole order: the two recorded values map to no step, and the task names
-	// none (wire ANCHOR_SPEECH_GENERATION_V1 §6).
+	// A speech or transcription checker does not map recorded positions to image/video denoising steps.
 	steps := []uint64{}
-	if request.Speech == nil {
+	if request.Speech == nil && request.Transcribe == nil {
 		sampled, err := SampleFromRaw(task.Positions, request.Steps)
 		if err != nil {
 			return Vote{}, err
@@ -222,7 +269,8 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
 		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
 		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
-		Steps:          steps, Label: task.TaskID, LoraDir: loraDir,
+		Steps:          steps, Positions: []uint64{task.Positions[0], task.Positions[1]},
+		Label: task.TaskID, LoraDir: loraDir, CASDir: casDir,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
@@ -247,7 +295,7 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		// is the member's failure: no vote, never UNAVAILABLE against the Worker.
 		return Vote{}, fmt.Errorf("%w: the checker could not read this member's own verified copies: %s", ErrOwnMaterial, result.Reason)
 	}
-	if request.Speech != nil {
+	if request.Speech != nil || request.Transcribe != nil {
 		return SpeechPanelVote(result, task.Positions)
 	}
 	return PanelVote(result, task.Positions, request.Steps)

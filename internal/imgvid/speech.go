@@ -44,18 +44,24 @@ type SpeechEntry struct {
 	SpkEmbDim       uint64   `json:"spk_emb_dim"`
 	SpkEmbAbsMax    *uint64  `json:"spk_emb_abs_max"`
 	CodebookSize    uint64   `json:"codebook_size"`
-	RefFrames       []uint64 `json:"ref_frames"`
-	RefTextMaxUnits uint64   `json:"ref_text_max_units"`
+	RefFrames         []uint64 `json:"ref_frames"`
+	RefTextMaxUnits   uint64   `json:"ref_text_max_units"`
+	VoicePromptPolicy string   `json:"voice_prompt_policy,omitempty"`
 }
 
 func (s *SpeechEntry) validate() error {
 	switch {
 	case s == nil:
 		return errors.New("a speech entry registers no speech block")
-	case s.Input != SpeechInputPhonemes && !isQwenForm(s.Input):
+	case s.Input != SpeechInputPhonemes && !isQwenForm(s.Input) && s.Input != SpeechInputTranscribeV1:
 		return fmt.Errorf("speech input form %q is not supported", s.Input)
 	case s.SampleRate == 0 || s.SampleRate > 1<<31 || s.Channels == 0 || s.Channels > 255 || s.ChunkSamples == 0:
 		return errors.New("speech sample_rate, channels and chunk_samples must be positive")
+	case s.Input == SpeechInputTranscribeV1:
+		if len(s.Voices) != 0 || s.Alphabet != "" {
+			return errors.New("speech-transcribe-v1 registers neither voices nor alphabet")
+		}
+		return nil
 	case isQwenForm(s.Input):
 		return s.validateQwen()
 	case len(s.Voices) == 0 || s.Alphabet == "":
@@ -91,11 +97,12 @@ type SpeechInput struct {
 	Voice    string
 	Seed     uint64
 
-	Form        string
-	Text        string
-	Language    string
-	Instruct    *string
-	VoicePrompt *VoicePrompt
+	Form              string
+	Text              string
+	Language          string
+	Instruct          *string
+	VoicePrompt       *VoicePrompt
+	VoicePromptSHA256 string `json:"voice_prompt_sha256,omitempty"`
 }
 
 var speechInputKeys = []string{"phonemes", "voice", "seed"}
@@ -223,7 +230,8 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 	speech := &SpeechRequest{MaxUnits: spec.MaxUnits, Phonemes: input.Phonemes, Voice: input.Voice}
 	if isQwenForm(form) {
 		speech = &SpeechRequest{MaxUnits: spec.MaxUnits, Form: form, Text: input.Text, Language: input.Language,
-			Voice: input.Voice, Instruct: input.Instruct, VoicePrompt: input.VoicePrompt}
+			Voice: input.Voice, Instruct: input.Instruct, VoicePrompt: input.VoicePrompt,
+			VoicePromptSHA256: input.VoicePromptSHA256}
 	}
 	return Request{Model: name, RequestID: requestID, Seed: input.Seed, Speech: speech}, nil
 }
@@ -236,7 +244,8 @@ func BuildSpeechRequest(registry Registry, registrationHash string, workUnits ui
 	if _, err := registry.EntryForRegistration(registrationHash); err != nil {
 		return Request{}, &RequestError{ReasonWorkUnitsNotRegistered}
 	}
-	parsed, err := ParseSpeechInputForm(input, speechInputForm(registry, registrationHash))
+	form, policy := speechInputFormAndPolicy(registry, registrationHash)
+	parsed, err := ParseSpeechInputFormWithPolicy(input, form, policy)
 	if err != nil {
 		return Request{}, err
 	}
@@ -247,30 +256,45 @@ func BuildSpeechRequest(registry Registry, registrationHash string, workUnits ui
 // none: an order then has no request for the reason AssembleSpeechRequest finds, and its input is read by the
 // phonemes form as before.
 func speechInputForm(registry Registry, registrationHash string) string {
+	form, _ := speechInputFormAndPolicy(registry, registrationHash)
+	return form
+}
+
+func speechInputFormAndPolicy(registry Registry, registrationHash string) (form, policy string) {
 	name, err := registry.EntryForRegistration(registrationHash)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	entry, err := registry.Entry(name)
-	if err != nil || !entry.IsSpeech() {
-		return ""
+	if err != nil || !entry.IsSpeech() || entry.Speech == nil {
+		return "", ""
 	}
-	return entry.Speech.Input
+	return entry.Speech.Input, entry.Speech.VoicePromptPolicy
 }
 
 // BuildRequest parses an order's input by its task type and assembles the checker request. An *InputError or a
 // *RequestError means the order has no request, which is the dispatch Builder's fault.
 func BuildRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
+	if taskType == SpeechTranscription {
+		return BuildTranscribeRequest(registry, registrationHash, workUnits, taskType, taskID, input)
+	}
 	if taskType == SpeechGeneration {
 		return BuildSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, input)
 	}
 	if name, err := registry.EntryForRegistration(registrationHash); err == nil {
-		if entry, err := registry.Entry(name); err == nil && entry.OrderInput != nil {
-			parsed, err := ParseRefInput(input, entry.OrderInput)
+		if entry, err := registry.Entry(name); err == nil {
+			if entry.OrderInput != nil {
+				parsed, err := ParseRefInput(input, entry.OrderInput)
+				if err != nil {
+					return Request{}, err
+				}
+				return AssembleRefRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+			}
+			parsed, err := ParseInputForEntry(input, entry)
 			if err != nil {
 				return Request{}, err
 			}
-			return AssembleRefRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
+			return AssembleRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
 		}
 	}
 	parsed, err := ParseInput(input)
@@ -287,11 +311,12 @@ type SpeechRequest struct {
 	Phonemes string
 	Voice    string
 
-	Form        string
-	Text        string
-	Language    string
-	Instruct    *string
-	VoicePrompt *VoicePrompt
+	Form              string
+	Text              string
+	Language          string
+	Instruct          *string
+	VoicePrompt       *VoicePrompt
+	VoicePromptSHA256 string `json:"voice_prompt_sha256,omitempty"`
 }
 
 type speechRequestJSON struct {
@@ -324,6 +349,9 @@ type diffusionRequestJSON struct {
 // MarshalJSON writes the request in the shape of its kind: the six members of a speech request (§4), or the ten of
 // an image or video request, exactly as before.
 func (r Request) MarshalJSON() ([]byte, error) {
+	if r.Transcribe != nil {
+		return r.marshalTranscribe()
+	}
 	if r.Speech != nil && r.Speech.Form != "" {
 		return r.marshalQwen()
 	}
@@ -349,6 +377,14 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return err
+	}
+	if _, asr := probe["audio_sha256"]; asr {
+		request, err := unmarshalTranscribeRequest(raw)
+		if err != nil {
+			return err
+		}
+		*r = request
+		return nil
 	}
 	if _, text := probe["text"]; text {
 		request, err := unmarshalQwenRequest(raw)
@@ -478,8 +514,17 @@ func SpeechRootFromFilePath(requestID string, file []byte, speech SpeechEntry, p
 // the number of leaves the tree has: fixed by the spec for an image or video entry, by the file's sample count for
 // a speech entry.
 func (e Entry) FileRoot(request Request, file []byte, path [][32]byte) (root [32]byte, leaves uint64, err error) {
+	if e.IsTranscribe() {
+		return TranscribeRootFromFilePath(request, file, e.maxTranscribeChunks(request), path)
+	}
 	if e.IsSpeech() {
 		return SpeechRootFromFilePath(request.RequestID, file, *e.Speech, path)
+	}
+	if e.IsIVC4() {
+		if request.Frames == nil {
+			return [32]byte{}, 0, errors.New("an ivc4 video request must specify frames")
+		}
+		return IVC4RootFromFilePath(request.RequestID, file, request.Steps, e.CallsPerStep, *request.Frames, e.BLat, path)
 	}
 	leaves, err = LeafCount(request.Steps, e.CallsPerStep)
 	if err != nil {
@@ -520,6 +565,12 @@ func (e Entry) CheckSpeechSampleCount(request Request, sampleFrames uint64) erro
 
 // checkRequestKind refuses a request whose shape is not the one its task type and entry take.
 func (e Entry) checkRequestKind(request Request, taskType TaskType) error {
+	if e.IsTranscribe() || taskType == SpeechTranscription || request.Transcribe != nil {
+		if !e.IsTranscribe() || taskType != SpeechTranscription || request.Transcribe == nil || request.Speech != nil {
+			return fmt.Errorf("a %s request does not match its registry entry's kind", taskType)
+		}
+		return nil
+	}
 	if e.IsSpeech() != (taskType == SpeechGeneration) || e.IsSpeech() != (request.Speech != nil) {
 		return fmt.Errorf("a %s request does not match its registry entry's kind", taskType)
 	}

@@ -132,8 +132,14 @@ type DiffusionWorkerConfig struct {
 	// does not shorten the bound (the task runner still stops the task at its
 	// deadline).
 	BlockInterval time.Duration
-	// MediaCAS pulls encrypted TVP1 private LoRAs / voice_prompt_sha256 payloads in RAM.
+	// MediaCAS pulls encrypted TVP1 private LoRAs / voice_prompt_sha256 / audio_sha256 payloads in RAM.
 	MediaCAS *casclient.Client
+	// CASDir is an optional shared local MediaCAS directory read by an external ivc_audio worker service;
+	// when empty, decrypted assets are staged under <StateDir>/cas-spool/<request_id>/ and wiped on defer.
+	CASDir string
+	// CASKey and CASCredential optionally override MediaCAS's configured default TVP1 DEK and signer.
+	CASKey        *[32]byte
+	CASCredential *casclient.AuthCredential
 	// LoRAShadow manages <15ms 0-ulp clean base-weight restoration across user LoRA mounts.
 	LoRAShadow *lorahotswap.CleanBaseWeightShadow
 	Now        func() time.Time
@@ -365,6 +371,8 @@ func diffusionTaskType(taskType uint32) (imgvid.TaskType, bool) {
 		return imgvid.VideoGeneration, true
 	case 8:
 		return imgvid.SpeechGeneration, true
+	case 10:
+		return imgvid.SpeechTranscription, true
 	}
 	return 0, false
 }
@@ -391,7 +399,7 @@ type diffusionGenerator struct {
 // An input that does not parse or an order that names no spec is the dispatch
 // Builder's fault and permanent; a refusal by the service is permanent; a
 // transport failure or a 5xx may pass and is retried.
-func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.DiffusionTask) (worker.DiffusionDelivery, error) {
+func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.DiffusionTask) (retDelivery worker.DiffusionDelivery, retErr error) {
 	kind, ok := diffusionTaskType(task.Generation.TaskType)
 	if !ok {
 		return worker.DiffusionDelivery{}, fmt.Errorf("task type %d is not a diffusion task type", task.Generation.TaskType)
@@ -400,13 +408,35 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
-	if len(request.Loras) > 0 {
+	casRoot, privateLoRAStaged, cleanupCAS, err := g.d.prepareWorkerTaskCAS(ctx, task, request)
+	if cleanupCAS != nil {
+		defer func() {
+			if cErr := cleanupCAS(); cErr != nil && retErr == nil {
+				retErr = cErr
+			}
+		}()
+	}
+	if err != nil {
+		return worker.DiffusionDelivery{}, err
+	}
+	if len(request.Loras) > 0 && !privateLoRAStaged {
 		// The files are fetched off the model slot: until every one is in the
 		// LoRA directory the attempt returns at once, retryable, and the slot
 		// goes to other work.
 		if err := g.d.lorasReady(task, request); err != nil {
 			return worker.DiffusionDelivery{}, err
 		}
+	}
+	if len(request.Loras) > 0 && g.d.cfg.LoRAShadow != nil {
+		releaseShadow, err := g.d.mountWorkerLoRAs(ctx, request)
+		if err != nil {
+			return worker.DiffusionDelivery{}, err
+		}
+		defer func() {
+			if uErr := releaseShadow(); uErr != nil && retErr == nil {
+				retErr = uErr
+			}
+		}()
 	}
 	var recorded uint64
 	if task.InferDeadlineRecorded {
@@ -415,7 +445,7 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	timeout := g.d.generateTimeout(ctx, task.WorkUnits(), recorded)
 	g.d.log.Info("generating a diffusion order", "task_id", task.TaskID, "work_units", task.WorkUnits(),
 		"infer_deadline_height", recorded, "timeout", timeout)
-	commitment, err := g.d.cfg.Service.GenerateWithTimeout(ctx, request, task.Input, timeout)
+	commitment, err := g.d.cfg.Service.GenerateWithOptions(ctx, request, task.Input, casRoot, timeout)
 	if err != nil {
 		if len(request.Loras) > 0 && imgvid.IsLoraUnavailable(err) && g.d.lorasHeld(request) {
 			// Every file is in diffusion.lora_dir with the right hash, yet the
@@ -455,6 +485,207 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		File: generated.File, MediaType: generated.MediaType, AnchorRoot: generated.AnchorRoot, FilePath: generated.FilePath,
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
 	}, nil
+}
+
+func decodeHexHash32(hexStr string) ([32]byte, error) {
+	var out [32]byte
+	trimmed := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(hexStr), "0x"))
+	raw, err := hex.DecodeString(trimmed)
+	if err != nil || len(raw) != 32 {
+		return out, fmt.Errorf("invalid 32-byte hex digest %q", hexStr)
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
+func classifyWorkerCASError(err error) error {
+	if errors.Is(err, casclient.ErrCASUnauthorized) || errors.Is(err, casclient.ErrCASHashMismatch) {
+		return err
+	}
+	return builderclient.Retryable(err)
+}
+
+// prepareWorkerTaskCAS pulls and decrypts TVP1 MediaCAS assets (voice_prompt_sha256,
+// audio_sha256, and private LoRA files) as RoleWinnerWorker into task-isolated files,
+// returning a cleanup closure that overwrites every staged file with 0x00 bytes, deletes
+// it, and closes every EphemeralSecretBuffer.
+func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, task worker.DiffusionTask, request imgvid.Request) (casRoot string, privateLoRAStaged bool, cleanup func() error, err error) {
+	if d.cfg.MediaCAS == nil || !d.cfg.MediaCAS.HasEndpoints() {
+		return "", false, nil, nil
+	}
+	needsVoice := request.Speech != nil && request.Speech.VoicePromptSHA256 != ""
+	needsAudio := request.Transcribe != nil && request.Transcribe.AudioSHA256 != ""
+	needsLoRA := len(request.Loras) > 0
+	if !needsVoice && !needsAudio && !needsLoRA {
+		return "", false, nil, nil
+	}
+	taskIDBytes, err := decodeHexHash32(request.RequestID)
+	if err != nil {
+		return "", false, nil, err
+	}
+
+	ephemeralDir := ""
+	effectiveCASRoot := strings.TrimSpace(d.cfg.CASDir)
+	if effectiveCASRoot == "" {
+		ephemeralDir = filepath.Join(d.cfg.StateDir, "cas-spool", request.RequestID)
+		effectiveCASRoot = ephemeralDir
+	}
+
+	var cleanups []func() error
+	var once sync.Once
+	var cleanErr error
+	releaseAll := func() error {
+		once.Do(func() {
+			var errs []error
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				if cErr := cleanups[i](); cErr != nil {
+					errs = append(errs, cErr)
+				}
+			}
+			if ephemeralDir != "" {
+				_ = os.RemoveAll(ephemeralDir)
+			}
+			cleanErr = errors.Join(errs...)
+		})
+		return cleanErr
+	}
+
+	if needsVoice {
+		casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		if rErr != nil {
+			return "", false, releaseAll, rErr
+		}
+		voiceSHA, hErr := decodeHexHash32(request.Speech.VoicePromptSHA256)
+		if hErr != nil {
+			return "", false, releaseAll, hErr
+		}
+		secret, fErr := d.cfg.MediaCAS.FetchVoicePrompt(ctx, voiceSHA, casKey, cred)
+		if fErr != nil {
+			return "", false, releaseAll, classifyWorkerCASError(fErr)
+		}
+		stagePath := filepath.Join(effectiveCASRoot, "cas", "voice", request.Speech.VoicePromptSHA256)
+		stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
+		if sErr != nil {
+			_ = secret.Close()
+			return "", false, releaseAll, sErr
+		}
+		cleanups = append(cleanups, stageClean)
+		casRoot = effectiveCASRoot
+	}
+
+	if needsAudio {
+		casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		if rErr != nil {
+			return "", false, releaseAll, rErr
+		}
+		audioSHA, hErr := decodeHexHash32(request.Transcribe.AudioSHA256)
+		if hErr != nil {
+			return "", false, releaseAll, hErr
+		}
+		secret, fErr := d.cfg.MediaCAS.FetchAudioInput(ctx, audioSHA, casKey, cred)
+		if fErr != nil {
+			return "", false, releaseAll, classifyWorkerCASError(fErr)
+		}
+		stagePath := filepath.Join(effectiveCASRoot, "cas", "audio-in", request.Transcribe.AudioSHA256)
+		stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
+		if sErr != nil {
+			_ = secret.Close()
+			return "", false, releaseAll, sErr
+		}
+		cleanups = append(cleanups, stageClean)
+		casRoot = effectiveCASRoot
+	}
+
+	if needsLoRA {
+		if strings.TrimSpace(d.cfg.LoraDir) == "" {
+			return "", false, releaseAll, errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
+		}
+		maxBytes, mErr := d.loraMaxBytes(request)
+		if mErr != nil {
+			return "", false, releaseAll, mErr
+		}
+		_, _, keyErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		if keyErr != nil {
+			if d.cfg.LoraSources != nil {
+				return casRoot, false, releaseAll, nil
+			}
+			return "", false, releaseAll, keyErr
+		}
+		stagedCount := 0
+		for _, lora := range request.Loras {
+			casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+			if rErr != nil {
+				return "", false, releaseAll, rErr
+			}
+			loraSHA, hErr := decodeHexHash32(lora.SHA256)
+			if hErr != nil {
+				return "", false, releaseAll, hErr
+			}
+			secret, fErr := d.cfg.MediaCAS.FetchPrivateLoRA(ctx, loraSHA, casKey, cred)
+			if fErr != nil {
+				if errors.Is(fErr, casclient.ErrCASUnauthorized) || errors.Is(fErr, casclient.ErrCASHashMismatch) {
+					return "", false, releaseAll, fErr
+				}
+				if stagedCount == 0 && d.cfg.LoraSources != nil {
+					// Not a private CAS LoRA; fall back to public Builder LoRA stores.
+					break
+				}
+				return "", false, releaseAll, builderclient.Retryable(fErr)
+			}
+			plain, bErr := secret.Bytes()
+			if bErr != nil {
+				_ = secret.Close()
+				return "", false, releaseAll, bErr
+			}
+			if maxBytes > 0 && int64(len(plain)) > maxBytes {
+				_ = secret.Close()
+				return "", false, releaseAll, fmt.Errorf("private LoRA %s (%d bytes) exceeds registered max_bytes %d", lora.SHA256, len(plain), maxBytes)
+			}
+			stagePath := filepath.Join(d.cfg.LoraDir, imgvid.LoraFileName(lora.SHA256))
+			stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
+			if sErr != nil {
+				_ = secret.Close()
+				return "", false, releaseAll, sErr
+			}
+			cleanups = append(cleanups, stageClean)
+			stagedCount++
+		}
+		if stagedCount == len(request.Loras) {
+			privateLoRAStaged = true
+		}
+	}
+
+	return casRoot, privateLoRAStaged, releaseAll, nil
+}
+
+func (d *DiffusionWorker) mountWorkerLoRAs(ctx context.Context, request imgvid.Request) (func() error, error) {
+	if d.cfg.LoRAShadow == nil || len(request.Loras) == 0 {
+		return func() error { return nil }, nil
+	}
+	var allDeltas []lorahotswap.LoRALayerDelta
+	for _, lora := range request.Loras {
+		path := filepath.Join(d.cfg.LoraDir, imgvid.LoraFileName(lora.SHA256))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			for i := range allDeltas {
+				allDeltas[i].Zeroize()
+			}
+			return nil, fmt.Errorf("read staged LoRA %s for shadow mount: %w", lora.SHA256, err)
+		}
+		scale := float32(lora.ScaleMilli) / 1000.0
+		deltas, dErr := d.cfg.LoRAShadow.DeriveDeltasFromLoRAPayload(raw, scale)
+		for i := range raw {
+			raw[i] = 0
+		}
+		if dErr != nil {
+			for i := range allDeltas {
+				allDeltas[i].Zeroize()
+			}
+			return nil, dErr
+		}
+		allDeltas = append(allDeltas, deltas...)
+	}
+	return d.cfg.LoRAShadow.AcquireLoRALease(ctx, request.RequestID, allDeltas)
 }
 
 // loraPrefetchMarginBlocks is how many blocks before the inference deadline a

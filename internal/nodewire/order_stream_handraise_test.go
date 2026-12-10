@@ -373,7 +373,7 @@ func TestTaskOrderV3AcceptsTheVideoTaskType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, taskType := range []uint32{5, 7, 8} {
+	for _, taskType := range []uint32{5, 7, 8, 10} {
 		o := order
 		o.TaskType = taskType
 		digest, err := nodewire.TaskOrderV3Hash(o)
@@ -381,7 +381,7 @@ func TestTaskOrderV3AcceptsTheVideoTaskType(t *testing.T) {
 			t.Errorf("task type %d: digest %s, %v", taskType, digest, err)
 		}
 	}
-	for _, taskType := range []uint32{9, 10} {
+	for _, taskType := range []uint32{9, 11} {
 		o := order
 		o.TaskType = taskType
 		if _, err := nodewire.TaskOrderV3Hash(o); err == nil {

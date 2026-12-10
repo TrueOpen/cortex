@@ -277,12 +277,70 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		return fmt.Errorf("adr0047 init PreDispatchStreamAcceptor: %w", err)
 	}
 
-	mediaCAS := casclient.NewClient(casclient.ClientConfig{
+	casCfg := casclient.ClientConfig{
 		P2PNeighborEndpoints: cfg.ADR0047.MediaCAS.P2PNeighborEndpoints,
 		RegionalCASEndpoint:  cfg.ADR0047.MediaCAS.RegionalCASEndpoint,
 		MaxLoRABytes:         cfg.ADR0047.MediaCAS.MaxLoRABytes,
 		MaxVoicePromptBytes:  cfg.ADR0047.MediaCAS.MaxVoicePromptBytes,
-	})
+		MaxAudioInputBytes:   cfg.ADR0047.MediaCAS.MaxAudioInputBytes,
+		ChainID:              chainID,
+		DefaultDigestSigner: func(ctx context.Context, digest [32]byte) ([]byte, []byte, error) {
+			_, pubHex := rt.WorkloadIdentity()
+			pubBytes, decErr := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(pubHex), "0x"))
+			if decErr != nil || len(pubBytes) != 33 {
+				return nil, nil, fmt.Errorf("workload service pubkey unavailable for TRUEOPEN_CAS_AUTH_V1")
+			}
+			sig, sErr := rt.DispatchSigner()(ctx, digest)
+			if sErr != nil {
+				return nil, nil, sErr
+			}
+			return pubBytes, sig, nil
+		},
+	}
+	if keyHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.CASKeyHex); keyHex != "" {
+		rawKey, decErr := hex.DecodeString(strings.TrimPrefix(keyHex, "0x"))
+		if decErr != nil || len(rawKey) != 32 {
+			segmentring.Zeroize(rawKey)
+			_ = segRing.Close()
+			_ = kvMirror.Close()
+			return fmt.Errorf("adr0047.media_cas.cas_key_hex must be 64 hex chars")
+		}
+		copy(casCfg.DefaultCASKey[:], rawKey)
+		casCfg.HasDefaultCASKey = true
+		segmentring.Zeroize(rawKey)
+	}
+	casPrivHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.ServicePrivKeyHex)
+	if casPrivHex == "" {
+		casPrivHex = strings.TrimSpace(cfg.ADR0047.OpeningDA.ServicePrivKeyHex)
+	}
+	if casPrivHex != "" {
+		rawPriv, decErr := hex.DecodeString(strings.TrimPrefix(casPrivHex, "0x"))
+		if decErr != nil || len(rawPriv) != 32 {
+			segmentring.Zeroize(rawPriv)
+			_ = segRing.Close()
+			_ = kvMirror.Close()
+			return fmt.Errorf("adr0047.media_cas.service_privkey_hex must be 64 hex chars")
+		}
+		casCfg.DefaultSignerPrivKey = secp256k1.PrivKeyFromBytes(rawPriv)
+		segmentring.Zeroize(rawPriv)
+	}
+	mediaCAS := casclient.NewClient(casCfg)
+
+	shadowModelID := strings.TrimSpace(cfg.ModelManagement.ModelName)
+	if shadowModelID == "" && len(specs) > 0 {
+		shadowModelID = strings.TrimSpace(specs[0].ModelID)
+	}
+	if shadowModelID == "" {
+		if refs, refErr := cfg.LocalIdentity.ModelProfiles(); refErr == nil && len(refs) > 0 {
+			shadowModelID = refs[0].ModelID
+		}
+	}
+	loraShadow, err := lorahotswap.NewDefaultRuntimeShadow(shadowModelID)
+	if err != nil {
+		_ = segRing.Close()
+		_ = kvMirror.Close()
+		return fmt.Errorf("adr0047 init CleanBaseWeightShadow: %w", err)
+	}
 
 	rt.KVMirror = kvMirror
 	rt.SegmentRing = segRing
@@ -290,6 +348,7 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 	rt.ProfileGates = specByKey
 	rt.StreamAcceptor = acceptor
 	rt.MediaCAS = mediaCAS
+	rt.LoRAShadow = loraShadow
 	rt.closers = append(rt.closers, segRing, kvMirror)
 
 	// Activate 60% PanelCapacity work-unit gate immediately when Verifier.Audit is enabled.
@@ -416,6 +475,16 @@ func (r *Runtime) SetOpeningDATargets(panel openingda.PanelPushTarget, prover op
 	r.openingPanelTarget = panel
 	r.openingProverTarget = prover
 	r.adr0047Mu.Unlock()
+}
+
+// CurrentLoRAShadow returns the runtime's active CleanBaseWeightShadow safely under lock.
+func (r *Runtime) CurrentLoRAShadow() *lorahotswap.CleanBaseWeightShadow {
+	if r == nil {
+		return nil
+	}
+	r.adr0047Mu.RLock()
+	defer r.adr0047Mu.RUnlock()
+	return r.LoRAShadow
 }
 
 // RegisterCleanBaseWeights initializes CleanBaseWeightShadow on Runtime for <15ms 0-ulp
