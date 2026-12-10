@@ -212,6 +212,7 @@ type ClientConfig struct {
 	MaxVoicePromptBytes  uint64
 	MaxAudioInputBytes   uint64
 	ChainID              string
+	SpoolDir             string
 	DefaultCASKey        [32]byte
 	HasDefaultCASKey     bool
 	DefaultSignerPrivKey *secp256k1.PrivateKey
@@ -274,6 +275,14 @@ func (c *Client) HasEndpoints() bool {
 		}
 	}
 	return false
+}
+
+// SpoolDir returns the configured local MediaCAS spool base directory, or "" when unset.
+func (c *Client) SpoolDir() string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.cfg.SpoolDir)
 }
 
 // ResolveAuthAndKey builds an AuthCredential for role and taskID and resolves the TVP1 DEK,
@@ -637,9 +646,45 @@ func ZeroizeAndRemoveFile(path string) error {
 	return zErr
 }
 
-// StageDecryptedFile writes secret's verified plaintext into an isolated 0600 file at path for a local
-// child checker / service, returning an idempotent cleanup closure that zeroizes the file bytes on disk,
-// removes the file, and closes secret (wiping the in-RAM buffer).
+func writeAtomic0600(path string, plain []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".cas-stage-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = ZeroizeAndRemoveFile(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(plain); err != nil {
+		_ = tmp.Close()
+		_ = ZeroizeAndRemoveFile(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = ZeroizeAndRemoveFile(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = ZeroizeAndRemoveFile(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = ZeroizeAndRemoveFile(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// StageDecryptedFile atomically writes secret's verified plaintext into an isolated 0600 file at path
+// for a local child checker / service, returning an idempotent cleanup closure that zeroizes the file
+// bytes on disk, removes the file, and closes secret (wiping the in-RAM buffer).
 func StageDecryptedFile(path string, secret *EphemeralSecretBuffer) (func() error, error) {
 	if secret == nil {
 		return nil, errors.New("casclient: nil EphemeralSecretBuffer")
@@ -648,25 +693,7 @@ func StageDecryptedFile(path string, secret *EphemeralSecretBuffer) (func() erro
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.Write(plain); err != nil {
-		_ = f.Close()
-		_ = ZeroizeAndRemoveFile(path)
-		return nil, err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = ZeroizeAndRemoveFile(path)
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		_ = ZeroizeAndRemoveFile(path)
+	if err := writeAtomic0600(path, plain); err != nil {
 		return nil, err
 	}
 	var once sync.Once
@@ -680,6 +707,128 @@ func StageDecryptedFile(path string, secret *EphemeralSecretBuffer) (func() erro
 		return cleanupErr
 	}
 	return cleanup, nil
+}
+
+type sharedStagedFileEntry struct {
+	mu       sync.Mutex
+	refCount int
+	wantSHA  [32]byte
+	size     int64
+	evicted  bool
+}
+
+// SharedStagedFileTable coordinates concurrent leases over a content-addressed secret file
+// staged at a shared path (such as <diffusion.lora_dir>/<sha256>.safetensors). Writes use
+// unique atomic temporary files + rename, and ZeroizeAndRemoveFile is executed under the
+// entry mutex ONLY when the last in-flight holder releases its lease (refCount == 0).
+type SharedStagedFileTable struct {
+	mu      sync.Mutex
+	entries map[string]*sharedStagedFileEntry
+}
+
+var defaultSharedStagedFiles SharedStagedFileTable
+
+func canonicalLeasePath(path string) string {
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		return abs
+	}
+	return clean
+}
+
+// Acquire stages secret at path (if not already actively leased) via atomic temp-file rename
+// and increments the path's reference count, returning an idempotent release closure that
+// immediately closes secret in RAM and zeroizes + unlinks path once refCount drops to 0.
+func (t *SharedStagedFileTable) Acquire(path string, secret *EphemeralSecretBuffer) (func() error, error) {
+	if secret == nil {
+		return nil, errors.New("casclient: nil EphemeralSecretBuffer")
+	}
+	plain, err := secret.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	cleanPath := canonicalLeasePath(path)
+	wantSHA := sha256.Sum256(plain)
+	wantSize := int64(len(plain))
+
+	var entry *sharedStagedFileEntry
+	for {
+		t.mu.Lock()
+		if t.entries == nil {
+			t.entries = make(map[string]*sharedStagedFileEntry)
+		}
+		e, ok := t.entries[cleanPath]
+		if !ok {
+			e = &sharedStagedFileEntry{}
+			t.entries[cleanPath] = e
+		}
+		t.mu.Unlock()
+
+		e.mu.Lock()
+		if !e.evicted {
+			entry = e
+			break
+		}
+		e.mu.Unlock()
+	}
+
+	if entry.refCount > 0 && entry.wantSHA != wantSHA {
+		entry.mu.Unlock()
+		return nil, fmt.Errorf("casclient: conflicting plaintext SHA-256 on shared staged path %q", cleanPath)
+	}
+	info, statErr := os.Lstat(cleanPath)
+	needsWrite := entry.refCount == 0 || statErr != nil || !info.Mode().IsRegular() || info.Size() != wantSize
+	if needsWrite {
+		if wErr := writeAtomic0600(cleanPath, plain); wErr != nil {
+			if entry.refCount == 0 {
+				t.mu.Lock()
+				delete(t.entries, cleanPath)
+				entry.evicted = true
+				t.mu.Unlock()
+			}
+			entry.mu.Unlock()
+			return nil, wErr
+		}
+	}
+	entry.wantSHA = wantSHA
+	entry.size = wantSize
+	entry.refCount++
+	entry.mu.Unlock()
+
+	var once sync.Once
+	var cleanupErr error
+	cleanup := func() error {
+		once.Do(func() {
+			sErr := secret.Close()
+			var fErr error
+			entry.mu.Lock()
+			entry.refCount--
+			if entry.refCount <= 0 {
+				entry.refCount = 0
+				fErr = ZeroizeAndRemoveFile(cleanPath)
+				t.mu.Lock()
+				delete(t.entries, cleanPath)
+				entry.evicted = true
+				t.mu.Unlock()
+			}
+			entry.mu.Unlock()
+			cleanupErr = errors.Join(fErr, sErr)
+		})
+		return cleanupErr
+	}
+	return cleanup, nil
+}
+
+// ActiveLeasePaths returns the number of shared paths currently holding active leases (refCount > 0).
+func (t *SharedStagedFileTable) ActiveLeasePaths() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
+}
+
+// StageSharedDecryptedFile acquires a reference-counted lease on path in the process-wide shared secret table.
+func StageSharedDecryptedFile(path string, secret *EphemeralSecretBuffer) (func() error, error) {
+	return defaultSharedStagedFiles.Acquire(path, secret)
 }
 
 // TaskAccessACL defines least-privilege access control for one task's private LoRA / voice_prompt

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -264,5 +266,74 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	}
 	if p2pFirstClient.ActivePrivateLoRACount() != 0 {
 		t.Fatalf("expected 0 active private LoRA buffers after Close()")
+	}
+}
+
+func TestSharedStagedFileTableConcurrentLeaseRefCountAndZeroization(t *testing.T) {
+	var table SharedStagedFileTable
+	sharedPath := filepath.Join(t.TempDir(), "loras", strings.Repeat("ab", 32)+".safetensors")
+	plain := bytes.Repeat([]byte{0x4D, 0x91, 0xE7, 0x3C, 0xA5, 0x5A, 0xF0, 0x19}, 512)
+	wantSHA := sha256.Sum256(plain)
+
+	const workers = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var enoentCount, zeroReadCount, mismatchCount atomic.Int64
+
+	for i := 0; i < workers; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			bufCopy := append([]byte(nil), plain...)
+			secret := &EphemeralSecretBuffer{buf: bufCopy, rawRef: bufCopy}
+			release, err := table.Acquire(sharedPath, secret)
+			if err != nil {
+				t.Errorf("worker %d Acquire: %v", idx, err)
+				return
+			}
+			defer func() {
+				if rErr := release(); rErr != nil {
+					t.Errorf("worker %d release: %v", idx, rErr)
+				}
+			}()
+
+			// Half of the goroutines finish immediately (triggering release()),
+			// while the other half wait 25ms and then read sharedPath from disk.
+			if idx%2 == 1 {
+				time.Sleep(25 * time.Millisecond)
+			}
+			diskBytes, rErr := os.ReadFile(sharedPath)
+			if rErr != nil {
+				if errors.Is(rErr, os.ErrNotExist) {
+					enoentCount.Add(1)
+				}
+				t.Errorf("worker %d ReadFile: %v", idx, rErr)
+				return
+			}
+			if len(diskBytes) > 0 && allZero(diskBytes) {
+				zeroReadCount.Add(1)
+				t.Errorf("worker %d read all-zero zeroized file while lease still active!", idx)
+				return
+			}
+			if sha256.Sum256(diskBytes) != wantSHA {
+				mismatchCount.Add(1)
+				t.Errorf("worker %d SHA-256 mismatch on leased file", idx)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if enoentCount.Load() != 0 || zeroReadCount.Load() != 0 || mismatchCount.Load() != 0 {
+		t.Fatalf("concurrent lease violations: enoent=%d zero=%d mismatch=%d",
+			enoentCount.Load(), zeroReadCount.Load(), mismatchCount.Load())
+	}
+	if table.ActiveLeasePaths() != 0 {
+		t.Fatalf("ActiveLeasePaths = %d, want 0", table.ActiveLeasePaths())
+	}
+	if _, err := os.Stat(sharedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sharedPath still exists after all leases released: %v", err)
 	}
 }

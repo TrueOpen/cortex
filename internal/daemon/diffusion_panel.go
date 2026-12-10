@@ -237,16 +237,27 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 	}
 
 	spoolBase := strings.TrimSpace(p.source.SpoolDir)
-	createdTempBase := false
-	if spoolBase == "" {
-		tmpBase, tErr := os.MkdirTemp("", "cortex-panel-cas-*")
-		if tErr != nil {
-			return "", "", nil, false, tErr
+	if spoolBase != "" {
+		if err := os.MkdirAll(spoolBase, 0o700); err != nil {
+			return "", "", nil, false, err
 		}
-		spoolBase = tmpBase
-		createdTempBase = true
 	}
-	taskRoot := filepath.Join(spoolBase, request.RequestID)
+	var taskRoot string
+	ensureTaskRoot := func() (string, error) {
+		if taskRoot != "" {
+			return taskRoot, nil
+		}
+		dir, tErr := os.MkdirTemp(spoolBase, "panel-"+request.RequestID+"-")
+		if tErr != nil {
+			return "", tErr
+		}
+		if cErr := os.Chmod(dir, 0o700); cErr != nil {
+			_ = os.RemoveAll(dir)
+			return "", cErr
+		}
+		taskRoot = dir
+		return taskRoot, nil
+	}
 
 	var cleanups []func() error
 	var once sync.Once
@@ -259,9 +270,10 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 					errs = append(errs, cErr)
 				}
 			}
-			_ = os.RemoveAll(taskRoot)
-			if createdTempBase {
-				_ = os.RemoveAll(spoolBase)
+			if taskRoot != "" {
+				if rErr := os.RemoveAll(taskRoot); rErr != nil {
+					errs = append(errs, rErr)
+				}
 			}
 			cleanErr = errors.Join(errs...)
 		})
@@ -292,14 +304,19 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			unavail, e := classifyPanelCASErr(fErr)
 			return "", "", releaseAll, unavail, e
 		}
-		stagePath := filepath.Join(taskRoot, "cas", "voice", request.Speech.VoicePromptSHA256)
+		rootDir, dErr := ensureTaskRoot()
+		if dErr != nil {
+			_ = secret.Close()
+			return "", "", releaseAll, false, dErr
+		}
+		stagePath := filepath.Join(rootDir, "cas", "voice", request.Speech.VoicePromptSHA256)
 		stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
 		if sErr != nil {
 			_ = secret.Close()
 			return "", "", releaseAll, false, sErr
 		}
 		cleanups = append(cleanups, stageClean)
-		casDir = taskRoot
+		casDir = rootDir
 	}
 
 	if needsAudio {
@@ -316,14 +333,19 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			unavail, e := classifyPanelCASErr(fErr)
 			return "", "", releaseAll, unavail, e
 		}
-		stagePath := filepath.Join(taskRoot, "cas", "audio-in", request.Transcribe.AudioSHA256)
+		rootDir, dErr := ensureTaskRoot()
+		if dErr != nil {
+			_ = secret.Close()
+			return "", "", releaseAll, false, dErr
+		}
+		stagePath := filepath.Join(rootDir, "cas", "audio-in", request.Transcribe.AudioSHA256)
 		stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
 		if sErr != nil {
 			_ = secret.Close()
 			return "", "", releaseAll, false, sErr
 		}
 		cleanups = append(cleanups, stageClean)
-		casDir = taskRoot
+		casDir = rootDir
 	}
 
 	if needsLoRA {
@@ -343,7 +365,7 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			}
 			return "", "", releaseAll, false, keyErr
 		}
-		privateLoraDir := filepath.Join(taskRoot, "lora")
+		var privateLoraDir string
 		stagedCount := 0
 		for _, lora := range request.Loras {
 			casKey, cred, rErr := p.source.MediaCAS.ResolveAuthAndKey(casclient.RolePanelVerifier, taskIDBytes, p.source.CASKey, p.source.CASCredential)
@@ -371,6 +393,12 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 				_ = secret.Close()
 				return "", "", releaseAll, true, nil
 			}
+			rootDir, dErr := ensureTaskRoot()
+			if dErr != nil {
+				_ = secret.Close()
+				return "", "", releaseAll, false, dErr
+			}
+			privateLoraDir = filepath.Join(rootDir, "lora")
 			stagePath := filepath.Join(privateLoraDir, imgvid.LoraFileName(lora.SHA256))
 			stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
 			if sErr != nil {

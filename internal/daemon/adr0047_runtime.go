@@ -284,6 +284,7 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		MaxVoicePromptBytes:  cfg.ADR0047.MediaCAS.MaxVoicePromptBytes,
 		MaxAudioInputBytes:   cfg.ADR0047.MediaCAS.MaxAudioInputBytes,
 		ChainID:              chainID,
+		SpoolDir:             strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir),
 		DefaultDigestSigner: func(ctx context.Context, digest [32]byte) ([]byte, []byte, error) {
 			_, pubHex := rt.WorkloadIdentity()
 			pubBytes, decErr := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(pubHex), "0x"))
