@@ -230,6 +230,9 @@ func (r *SegmentRingBuffer) Close() error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for r.hasSpillingSlotLocked() {
+		r.spillCond.Wait()
+	}
 	for d, sl := range r.slots {
 		r.zeroizeAndDeleteSlotLocked(d, sl)
 	}
@@ -578,6 +581,15 @@ func (r *SegmentRingBuffer) WaitSpillIdle(ctx context.Context) error {
 	}
 }
 
+func (r *SegmentRingBuffer) hasSpillingSlotLocked() bool {
+	for _, sl := range r.slots {
+		if sl.spilling {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *SegmentRingBuffer) shouldAsyncSpillLocked() bool {
 	if r.cfg.SpoolDir == "" || r.cfg.MaxNVMeSpoolBytes == 0 || r.closed {
 		return false
@@ -656,6 +668,8 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 	}
 
 	target.spilling = true
+	reservedBytes := target.payloadBytes
+	r.usedNVMe += reservedBytes
 	nonce := target.nonce
 	ctCopy := make([]byte, len(target.ciphertext))
 	copy(ctCopy, target.ciphertext)
@@ -672,8 +686,22 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 	r.spillCond.Broadcast()
 
 	if writeErr != nil {
+		if r.usedNVMe >= reservedBytes {
+			r.usedNVMe -= reservedBytes
+		} else {
+			r.usedNVMe = 0
+		}
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("segmentring: spill to nvme %s: %w", finalPath, writeErr)
+	}
+	if _, stillPresent := r.slots[target.digest]; !stillPresent {
+		if r.usedNVMe >= reservedBytes {
+			r.usedNVMe -= reservedBytes
+		} else {
+			r.usedNVMe = 0
+		}
+		_ = os.Remove(finalPath)
+		return nil
 	}
 	// Deterministically wipe in-RAM ciphertext now that encrypted NVMe spool holds it.
 	Zeroize(target.ciphertext)
@@ -685,7 +713,6 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 	} else {
 		r.usedRAM = 0
 	}
-	r.usedNVMe += target.payloadBytes
 	r.totalSpilled++
 	r.updateWatermarksLocked()
 	return nil

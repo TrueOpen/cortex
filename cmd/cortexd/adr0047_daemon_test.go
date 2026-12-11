@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
-	"github.com/TrueOpen/cortex/internal/worker"
 	"github.com/TrueOpen/wire/dispatch"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
@@ -98,7 +96,7 @@ func TestCortexdStartupAndSelfTestRejectFP8KVCacheAndDishonestModelAlias(t *test
 	}
 }
 
-func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
+func TestHealthServerPredispatchStreamRemoved(t *testing.T) {
 	nexusPriv, _ := secp256k1.GeneratePrivateKey()
 	tmpDir := t.TempDir()
 	cfg := config.Config{
@@ -141,7 +139,8 @@ func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
 		t.Fatalf("expected /healthz 200, got %d", hResp.StatusCode)
 	}
 
-	// 2. POST /v1/predispatch/stream flushes X-TrueOpen-Stream-Accepted: 1 and emits segments into SegmentRingBuffer!
+	// 2. POST /v1/predispatch/stream MUST return 404 Not Found and NEVER engage AdmissionBrake
+	// or reserve tokens / emit synthetic segments (C-S1 & C-F1 Option (a)).
 	ticket := dispatch.PreDispatchTicket{
 		ChainID:            cfg.ChainID,
 		SessionID:          sha256.Sum256([]byte("cortexd-http-sess")),
@@ -150,7 +149,7 @@ func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
 		WorkerOperator:     cfg.LocalIdentity.OperatorAddress,
 		TicketSeq:          9,
 		MaxFeeMicro:        10_000,
-		MaxAuditWorkTokens: 256,
+		MaxAuditWorkTokens: 999_999_999,
 		IssuedHeight:       50,
 		ExpiryHeight:       150,
 		InputPromptHash:    sha256.Sum256([]byte("prompt")),
@@ -162,25 +161,26 @@ func TestCortexdHTTPMuxServesHealthAndPreDispatchStreamAcceptor(t *testing.T) {
 		"ticket":               ticket,
 		"nexus_pubkey_hex":     hex.EncodeToString(nexusPriv.PubKey().SerializeCompressed()),
 		"current_height":       100,
-		"synthetic_step_count": 3,
+		"synthetic_step_count": 32,
 		"finalize_eos":         true,
 	})
 	resp, err := http.Post(srv.URL+"/v1/predispatch/stream", "application/json", bytes.NewReader(reqBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected /v1/predispatch/stream 200, got %d", resp.StatusCode)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected POST /v1/predispatch/stream 404 Not Found, got %d", resp.StatusCode)
 	}
-	if resp.Header.Get(worker.HeaderStreamAccepted) != "1" {
-		t.Fatalf("expected X-TrueOpen-Stream-Accepted: 1 on cortexd HTTP response")
+	if rt.KVMirror.InFlight.AdmissionBrakeActive() || rt.SegmentRing.AdmissionBrakeActive() {
+		t.Fatal("CRITICAL: /v1/predispatch/stream engaged AdmissionBrake on Worker!")
 	}
-	if _, err := io.ReadAll(resp.Body); err != nil {
-		t.Fatalf("read stream response body: %v", err)
+	if rt.SegmentRing.Stats().UnresolvedSegments != 0 || rt.KVMirror.InFlight.Stats().ReservedOrPinnedTokens != 0 {
+		t.Fatalf("expected 0 segments and 0 reserved tokens, got seg=%+v kv=%+v",
+			rt.SegmentRing.Stats(), rt.KVMirror.InFlight.Stats())
 	}
-	if rt.SegmentRing.Stats().UnresolvedSegments != 1 {
-		t.Fatalf("expected 1 committed EOS segment in rt.SegmentRing, got %+v", rt.SegmentRing.Stats())
+	if err := rt.CapabilityGate.CanHandraiseOrAccept(100, rt.ProfileSpecFor("m1", 1)); err != nil {
+		t.Fatalf("expected Worker handraise gate clear after rejected /v1/predispatch/stream, got %v", err)
 	}
 }
 

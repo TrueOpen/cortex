@@ -25,7 +25,10 @@ const (
 	HeaderRelayPubKey    = "X-TrueOpen-Peer-Pubkey"
 	HeaderRelaySignature = "X-TrueOpen-Peer-Signature"
 
-	MaxOpeningEnvelopeBytes = 512 << 20 // 512 MiB upper safety cap
+	MaxOpeningEnvelopeBytes      = 512 << 20 // 512 MiB upper safety cap
+	EnvelopeHeaderWireBytes      = 437
+	DefaultMaxStoredRelayRecords = 256
+	DefaultMaxStoredRelayBytes   = 512 << 20
 )
 
 // StoredRelayRecord holds one verified KeyCommittingOpeningEnvelope and its authorized H+2 peer pubkeys.
@@ -93,9 +96,14 @@ type RelayCustodyServer struct {
 	PrivKey    *secp256k1.PrivateKey
 	// CheckOpeningOnly is an optional <0.5s pure-CPU opening syntax/Merkle check hook.
 	CheckOpeningOnly func(segmentDigest [32]byte, plaintext []byte) error
+	// MaxStoredRecords and MaxStoredBytes bound custody memory usage (0 uses safe defaults).
+	MaxStoredRecords int
+	MaxStoredBytes   uint64
 
-	mu      sync.RWMutex
-	records map[[32]byte]*StoredRelayRecord
+	mu          sync.RWMutex
+	records     map[[32]byte]*StoredRelayRecord
+	fifo        [][32]byte
+	storedBytes uint64
 }
 
 // NewRelayCustodyServer constructs an H+2 party custody & relay_peers HTTP handler.
@@ -104,11 +112,66 @@ func NewRelayCustodyServer(chainID string, partyIndex int, privKey *secp256k1.Pr
 		return nil, fmt.Errorf("openingda: invalid RelayCustodyServer parameters")
 	}
 	return &RelayCustodyServer{
-		ChainID:    chainID,
-		PartyIndex: partyIndex,
-		PrivKey:    privKey,
-		records:    make(map[[32]byte]*StoredRelayRecord),
+		ChainID:          chainID,
+		PartyIndex:       partyIndex,
+		PrivKey:          privKey,
+		MaxStoredRecords: DefaultMaxStoredRelayRecords,
+		MaxStoredBytes:   DefaultMaxStoredRelayBytes,
+		records:          make(map[[32]byte]*StoredRelayRecord),
 	}, nil
+}
+
+func (s *RelayCustodyServer) maxRecordsLimit() int {
+	if s.MaxStoredRecords > 0 {
+		return s.MaxStoredRecords
+	}
+	return DefaultMaxStoredRelayRecords
+}
+
+func (s *RelayCustodyServer) maxBytesLimit() uint64 {
+	if s.MaxStoredBytes > 0 {
+		return s.MaxStoredBytes
+	}
+	return DefaultMaxStoredRelayBytes
+}
+
+func (s *RelayCustodyServer) evictOldestLocked() bool {
+	for len(s.fifo) > 0 {
+		oldest := s.fifo[0]
+		s.fifo = s.fifo[1:]
+		rec, ok := s.records[oldest]
+		if !ok {
+			continue
+		}
+		ctLen := uint64(len(rec.Envelope.Ciphertext))
+		segmentring.Zeroize(rec.Envelope.Ciphertext)
+		rec.Envelope.Ciphertext = nil
+		if s.storedBytes >= ctLen {
+			s.storedBytes -= ctLen
+		} else {
+			s.storedBytes = 0
+		}
+		delete(s.records, oldest)
+		return true
+	}
+	return false
+}
+
+func (s *RelayCustodyServer) enforceStoreCapacityLocked(incomingBytes uint64) {
+	maxRecs := s.maxRecordsLimit()
+	maxBytes := s.maxBytesLimit()
+	for len(s.records) > maxRecs || (len(s.records) > 0 && s.storedBytes > maxBytes) || (incomingBytes > 0 && len(s.records) > 0 && s.storedBytes+incomingBytes > maxBytes) {
+		if !s.evictOldestLocked() {
+			break
+		}
+	}
+}
+
+// StoredRecordCount returns the current number of custody records held in memory.
+func (s *RelayCustodyServer) StoredRecordCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.records)
 }
 
 // AuthorizeSegmentPeers pre-registers the H+2 VRF-selected 5-party pubkeys (plus optional Worker pubkey)
@@ -132,6 +195,8 @@ func (s *RelayCustodyServer) AuthorizeSegmentPeers(taskID, segDigest [32]byte, f
 			TaskID:       taskID,
 			AllowedPeers: peers,
 		}
+		s.fifo = append(s.fifo, segDigest)
+		s.enforceStoreCapacityLocked(0)
 	} else {
 		rec.TaskID = taskID
 		rec.AllowedPeers = peers
@@ -179,7 +244,19 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 	copy(envCopy.Ciphertext, env.Ciphertext)
 
 	s.mu.Lock()
+	newBytes := uint64(len(envCopy.Ciphertext))
 	rec, exists := s.records[env.SegmentDigest]
+	if exists {
+		prevLen := uint64(len(rec.Envelope.Ciphertext))
+		if s.storedBytes >= prevLen {
+			s.storedBytes -= prevLen
+		} else {
+			s.storedBytes = 0
+		}
+		segmentring.Zeroize(rec.Envelope.Ciphertext)
+	}
+	s.enforceStoreCapacityLocked(newBytes)
+	rec, exists = s.records[env.SegmentDigest]
 	if !exists {
 		s.records[env.SegmentDigest] = &StoredRelayRecord{
 			ChainID:      s.ChainID,
@@ -187,6 +264,7 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 			Envelope:     envCopy,
 			AllowedPeers: allowedPeers,
 		}
+		s.fifo = append(s.fifo, env.SegmentDigest)
 	} else {
 		rec.TaskID = taskID
 		rec.Envelope = envCopy
@@ -194,6 +272,8 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 			rec.AllowedPeers = allowedPeers
 		}
 	}
+	s.storedBytes += newBytes
+	s.enforceStoreCapacityLocked(0)
 	s.mu.Unlock()
 
 	if s.PartyIndex >= dispatch.PartyIndexVerifier1 {
@@ -249,30 +329,55 @@ func (s *RelayCustodyServer) handlePush(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	taskHex := r.Header.Get(HeaderRelayTaskID)
-	pubHex := r.Header.Get(HeaderRelayPubKey)
-	sigHex := r.Header.Get(HeaderRelaySignature)
+	if chainHdr := strings.TrimSpace(r.Header.Get(HeaderRelayChainID)); chainHdr != "" && chainHdr != s.ChainID {
+		http.Error(w, "chain_id mismatch", http.StatusForbidden)
+		return
+	}
+	taskHex := strings.TrimSpace(r.Header.Get(HeaderRelayTaskID))
+	pubHex := strings.TrimSpace(r.Header.Get(HeaderRelayPubKey))
+	sigHex := strings.TrimSpace(r.Header.Get(HeaderRelaySignature))
 	taskRaw, err1 := hex.DecodeString(taskHex)
 	senderPub, err2 := hex.DecodeString(pubHex)
 	senderSig, err3 := hex.DecodeString(sigHex)
 	if err1 != nil || len(taskRaw) != 32 || err2 != nil || len(senderPub) != 33 || err3 != nil || len(senderSig) != 64 {
-		http.Error(w, "invalid auth headers", http.StatusBadRequest)
+		http.Error(w, "invalid auth headers", http.StatusUnauthorized)
 		return
 	}
 	var taskID [32]byte
 	copy(taskID[:], taskRaw)
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, MaxOpeningEnvelopeBytes))
-	if err != nil || len(body) < 437 {
-		http.Error(w, "invalid envelope body", http.StatusBadRequest)
+	// Enforce strict MaxBytesReader BEFORE reading anything from the network stream (C-S3).
+	maxWireTotal := int64(s.maxBytesLimit()) + EnvelopeHeaderWireBytes
+	if maxWireTotal > int64(MaxOpeningEnvelopeBytes)+EnvelopeHeaderWireBytes {
+		maxWireTotal = int64(MaxOpeningEnvelopeBytes) + EnvelopeHeaderWireBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxWireTotal)
+
+	// Read ONLY the fixed 437-byte header first so we authenticate the sender and verify the
+	// cryptographic signature BEFORE allocating or reading any ciphertext bytes into RAM (C-S3)!
+	var hdrBuf [EnvelopeHeaderWireBytes]byte
+	if _, err := io.ReadFull(r.Body, hdrBuf[:]); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "envelope exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid envelope header", http.StatusBadRequest)
 		return
 	}
-	env, ctLen, err := UnmarshalEnvelopeHeader(body[:437])
-	if err != nil || uint64(len(body)-437) != ctLen {
+	env, ctLen, err := UnmarshalEnvelopeHeader(hdrBuf[:])
+	if err != nil {
 		http.Error(w, "malformed envelope framing", http.StatusBadRequest)
 		return
 	}
-	env.Ciphertext = body[437:]
+	maxAllowedCT := s.maxBytesLimit()
+	if maxAllowedCT > MaxOpeningEnvelopeBytes {
+		maxAllowedCT = MaxOpeningEnvelopeBytes
+	}
+	if ctLen > maxAllowedCT {
+		http.Error(w, "envelope ciphertext exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	s.mu.RLock()
 	rec := s.records[env.SegmentDigest]
@@ -291,6 +396,24 @@ func (s *RelayCustodyServer) handlePush(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "bad sender signature", http.StatusForbidden)
 		return
 	}
+
+	// Sender is authenticated and signature verified! Now read exact ctLen under strict MaxBytesReader.
+	ctReader := http.MaxBytesReader(w, r.Body, int64(ctLen))
+	ctBody, err := io.ReadAll(ctReader)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "envelope body exceeds declared ciphertext length", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "read envelope body failed", http.StatusBadRequest)
+		return
+	}
+	if uint64(len(ctBody)) != ctLen {
+		http.Error(w, "truncated envelope body", http.StatusBadRequest)
+		return
+	}
+	env.Ciphertext = ctBody
 
 	vote, ack, err := s.IngestAndVerifyEnvelope(taskID, env, allowed)
 	w.Header().Set("Content-Type", "application/json")

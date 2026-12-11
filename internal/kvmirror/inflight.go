@@ -266,7 +266,9 @@ func (r *InFlightKVRing) AdmitStream(streamID [32]byte, worstCaseWindowTokens ui
 	}
 	nextAlloc, err := dispatch.CheckedAddUint64(r.allocatedTokenSlots, worstCaseWindowTokens)
 	if err != nil || nextAlloc > r.maxTokens {
-		r.setBrakeLocked(true)
+		// Only keep AdmissionBrake engaged when existing admitted streams occupy 100% of capacity;
+		// a rejected oversized admission check must never leave a sticky permanent brake on an idle ring (C-S1).
+		r.setBrakeLocked(r.allocatedTokenSlots >= r.maxTokens)
 		return ErrInFlightKVAdmissionBrake
 	}
 	r.allocatedTokenSlots = nextAlloc

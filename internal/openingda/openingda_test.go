@@ -240,3 +240,138 @@ func TestUnstakedPanelVoteForgeryRejected(t *testing.T) {
 	}
 	_ = http.StatusOK
 }
+
+type failIfBodyReadPastHeaderReader struct {
+	hdr      []byte
+	offset   int
+	readPast atomic.Bool
+}
+
+func (f *failIfBodyReadPastHeaderReader) Read(p []byte) (int, error) {
+	if f.offset < len(f.hdr) {
+		n := copy(p, f.hdr[f.offset:])
+		f.offset += n
+		return n, nil
+	}
+	f.readPast.Store(true)
+	return len(p), nil
+}
+
+func TestOpeningDAPushAuthenticatesBeforeReadingCiphertextAndBoundsStoreCapacity(t *testing.T) {
+	const chainID = "trueopen-devnet-1"
+	workerPriv, _ := secp256k1.GeneratePrivateKey()
+	workerPub := workerPriv.PubKey().SerializeCompressed()
+	roguePriv, _ := secp256k1.GeneratePrivateKey()
+	roguePub := roguePriv.PubKey().SerializeCompressed()
+
+	var partyPrivs [dispatch.FivePartyCount]*secp256k1.PrivateKey
+	var partyPubs [dispatch.FivePartyCount][]byte
+	for i := 0; i < dispatch.FivePartyCount; i++ {
+		partyPrivs[i], _ = secp256k1.GeneratePrivateKey()
+		partyPubs[i] = partyPrivs[i].PubKey().SerializeCompressed()
+	}
+
+	srv, err := NewRelayCustodyServer(chainID, dispatch.PartyIndexVerifier1, partyPrivs[dispatch.PartyIndexVerifier1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.MaxStoredRecords = 3
+	srv.MaxStoredBytes = 4096
+
+	taskID := sha256.Sum256([]byte("c-s3-auth-task"))
+	segDigest := sha256.Sum256([]byte("c-s3-auth-seg"))
+	srv.AuthorizeSegmentPeers(taskID, segDigest, partyPubs, workerPub)
+
+	env, err := SealSampledSegmentOpening(SampledOpeningJob{
+		ChainID:       chainID,
+		TaskID:        taskID,
+		SegmentDigest: segDigest,
+		FivePartyPubs: partyPubs,
+		OpeningBlob:   bytes.Repeat([]byte("A"), 512),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := MarshalEnvelopeHeader(env)
+
+	// 1. Rogue sender push MUST be rejected with 403 Forbidden BEFORE reading past the 437B header!
+	bodyTracker := &failIfBodyReadPastHeaderReader{hdr: hdr}
+	rogueDig := openingPushSigningDigest(chainID, taskID, env.SegmentDigest, env.CiphertextSHA256, env.KCTag, roguePub)
+	rogueSig := dispatch.SignDigest(roguePriv, rogueDig)
+	req := httptest.NewRequest(http.MethodPost, "/v1/openingda/push", bodyTracker)
+	req.Header.Set(HeaderRelayChainID, chainID)
+	req.Header.Set(HeaderRelayTaskID, hex.EncodeToString(taskID[:]))
+	req.Header.Set(HeaderRelayPubKey, hex.EncodeToString(roguePub))
+	req.Header.Set(HeaderRelaySignature, hex.EncodeToString(rogueSig))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for unauthorized sender, got %d", rec.Code)
+	}
+	if bodyTracker.readPast.Load() {
+		t.Fatal("CRITICAL C-S3: handlePush read ciphertext body bytes from unauthorized sender!")
+	}
+
+	// 2. Authorized pubkey with forged signature MUST be rejected with 403 BEFORE reading ciphertext!
+	badSigTracker := &failIfBodyReadPastHeaderReader{hdr: hdr}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/openingda/push", badSigTracker)
+	req2.Header.Set(HeaderRelayChainID, chainID)
+	req2.Header.Set(HeaderRelayTaskID, hex.EncodeToString(taskID[:]))
+	req2.Header.Set(HeaderRelayPubKey, hex.EncodeToString(workerPub))
+	req2.Header.Set(HeaderRelaySignature, hex.EncodeToString(rogueSig))
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden || badSigTracker.readPast.Load() {
+		t.Fatalf("expected 403 without reading ciphertext on forged signature, code=%d readPast=%v",
+			rec2.Code, badSigTracker.readPast.Load())
+	}
+
+	// 3. Oversized body exceeding MaxStoredBytes / MaxBytesReader MUST be rejected with 413!
+	bigEnv, err := SealSampledSegmentOpening(SampledOpeningJob{
+		ChainID:       chainID,
+		TaskID:        taskID,
+		SegmentDigest: segDigest,
+		FivePartyPubs: partyPubs,
+		OpeningBlob:   bytes.Repeat([]byte("B"), 8192), // > srv.MaxStoredBytes (4096)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigHdr := MarshalEnvelopeHeader(bigEnv)
+	bigTracker := &failIfBodyReadPastHeaderReader{hdr: bigHdr}
+	wDig := openingPushSigningDigest(chainID, taskID, bigEnv.SegmentDigest, bigEnv.CiphertextSHA256, bigEnv.KCTag, workerPub)
+	wSig := dispatch.SignDigest(workerPriv, wDig)
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/openingda/push", bigTracker)
+	req3.Header.Set(HeaderRelayChainID, chainID)
+	req3.Header.Set(HeaderRelayTaskID, hex.EncodeToString(taskID[:]))
+	req3.Header.Set(HeaderRelayPubKey, hex.EncodeToString(workerPub))
+	req3.Header.Set(HeaderRelaySignature, hex.EncodeToString(wSig))
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusRequestEntityTooLarge || bigTracker.readPast.Load() {
+		t.Fatalf("expected 413 Request Entity Too Large before reading ciphertext, got code=%d readPast=%v",
+			rec3.Code, bigTracker.readPast.Load())
+	}
+
+	// 4. Verify bounded store capacity (MaxStoredRecords = 3) evicts oldest custody records.
+	for i := 0; i < 6; i++ {
+		sd := sha256.Sum256([]byte{byte(i), 0x99})
+		srv.AuthorizeSegmentPeers(taskID, sd, partyPubs, workerPub)
+		e, err := SealSampledSegmentOpening(SampledOpeningJob{
+			ChainID:       chainID,
+			TaskID:        taskID,
+			SegmentDigest: sd,
+			FivePartyPubs: partyPubs,
+			OpeningBlob:   bytes.Repeat([]byte{byte(i + 1)}, 256),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := srv.IngestAndVerifyEnvelope(taskID, e, [][]byte{workerPub}); err != nil {
+			t.Fatalf("IngestAndVerifyEnvelope(%d): %v", i, err)
+		}
+	}
+	if got := srv.StoredRecordCount(); got > 3 {
+		t.Fatalf("StoredRecordCount = %d, expected bounded <= 3", got)
+	}
+}

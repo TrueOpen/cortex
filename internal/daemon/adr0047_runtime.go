@@ -3,13 +3,10 @@ package daemon
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -568,14 +565,26 @@ func (r *Runtime) ExecutePreDispatchStream(
 		return r.KVMirror.InFlight.RegisterSegment(accepted.StreamID, hdr.Digest(), hdr.StartTokenPos, hdr.EndTokenPos)
 	}
 
+	abortOrFinish := func() {
+		if len(segBuilder.EmittedHeaders()) == 0 {
+			_ = accepted.AbortBeforeSegments()
+		} else {
+			_ = accepted.MarkDone()
+		}
+	}
+
 	for idx, st := range steps {
+		if err := ctx.Err(); err != nil {
+			abortOrFinish()
+			return nil, err
+		}
 		kvSlice := st.KVBF16
 		if len(kvSlice) == 0 {
 			kvSlice = make([]byte, kvBytesPerTok)
 		}
 		mmrRoot, err := r.KVMirror.InFlight.AppendToken(accepted.StreamID, uint32(idx), kvSlice, st.KVCommitment)
 		if err != nil {
-			_ = accepted.AbortBeforeSegments()
+			abortOrFinish()
 			return nil, err
 		}
 		now := st.StepTime
@@ -598,10 +607,12 @@ func (r *Runtime) ExecutePreDispatchStream(
 		if isLastEOS {
 			emitted, err := segBuilder.FinalizeEOS(&stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			for _, seg := range emitted {
 				if err := registerEmitted(seg.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
@@ -610,20 +621,24 @@ func (r *Runtime) ExecutePreDispatchStream(
 		if st.IsPrefill {
 			em, err := segBuilder.PushPrefillStep(stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			if em != nil {
 				if err := registerEmitted(em.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
 		} else {
 			emitted, err := segBuilder.PushDecodeStep(stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			for _, seg := range emitted {
 				if err := registerEmitted(seg.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
@@ -635,10 +650,12 @@ func (r *Runtime) ExecutePreDispatchStream(
 	if finalizeEOS && (len(headersSoFar) == 0 || !headersSoFar[len(headersSoFar)-1].HasEOS) {
 		emitted, err := segBuilder.FinalizeEOS(nil, time.Now(), acceptReq.CurrentHeight)
 		if err != nil {
+			abortOrFinish()
 			return nil, err
 		}
 		for _, seg := range emitted {
 			if err := registerEmitted(seg.Header); err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 		}
@@ -695,6 +712,24 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 		return nil, nil
 	}
 
+	r.adr0047Mu.RLock()
+	relaySrv := r.RelayCustody
+	panelTarget := outcome.PanelTarget
+	if panelTarget == nil {
+		panelTarget = r.openingPanelTarget
+	}
+	proverTarget := outcome.ProverTarget
+	if proverTarget == nil {
+		proverTarget = r.openingProverTarget
+	}
+	r.adr0047Mu.RUnlock()
+
+	// Pre-authorize H+2 peers on RelayCustodyServer BEFORE ExtractSampledOpening so non-worker
+	// Panel Verifier / Prover custody nodes accept cross-node OpeningDA pushes (C-F2).
+	if relaySrv != nil && outcome.TaskID != zero {
+		relaySrv.AuthorizeSegmentPeers(outcome.TaskID, outcome.SegmentDigest, outcome.FivePartyPubs, outcome.WorkerPubKey)
+	}
+
 	sampledOpening, err := r.SegmentRing.ExtractSampledOpening(outcome.SegmentDigest, outcome.DrawHeight)
 	if err != nil {
 		return nil, err
@@ -713,18 +748,6 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 	}
 	defer segmentring.Zeroize(slpopnBlob)
 
-	r.adr0047Mu.RLock()
-	relaySrv := r.RelayCustody
-	panelTarget := outcome.PanelTarget
-	if panelTarget == nil {
-		panelTarget = r.openingPanelTarget
-	}
-	proverTarget := outcome.ProverTarget
-	if proverTarget == nil {
-		proverTarget = r.openingProverTarget
-	}
-	r.adr0047Mu.RUnlock()
-
 	taskID := outcome.TaskID
 	if taskID == zero {
 		taskID = sampledOpening.Header.TaskID
@@ -733,7 +756,7 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 		relaySrv.AuthorizeSegmentPeers(taskID, outcome.SegmentDigest, outcome.FivePartyPubs, outcome.WorkerPubKey)
 	}
 	if panelTarget == nil {
-		return nil, fmt.Errorf("daemon: sampled segment %x requires OpeningDA PanelPushTarget", outcome.SegmentDigest)
+		return nil, errMissingOpeningDAPanelTarget
 	}
 
 	chainID := strings.TrimSpace(r.cfg.ChainID)
@@ -769,6 +792,8 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 	return &distRes, nil
 }
 
+var errMissingOpeningDAPanelTarget = errors.New("daemon: sampled segment requires OpeningDA PanelPushTarget")
+
 func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainclient.KeeperEvent) error {
 	if r == nil || r.SegmentRing == nil {
 		return nil
@@ -795,6 +820,11 @@ func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainc
 			copy(outcome.StreamID[:], rawStream)
 		}
 	}
+	if workerPubHex := strings.TrimSpace(event.Attributes["worker_pubkey"]); workerPubHex != "" {
+		if rawWPub, err := hex.DecodeString(strings.TrimPrefix(workerPubHex, "0x")); err == nil && len(rawWPub) == 33 {
+			outcome.WorkerPubKey = rawWPub
+		}
+	}
 	if pubsCSV := strings.TrimSpace(event.Attributes["five_party_pubkeys"]); pubsCSV != "" {
 		parts := strings.Split(pubsCSV, ",")
 		if len(parts) == dispatch.FivePartyCount {
@@ -808,8 +838,8 @@ func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainc
 		}
 	}
 	_, err = r.HandleHPlus2SegmentVRFOutcome(ctx, outcome)
-	if errors.Is(err, segmentring.ErrSegmentNotFound) {
-		return nil // segment belonged to another worker node
+	if errors.Is(err, segmentring.ErrSegmentNotFound) || errors.Is(err, errMissingOpeningDAPanelTarget) {
+		return nil // segment belonged to another worker node or OpeningDA push transport is disabled (C-F3)
 	}
 	return err
 }
@@ -921,131 +951,26 @@ func (r *Runtime) ExecutePrivateMultimodalTask(
 	return execFn(ctx, voiceView)
 }
 
-type preDispatchHTTPWireReq struct {
-	Ticket             dispatch.PreDispatchTicket `json:"ticket"`
-	NexusPubKeyHex     string                     `json:"nexus_pubkey_hex"`
-	CurrentHeight      uint64                     `json:"current_height"`
-	Profile            handraise.ProfileSpec      `json:"profile"`
-	TaskIDHex          string                     `json:"task_id_hex,omitempty"`
-	FinalizeEOS        bool                       `json:"finalize_eos,omitempty"`
-	SyntheticStepCount int                        `json:"synthetic_step_count,omitempty"`
-}
-
-// ADR0047HTTPHandler mounts `/v1/predispatch/stream` (PreDispatchStreamAcceptor `<5ms`
-// `X-TrueOpen-Stream-Accepted: 1` ingress) and `/v1/openingda/` (RelayCustodyServer)
-// onto cortexd's HTTP server while delegating all other routes to fallback.
+// ADR0047HTTPHandler mounts `/v1/openingda/` (RelayCustodyServer) onto cortexd's HTTP server
+// while delegating all other routes to fallback. `/v1/predispatch/stream` and its synthetic
+// step harness are intentionally unmounted from the health server (C-S1 / C-F1 Option (a)).
 func (r *Runtime) ADR0047HTTPHandler(fallback http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if r != nil {
-			switch {
-			case req.URL.Path == "/v1/predispatch/stream":
-				r.handlePreDispatchStreamHTTP(w, req)
-				return
-			case strings.HasPrefix(req.URL.Path, "/v1/openingda/"):
-				r.adr0047Mu.RLock()
-				relay := r.RelayCustody
-				r.adr0047Mu.RUnlock()
-				if relay == nil {
-					http.Error(w, "openingda RelayCustodyServer not active on this node", http.StatusServiceUnavailable)
-					return
-				}
-				relay.Handler().ServeHTTP(w, req)
+		if r != nil && strings.HasPrefix(req.URL.Path, "/v1/openingda/") {
+			r.adr0047Mu.RLock()
+			relay := r.RelayCustody
+			r.adr0047Mu.RUnlock()
+			if relay == nil {
+				http.Error(w, "openingda RelayCustodyServer not active on this node", http.StatusServiceUnavailable)
 				return
 			}
+			relay.Handler().ServeHTTP(w, req)
+			return
 		}
 		if fallback != nil {
 			fallback.ServeHTTP(w, req)
 			return
 		}
 		http.NotFound(w, req)
-	})
-}
-
-func (r *Runtime) handlePreDispatchStreamHTTP(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if r == nil || r.StreamAcceptor == nil {
-		http.Error(w, "stream acceptor unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, 4<<20))
-	if err != nil {
-		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	var wireReq preDispatchHTTPWireReq
-	if err := json.Unmarshal(body, &wireReq); err != nil {
-		http.Error(w, "decode request json: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	nexusPub, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(wireReq.NexusPubKeyHex), "0x"))
-	if err != nil || len(nexusPub) != 33 {
-		http.Error(w, "invalid nexus_pubkey_hex", http.StatusBadRequest)
-		return
-	}
-	height := wireReq.CurrentHeight
-	if height == 0 {
-		height = r.ChainTipHeight()
-	}
-	profile := wireReq.Profile
-	if profile.ProfileVersion == 0 {
-		profile = r.ProfileSpecFor(profile.ModelID, 1)
-	}
-	acceptReq := worker.StreamAcceptRequest{
-		Ticket:             wireReq.Ticket,
-		NexusPubCompressed: nexusPub,
-		CurrentHeight:      height,
-		Profile:            profile,
-	}
-
-	if wireReq.SyntheticStepCount <= 0 {
-		accepted, err := r.StreamAcceptor.AcceptAndFlushHeader(req.Context(), w, acceptReq)
-		if err != nil {
-			return
-		}
-		if wireReq.FinalizeEOS {
-			_ = accepted.MarkDone()
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"stream_id":         hex.EncodeToString(accepted.StreamID[:]),
-			"accept_latency_us": accepted.AcceptLatency.Microseconds(),
-		})
-		return
-	}
-
-	var taskID [32]byte
-	if wireReq.TaskIDHex != "" {
-		rawTID, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(wireReq.TaskIDHex), "0x"))
-		if err != nil || len(rawTID) != 32 {
-			http.Error(w, "invalid task_id_hex", http.StatusBadRequest)
-			return
-		}
-		copy(taskID[:], rawTID)
-	} else {
-		taskID = wireReq.Ticket.SessionID
-	}
-	steps := make([]PreDispatchTokenStep, wireReq.SyntheticStepCount)
-	for i := range steps {
-		steps[i] = PreDispatchTokenStep{
-			TokenID:     uint32(100 + i),
-			FeeMicro:    10,
-			BlockHeight: height,
-		}
-	}
-	res, err := r.ExecutePreDispatchStream(req.Context(), w, acceptReq, taskID, steps, wireReq.FinalizeEOS)
-	if err != nil {
-		return
-	}
-	digHexes := make([]string, len(res.SegmentDigests))
-	for i, d := range res.SegmentDigests {
-		digHexes[i] = hex.EncodeToString(d[:])
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"stream_id":         hex.EncodeToString(res.Accepted.StreamID[:]),
-		"accept_latency_us": res.Accepted.AcceptLatency.Microseconds(),
-		"segments":          digHexes,
-		"segment_count":     strconv.Itoa(len(digHexes)),
 	})
 }
