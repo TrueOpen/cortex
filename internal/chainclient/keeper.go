@@ -742,7 +742,7 @@ func (c *KeeperABCIClient) Settlement(ctx context.Context, sessionID, taskID str
 	if row == nil || !bytes.Equal(row.TaskId, key) {
 		return TaskSettlementSnapshot{}, fmt.Errorf("Keeper settlement task identity mismatch")
 	}
-	snapshot := TaskSettlementSnapshot{SessionID: sessionID, TaskID: taskID, SettlementID: hex.EncodeToString(row.SettlementId), Verdict: strings.TrimPrefix(row.Verdict.String(), "TASK_VERDICT_"), SettlementHeight: NewUint64String(row.SettlementHeight), TaskFinalityHeight: NewUint64String(row.TaskFinalityHeight)}
+	snapshot := TaskSettlementSnapshot{SessionID: sessionID, TaskID: taskID, SettlementID: hex.EncodeToString(row.SettlementId), Verdict: NormalizeTaskVerdict(row.Verdict.String()), SettlementHeight: NewUint64String(row.SettlementHeight), TaskFinalityHeight: NewUint64String(row.TaskFinalityHeight)}
 	return snapshot, snapshot.Validate()
 }
 

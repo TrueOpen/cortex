@@ -465,7 +465,9 @@ func (r *Reconciler) authoritativeTaskEvent(ctx context.Context, event chainclie
 	}
 	if event.Type == chainclient.KeeperEventSettleAccepted {
 		if snapshot.CurrentContract && snapshot.Settlement.TaskVerdict == "" {
-			verdict := strings.TrimSpace(event.Attributes["verdict"])
+			// The attribute carries the protobuf enum name; every snapshot
+			// field holds the short form, so normalize before it becomes one.
+			verdict := chainclient.NormalizeTaskVerdict(event.Attributes["verdict"])
 			heightText := strings.TrimSpace(event.Attributes["settlement_height"])
 			height, err := strconv.ParseUint(heightText, 10, 64)
 			if verdict == "" || err != nil || height == 0 {
@@ -503,7 +505,12 @@ func bindAuthoritativeSettlement(event *chainclient.KeeperEvent, settlement chai
 	if verdict == "" || height == 0 {
 		return fmt.Errorf("Keeper settled task snapshot is incomplete")
 	}
-	if announced := strings.TrimSpace(event.Attributes["verdict"]); announced != "" && announced != verdict {
+	// Both sides are normalized to the short form first: the event attribute
+	// spells the verdict "TASK_VERDICT_PASS" and the snapshot spells it "PASS",
+	// and comparing those literally rejects every settled event. What the
+	// comparison is for -- an event that disagrees with the authoritative
+	// snapshot, e.g. PASS against FAIL -- still fails here.
+	if announced := chainclient.NormalizeTaskVerdict(event.Attributes["verdict"]); announced != "" && announced != verdict {
 		return fmt.Errorf("Keeper settlement verdict %q does not match event verdict %q", verdict, announced)
 	}
 	if announced := strings.TrimSpace(event.Attributes["settlement_height"]); announced != "" {

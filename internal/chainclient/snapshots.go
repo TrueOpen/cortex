@@ -687,6 +687,31 @@ type VerifierAssignmentSnapshot struct {
 	Stage3BuilderGraceBlocks          Uint64String      `json:"stage3_builder_grace_blocks"`
 }
 
+// taskVerdictPrefix is the protobuf enum-name prefix of task.v1.TaskVerdict.
+const taskVerdictPrefix = "TASK_VERDICT_"
+
+// NormalizeTaskVerdict reduces either encoding of a task.v1.TaskVerdict to the
+// short form this repository uses internally.
+//
+// The same verdict reaches cortexd spelled two ways. A Keeper snapshot carries
+// the protobuf enum's String(), i.e. the full name "TASK_VERDICT_PASS", and the
+// snapshot constructors strip the prefix so every snapshot field holds "PASS".
+// A chain event attribute (event.Attributes["verdict"]) carries the full name
+// and nothing strips it. Comparing the two literally therefore always fails:
+// before this function existed the prefix was trimmed inline at the two
+// snapshot sites only, and internal/daemon's reconciler compared a snapshot's
+// "PASS" against an event's "TASK_VERDICT_PASS" -- so every EventTaskSettled
+// was quarantined as a verdict mismatch and no settlement was ever recorded
+// locally (~37.8k occurrences per testnet node before the fix).
+//
+// Every value crossing a package boundary as a verdict string goes through
+// here, so the convention has one definition instead of a copied TrimPrefix.
+// Input that is already short, empty, or an unknown value is returned trimmed
+// and otherwise unchanged: this normalizes an encoding, it does not validate.
+func NormalizeTaskVerdict(verdict string) string {
+	return strings.TrimPrefix(strings.TrimSpace(verdict), taskVerdictPrefix)
+}
+
 type SettlementSnapshot struct {
 	TaskVerdict      string       `json:"task_verdict"`
 	SettlementHeight Uint64String `json:"settlement_height"`
