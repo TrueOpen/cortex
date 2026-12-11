@@ -293,8 +293,8 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if cfg.Nexus.DowngradeDescriptorTLS {
 		slog.Info("SECURITY WARNING: " + daemon.UnsafeDescriptorTLSDowngradeMarker + ": a Builder endpoint published as https:// or grpcs:// is dialled in plaintext; task prompts and outputs travel in the clear until the Builder republishes its descriptor")
 	}
-	// Enforce ADR-0047 startup precision iron laws (EnforceLosslessBF16KVCache & ValidateHonestModelMapping)
-	// before booting any runtime or network service.
+	// Run local operator config sanity checks (CheckLocalBF16KVCacheConfig & ValidateLocalModelAliasConfigSanityCheck)
+	// before booting any runtime or network service so accidental YAML typos fail fast locally (C-S2).
 	if _, _, _, err := daemon.ValidateADR0047ModelStartup(cfg); err != nil {
 		return err
 	}
@@ -1330,14 +1330,17 @@ func cortexdSelfTest(_ context.Context, manifest modelregistry.Manifest) (modelr
 		modelName = strings.TrimSpace(manifest.ModelID)
 	}
 	if served := strings.TrimSpace(manifest.Metadata["served_model_weights"]); served != "" {
-		if err := handraise.ValidateHonestModelMapping(modelName, served); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(modelName, served); err != nil {
 			return modelregistry.SelfTestResult{}, err
+		}
+		if warn := handraise.ModelAliasConfigWarning(modelName, served); warn != "" {
+			slog.Warn("model registry self-test config notice", "warning", warn)
 		}
 	}
 	quantSphere := strings.TrimSpace(manifest.Metadata["quant_sphere"])
 	kvDtype := strings.TrimSpace(manifest.Metadata["kv_cache_dtype"])
 	if handraise.IsLosslessTier(modelName, quantSphere) && (kvDtype != "" || manifest.Metadata["model_name"] != "" || quantSphere != "") {
-		if err := handraise.EnforceLosslessBF16KVCache(modelName, quantSphere, nil, kvDtype); err != nil {
+		if err := handraise.CheckLocalBF16KVCacheConfig(modelName, quantSphere, nil, kvDtype); err != nil {
 			return modelregistry.SelfTestResult{}, err
 		}
 	}

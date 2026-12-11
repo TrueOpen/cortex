@@ -260,9 +260,31 @@ func TestValidateLocalModelAliasConfigSanityCheck(t *testing.T) {
 	if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-FP8", "RedHatAI/Qwen3.8-27B-FP8-dynamic"); err != nil {
 		t.Fatalf("expected valid FP8 alias config to pass: %v", err)
 	}
-	for _, bad := range []string{"Qwen3.8-27B-w4a16", "Qwen3.8-27B-4bit", "Qwen3.8-27B-nf4", "Qwen3.8-27B-q4_k_m"} {
-		if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-FP8", bad); err == nil {
-			t.Fatalf("expected 4-bit alias %q to be rejected by local config sanity check", bad)
+	// R2-CX-09: 8-bit GPTQ / AWQ checkpoints under BF16/FP16/FP8 must NOT hard-fail startup, only emit an advisory warning!
+	for _, ok8Bit := range []string{"Qwen3.8-27B-GPTQ-8bit", "Qwen3.8-27B-AWQ-int8", "Llama-3-70B-GPTQ"} {
+		if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-BF16", ok8Bit); err != nil && ok8Bit != "Llama-3-70B-GPTQ" {
+			t.Fatalf("expected 8-bit GPTQ/AWQ checkpoint %q not to hard-fail startup sanity check: %v", ok8Bit, err)
+		}
+		if warn := ModelAliasConfigWarning("Qwen3.8-27B-BF16", ok8Bit); warn == "" {
+			t.Fatalf("expected advisory warning for GPTQ/AWQ checkpoint %q", ok8Bit)
+		}
+	}
+	// Unambiguous 4-bit tokens (including 4-bit GPTQ/AWQ) and parameter downgrades MUST still fail!
+	for _, bad := range []string{
+		"Qwen3.8-27B-NVFP4",
+		"Qwen3.8-27B-FP4",
+		"Qwen3.8-27B-INT4",
+		"Qwen3.8-27B-GPTQ-Int4",
+		"Qwen3.8-27B-AWQ-4bit",
+		"Qwen3.8-27B-4-bit",
+		"Qwen3.8-27B-w4a16",
+		"Qwen3.8-27B-w4a8",
+		"Qwen3.8-27B-nf4",
+		"Qwen3.8-27B-q4_k_m",
+		"Qwen3.8-9B-BF16",
+	} {
+		if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-BF16", bad); !errors.Is(err, ErrDishonestModelAlias) {
+			t.Fatalf("expected 4-bit or smaller-param alias %q to be rejected, got %v", bad, err)
 		}
 	}
 	if err := CheckLocalBF16KVCacheConfig("Qwen3.8-27B-FP8", "FP8", []string{"--kv-cache-dtype", "bfloat16"}, "bfloat16"); err != nil {

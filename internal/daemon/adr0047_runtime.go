@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -69,10 +70,16 @@ func ValidateADR0047ModelStartup(cfg config.Config) (handraise.LocalNodeCapabili
 		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(mm.ModelName, mm.BackendModelID); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
 		}
+		if warn := handraise.ModelAliasConfigWarning(mm.ModelName, mm.BackendModelID); warn != "" {
+			slog.Warn("adr0047 local model alias config notice", "warning", warn)
+		}
 	}
 	for adv, served := range mm.ServedModelWeights {
 		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(adv, served); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
+		}
+		if warn := handraise.ModelAliasConfigWarning(adv, served); warn != "" {
+			slog.Warn("adr0047 local model alias config notice", "warning", warn)
 		}
 	}
 	if mm.ModelName != "" || mm.QuantSphere != "" {
@@ -197,14 +204,14 @@ func (s *segmentVRFObserverSlot) observe(ctx context.Context, event chainclient.
 	return nil
 }
 
-// initADR0047Subsystems initializes and wires all 7 ADR-0047 modules onto Runtime:
-//  1. handraise.NodeCapabilityGate (startup EnforceLosslessBF16KVCache & ValidateHonestModelMapping + pre-handraise gate)
+// initADR0047Subsystems initializes and wires the active ADR-0047 modules onto Runtime:
+//  1. handraise.NodeCapabilityGate (local startup CheckLocalBF16KVCacheConfig & ValidateLocalModelAliasConfigSanityCheck + pre-handraise gate)
 //  2. auditduty.PanelCapacity 60% in-flight work-unit gate (SetMaxEpochVerifyCapacityUnits)
 //  3. kvmirror.DualHostKVMirror (InFlightKVRing + SharedPrefixKVCache, zeroized on Close)
 //  4. segmentring.SegmentRingBuffer (ChaCha20-Poly1305 RAM + EncryptedNVMeSpool, scrubbed on startup & Close)
-//  5. worker.PreDispatchStreamAcceptor (<5ms X-TrueOpen-Stream-Accepted: 1 + brake & KV slot reservation)
+//  5. worker.PreDispatchStreamAcceptor (internal brake & KV slot reservation; HTTP /v1/predispatch/stream unmounted per C-S1/C-F1)
 //  6. openingda (RelayCustodyServer + H+2 VRF ResolveNotSampled / DistributeSampledOpening)
-//  7. casclient.Client (TVP1 + TRUEOPEN_CAS_AUTH_V1) & lorahotswap.CleanBaseWeightShadow
+//  7. casclient.Client (TVP2 asymmetric decryption + TRUEOPEN_CAS_AUTH_V2; synthetic lorahotswap removed from production per CX-F1/CX-P1)
 func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 	caps, specs, specByKey, err := ValidateADR0047ModelStartup(cfg)
 	if err != nil {

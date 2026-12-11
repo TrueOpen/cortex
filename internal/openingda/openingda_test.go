@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -373,5 +374,99 @@ func TestOpeningDAPushAuthenticatesBeforeReadingCiphertextAndBoundsStoreCapacity
 	}
 	if got := srv.StoredRecordCount(); got > 3 {
 		t.Fatalf("StoredRecordCount = %d, expected bounded <= 3", got)
+	}
+}
+
+func TestOpeningDAPendingAuthIsolationDuplicatePushAccountingAndTaskIDCheck(t *testing.T) {
+	const chainID = "trueopen-devnet-1"
+	workerPriv, _ := secp256k1.GeneratePrivateKey()
+	workerPub := workerPriv.PubKey().SerializeCompressed()
+
+	var partyPrivs [dispatch.FivePartyCount]*secp256k1.PrivateKey
+	var partyPubs [dispatch.FivePartyCount][]byte
+	for i := 0; i < dispatch.FivePartyCount; i++ {
+		partyPrivs[i], _ = secp256k1.GeneratePrivateKey()
+		partyPubs[i] = partyPrivs[i].PubKey().SerializeCompressed()
+	}
+
+	srv, err := NewRelayCustodyServer(chainID, dispatch.PartyIndexVerifier1, partyPrivs[dispatch.PartyIndexVerifier1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.MaxStoredRecords = 2
+	srv.MaxStoredBytes = 2048
+
+	// 1. Store one valid custody record first.
+	task1 := sha256.Sum256([]byte("r2-cx-08-task-1"))
+	seg1 := sha256.Sum256([]byte("r2-cx-08-seg-1"))
+	srv.AuthorizeSegmentPeers(task1, seg1, partyPubs, workerPub)
+	env1, err := SealSampledSegmentOpening(SampledOpeningJob{
+		ChainID: chainID, TaskID: task1, SegmentDigest: seg1, FivePartyPubs: partyPubs,
+		OpeningBlob: bytes.Repeat([]byte("X"), 600),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := srv.IngestAndVerifyEnvelope(task1, env1, nil); err != nil {
+		t.Fatalf("ingest seg1: %v", err)
+	}
+	wantSeg1Bytes := uint64(len(env1.Ciphertext))
+	if srv.StoredRecordCount() != 1 || srv.StoredBytes() != wantSeg1Bytes {
+		t.Fatalf("unexpected initial custody stats: count=%d bytes=%d wantBytes=%d", srv.StoredRecordCount(), srv.StoredBytes(), wantSeg1Bytes)
+	}
+
+	// 2. Flood 500 pending AuthorizeSegmentPeers events (> MaxStoredRecords = 2):
+	//    MUST NOT evict stored seg1 OR consume custody slots (R2-CX-08)!
+	for i := 0; i < 500; i++ {
+		ti := sha256.Sum256([]byte(fmt.Sprintf("pending-task-%d", i)))
+		si := sha256.Sum256([]byte(fmt.Sprintf("pending-seg-%d", i)))
+		srv.AuthorizeSegmentPeers(ti, si, partyPubs, workerPub)
+	}
+	if srv.StoredRecordCount() != 1 || srv.StoredBytes() != wantSeg1Bytes {
+		t.Fatalf("pending AuthorizeSegmentPeers polluted custody quota! count=%d bytes=%d", srv.StoredRecordCount(), srv.StoredBytes())
+	}
+
+	// 3. Push with wrong TaskID MUST be rejected with 403 Forbidden BEFORE reading ciphertext (R2-CX-08)!
+	wrongTask := sha256.Sum256([]byte("forged-wrong-task-id"))
+	seg2 := sha256.Sum256([]byte("pending-seg-499"))
+	rightTask2 := sha256.Sum256([]byte("pending-task-499"))
+	env2, err := SealSampledSegmentOpening(SampledOpeningJob{
+		ChainID: chainID, TaskID: rightTask2, SegmentDigest: seg2, FivePartyPubs: partyPubs,
+		OpeningBlob: bytes.Repeat([]byte("Y"), 600),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr2 := MarshalEnvelopeHeader(env2)
+	wrongTaskTracker := &failIfBodyReadPastHeaderReader{hdr: hdr2}
+	forgedDig := openingPushSigningDigest(chainID, wrongTask, env2.SegmentDigest, env2.CiphertextSHA256, env2.KCTag, workerPub)
+	forgedSig := dispatch.SignDigest(workerPriv, forgedDig)
+	req := httptest.NewRequest(http.MethodPost, "/v1/openingda/push", wrongTaskTracker)
+	req.Header.Set(HeaderRelayChainID, chainID)
+	req.Header.Set(HeaderRelayTaskID, hex.EncodeToString(wrongTask[:]))
+	req.Header.Set(HeaderRelayPubKey, hex.EncodeToString(workerPub))
+	req.Header.Set(HeaderRelaySignature, hex.EncodeToString(forgedSig))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || wrongTaskTracker.readPast.Load() {
+		t.Fatalf("expected 403 Forbidden before reading ciphertext on mismatched TaskID, got code=%d readPast=%v",
+			rec.Code, wrongTaskTracker.readPast.Load())
+	}
+
+	// 4. Duplicate push + byte-cap eviction MUST maintain exact StoredBytes accounting (never double-subtract)!
+	for rep := 0; rep < 3; rep++ {
+		if _, _, err := srv.IngestAndVerifyEnvelope(task1, env1, nil); err != nil {
+			t.Fatalf("duplicate ingest rep=%d: %v", rep, err)
+		}
+		if srv.StoredBytes() != wantSeg1Bytes {
+			t.Fatalf("duplicate ingest rep=%d corrupted StoredBytes: got %d want %d", rep, srv.StoredBytes(), wantSeg1Bytes)
+		}
+	}
+	if _, _, err := srv.IngestAndVerifyEnvelope(rightTask2, env2, nil); err != nil {
+		t.Fatalf("ingest seg2: %v", err)
+	}
+	wantTotal := wantSeg1Bytes + uint64(len(env2.Ciphertext))
+	if srv.StoredBytes() != wantTotal {
+		t.Fatalf("StoredBytes after seg2 = %d, want %d", srv.StoredBytes(), wantTotal)
 	}
 }

@@ -25,11 +25,18 @@ const (
 	HeaderRelayPubKey    = "X-TrueOpen-Peer-Pubkey"
 	HeaderRelaySignature = "X-TrueOpen-Peer-Signature"
 
-	MaxOpeningEnvelopeBytes      = 512 << 20 // 512 MiB upper safety cap
-	EnvelopeHeaderWireBytes      = 437
-	DefaultMaxStoredRelayRecords = 256
-	DefaultMaxStoredRelayBytes   = 512 << 20
+	MaxOpeningEnvelopeBytes          = 512 << 20 // 512 MiB upper safety cap
+	EnvelopeHeaderWireBytes          = 437
+	DefaultMaxStoredRelayRecords     = 256
+	DefaultMaxStoredRelayBytes       = 512 << 20
+	DefaultMaxPendingAuthorizations  = 4096
+	DefaultMaxConcurrentOpeningPush  = 4
 )
+
+type pendingSegmentAuth struct {
+	TaskID       [32]byte
+	AllowedPeers [][]byte
+}
 
 // StoredRelayRecord holds one verified KeyCommittingOpeningEnvelope and its authorized H+2 peer pubkeys.
 type StoredRelayRecord struct {
@@ -96,14 +103,21 @@ type RelayCustodyServer struct {
 	PrivKey    *secp256k1.PrivateKey
 	// CheckOpeningOnly is an optional <0.5s pure-CPU opening syntax/Merkle check hook.
 	CheckOpeningOnly func(segmentDigest [32]byte, plaintext []byte) error
-	// MaxStoredRecords and MaxStoredBytes bound custody memory usage (0 uses safe defaults).
-	MaxStoredRecords int
-	MaxStoredBytes   uint64
+	// MaxStoredRecords and MaxStoredBytes bound stored-ciphertext custody memory usage (0 uses safe defaults).
+	MaxStoredRecords         int
+	MaxStoredBytes           uint64
+	MaxPendingAuthorizations int
+	MaxConcurrentPushes      int
 
 	mu          sync.RWMutex
 	records     map[[32]byte]*StoredRelayRecord
 	fifo        [][32]byte
 	storedBytes uint64
+	pendingAuth map[[32]byte]pendingSegmentAuth
+	pendingFIFO [][32]byte
+
+	pushSemOnce sync.Once
+	pushSem     chan struct{}
 }
 
 // NewRelayCustodyServer constructs an H+2 party custody & relay_peers HTTP handler.
@@ -112,13 +126,39 @@ func NewRelayCustodyServer(chainID string, partyIndex int, privKey *secp256k1.Pr
 		return nil, fmt.Errorf("openingda: invalid RelayCustodyServer parameters")
 	}
 	return &RelayCustodyServer{
-		ChainID:          chainID,
-		PartyIndex:       partyIndex,
-		PrivKey:          privKey,
-		MaxStoredRecords: DefaultMaxStoredRelayRecords,
-		MaxStoredBytes:   DefaultMaxStoredRelayBytes,
-		records:          make(map[[32]byte]*StoredRelayRecord),
+		ChainID:                  chainID,
+		PartyIndex:               partyIndex,
+		PrivKey:                  privKey,
+		MaxStoredRecords:         DefaultMaxStoredRelayRecords,
+		MaxStoredBytes:           DefaultMaxStoredRelayBytes,
+		MaxPendingAuthorizations: DefaultMaxPendingAuthorizations,
+		MaxConcurrentPushes:      DefaultMaxConcurrentOpeningPush,
+		records:                  make(map[[32]byte]*StoredRelayRecord),
+		pendingAuth:              make(map[[32]byte]pendingSegmentAuth),
 	}, nil
+}
+
+func (s *RelayCustodyServer) maxPendingAuthLimit() int {
+	if s.MaxPendingAuthorizations > 0 {
+		return s.MaxPendingAuthorizations
+	}
+	return DefaultMaxPendingAuthorizations
+}
+
+func (s *RelayCustodyServer) acquirePushSlot(ctx context.Context) (func(), error) {
+	s.pushSemOnce.Do(func() {
+		n := s.MaxConcurrentPushes
+		if n <= 0 {
+			n = DefaultMaxConcurrentOpeningPush
+		}
+		s.pushSem = make(chan struct{}, n)
+	})
+	select {
+	case s.pushSem <- struct{}{}:
+		return func() { <-s.pushSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *RelayCustodyServer) maxRecordsLimit() int {
@@ -135,12 +175,16 @@ func (s *RelayCustodyServer) maxBytesLimit() uint64 {
 	return DefaultMaxStoredRelayBytes
 }
 
-func (s *RelayCustodyServer) evictOldestLocked() bool {
-	for len(s.fifo) > 0 {
-		oldest := s.fifo[0]
-		s.fifo = s.fifo[1:]
-		rec, ok := s.records[oldest]
+func (s *RelayCustodyServer) evictOldestExcludingLocked(exclude *[32]byte) bool {
+	for i := 0; i < len(s.fifo); i++ {
+		cand := s.fifo[i]
+		if exclude != nil && cand == *exclude {
+			continue
+		}
+		s.fifo = append(s.fifo[:i], s.fifo[i+1:]...)
+		rec, ok := s.records[cand]
 		if !ok {
+			i--
 			continue
 		}
 		ctLen := uint64(len(rec.Envelope.Ciphertext))
@@ -151,31 +195,46 @@ func (s *RelayCustodyServer) evictOldestLocked() bool {
 		} else {
 			s.storedBytes = 0
 		}
-		delete(s.records, oldest)
+		delete(s.records, cand)
 		return true
 	}
 	return false
 }
 
-func (s *RelayCustodyServer) enforceStoreCapacityLocked(incomingBytes uint64) {
+func (s *RelayCustodyServer) enforceStoreCapacityLocked(incomingBytes uint64, exclude *[32]byte) {
 	maxRecs := s.maxRecordsLimit()
 	maxBytes := s.maxBytesLimit()
 	for len(s.records) > maxRecs || (len(s.records) > 0 && s.storedBytes > maxBytes) || (incomingBytes > 0 && len(s.records) > 0 && s.storedBytes+incomingBytes > maxBytes) {
-		if !s.evictOldestLocked() {
+		if !s.evictOldestExcludingLocked(exclude) {
 			break
 		}
 	}
 }
 
-// StoredRecordCount returns the current number of custody records held in memory.
+// StoredRecordCount returns the current number of stored-ciphertext custody records held in memory.
 func (s *RelayCustodyServer) StoredRecordCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.records)
 }
 
+// StoredBytes returns the total stored ciphertext bytes currently accounted in memory.
+func (s *RelayCustodyServer) StoredBytes() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.storedBytes
+}
+
+// PendingAuthCount returns the number of pre-authorized segments awaiting ciphertext custody push.
+func (s *RelayCustodyServer) PendingAuthCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.pendingAuth)
+}
+
 // AuthorizeSegmentPeers pre-registers the H+2 VRF-selected 5-party pubkeys (plus optional Worker pubkey)
-// permitted to push or pull chunks for segDigest.
+// permitted to push or pull chunks for segDigest in a dedicated pending-authorization map isolated from
+// the stored-ciphertext custody quota (R2-CX-08).
 func (s *RelayCustodyServer) AuthorizeSegmentPeers(taskID, segDigest [32]byte, fivePartyPubs [dispatch.FivePartyCount][]byte, workerPub []byte) {
 	peers := make([][]byte, 0, dispatch.FivePartyCount+1)
 	for i := 0; i < dispatch.FivePartyCount; i++ {
@@ -188,18 +247,28 @@ func (s *RelayCustodyServer) AuthorizeSegmentPeers(taskID, segDigest [32]byte, f
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, exists := s.records[segDigest]
-	if !exists {
-		s.records[segDigest] = &StoredRelayRecord{
-			ChainID:      s.ChainID,
-			TaskID:       taskID,
-			AllowedPeers: peers,
-		}
-		s.fifo = append(s.fifo, segDigest)
-		s.enforceStoreCapacityLocked(0)
-	} else {
+	if s.pendingAuth == nil {
+		s.pendingAuth = make(map[[32]byte]pendingSegmentAuth)
+	}
+	if rec, exists := s.records[segDigest]; exists {
 		rec.TaskID = taskID
 		rec.AllowedPeers = peers
+		delete(s.pendingAuth, segDigest)
+		return
+	}
+	_, alreadyPending := s.pendingAuth[segDigest]
+	s.pendingAuth[segDigest] = pendingSegmentAuth{
+		TaskID:       taskID,
+		AllowedPeers: peers,
+	}
+	if !alreadyPending {
+		s.pendingFIFO = append(s.pendingFIFO, segDigest)
+	}
+	maxPending := s.maxPendingAuthLimit()
+	for len(s.pendingAuth) > maxPending && len(s.pendingFIFO) > 0 {
+		oldest := s.pendingFIFO[0]
+		s.pendingFIFO = s.pendingFIFO[1:]
+		delete(s.pendingAuth, oldest)
 	}
 }
 
@@ -238,14 +307,45 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 		}
 	}
 
+	// Verify taskID against any pre-authorized or already-stored TaskID before mutating custody state (R2-CX-08).
+	var zeroTask [32]byte
+	s.mu.RLock()
+	if rec, exists := s.records[env.SegmentDigest]; exists && rec.TaskID != zeroTask && rec.TaskID != taskID {
+		s.mu.RUnlock()
+		return nil, nil, fmt.Errorf("openingda: task_id mismatch for segment %x (got %x, authorized %x)", env.SegmentDigest, taskID, rec.TaskID)
+	}
+	if pend, ok := s.pendingAuth[env.SegmentDigest]; ok && pend.TaskID != zeroTask && pend.TaskID != taskID {
+		s.mu.RUnlock()
+		return nil, nil, fmt.Errorf("openingda: task_id mismatch for segment %x (got %x, authorized %x)", env.SegmentDigest, taskID, pend.TaskID)
+	}
+	s.mu.RUnlock()
+
 	// Store verified ciphertext + header for authenticated relay_peers chunk pulls.
 	envCopy := env
 	envCopy.Ciphertext = make([]byte, len(env.Ciphertext))
 	copy(envCopy.Ciphertext, env.Ciphertext)
 
 	s.mu.Lock()
+	if rec, exists := s.records[env.SegmentDigest]; exists && rec.TaskID != zeroTask && rec.TaskID != taskID {
+		s.mu.Unlock()
+		segmentring.Zeroize(envCopy.Ciphertext)
+		return nil, nil, fmt.Errorf("openingda: task_id mismatch for segment %x", env.SegmentDigest)
+	}
+	if pend, ok := s.pendingAuth[env.SegmentDigest]; ok {
+		if pend.TaskID != zeroTask && pend.TaskID != taskID {
+			s.mu.Unlock()
+			segmentring.Zeroize(envCopy.Ciphertext)
+			return nil, nil, fmt.Errorf("openingda: task_id mismatch for segment %x", env.SegmentDigest)
+		}
+		if len(allowedPeers) == 0 {
+			allowedPeers = pend.AllowedPeers
+		}
+		delete(s.pendingAuth, env.SegmentDigest)
+	}
+
 	newBytes := uint64(len(envCopy.Ciphertext))
-	rec, exists := s.records[env.SegmentDigest]
+	segKey := env.SegmentDigest
+	rec, exists := s.records[segKey]
 	if exists {
 		prevLen := uint64(len(rec.Envelope.Ciphertext))
 		if s.storedBytes >= prevLen {
@@ -254,17 +354,19 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 			s.storedBytes = 0
 		}
 		segmentring.Zeroize(rec.Envelope.Ciphertext)
+		// Nil out Ciphertext immediately so any subsequent capacity eviction cannot double-subtract prevLen (R2-CX-08)!
+		rec.Envelope.Ciphertext = nil
 	}
-	s.enforceStoreCapacityLocked(newBytes)
-	rec, exists = s.records[env.SegmentDigest]
+	s.enforceStoreCapacityLocked(newBytes, &segKey)
+	rec, exists = s.records[segKey]
 	if !exists {
-		s.records[env.SegmentDigest] = &StoredRelayRecord{
+		s.records[segKey] = &StoredRelayRecord{
 			ChainID:      s.ChainID,
 			TaskID:       taskID,
 			Envelope:     envCopy,
 			AllowedPeers: allowedPeers,
 		}
-		s.fifo = append(s.fifo, env.SegmentDigest)
+		s.fifo = append(s.fifo, segKey)
 	} else {
 		rec.TaskID = taskID
 		rec.Envelope = envCopy
@@ -273,7 +375,7 @@ func (s *RelayCustodyServer) IngestAndVerifyEnvelope(
 		}
 	}
 	s.storedBytes += newBytes
-	s.enforceStoreCapacityLocked(0)
+	s.enforceStoreCapacityLocked(0, nil)
 	s.mu.Unlock()
 
 	if s.PartyIndex >= dispatch.PartyIndexVerifier1 {
@@ -379,11 +481,16 @@ func (s *RelayCustodyServer) handlePush(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var zeroTask [32]byte
 	s.mu.RLock()
-	rec := s.records[env.SegmentDigest]
 	var allowed [][]byte
-	if rec != nil {
+	var authorizedTaskID [32]byte
+	if rec := s.records[env.SegmentDigest]; rec != nil {
 		allowed = rec.AllowedPeers
+		authorizedTaskID = rec.TaskID
+	} else if pend, ok := s.pendingAuth[env.SegmentDigest]; ok {
+		allowed = pend.AllowedPeers
+		authorizedTaskID = pend.TaskID
 	}
 	s.mu.RUnlock()
 
@@ -391,11 +498,22 @@ func (s *RelayCustodyServer) handlePush(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "unauthorized sender", http.StatusForbidden)
 		return
 	}
+	if authorizedTaskID != zeroTask && taskID != authorizedTaskID {
+		http.Error(w, "task_id mismatch", http.StatusForbidden)
+		return
+	}
 	pushDig := openingPushSigningDigest(s.ChainID, taskID, env.SegmentDigest, env.CiphertextSHA256, env.KCTag, senderPub)
 	if err := dispatch.VerifyDigestSignature(senderPub, pushDig[:], senderSig); err != nil {
 		http.Error(w, "bad sender signature", http.StatusForbidden)
 		return
 	}
+
+	releasePushSlot, slotErr := s.acquirePushSlot(r.Context())
+	if slotErr != nil {
+		http.Error(w, "push canceled while waiting for concurrency slot", http.StatusServiceUnavailable)
+		return
+	}
+	defer releasePushSlot()
 
 	// Sender is authenticated and signature verified! Now read exact ctLen under strict MaxBytesReader.
 	ctReader := http.MaxBytesReader(w, r.Body, int64(ctLen))

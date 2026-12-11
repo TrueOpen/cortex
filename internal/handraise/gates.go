@@ -3,6 +3,8 @@ package handraise
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -10,9 +12,9 @@ import (
 )
 
 var (
-	ErrImplicitOrFP8KVCacheForbidden = errors.New("handraise: lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tier requires explicit --kv-cache-dtype bfloat16 (implicit/fp8 KV cache forbidden)")
-	ErrDishonestModelAlias           = errors.New("handraise: dishonest model aliasing detected (ADR-0047 iron rule 1)")
-	ErrTP2RequiresFP32AllGather      = errors.New("handraise: TP>1 lossless tier requires fp32 AllGather reduction")
+	ErrImplicitOrFP8KVCacheForbidden = errors.New("handraise: lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tier requires explicit --kv-cache-dtype bfloat16 in local config")
+	ErrDishonestModelAlias           = errors.New("handraise: local model alias configuration mismatch (lossless tier mapped to 4-bit or smaller parameter label)")
+	ErrTP2RequiresFP32AllGather      = errors.New("handraise: TP>1 lossless tier requires fp32 AllGather reduction in local config")
 	ErrProfileNotYetActiveAtHeight   = errors.New("handraise: ProfileVersion not yet active at current block height (< from_height)")
 	ErrProfileDeprecatedAtHeight     = errors.New("handraise: ProfileVersion deprecated at current block height")
 	ErrEnvClassMismatch              = errors.New("handraise: local env_class_id does not match required homogeneous profile env_class_id")
@@ -53,7 +55,8 @@ type LocalNodeCapabilities struct {
 }
 
 // IsLosslessTier reports whether a model / quantization tier falls under ADR-0047's lossless
-// precision iron rule (*-FP8, W8A16, W8A8_E4M3_G128), which MUST lock --kv-cache-dtype bfloat16.
+// precision tier (*-FP8, W8A16, W8A8_E4M3_G128, BF16, FP16), whose local config sanity check
+// requires explicit --kv-cache-dtype bfloat16.
 func IsLosslessTier(modelName, quantSphere string) bool {
 	qs := strings.ToUpper(strings.TrimSpace(quantSphere))
 	switch qs {
@@ -72,35 +75,79 @@ func IsLosslessTier(modelName, quantSphere string) bool {
 	return false
 }
 
+var (
+	localParamBPattern  = regexp.MustCompile(`(?i)(?:^|[^0-9])([0-9]+(?:\.[0-9]+)?)b(?:[^a-z0-9]|$)`)
+	localFourBitWordPat = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(4bit|4-bit|w4a16|w4a8|q4)(?:[^a-z0-9]|$)`)
+)
+
+func extractLocalParamBillions(name string) float64 {
+	m := localParamBPattern.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func hasUnambiguous4BitToken(upper string) bool {
+	for _, tok := range []string{"NVFP4", "FP4", "INT4", "4BIT", "4-BIT", "W4A16", "W4A8", "NF4", "Q4_"} {
+		if strings.Contains(upper, tok) {
+			return true
+		}
+	}
+	return localFourBitWordPat.MatchString(upper)
+}
+
+func advertisesLosslessOr8BitFloat(upper string) bool {
+	return strings.Contains(upper, "FP8") ||
+		strings.Contains(upper, "W8A8") ||
+		strings.Contains(upper, "W8A16") ||
+		strings.Contains(upper, "BF16") ||
+		strings.Contains(upper, "FP16")
+}
+
+// ModelAliasConfigWarning returns an advisory warning message (not a startup-blocking error)
+// when advertisedModel names a lossless/FP8/BF16/FP16 tier and servedWeights contains ambiguous
+// quantization family tokens (such as GPTQ or AWQ without an explicit 4-bit marker, which may be
+// valid 8-bit checkpoints) (R2-CX-09).
+func ModelAliasConfigWarning(advertisedModel, servedWeights string) string {
+	advUpper := strings.ToUpper(strings.TrimSpace(advertisedModel))
+	srvUpper := strings.ToUpper(strings.TrimSpace(servedWeights))
+	if advUpper == "" || srvUpper == "" {
+		return ""
+	}
+	if advertisesLosslessOr8BitFloat(advUpper) && !hasUnambiguous4BitToken(srvUpper) {
+		if strings.Contains(srvUpper, "GPTQ") || strings.Contains(srvUpper, "AWQ") {
+			return fmt.Sprintf("local model alias config maps %q to %q (GPTQ/AWQ checkpoint; verify weights match the profile's registered precision)", advertisedModel, servedWeights)
+		}
+	}
+	return ""
+}
+
 // ValidateLocalModelAliasConfigSanityCheck is a local operator startup self-check (lint)
 // catching accidental model-name alias typos in local cortex YAML configuration (e.g. mapping a
-// local *-FP8 / W8A16 / W8A8 / BF16 / FP16 label to a 4-bit label or smaller parameter count).
-// NOTE (C-S2 / N-S5): Self-reported YAML strings do NOT enforce honesty against a dishonest
-// operator; real enforcement comes solely from sampled audit commitments.
+// local *-FP8 / W8A16 / W8A8 / BF16 / FP16 label to an unambiguous 4-bit label or smaller
+// parameter count) without blocking valid 8-bit GPTQ/AWQ checkpoints (C-S2, R2-CX-09).
+// NOTE: Self-reported YAML strings do NOT enforce honesty against a dishonest operator;
+// authoritative model verification relies exclusively on sampled audit commitments.
 func ValidateLocalModelAliasConfigSanityCheck(advertisedModel, servedWeights string) error {
 	adv := strings.TrimSpace(advertisedModel)
 	srv := strings.TrimSpace(servedWeights)
 	if adv == "" || srv == "" {
 		return nil
 	}
-	if err := dispatch.ValidateHonestModelMapping(adv, srv); err != nil {
-		return fmt.Errorf("%w: %v", ErrDishonestModelAlias, err)
-	}
 	advUpper := strings.ToUpper(adv)
 	srvUpper := strings.ToUpper(srv)
-	isLowBitSrv := strings.Contains(srvUpper, "NVFP4") ||
-		strings.Contains(srvUpper, "FP4") ||
-		strings.Contains(srvUpper, "INT4") ||
-		strings.Contains(srvUpper, "4BIT") ||
-		strings.Contains(srvUpper, "4-BIT") ||
-		strings.Contains(srvUpper, "W4A16") ||
-		strings.Contains(srvUpper, "W4A8") ||
-		strings.Contains(srvUpper, "NF4") ||
-		strings.Contains(srvUpper, "Q4_") ||
-		strings.Contains(srvUpper, "AWQ") ||
-		strings.Contains(srvUpper, "GPTQ")
-	if (strings.Contains(advUpper, "-FP8") || strings.Contains(advUpper, "W8A8") || strings.Contains(advUpper, "W8A16") || strings.Contains(advUpper, "BF16") || strings.Contains(advUpper, "FP16")) && isLowBitSrv {
-		return fmt.Errorf("%w: advertised lossless %q mapped to %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
+	if advertisesLosslessOr8BitFloat(advUpper) && !hasUnambiguous4BitToken(advUpper) && hasUnambiguous4BitToken(srvUpper) {
+		return fmt.Errorf("%w: advertised %q mapped to 4-bit checkpoint %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
+	}
+	advB := extractLocalParamBillions(adv)
+	srvB := extractLocalParamBillions(srv)
+	if advB > 0 && srvB > 0 && srvB+1e-6 < advB {
+		return fmt.Errorf("%w: parameter count mismatch %q (%.1fB) -> %q (%.1fB)", ErrDishonestModelAlias, advertisedModel, advB, servedWeights, srvB)
 	}
 	return nil
 }
@@ -223,8 +270,9 @@ func (g *NodeCapabilityGate) Capabilities() LocalNodeCapabilities {
 	return cloneNodeCapabilities(g.caps)
 }
 
-// ValidateStartup checks all configured profiles at daemon boot, refusing startup immediately
-// if any lossless tier implicitly enables fp8 KV cache, aliases dishonestly, or lacks TP=2 fp32 AllGather.
+// ValidateStartup runs local operator config sanity checks on all configured profiles at daemon boot,
+// failing fast if local YAML omits --kv-cache-dtype bfloat16 on lossless tiers, maps a lossless tier to
+// a 4-bit or smaller-parameter checkpoint, or omits TP>1 fp32 AllGather.
 func (g *NodeCapabilityGate) ValidateStartup(configuredProfiles []ProfileSpec) error {
 	g.mu.RLock()
 	defer g.mu.RUnlock()

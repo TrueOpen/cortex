@@ -872,11 +872,11 @@ type ModelManagementConfig struct {
 	// sampled order generated with any other. On, the engine must declare
 	// the rule or the Profile is not offered.
 	AnchorSeedRule string `yaml:"anchor_seed_rule"`
-	// ADR-0047 lossless precision & capability gate settings for the backing engine:
-	// ModelName / BackendModelID / ServedModelWeights enforce ValidateHonestModelMapping
-	// (refusing dishonest *-FP8 -> nvfp4 or 27B -> 9B aliasing at startup), and
-	// QuantSphere / KVCacheDtype / EngineLaunchArgs enforce EnforceLosslessBF16KVCache
-	// (refusing implicit/auto or fp8 KV cache on lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tiers).
+	// Local operator configuration sanity-check & capability settings for the backing engine (C-S2):
+	// ModelName / BackendModelID / ServedModelWeights feed ValidateLocalModelAliasConfigSanityCheck
+	// (catching accidental local YAML mapping of *-FP8 / BF16 / 27B labels to 4-bit or smaller checkpoints),
+	// and QuantSphere / KVCacheDtype / EngineLaunchArgs feed CheckLocalBF16KVCacheConfig
+	// (catching omitted/auto or fp8 KV cache flags in local YAML on lossless tiers).
 	ModelName              string            `yaml:"model_name"`
 	BackendModelID         string            `yaml:"backend_model_id"`
 	QuantSphere            string            `yaml:"quant_sphere"`

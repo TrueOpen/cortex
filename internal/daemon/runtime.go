@@ -261,8 +261,8 @@ type readinessProbeFunc func(context.Context) error
 func (f readinessProbeFunc) Probe(ctx context.Context) error { return f(ctx) }
 
 func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts RuntimeOptions) (*Runtime, error) {
-	// Fail closed immediately before opening state if any configured lossless *-FP8 / W8A16 / W8A8_E4M3_G128
-	// model lacks explicit --kv-cache-dtype bfloat16 or maps dishonestly to NVFP4 / smaller weights.
+	// Run local operator config sanity checks before opening state so accidental YAML omission of
+	// --kv-cache-dtype bfloat16 or local 4-bit/smaller-parameter alias typos fail fast on boot (C-S2).
 	if _, _, _, err := ValidateADR0047ModelStartup(cfg); err != nil {
 		return nil, err
 	}
