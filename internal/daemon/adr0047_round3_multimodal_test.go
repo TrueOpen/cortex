@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+	"github.com/TrueOpen/wire/dispatch"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"google.golang.org/protobuf/proto"
 )
@@ -2301,4 +2303,422 @@ func TestRound3TruncatedStreamMultiLoRAFallbackAndTempSweep(t *testing.T) {
 	if gotDownloads := lora3CASDownloads.Load(); gotDownloads != 1 {
 		t.Fatalf("expected private LoRA downloaded only ONCE across retryable generate failure, got %d downloads", gotDownloads)
 	}
+}
+
+type mutableHeightAuditChain struct {
+	height atomic.Uint64
+}
+
+func (m *mutableHeightAuditChain) AnchorAudit(context.Context, string) (*taskv1.AnchorAuditState, error) {
+	return nil, chainclient.ErrNotFound
+}
+
+func (m *mutableHeightAuditChain) CommittedHeight(context.Context) (uint64, error) {
+	return m.height.Load(), nil
+}
+
+// TestRound4PrivateLoRADeadlineCrashSweepAndPanelLocalFaultAttribution covers:
+//   - R4-CX-01 (a): private CAS LoRA is zero-wiped immediately when a retryable attempt terminates
+//     on context cancellation/deadline OR past InferDeadlineHeight, and swept by Step /
+//     SweepExpiredPrivateCASLoRAs when backoff expires without another GenerateDiffusion call;
+//   - R4-CX-01 (b): crash leaving <sha>.safetensors + .private-cas-<sha>.marker without a persisted
+//     task record is zero-wiped on the next NewDiffusionWorker startup (while public LoRAs and
+//     persisted-record private CAS LoRAs remain intact);
+//   - R4-CX-02: local signer failures and local disk dispatch.ErrTVP2OutputWrite errors wrapped in
+//     casclient.ErrCASFetchFailed do NOT cast abstain("gateway_file");
+//   - R4-CX-04: BuildRuntimeWithOptions ignores and clears DeprecatedCASKeyHex without error.
+func TestRound4PrivateLoRADeadlineCrashSweepAndPanelLocalFaultAttribution(t *testing.T) {
+	workerPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, regHashes := buildTestRegistry(t, map[string]map[string]any{
+		"asr-r4": {
+			"kind":   "speech",
+			"engine": "transcribe",
+			"speech": map[string]any{
+				"input": "speech-transcribe-v1", "sample_rate": 16000, "channels": 1, "chunk_samples": 480000,
+			},
+			"transcribe": map[string]any{
+				"languages": []string{"auto", "en"}, "tasks": []string{"transcribe"},
+				"n_mels": 128, "chunk_seconds": 30, "temperature_milli": 0,
+			},
+			"specs": []map[string]any{{"max_chunks": 4, "batch_cap": 1, "work_units": 45}},
+		},
+		"flux-r4": {
+			"kind":           "image",
+			"calls_per_step": 1,
+			"order_input": map[string]any{
+				"form":               "imgvid-ref-v1",
+				"guidance_milli_min": 1000,
+				"guidance_milli_max": 10000,
+				"negative_prompt":    "empty",
+				"reference":          map[string]any{"format": "png-rgb8", "width": 1, "height": 1, "max_bytes": 4096},
+				"lora": map[string]any{
+					"form": "imgvid-lora-v1", "max_loras": 2, "scale_milli_min": 100, "scale_milli_max": 2000, "apply": "dit",
+					"file": map[string]any{"format": "safetensors-lora-v1", "max_bytes": 1 << 20},
+				},
+			},
+			"specs": []map[string]any{
+				{"width": 512, "height": 512, "frames": nil, "steps": 4, "batch_cap": 1, "work_units": 120, "references": 0, "loras": 1},
+			},
+		},
+	})
+	fluxRegHash := regHashes["flux-r4"]
+	asrRegHash := regHashes["asr-r4"]
+
+	loraCancelPlain := bytes.Repeat([]byte("PRIVATE_LORA_CANCEL_SECRET!"), 64)
+	loraCancelBlob, loraCancelSHA, err := casclient.SealTVP2Envelope(workerPriv.PubKey(), casclient.KindLoRA, loraCancelPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loraCancelHex := hex.EncodeToString(loraCancelSHA[:])
+
+	loraSweepPlain := bytes.Repeat([]byte("PRIVATE_LORA_SWEEP_SECRET!!"), 64)
+	loraSweepBlob, loraSweepSHA, err := casclient.SealTVP2Envelope(workerPriv.PubKey(), casclient.KindLoRA, loraSweepPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loraSweepHex := hex.EncodeToString(loraSweepSHA[:])
+
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/cas/lora/" + loraCancelHex:
+			_, _ = w.Write(loraCancelBlob)
+		case "/v1/cas/lora/" + loraSweepHex:
+			_, _ = w.Write(loraSweepBlob)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer casSrv.Close()
+
+	var cancelDuringGenerate atomic.Value // stores context.CancelFunc
+	ivcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fn, ok := cancelDuringGenerate.Load().(context.CancelFunc); ok && fn != nil {
+			fn()
+		}
+		http.Error(w, "service overloaded", http.StatusServiceUnavailable)
+	}))
+	defer ivcSrv.Close()
+
+	nowMu := sync.Mutex{}
+	curTime := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advanceClock := func(d time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(d)
+		nowMu.Unlock()
+	}
+
+	chain := &mutableHeightAuditChain{}
+	chain.height.Store(100)
+	stateDir := t.TempDir()
+	loraDir := t.TempDir()
+	spoolDir := t.TempDir()
+
+	makeWorker := func() *DiffusionWorker {
+		dw, wErr := NewDiffusionWorker(DiffusionWorkerConfig{
+			Service:       &imgvid.Service{BaseURL: ivcSrv.URL},
+			Registry:      reg,
+			StateDir:      stateDir,
+			PublicBaseURL: "https://worker.trueopen.example/ivc",
+			LoraDir:       loraDir,
+			CASDir:        spoolDir,
+			ChainID:       "trueopen-devnet-1",
+			Chain:         chain,
+			Now:           nowFn,
+			MediaCAS: casclient.NewClient(casclient.ClientConfig{
+				RegionalCASEndpoint:  casSrv.URL,
+				ChainID:              "trueopen-devnet-1",
+				SpoolDir:             spoolDir,
+				DefaultSignerPrivKey: workerPriv,
+			}),
+		})
+		if wErr != nil {
+			t.Fatalf("NewDiffusionWorker: %v", wErr)
+		}
+		return dw
+	}
+
+	dw := makeWorker()
+
+	// R4-CX-01 (a.1): Retryable failure ending with cancelled/expired task context MUST zero-wipe private LoRA immediately!
+	taskCtx, cancelTask := context.WithCancel(context.Background())
+	cancelDuringGenerate.Store(cancelTask)
+	cancelInput := []byte(`{"prompt":"deadline cancel","negative_prompt":"","seed":"1","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + loraCancelHex + `","scale_milli":800}]}`)
+	_, err = dw.Generator(fluxRegHash).GenerateDiffusion(taskCtx, worker.DiffusionTask{
+		TaskID: strings.Repeat("c1", 32), SessionID: strings.Repeat("31", 32), Input: cancelInput,
+		Generation: nodewire.GenerationContext{ModelID: strings.Repeat("55", 32), ProfileVersion: 1, TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
+	})
+	cancelDuringGenerate.Store(context.CancelFunc(func() {}))
+	if err == nil {
+		t.Fatalf("expected GenerateDiffusion failure when ivc returns 503 and context cancels")
+	}
+	if _, statErr := os.Stat(filepath.Join(loraDir, imgvid.LoraFileName(loraCancelHex))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected private CAS LoRA zero-wiped immediately when task context cancels, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(privateCASLoRAMarkerPath(loraDir, loraCancelHex)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected private CAS LoRA marker removed when task context cancels, statErr=%v", statErr)
+	}
+
+	// R4-CX-01 (a.2): Retryable 503 within deadline keeps staged LoRA for fast retry, then Step() past
+	// InferDeadlineHeight / wall-clock expiry zero-wipes it even if GenerateDiffusion is never called again!
+	sweepInput := []byte(`{"prompt":"backoff expires","negative_prompt":"","seed":"2","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + loraSweepHex + `","scale_milli":800}]}`)
+	_, err = dw.Generator(fluxRegHash).GenerateDiffusion(context.Background(), worker.DiffusionTask{
+		TaskID: strings.Repeat("c2", 32), SessionID: strings.Repeat("32", 32), Input: sweepInput,
+		InferDeadlineHeight: 110, InferDeadlineRecorded: true,
+		Generation: nodewire.GenerationContext{ModelID: strings.Repeat("55", 32), ProfileVersion: 1, TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
+	})
+	if !builderclient.IsRetryable(err) {
+		t.Fatalf("expected retryable 503 error within deadline, got %v", err)
+	}
+	sweepLoraPath := filepath.Join(loraDir, imgvid.LoraFileName(loraSweepHex))
+	if _, statErr := os.Stat(sweepLoraPath); statErr != nil {
+		t.Fatalf("expected private CAS LoRA retained during active retry window: %v", statErr)
+	}
+	// Advance chain height past InferDeadlineHeight (110 -> 115) and run Step(): must zero-wipe!
+	chain.height.Store(115)
+	advanceClock(time.Minute)
+	if sErr := dw.Step(context.Background()); sErr != nil {
+		t.Fatalf("dw.Step: %v", sErr)
+	}
+	if _, statErr := os.Stat(sweepLoraPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected expired unpersisted private CAS LoRA swept on Step() past deadline height, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(privateCASLoRAMarkerPath(loraDir, loraSweepHex)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected expired private CAS LoRA marker removed on Step(), statErr=%v", statErr)
+	}
+
+	// R4-CX-01 (b): Simulate a crash after writing .private-cas-<sha>.marker + <sha>.safetensors
+	// before persisting any task record; next NewDiffusionWorker startup MUST zero-wipe the orphan
+	// while keeping pre-cached public LoRAs untouched!
+	crashPlain := bytes.Repeat([]byte("CRASH_ORPHAN_PRIVATE_LORA!"), 32)
+	crashSHA := sha256.Sum256(crashPlain)
+	crashHex := hex.EncodeToString(crashSHA[:])
+	crashPath := filepath.Join(loraDir, imgvid.LoraFileName(crashHex))
+	if err := writePrivateCASLoRAMarker(loraDir, crashHex, nowFn().Add(10*time.Minute), 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crashPath, crashPlain, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crashFD, err := os.Open(crashPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crashFD.Close()
+
+	pubPlain := bytes.Repeat([]byte("PUBLIC_CACHED_LORA"), 16)
+	pubSHA := sha256.Sum256(pubPlain)
+	pubHex := hex.EncodeToString(pubSHA[:])
+	pubPath := filepath.Join(loraDir, imgvid.LoraFileName(pubHex))
+	if err := os.WriteFile(pubPath, pubPlain, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = makeWorker()
+	if _, statErr := os.Stat(crashPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected crash-orphaned private CAS LoRA unlinked on startup, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(privateCASLoRAMarkerPath(loraDir, crashHex)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected crash-orphaned private CAS LoRA marker unlinked on startup, statErr=%v", statErr)
+	}
+	wipedBytes := make([]byte, len(crashPlain))
+	if n, rErr := crashFD.ReadAt(wipedBytes, 0); rErr != nil || n != len(crashPlain) {
+		t.Fatalf("ReadAt on open fd after startup zero-wipe: n=%d err=%v", n, rErr)
+	}
+	for i, b := range wipedBytes {
+		if b != 0 {
+			t.Fatalf("expected crash-orphaned private CAS LoRA zero-overwritten before unlink, byte[%d]=0x%02x", i, b)
+		}
+	}
+	if _, statErr := os.Stat(pubPath); statErr != nil {
+		t.Fatalf("expected pre-cached public LoRA preserved on startup: %v", statErr)
+	}
+
+	// R4-CX-02: Local signer failure and local disk ErrTVP2OutputWrite wrapped inside ErrCASFetchFailed
+	// MUST NOT be classified as imgvid.ErrCASGatewayFileUnavailable (abstain("gateway_file"))!
+	localDiskErr := fmt.Errorf("%w: %w: ENOSPC writing local spool", casclient.ErrCASFetchFailed, dispatch.ErrTVP2OutputWrite)
+	if got := classifyPanelVoiceOrAudioCASErr(localDiskErr); errors.Is(got, imgvid.ErrCASGatewayFileUnavailable) {
+		t.Fatalf("local disk ErrTVP2OutputWrite must NOT classify as GATEWAY_FILE abstention, got %v", got)
+	}
+	localSignerErr := fmt.Errorf("%w: casclient: SignDigest failed: hardware token offline", casclient.ErrCASFetchFailed)
+	if got := classifyPanelVoiceOrAudioCASErr(localSignerErr); errors.Is(got, imgvid.ErrCASGatewayFileUnavailable) {
+		t.Fatalf("local signer failure must NOT classify as GATEWAY_FILE abstention, got %v", got)
+	}
+
+	// Also verify end-to-end through DiffusionJudge when the panel's DefaultDigestSigner fails locally!
+	audioPlain := []byte("RIFF-r4-audio")
+	audioSHA := sha256.Sum256(audioPlain)
+	audioHex := hex.EncodeToString(audioSHA[:])
+	asrInput := []byte(`{"audio_sha256":"` + audioHex + `","language":"en","task":"transcribe","temperature_milli":0}`)
+	asrDelivered := []byte(`{"schema":"trueopen.speech_transcribe.v1","language":"en","duration_ms":1000,"text":"ok","segments":[{"id":0,"start_ms":0,"end_ms":1000,"text":"ok"}]}`)
+	asrOpening := []byte("IVO1-R4-ASR")
+	taskID := strings.Repeat("d4", 32)
+	modelID := strings.Repeat("78", 32)
+
+	workerOpenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/opening/" + taskID:
+			_, _ = w.Write(asrOpening)
+		case "/input/" + taskID:
+			_, _ = w.Write(asrInput)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer workerOpenSrv.Close()
+
+	brokenSignerCAS := casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint: casSrv.URL,
+		ChainID:             "trueopen-devnet-1",
+		SpoolDir:            t.TempDir(),
+		DefaultDigestSigner: func(context.Context, [32]byte) ([]byte, []byte, error) {
+			return nil, nil, errors.New("local remote-signer UDS disconnected")
+		},
+		DefaultDecryptionPrivKey: workerPriv,
+	})
+	orderChain := staticPanelOrderChain{
+		facts: chainclient.DiffusionOrderFacts{
+			TaskID: taskID, ModelID: modelID, ProfileVersion: 1, TaskType: 10, WorkUnits: 45,
+			InputHash: sha256.Sum256(asrInput), OutputHash: sha256.Sum256(asrDelivered), AnchorRoot: sha256.Sum256([]byte("root")),
+		},
+		profile: chainclient.CurrentModelProfileSnapshot{
+			Profile: chainclient.CurrentProfileSnapshot{
+				ModelID: modelID, RuntimeClass: chainclient.RuntimeClassSpeechTranscribeV1,
+				VerificationProfile: chainclient.CurrentVerificationProfileSnapshot{
+					EvidenceSchema: chainclient.CurrentEvidenceSchemaSnapshot{
+						SchemaVersion: 1,
+						RequiredInferEvidence: []chainclient.CurrentInferEvidenceRequirementSnapshot{{
+							EvidenceKind:            int32(nodewire.EvidenceKindWorkerAnchorOpening),
+							CommitmentSchemaVersion: auditduty.DiffusionCommitmentSchemaVersion,
+							RegistrationHash:        asrRegHash,
+						}},
+					},
+				},
+			},
+		},
+	}
+	panelDir := t.TempDir()
+	judge := &auditduty.DiffusionJudge{
+		Order:    DiffusionPanelOrders{Chain: orderChain, Profiles: orderChain},
+		Registry: reg,
+		Material: NewDiffusionPanelMaterial(DiffusionPanelConfig{
+			Chain: orderChain, HTTP: workerOpenSrv.Client(), SpoolDir: filepath.Join(panelDir, "spool"), MediaCAS: brokenSignerCAS,
+		}),
+		Store: DiffusionPanelStore{Dir: filepath.Join(panelDir, "store")},
+		Checker: &imgvid.Checker{
+			Program: "ivc", RegistryDir: panelDir, WorkDir: panelDir,
+			Run: func(context.Context, string, []string) ([]byte, int, error) {
+				t.Fatalf("checker must not execute when local signer fails")
+				return nil, 1, nil
+			},
+		},
+	}
+	openSum := sha256.Sum256(asrOpening)
+	auditProto, err := proto.Marshal(&taskv1.AnchorAuditState{
+		TaskId:           mustDecodeHex(t, taskID),
+		Positions:        []uint64{1, 2},
+		OpeningHash:      openSum[:],
+		OpeningSizeBytes: uint64(len(asrOpening)),
+		OpeningUri:       workerOpenSrv.URL + "/opening/" + taskID,
+		AnchorCommitUri:  workerOpenSrv.URL + "/input/" + taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict, decided, jErr := judge.Judge(context.Background(), auditduty.AssignmentFile{
+		ChainID:          "trueopen-devnet-1",
+		TaskID:           taskID,
+		ModelID:          modelID,
+		PanelRound:       2,
+		VerifierOperator: "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut",
+		RegistrationHash: asrRegHash,
+		AuditB64:         auditduty.EncodeAudit(auditProto),
+	})
+	if decided || jErr == nil || verdict.Vote != "" {
+		t.Fatalf("expected local signer failure to return (decided=false, err!=nil) without casting GATEWAY_FILE, got decided=%v verdict=%+v err=%v", decided, verdict, jErr)
+	}
+
+	// Also verify the LoRA panel path (diffusion_panel.go:474) does NOT cast GATEWAY_FILE on local signer failure!
+	loraTaskID := strings.Repeat("d5", 32)
+	loraPanelInput := []byte(`{"prompt":"panel signer fail","negative_prompt":"","seed":"1","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + loraCancelHex + `","scale_milli":800}]}`)
+	loraOpenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/opening/" + loraTaskID:
+			_, _ = w.Write(asrOpening)
+		case "/input/" + loraTaskID:
+			_, _ = w.Write(loraPanelInput)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer loraOpenSrv.Close()
+	loraOrderChain := staticPanelOrderChain{
+		facts: chainclient.DiffusionOrderFacts{
+			TaskID: loraTaskID, ModelID: modelID, ProfileVersion: 1, TaskType: 5, WorkUnits: 120,
+			InputHash: sha256.Sum256(loraPanelInput), OutputHash: sha256.Sum256([]byte("\x89PNG")), AnchorRoot: sha256.Sum256([]byte("root")),
+		},
+		profile: chainclient.CurrentModelProfileSnapshot{
+			Profile: chainclient.CurrentProfileSnapshot{
+				ModelID: modelID, RuntimeClass: chainclient.RuntimeClassDiffusionStepSample,
+				VerificationProfile: chainclient.CurrentVerificationProfileSnapshot{
+					EvidenceSchema: chainclient.CurrentEvidenceSchemaSnapshot{
+						SchemaVersion: 1,
+						RequiredInferEvidence: []chainclient.CurrentInferEvidenceRequirementSnapshot{{
+							EvidenceKind:            int32(nodewire.EvidenceKindWorkerAnchorOpening),
+							CommitmentSchemaVersion: auditduty.DiffusionCommitmentSchemaVersion,
+							RegistrationHash:        fluxRegHash,
+						}},
+					},
+				},
+			},
+		},
+	}
+	loraAuditProto, err := proto.Marshal(&taskv1.AnchorAuditState{
+		TaskId:           mustDecodeHex(t, loraTaskID),
+		Positions:        []uint64{1, 2},
+		OpeningHash:      openSum[:],
+		OpeningSizeBytes: uint64(len(asrOpening)),
+		OpeningUri:       loraOpenSrv.URL + "/opening/" + loraTaskID,
+		AnchorCommitUri:  loraOpenSrv.URL + "/input/" + loraTaskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loraJudge := &auditduty.DiffusionJudge{
+		Order:    DiffusionPanelOrders{Chain: loraOrderChain, Profiles: loraOrderChain},
+		Registry: reg,
+		Material: NewDiffusionPanelMaterial(DiffusionPanelConfig{
+			Chain: loraOrderChain, HTTP: loraOpenSrv.Client(), SpoolDir: filepath.Join(panelDir, "lora-spool"), MediaCAS: brokenSignerCAS,
+		}),
+		Store:   DiffusionPanelStore{Dir: filepath.Join(panelDir, "lora-store")},
+		Checker: judge.Checker,
+	}
+	lVerdict, lDecided, lErr := loraJudge.Judge(context.Background(), auditduty.AssignmentFile{
+		ChainID: "trueopen-devnet-1", TaskID: loraTaskID, ModelID: modelID, PanelRound: 2,
+		VerifierOperator: "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut",
+		RegistrationHash: fluxRegHash, AuditB64: auditduty.EncodeAudit(loraAuditProto),
+	})
+	if lDecided || lErr == nil || lVerdict.Vote != "" {
+		t.Fatalf("expected LoRA panel local signer failure to return (decided=false, err!=nil) without casting GATEWAY_FILE, got decided=%v verdict=%+v err=%v", lDecided, lVerdict, lErr)
+	}
+
+	// R4-CX-04 (runtime): BuildRuntimeWithOptions accepts DeprecatedCASKeyHex without error and ignores it.
+	rtCfg := baseADR0047FakeRuntimeConfig(t)
+	legacyKey := sha256.Sum256([]byte("deprecated-runtime-cas-key"))
+	rtCfg.ADR0047.MediaCAS = config.ADR0047MediaCASConfig{
+		RegionalCASEndpoint: casSrv.URL,
+		DeprecatedCASKeyHex: hex.EncodeToString(legacyKey[:]),
+	}
+	rt, rErr := BuildRuntimeWithOptions(context.Background(), rtCfg, RuntimeOptions{})
+	if rErr != nil {
+		t.Fatalf("BuildRuntimeWithOptions with DeprecatedCASKeyHex failed: %v", rErr)
+	}
+	_ = rt.Close()
 }

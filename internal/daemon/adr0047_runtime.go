@@ -284,6 +284,10 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		return fmt.Errorf("adr0047 init PreDispatchStreamAcceptor: %w", err)
 	}
 
+	if strings.TrimSpace(cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex) != "" {
+		slog.Warn("adr0047.media_cas.cas_key_hex is deprecated and ignored; MediaCAS uses per-recipient TVP2 asymmetric encryption")
+		cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex = ""
+	}
 	casSpoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
 	if casSpoolDir == "" {
 		switch {

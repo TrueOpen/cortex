@@ -21,6 +21,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/taskdataauth"
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // The panel member's side of a diffusion audit (wire
@@ -226,6 +227,23 @@ var (
 	_ imgvid.CASMaterial  = panelMaterial{}
 )
 
+func isPanelCASStorageFault(fErr error) bool {
+	if fErr == nil {
+		return false
+	}
+	if errors.Is(fErr, casclient.ErrCASAuthRejected) ||
+		errors.Is(fErr, dispatch.ErrTVP2OutputWrite) ||
+		errors.Is(fErr, casclient.ErrCASMissingChainID) ||
+		(errors.Is(fErr, casclient.ErrCASDecryptFailed) && !errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported)) {
+		return false
+	}
+	return errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) ||
+		errors.Is(fErr, casclient.ErrCASForbidden) ||
+		errors.Is(fErr, casclient.ErrCASNotFound) ||
+		errors.Is(fErr, casclient.ErrCASServerFault) ||
+		errors.Is(fErr, casclient.ErrCASHashMismatch)
+}
+
 func classifyPanelVoiceOrAudioCASErr(fErr error) error {
 	if fErr == nil {
 		return nil
@@ -237,22 +255,12 @@ func classifyPanelVoiceOrAudioCASErr(fErr error) error {
 		slog.Default().Error("panel MediaCAS rejected verifier authentication (HTTP 401); leaving round without vote", "error", fErr)
 		return fErr
 	}
-	// Legacy TVP1 response from an un-upgraded CAS server is a Gateway / storage fault -> GATEWAY_FILE.
-	if errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) {
-		return fmt.Errorf("%w: %w", imgvid.ErrCASGatewayFileUnavailable, fErr)
-	}
-	// Local TVP2 ECDH / AEAD decryption failure is this Verifier's own key/envelope fault -> no vote.
-	if errors.Is(fErr, casclient.ErrCASDecryptFailed) {
-		return fErr
-	}
-	// Regional CAS 403 (unbound task on gateway), 404, 429/5xx, network/timeout/transport fault,
-	// or hash mismatch are Gateway / storage faults -> cast on-chain abstain("gateway_file")
-	// strictly on schema-3 diffusion/multimodal panels (R2-CX-01, R3-CX-01, R3-CX-04).
-	if errors.Is(fErr, casclient.ErrCASForbidden) ||
-		errors.Is(fErr, casclient.ErrCASNotFound) ||
-		errors.Is(fErr, casclient.ErrCASServerFault) ||
-		errors.Is(fErr, casclient.ErrCASHashMismatch) ||
-		errors.Is(fErr, casclient.ErrCASFetchFailed) {
+	// Explicit Gateway / storage faults (403 unbound task on gateway, 404, 429/5xx, network/timeout/
+	// transport fault, hash mismatch, or legacy TVP1) cast on-chain abstain("gateway_file") strictly
+	// on schema-3 diffusion/multimodal panels. Do NOT match the outer casclient.ErrCASFetchFailed
+	// wrapper so local signer errors and local disk ErrTVP2OutputWrite errors fall through as local
+	// verifier errors without voting GATEWAY_FILE (R2-CX-01, R3-CX-01, R3-CX-04, R4-CX-02).
+	if isPanelCASStorageFault(fErr) {
 		return fmt.Errorf("%w: %w", imgvid.ErrCASGatewayFileUnavailable, fErr)
 	}
 	return fErr
@@ -461,8 +469,9 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 				if stagedCount == 0 && (errors.Is(fErr, casclient.ErrCASNotFound) || errors.Is(fErr, casclient.ErrCASForbidden)) {
 					return casDir, "", releaseAll, false, nil
 				}
-				// Local TVP2 ECDH/AEAD decryption failure (not legacy TVP1): Verifier's own local fault -> no vote.
-				if errors.Is(fErr, casclient.ErrCASDecryptFailed) && !errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) {
+				// Local TVP2 ECDH/AEAD decryption failure, local disk write failure (ErrTVP2OutputWrite),
+				// or local signer/ChainID failure: Verifier's own local fault -> no vote (R4-CX-02).
+				if !isPanelCASStorageFault(fErr) {
 					return "", "", releaseAll, false, fErr
 				}
 				// On CAS storage 5xx/timeout/transport/hash-mismatch/TVP1: first try obtaining the LoRA from

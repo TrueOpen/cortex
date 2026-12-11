@@ -1,7 +1,11 @@
 package config
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1779,5 +1783,52 @@ func TestKeeperReadBehindBlocksDefaultsToOneAndIsConfigurable(t *testing.T) {
 	}
 	if cfg.Keeper.ReadBehindBlocks != 0 {
 		t.Fatalf("read_behind_blocks = %d, want an explicit 0 to reach the tip", cfg.Keeper.ReadBehindBlocks)
+	}
+}
+
+func TestDeprecatedMediaCASCASKeyHexParsesWithWarningAndClearsField(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+	})
+
+	legacyKey := sha256.Sum256([]byte("legacy-unused-cas-key-" + t.Name()))
+	legacyHex := hex.EncodeToString(legacyKey[:])
+
+	path := writeConfig(t, fmt.Sprintf(`
+chain_id: trueopen-devnet-1
+admin:
+  uds_path: /tmp/cortexd.sock
+model_management:
+  endpoint: 127.0.0.1:9090
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+artifacts:
+  root: /tmp/cortex/evidence
+store:
+  path: /tmp/cortex/cortex.kv
+signer:
+  uri: file:///tmp/cortex/signer.key
+adr0047:
+  media_cas:
+    regional_cas_endpoint: https://cas.trueopen.example
+    cas_key_hex: %s
+`, legacyHex))
+
+	cfg, err := LoadFileWithOverrides(path, nil)
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides failed on legacy cas_key_hex: %v", err)
+	}
+	if cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex != "" {
+		t.Fatalf("expected DeprecatedCASKeyHex cleared in memory, got non-empty")
+	}
+	if cfg.ADR0047.MediaCAS.ServicePrivKeyHex != "" {
+		t.Fatalf("legacy cas_key_hex must never populate ServicePrivKeyHex")
+	}
+	if !strings.Contains(logBuf.String(), "adr0047.media_cas.cas_key_hex is deprecated and ignored") {
+		t.Fatalf("expected structured deprecation warning for cas_key_hex, logs=%q", logBuf.String())
 	}
 }

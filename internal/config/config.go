@@ -102,6 +102,7 @@ type ADR0047MediaCASConfig struct {
 	MaxLoRABytes         uint64   `yaml:"max_lora_bytes"`
 	MaxVoicePromptBytes  uint64   `yaml:"max_voice_prompt_bytes"`
 	MaxAudioInputBytes   uint64   `yaml:"max_audio_input_bytes"`
+	DeprecatedCASKeyHex  string   `yaml:"cas_key_hex,omitempty"`
 	ServicePrivKeyHex    string   `yaml:"service_privkey_hex"`
 	SpoolDir             string   `yaml:"spool_dir"`
 }
@@ -1795,6 +1796,10 @@ func (c *Config) Validate() error {
 			c.Artifacts.MinimumRetentionBlocks = c.Evidence.MinimumRetentionBlocks
 		}
 		slog.Info("warning: evidence.* is deprecated; use artifacts.*")
+	}
+	if strings.TrimSpace(c.ADR0047.MediaCAS.DeprecatedCASKeyHex) != "" {
+		slog.Warn("adr0047.media_cas.cas_key_hex is deprecated and ignored; MediaCAS uses per-recipient TVP2 asymmetric encryption")
+		c.ADR0047.MediaCAS.DeprecatedCASKeyHex = ""
 	}
 	if strings.TrimSpace(c.Artifacts.RetentionPolicyVersion) == "" {
 		c.Artifacts.RetentionPolicyVersion = "retention-v1"
