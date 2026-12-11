@@ -56,20 +56,22 @@ func EffectiveMaxEpochVerifyCapacityUnits(configuredUnits uint64) uint64 {
 	return auditduty.DefaultMaxEpochVerifyCapacityUnits
 }
 
-// ValidateADR0047ModelStartup enforces ADR-0047 §1.2 startup precision iron laws:
-//  1. ValidateHonestModelMapping: forbids mapping lossless *-FP8 / W8A8 / W8A16 / BF16 or larger
-//     parameter models (e.g. 27B) to lossy 4-bit (NVFP4/INT4) or smaller backends (e.g. 9B);
-//  2. EnforceLosslessBF16KVCache: forbids implicit/auto or fp8 KV cache on lossless tiers;
-//  3. TP>1 lossless tiers require FP32AllGatherReduction.
+// ValidateADR0047ModelStartup runs local operator startup configuration self-checks (C-S2):
+//  1. ValidateLocalModelAliasConfigSanityCheck: catches accidental local YAML aliasing of
+//     lossless *-FP8 / W8A8 / W8A16 / BF16 or larger parameter labels to 4-bit or smaller labels;
+//  2. CheckLocalBF16KVCacheConfig: catches omitted/auto or fp8 KV cache flags in local YAML;
+//  3. TP>1 lossless tiers require FP32AllGatherReduction in local config.
+// Note: These checks only prevent local operator misconfiguration; real Worker honesty relies on
+// sampled audit commitments.
 func ValidateADR0047ModelStartup(cfg config.Config) (handraise.LocalNodeCapabilities, []handraise.ProfileSpec, map[string]handraise.ProfileSpec, error) {
 	mm := cfg.ModelManagement
 	if mm.ModelName != "" && mm.BackendModelID != "" {
-		if err := handraise.ValidateHonestModelMapping(mm.ModelName, mm.BackendModelID); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(mm.ModelName, mm.BackendModelID); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
 		}
 	}
 	for adv, served := range mm.ServedModelWeights {
-		if err := handraise.ValidateHonestModelMapping(adv, served); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(adv, served); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
 		}
 	}
@@ -79,7 +81,7 @@ func ValidateADR0047ModelStartup(cfg config.Config) (handraise.LocalNodeCapabili
 			effectiveModel = mm.QuantSphere
 		}
 		if handraise.IsLosslessTier(effectiveModel, mm.QuantSphere) {
-			if err := handraise.EnforceLosslessBF16KVCache(effectiveModel, mm.QuantSphere, mm.EngineLaunchArgs, mm.KVCacheDtype); err != nil {
+			if err := handraise.CheckLocalBF16KVCacheConfig(effectiveModel, mm.QuantSphere, mm.EngineLaunchArgs, mm.KVCacheDtype); err != nil {
 				return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
 			}
 			if mm.TPSize > 1 && !mm.FP32AllGatherReduction {

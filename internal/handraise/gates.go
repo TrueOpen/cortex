@@ -72,10 +72,12 @@ func IsLosslessTier(modelName, quantSphere string) bool {
 	return false
 }
 
-// ValidateHonestModelMapping enforces ADR-0047 §1.2 Iron Rule 1:
-// forbids aliasing a lossless *-FP8 / W8A16 / W8A8 / BF16 / FP16 or larger parameter model
-// (e.g. 27B / 30B / 35B) to NVFP4/FP4/INT4 or a smaller parameter backend (e.g. 9B / 8B / 4B).
-func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
+// ValidateLocalModelAliasConfigSanityCheck is a local operator startup self-check (lint)
+// catching accidental model-name alias typos in local cortex YAML configuration (e.g. mapping a
+// local *-FP8 / W8A16 / W8A8 / BF16 / FP16 label to a 4-bit label or smaller parameter count).
+// NOTE (C-S2 / N-S5): Self-reported YAML strings do NOT enforce honesty against a dishonest
+// operator; real enforcement comes solely from sampled audit commitments.
+func ValidateLocalModelAliasConfigSanityCheck(advertisedModel, servedWeights string) error {
 	adv := strings.TrimSpace(advertisedModel)
 	srv := strings.TrimSpace(servedWeights)
 	if adv == "" || srv == "" {
@@ -86,11 +88,26 @@ func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
 	}
 	advUpper := strings.ToUpper(adv)
 	srvUpper := strings.ToUpper(srv)
-	if (strings.Contains(advUpper, "-FP8") || strings.Contains(advUpper, "W8A8") || strings.Contains(advUpper, "W8A16")) &&
-		(strings.Contains(srvUpper, "NVFP4") || strings.Contains(srvUpper, "FP4") || strings.Contains(srvUpper, "INT4") || strings.Contains(srvUpper, "AWQ") || strings.Contains(srvUpper, "GPTQ")) {
+	isLowBitSrv := strings.Contains(srvUpper, "NVFP4") ||
+		strings.Contains(srvUpper, "FP4") ||
+		strings.Contains(srvUpper, "INT4") ||
+		strings.Contains(srvUpper, "4BIT") ||
+		strings.Contains(srvUpper, "4-BIT") ||
+		strings.Contains(srvUpper, "W4A16") ||
+		strings.Contains(srvUpper, "W4A8") ||
+		strings.Contains(srvUpper, "NF4") ||
+		strings.Contains(srvUpper, "Q4_") ||
+		strings.Contains(srvUpper, "AWQ") ||
+		strings.Contains(srvUpper, "GPTQ")
+	if (strings.Contains(advUpper, "-FP8") || strings.Contains(advUpper, "W8A8") || strings.Contains(advUpper, "W8A16") || strings.Contains(advUpper, "BF16") || strings.Contains(advUpper, "FP16")) && isLowBitSrv {
 		return fmt.Errorf("%w: advertised lossless %q mapped to %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
 	}
 	return nil
+}
+
+// ValidateHonestModelMapping is a deprecated alias for ValidateLocalModelAliasConfigSanityCheck.
+func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
+	return ValidateLocalModelAliasConfigSanityCheck(advertisedModel, servedWeights)
 }
 
 // ParseEngineKVCacheDtype extracts --kv-cache-dtype from vLLM/engine CLI arguments.
@@ -123,11 +140,11 @@ func ParseEngineKVCacheDtype(launchArgs []string) (val string, explicit bool, co
 	return val, explicit, false
 }
 
-// EnforceLosslessBF16KVCache strictly verifies that any lossless *-FP8 / W8A16 / W8A8_E4M3_G128
-// profile explicitly locks `--kv-cache-dtype bfloat16` and reports `bfloat16` KV cache at runtime.
-// Implicit/omitted `--kv-cache-dtype` (auto -> fp8 on FP8 checkpoints) or any `fp8*` setting is
-// immediately rejected to prevent cross-layer attention drift and false slashing.
-func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
+// CheckLocalBF16KVCacheConfig is a local operator startup self-check verifying that local YAML
+// launch args / reported dtype explicitly lock `--kv-cache-dtype bfloat16` on lossless tiers so
+// an honest operator does not accidentally incur fp8-KV drift self-faults. It is NOT a remote
+// attestation of what a dishonest Worker's engine loaded (C-S2).
+func CheckLocalBF16KVCacheConfig(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
 	if !IsLosslessTier(modelName, quantSphere) {
 		return nil
 	}
@@ -149,6 +166,11 @@ func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []stri
 		return fmt.Errorf("%w: engine runtime reported kv_cache_dtype=%q != bfloat16", ErrImplicitOrFP8KVCacheForbidden, reportedKVCacheDtype)
 	}
 	return nil
+}
+
+// EnforceLosslessBF16KVCache is a compatibility alias for CheckLocalBF16KVCacheConfig.
+func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
+	return CheckLocalBF16KVCacheConfig(modelName, quantSphere, launchArgs, reportedKVCacheDtype)
 }
 
 // NodeCapabilityGate enforces startup precision checks, ProfileVersion / from_height activation,
@@ -247,12 +269,12 @@ func (g *NodeCapabilityGate) CanHandraiseOrAccept(currentHeight uint64, spec Pro
 
 func (g *NodeCapabilityGate) checkStaticProfileLocked(spec ProfileSpec) error {
 	if served, ok := g.caps.ServedModelWeights[spec.ModelName]; ok {
-		if err := ValidateHonestModelMapping(spec.ModelName, served); err != nil {
+		if err := ValidateLocalModelAliasConfigSanityCheck(spec.ModelName, served); err != nil {
 			return err
 		}
 	}
 	if served, ok := g.caps.ServedModelWeights[spec.ModelID]; ok {
-		if err := ValidateHonestModelMapping(spec.ModelName, served); err != nil {
+		if err := ValidateLocalModelAliasConfigSanityCheck(spec.ModelName, served); err != nil {
 			return err
 		}
 	}
@@ -263,7 +285,7 @@ func (g *NodeCapabilityGate) checkStaticProfileLocked(spec ProfileSpec) error {
 		if effectiveName == "" {
 			effectiveName = "LOSSLESS-FP8"
 		}
-		if err := EnforceLosslessBF16KVCache(effectiveName, spec.QuantSphere, g.caps.EngineLaunchArgs, g.caps.KVCacheDtype); err != nil {
+		if err := CheckLocalBF16KVCacheConfig(effectiveName, spec.QuantSphere, g.caps.EngineLaunchArgs, g.caps.KVCacheDtype); err != nil {
 			return err
 		}
 		if g.caps.TPSize > 1 && !g.caps.FP32AllGatherReduction {

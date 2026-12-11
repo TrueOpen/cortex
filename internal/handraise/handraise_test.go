@@ -255,3 +255,17 @@ func TestVerifier60PercentInFlightWorkUnitGateAndRaceStress(t *testing.T) {
 		t.Fatalf("expected scaled deadline 70 blocks, got %d", dl)
 	}
 }
+
+func TestValidateLocalModelAliasConfigSanityCheck(t *testing.T) {
+	if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-FP8", "RedHatAI/Qwen3.8-27B-FP8-dynamic"); err != nil {
+		t.Fatalf("expected valid FP8 alias config to pass: %v", err)
+	}
+	for _, bad := range []string{"Qwen3.8-27B-w4a16", "Qwen3.8-27B-4bit", "Qwen3.8-27B-nf4", "Qwen3.8-27B-q4_k_m"} {
+		if err := ValidateLocalModelAliasConfigSanityCheck("Qwen3.8-27B-FP8", bad); err == nil {
+			t.Fatalf("expected 4-bit alias %q to be rejected by local config sanity check", bad)
+		}
+	}
+	if err := CheckLocalBF16KVCacheConfig("Qwen3.8-27B-FP8", "FP8", []string{"--kv-cache-dtype", "bfloat16"}, "bfloat16"); err != nil {
+		t.Fatalf("expected explicit bfloat16 KV cache config to pass: %v", err)
+	}
+}
