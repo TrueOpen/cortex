@@ -378,9 +378,16 @@ health:
 #   block_interval_ms: 0                            # 0 measures it from the chain
 #   opening_poll_ms: 5000
 #   # LoRA files of image orders (wire docs/ANCHOR_DIFFUSION_LORA_V1.md), kept as
-#   # <sha256>.safetensors: fetched from the task's Task Builders' stores
-#   # (GET <builder>/v1/loras/<sha256>, pinned TLS) before each generation, read
-#   # by the worker service (its LoRA directory), served to panel members at
-#   # <data_public_base_url>/lora/<sha256>, and never deleted by the node.
+#   # <sha256>.safetensors: fetched before each generation (public LoRAs from Task
+#   # Builders' stores at GET <builder>/v1/loras/<sha256> with pinned TLS; private
+#   # CAS LoRAs via MediaCAS with `.private-cas-<sha>.marker` tracking), read by
+#   # the worker service (its `--lora-dir`), and served to panel members at
+#   # <data_public_base_url>/lora/<sha256>. Public LoRAs remain cached on disk,
+#   # whereas private CAS LoRAs are zero-wiped and unlinked once their task record
+#   # is pruned or their inference deadline expires without a persisted record.
+#   # IMPORTANT: `lora_dir` MUST be exclusive to a single `cortexd` process (never
+#   # share one `lora_dir` across multiple `cortexd` instances on the same host,
+#   # or startup reconciliation in one process will zero-wipe private CAS LoRAs in
+#   # use by another process).
 #   # Absolute path; empty means profiles whose orders name LoRAs are not offered.
 #   lora_dir: /var/lib/cortex/loras

@@ -644,8 +644,8 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if task.InferDeadlineRecorded {
 		recorded = task.InferDeadlineHeight
 	}
-	timeout := g.d.generateTimeout(ctx, task.WorkUnits(), recorded)
-	taskExpireAt := g.d.cfg.Now().UTC().Add(timeout)
+	preDownloadTimeout := g.d.generateTimeout(ctx, task.WorkUnits(), recorded)
+	taskExpireAt := g.d.cfg.Now().UTC().Add(preDownloadTimeout)
 	deadlineHeight := task.InferDeadlineHeight
 
 	var stagedPrivateCASLoRAs []string
@@ -691,6 +691,9 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		}
 		workerLoraReadDir = g.d.cfg.LoraDir
 	}
+	// R5-CX-01: Recompute generation timeout AFTER CAS / LoRA downloads finish so GPU generation
+	// is bounded by the true remaining time to `InferDeadlineHeight`, not pre-download wall time.
+	timeout := g.d.generateTimeout(ctx, task.WorkUnits(), recorded)
 	g.d.log.Info("generating a diffusion order", "task_id", task.TaskID, "work_units", task.WorkUnits(),
 		"infer_deadline_height", recorded, "timeout", timeout)
 	commitment, err := g.d.cfg.Service.GenerateWithDirectories(ctx, request, task.Input, casRoot, workerLoraReadDir, timeout)
