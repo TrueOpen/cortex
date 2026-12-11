@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	connectrpc.com/connect v1.18.1
-	github.com/TrueOpen/wire v0.6.4-0.20261210073641-df59314b7844
+	github.com/TrueOpen/wire v0.6.4-0.20261211170300-e47f86c9c783
 	github.com/cockroachdb/pebble/v2 v2.1.6
 	github.com/cosmos/gogoproto v1.4.12
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
@@ -57,3 +57,6 @@ require (
 	golang.org/x/text v0.38.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240318140521-94a12d6c2237 // indirect
 )
+
+// local sibling audit-fix/round-01 checkout until wire@e47f86c9c783 is published
+replace github.com/TrueOpen/wire => ../wire

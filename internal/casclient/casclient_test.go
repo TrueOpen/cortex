@@ -132,13 +132,33 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 			var plainHash [32]byte
 			copy(plainHash[:], rawHash)
 
-			// Verify exact wire/dispatch TRUEOPEN_CAS_AUTH_V1 headers directly!
+			// Verify exact wire/dispatch TRUEOPEN_CAS_AUTH_V2 headers directly (including re-signed path on /cas/... fallback)!
+			if gotVer := r.Header.Get(dispatch.HeaderCASAuthVersion); gotVer != dispatch.CASAuthVersionV2 {
+				http.Error(w, "expected CASAuthV2 header, got "+gotVer, http.StatusForbidden)
+				return
+			}
+			chainHdr := r.Header.Get(HeaderCASChainID)
 			pub, _ := hex.DecodeString(r.Header.Get(dispatch.HeaderCASPubKey))
 			sig, _ := hex.DecodeString(r.Header.Get(dispatch.HeaderCASSignature))
 			tsSec, _ := strconv.ParseUint(r.Header.Get(dispatch.HeaderCASTimestamp), 10, 64)
 			roleHdr := r.Header.Get(dispatch.HeaderCASRole)
-			if err := dispatch.VerifyCASParticipantAuth(pub, kindStr, plainHash, taskID, roleHdr, tsSec, sig); err != nil {
-				http.Error(w, "dispatch auth failed: "+err.Error(), http.StatusForbidden)
+			if err := dispatch.VerifyCASParticipantAuthV2At(
+				pub,
+				chainHdr,
+				r.Host,
+				r.Method,
+				r.URL.Path,
+				kindStr,
+				plainHash,
+				taskID,
+				roleHdr,
+				pub,
+				tsSec,
+				uint64(time.Now().Unix()),
+				300,
+				sig,
+			); err != nil {
+				http.Error(w, "dispatch V2 auth failed: "+err.Error(), http.StatusForbidden)
 				return
 			}
 			if err := VerifyMediaCASReadRequest(r, ObjectKind(kindStr), plainHash, acl, 5*time.Minute, time.Now()); err != nil {
@@ -169,6 +189,7 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	defer legacyRegionalCAS.Close()
 
 	client := NewClient(ClientConfig{
+		ChainID:              "trueopen-devnet-1",
 		P2PNeighborEndpoints: []string{corruptP2P.URL, "http://127.0.0.1:1"},
 		RegionalCASEndpoint:  legacyRegionalCAS.URL,
 	})
@@ -176,6 +197,7 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	// 2. Rogue / unauthorized miner MUST be rejected (403)!
 	rogueCred := AuthCredential{
 		Role:          RoleWinnerWorker,
+		ChainID:       "trueopen-devnet-1",
 		TaskID:        taskID,
 		SignerPrivKey: roguePriv,
 	}
@@ -187,6 +209,7 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	// hits 404 on `/v1/cas/voice/...` at legacyRegionalCAS and automatically falls back to `/cas/voice/...`!
 	workerCred := AuthCredential{
 		Role:          RoleWinnerWorker,
+		ChainID:       "trueopen-devnet-1",
 		TaskID:        taskID,
 		SignerPrivKey: workerPriv,
 	}
@@ -223,11 +246,13 @@ func TestUnifiedTVP1EnvelopeCASAuthV1FallbackAndZeroization(t *testing.T) {
 	v1P2P := httptest.NewServer(makeCASHandler(true, false))
 	defer v1P2P.Close()
 	p2pFirstClient := NewClient(ClientConfig{
+		ChainID:              "trueopen-devnet-1",
 		P2PNeighborEndpoints: []string{v1P2P.URL},
 		RegionalCASEndpoint:  legacyRegionalCAS.URL,
 	})
 	panelCred := AuthCredential{
 		Role:          RolePanelVerifier,
+		ChainID:       "trueopen-devnet-1",
 		TaskID:        taskID,
 		VerifierIndex: 1,
 		SignerPrivKey: panelPrivs[1],
@@ -378,13 +403,22 @@ func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testin
 		t.Fatalf("expected ErrCASDecryptFailed for wrong kind AAD, got %v", err)
 	}
 
-	// 2. CleanStaleSpool sweeps leftover task-*/panel-* directories on NewClient startup (CX-S4).
+	// 2. CleanStaleSpool sweeps leftover marker-tagged task-*/panel-* directories on NewClient startup (CX-S4, R2-CX-04),
+	// while preserving unmarked / pre-placed static files!
 	spoolDir := t.TempDir()
-	staleFile := filepath.Join(spoolDir, "task-crashed-1234", "cas", "voice", hex.EncodeToString(voiceSHA[:]))
+	staleDir := filepath.Join(spoolDir, "task-crashed-1234")
+	staleFile := filepath.Join(staleDir, "cas", "voice", hex.EncodeToString(voiceSHA[:]))
 	if err := os.MkdirAll(filepath.Dir(staleFile), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := WriteSpoolMarker(staleDir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(staleFile, []byte("LEFTOVER_CRASHED_PLAINTEXT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preplacedStaticFile := filepath.Join(spoolDir, "preplaced-static-voice.bin")
+	if err := os.WriteFile(preplacedStaticFile, []byte("DO_NOT_DELETE_STATIC_FILE"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -432,7 +466,10 @@ func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testin
 		RegionalHTTPClient:   &http.Client{Timeout: 40 * time.Millisecond},
 	})
 	if _, err := os.Stat(filepath.Join(spoolDir, "task-crashed-1234")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected NewClient to sweep stale spool subdir on startup, stat err=%v", err)
+		t.Fatalf("expected NewClient to sweep stale marked spool subdir on startup, stat err=%v", err)
+	}
+	if gotStatic, err := os.ReadFile(preplacedStaticFile); err != nil || string(gotStatic) != "DO_NOT_DELETE_STATIC_FILE" {
+		t.Fatalf("expected pre-placed static file untouched by CleanStaleSpool, got=%q err=%v", string(gotStatic), err)
 	}
 
 	// ResolveAuthAndKey MUST succeed without any static cas_key_hex!
@@ -486,18 +523,178 @@ func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testin
 	if leakedSignatureHeader.Load() {
 		t.Fatal("CRITICAL: MediaCAS client followed HTTP redirect and leaked X-TrueOpen-Cas-Signature!")
 	}
-	// Legacy TVP1 without explicit per-call overrideKey -> rejected with ErrCASDecryptFailed (CX-S3).
+	// Legacy TVP1 without explicit per-call overrideKey -> rejected with ErrCASLegacyTVP1Unsupported + ErrCASDecryptFailed (CX-S3, R2-CX-05).
 	mode.Store(7)
-	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASDecryptFailed) {
-		t.Fatalf("TVP1 without per-call overrideKey expected ErrCASDecryptFailed, got %v", err)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASLegacyTVP1Unsupported) || !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("TVP1 without per-call overrideKey expected ErrCASLegacyTVP1Unsupported + ErrCASDecryptFailed, got %v", err)
 	}
-	// Bad decryption key on TVP2 (sealed for verifierPriv, decrypted by workerPriv) -> ErrCASDecryptFailed.
+	// Bad decryption key on TVP2 (sealed for verifierPriv, decrypted by workerPriv) -> ErrCASDecryptFailed (and NOT ErrCASLegacyTVP1Unsupported).
 	mode.Store(0)
 	_, badCred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, &AuthCredential{SignerPrivKey: workerPriv})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, [32]byte{}, badCred); !errors.Is(err, ErrCASDecryptFailed) {
-		t.Fatalf("wrong recipient key on TVP2 expected ErrCASDecryptFailed, got %v", err)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, [32]byte{}, badCred); !errors.Is(err, ErrCASDecryptFailed) || errors.Is(err, ErrCASLegacyTVP1Unsupported) {
+		t.Fatalf("wrong recipient key on TVP2 expected ErrCASDecryptFailed without ErrCASLegacyTVP1Unsupported, got %v", err)
+	}
+}
+
+func TestOpenTVP2StreamChunkedFetchAndStageDynamicTimeoutsAndFlockSpoolSafety(t *testing.T) {
+	recipientPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := sha256.Sum256([]byte("round2-tvp2-stream-task"))
+
+	// 1. Verify RegionalTransferTimeout scaling (CX-P3).
+	if got := RegionalTransferTimeout(1 << 20); got != MinRegionalTransferTimeout {
+		t.Fatalf("small transfer timeout = %s, want %s", got, MinRegionalTransferTimeout)
+	}
+	if got := RegionalTransferTimeout(512 << 20); got < 34*time.Minute || got > MaxRegionalTransferTimeout {
+		t.Fatalf("512 MiB transfer timeout = %s, want within [34m, %s]", got, MaxRegionalTransferTimeout)
+	}
+
+	// 2. Seal a multi-chunk TVP2 alg=0x02 LoRA stream (10 chunks of 8 KiB = 80 KiB).
+	loraPlain := bytes.Repeat([]byte("CHUNKED_TVP2_ALG2_SAFETENSORS_WEIGHTS_32B!"), 2048)
+	loraSHA := sha256.Sum256(loraPlain)
+	var chunkedBuf bytes.Buffer
+	if err := SealTVP2Stream(&chunkedBuf, bytes.NewReader(loraPlain), recipientPriv.PubKey(), KindLoRA, loraSHA, 8192); err != nil {
+		t.Fatalf("SealTVP2Stream: %v", err)
+	}
+	chunkedEnvelope := chunkedBuf.Bytes()
+	if string(chunkedEnvelope[:4]) != TVP2EnvelopeMagic || chunkedEnvelope[4] != TVP2AlgSecp256k1ChunkedAES256GCM {
+		t.Fatalf("unexpected chunked TVP2 header: %x", chunkedEnvelope[:5])
+	}
+
+	var stallMidStream atomic.Bool
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acl := TaskAccessACL{
+			ChainID:            "trueopen-devnet-1",
+			TaskID:             taskID,
+			WinnerWorkerPubKey: recipientPriv.PubKey().SerializeCompressed(),
+		}
+		if err := VerifyMediaCASReadRequest(r, KindLoRA, loraSHA, acl, 5*time.Minute, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		// Drip chunks every 20ms: total ~100ms > 65ms idle timeout, proving active progress keeps transfer alive!
+		step := len(chunkedEnvelope) / 5
+		for off := 0; off < len(chunkedEnvelope); off += step {
+			end := min(len(chunkedEnvelope), off+step)
+			_, _ = w.Write(chunkedEnvelope[off:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if stallMidStream.Load() && off > 0 {
+				time.Sleep(140 * time.Millisecond)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}))
+	defer casSrv.Close()
+
+	client := NewClient(ClientConfig{
+		RegionalCASEndpoint:  casSrv.URL,
+		ChainID:              "trueopen-devnet-1",
+		DefaultSignerPrivKey: recipientPriv,
+		RegionalIdleTimeout:  65 * time.Millisecond,
+	})
+	casKey, cred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	destDir := t.TempDir()
+	destPath := filepath.Join(destDir, hex.EncodeToString(loraSHA[:])+".safetensors")
+	if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, casKey, cred, uint64(len(loraPlain)+1024), destPath, 0o644); err != nil {
+		t.Fatalf("FetchAndStageDecryptedFile(alg=0x02 progressing stream): %v", err)
+	}
+	stagedBytes, err := os.ReadFile(destPath)
+	if err != nil || !bytes.Equal(stagedBytes, loraPlain) {
+		t.Fatalf("staged alg=0x02 LoRA bytes mismatch: err=%v", err)
+	}
+	info, err := os.Stat(destPath)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("staged LoRA perm = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Mid-stream stall > RegionalIdleTimeout MUST abort promptly with ErrCASServerFault and leave no partial dest2 file!
+	stallMidStream.Store(true)
+	destStalled := filepath.Join(destDir, "stalled.safetensors")
+	if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destStalled, 0o644); !errors.Is(err, ErrCASServerFault) {
+		t.Fatalf("expected stalled transfer to abort with ErrCASServerFault, got %v", err)
+	}
+	if _, err := os.Stat(destStalled); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no partial file at %s after stalled stream, stat err=%v", destStalled, err)
+	}
+
+	// 3. Verify static CASDir mode (no endpoints) NEVER sweeps SpoolDir, and active flock protects running dirs (R2-CX-04).
+	sharedSpool := t.TempDir()
+	staticVoice := filepath.Join(sharedSpool, "cas", "voice", strings.Repeat("aa", 32))
+	if err := os.MkdirAll(filepath.Dir(staticVoice), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staticVoice, []byte("STATIC_READONLY_VOICE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unmarkedTaskDir := filepath.Join(sharedSpool, "task-unmarked-manual")
+	if err := os.MkdirAll(unmarkedTaskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unmarkedTaskDir, "keep.txt"), []byte("UNMARKED"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Static mode client (no endpoints): must NOT sweep anything even if marked dirs exist.
+	markedForStatic, unlockStaticTest, err := CreateManagedSpoolTempDir(sharedSpool, "panel-static-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockStaticTest()
+	_ = NewClient(ClientConfig{SpoolDir: sharedSpool})
+	if _, err := os.Stat(markedForStatic); err != nil {
+		t.Fatalf("static mode (no endpoints) must NOT sweep SpoolDir: %v", err)
+	}
+
+	// Active managed dir (flock held) vs crashed managed dir (flock released).
+	activeDir, unlockActive, err := CreateManagedSpoolTempDir(sharedSpool, "task-active-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockActive()
+	activeFile := filepath.Join(activeDir, "live.bin")
+	if err := os.WriteFile(activeFile, []byte("IN_USE_BY_LIVE_PROCESS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CleanStaleSpool(sharedSpool); err != nil {
+		t.Fatalf("CleanStaleSpool: %v", err)
+	}
+	// Crashed unlocked dir `markedForStatic` MUST be swept:
+	if _, err := os.Stat(markedForStatic); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unlocked crashed spool dir swept, stat err=%v", err)
+	}
+	// Live flock-held dir `activeDir` MUST remain intact:
+	if got, err := os.ReadFile(activeFile); err != nil || string(got) != "IN_USE_BY_LIVE_PROCESS" {
+		t.Fatalf("expected live flock-held spool dir untouched, got=%q err=%v", string(got), err)
+	}
+	// Static pre-placed files and unmarked dirs MUST remain intact:
+	if got, err := os.ReadFile(staticVoice); err != nil || string(got) != "STATIC_READONLY_VOICE" {
+		t.Fatalf("expected static voice file untouched, got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(unmarkedTaskDir, "keep.txt")); err != nil || string(got) != "UNMARKED" {
+		t.Fatalf("expected unmarked dir untouched, got=%q err=%v", string(got), err)
+	}
+
+	// Once live process exits/unlocks, next startup sweep removes activeDir cleanly!
+	unlockActive()
+	if err := CleanStaleSpool(sharedSpool); err != nil {
+		t.Fatalf("CleanStaleSpool second pass: %v", err)
+	}
+	if _, err := os.Stat(activeDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unlocked dir swept on second pass, stat err=%v", err)
 	}
 }
