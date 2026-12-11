@@ -10,7 +10,7 @@ github.com/TrueOpen/wire v0.6.4-0.20261209143648-53cd64045a59 h1:Pnh7nvrUYm+VC5T
 github.com/TrueOpen/wire v0.6.4-0.20261209143648-53cd64045a59/go.mod h1:CHGgSYdH+0kK6yMcyk6obRVBX2r3wPvGzvlrudSPsgU=
 github.com/TrueOpen/wire v0.6.4-0.20261210041542-dfff17fa9b5a h1:5QNE148kq4qbI0EI7KKnZwpmzov9xDnMPoCBmpYWwLI=
 github.com/TrueOpen/wire v0.6.4-0.20261210041542-dfff17fa9b5a/go.mod h1:7AeHSdIJzVcnnO1lJPic8Iu5Eq+ysPRMOXKwM6NWenk=
-github.com/TrueOpen/wire v0.6.4-0.20261210073641-df59314b7844 h1:6E+zKAsHLHz4fWCekFUKxeE1dZXHUoePtWJCOkvRC1M=
+github.com/TrueOpen/wire v0.6.4-0.20261210073641-df59314b7844 h1:MpHUrSArA6oitv/Qxm7BW66f0p584AkNsXIt+DnKRo0=
 github.com/TrueOpen/wire v0.6.4-0.20261210073641-df59314b7844/go.mod h1:7AeHSdIJzVcnnO1lJPic8Iu5Eq+ysPRMOXKwM6NWenk=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f h1:JjxwchlOepwsUWcQwD2mLUAGE9aCp0/ehy6yCHFBOvo=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f/go.mod h1:tMDTce/yLLN/SK8gMOxQfnyeMeCg8KGzp0D1cbECEeo=
