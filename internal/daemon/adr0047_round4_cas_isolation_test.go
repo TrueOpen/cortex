@@ -382,25 +382,24 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 				})
 
 			case "flux-lora":
-				if err := checkIsolatedCASSubdir(body.CASDir); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+				// R2-CX-03: Worker stages MediaCAS LoRAs directly into configuredLoraDir (mode 0644)
+				// so ivc3/service.py:237 ([self.lora_dir]) finds them without duplicate spool I/O or mid-use zeroization!
+				if filepath.Clean(body.LoraDir) != filepath.Clean(configuredLoraDir) {
+					sharedDirViolations.Add(1)
+					http.Error(w, fmt.Sprintf("lora_dir %q != configuredLoraDir %q", body.LoraDir, configuredLoraDir), http.StatusInternalServerError)
 					return
 				}
-				if filepath.Clean(body.LoraDir) != filepath.Join(filepath.Clean(body.CASDir), "lora") {
+				stagedLoRA := filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
+				stInfo, stErr := os.Stat(stagedLoRA)
+				if stErr != nil || stInfo.Mode().Perm() != 0o644 {
 					sharedDirViolations.Add(1)
-					http.Error(w, fmt.Sprintf("lora_dir %q is not inside isolated cas_dir %q", body.LoraDir, body.CASDir), http.StatusInternalServerError)
-					return
-				}
-				if _, sharedErr := os.Stat(filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))); !errors.Is(sharedErr, os.ErrNotExist) {
-					sharedDirViolations.Add(1)
-					http.Error(w, "private LoRA leaked into shared configuredLoraDir", http.StatusInternalServerError)
+					http.Error(w, "expected 0644 LoRA in configuredLoraDir", http.StatusInternalServerError)
 					return
 				}
 				seq := loraGenSeq.Add(1)
 				if seq%2 == 0 {
 					time.Sleep(25 * time.Millisecond)
 				}
-				stagedLoRA := filepath.Join(body.LoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
 				if err := verifyStagedBytes(stagedLoRA, loraPlain, loraSHA); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
@@ -443,6 +442,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 
 	// Phase A: Simultaneous 16 voice + 16 ASR + 16 overlapping private LoRA tasks on one DiffusionWorker
 	// with explicit non-empty CASDir and LoraDir!
+	auditChain := &finalizableAuditChain{}
 	dwParallel, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		Service:       &imgvid.Service{BaseURL: ivcWorkerSrv.URL},
 		Registry:      reg,
@@ -452,7 +452,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		CASDir:        configuredCASDir,
 		ChainID:       "trueopen-devnet-1",
 		Operator:      "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
-		Chain:         noopAuditChain{},
+		Chain:         auditChain,
 		MediaCAS:      workerMediaCAS,
 	})
 	if err != nil {
@@ -553,9 +553,10 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		t.Fatalf("active secret buffers leaked in RAM: voice=%d audio=%d lora=%d",
 			workerMediaCAS.ActiveVoicePromptCount(), workerMediaCAS.ActiveAudioInputCount(), workerMediaCAS.ActivePrivateLoRACount())
 	}
+	// Before audit finality, configuredLoraDir MUST retain <loraSHAHex>.safetensors so the Worker
+	// serves it on /lora/<sha> per ANCHOR_DIFFUSION_LORA_V1 §5.3 & R2-CX-03, while CAS spool dirs are already empty!
 	for _, checkDir := range []string{
 		configuredCASDir,
-		configuredLoraDir,
 		filepath.Join(stateDir, "parallel", "cas-spool"),
 	} {
 		files, dirs, names := countResidualEntries(t, checkDir)
@@ -563,6 +564,35 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 			t.Fatalf("residual plaintext files/dirs left under %s: files=%d dirs=%d entries=%v", checkDir, files, dirs, names)
 		}
 	}
+	retainedPath := filepath.Join(configuredLoraDir, imgvid.LoraFileName(loraSHAHex))
+	if err := verifyStagedBytes(retainedPath, loraPlain, loraSHA); err != nil {
+		t.Fatalf("expected LoRA retained in configuredLoraDir until audit finality (R2-CX-03): %v", err)
+	}
+
+	// Once all tasks reach chain audit finality, Step() drops task records and zero-overwrites + unlinks private CAS LoRAs!
+	auditChain.finalized.Store(true)
+	if err := dwParallel.Step(context.Background()); err != nil {
+		t.Fatalf("dwParallel.Step(finalized): %v", err)
+	}
+	files, dirs, names := countResidualEntries(t, configuredLoraDir)
+	if files != 0 || dirs != 0 {
+		t.Fatalf("expected finalized private CAS LoRA zero-wiped and removed from configuredLoraDir, got files=%d dirs=%d entries=%v", files, dirs, names)
+	}
+}
+
+type finalizableAuditChain struct {
+	finalized atomic.Bool
+}
+
+func (f *finalizableAuditChain) AnchorAudit(_ context.Context, _ string) (*taskv1.AnchorAuditState, error) {
+	if f.finalized.Load() {
+		return &taskv1.AnchorAuditState{FinalHeight: 100}, nil
+	}
+	return nil, chainclient.ErrNotFound
+}
+
+func (f *finalizableAuditChain) CommittedHeight(context.Context) (uint64, error) {
+	return 100, nil
 }
 
 // TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation verifies that diffusion_panel.go

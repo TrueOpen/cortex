@@ -124,6 +124,13 @@ var ErrOwnMaterial = errors.New("the member's own material is unreadable")
 // one), never a verdict on the order: no vote is cast.
 var ErrRegistrationNotHeld = errors.New("the registry this node judges with does not hold the profile's registration")
 
+// ErrCASGatewayFileUnavailable signals that the external Gateway / Builder MediaCAS
+// failed to serve a required task asset (404, 401/403 when local credentials are
+// configured, 429/5xx, timeout, hash mismatch, or legacy TVP1 format), attributing
+// the abstention to GATEWAY_FILE on-chain rather than leaving the Verifier silent
+// (which would record verifier_miss) or blaming an honest Worker (R2-CX-01).
+var ErrCASGatewayFileUnavailable = errors.New("gateway MediaCAS failed to serve a valid task asset")
+
 // Decide runs §7 for one task and returns the reveal. It never returns an
 // outcome it did not reach: an error here means the member could not vote at
 // all, which is its own miss and not a verdict.
@@ -205,6 +212,9 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 			if err != nil {
 				if stopped() != nil {
 					return Vote{}, stopped()
+				}
+				if errors.Is(err, ErrCASGatewayFileUnavailable) {
+					return abstain(ReasonGatewayFile)
 				}
 				return Vote{}, err
 			}
@@ -427,3 +437,8 @@ const replayKind = "steps"
 // REQUEST_INVALID, reused for the two refusals a member makes before the
 // checker is reached.
 const ReasonRequestInvalid = "request_not_registered"
+
+// ReasonGatewayFile is the checker kind whose abstain reason is GATEWAY_FILE,
+// used when Gateway / Builder MediaCAS storage fails to serve voice or audio-in
+// material while the Worker's own opening and input are valid (R2-CX-01).
+const ReasonGatewayFile = "gateway_file"
