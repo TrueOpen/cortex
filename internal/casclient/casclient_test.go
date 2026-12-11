@@ -461,6 +461,7 @@ func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testin
 
 	client := NewClient(ClientConfig{
 		RegionalCASEndpoint:  casSrv.URL,
+		ChainID:              "trueopen-devnet-1",
 		SpoolDir:             spoolDir,
 		DefaultSignerPrivKey: verifierPriv,
 		RegionalHTTPClient:   &http.Client{Timeout: 40 * time.Millisecond},
@@ -696,5 +697,132 @@ func TestOpenTVP2StreamChunkedFetchAndStageDynamicTimeoutsAndFlockSpoolSafety(t 
 	}
 	if _, err := os.Stat(activeDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected unlocked dir swept on second pass, stat err=%v", err)
+	}
+}
+
+func TestRound3TruncatedTVP2StreamErrorClassificationV1AuthRetryAndMissingChainID(t *testing.T) {
+	recipientPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := sha256.Sum256([]byte("r3-cx-01-04-08-task"))
+	loraPlain := bytes.Repeat([]byte("R3-CHUNKED-TVP2-LORA-WEIGHTS-32B"), 2048) // 64 KiB
+	loraSHA := sha256.Sum256(loraPlain)
+
+	var validChunked bytes.Buffer
+	if err := SealTVP2Stream(&validChunked, bytes.NewReader(loraPlain), recipientPriv.PubKey(), KindLoRA, loraSHA, 8192); err != nil {
+		t.Fatalf("SealTVP2Stream: %v", err)
+	}
+	fullEnvelope := validChunked.Bytes()
+
+	// 1. R3-CX-08: Empty ChainID MUST be rejected explicitly with ErrCASMissingChainID instead of signing "trueopen-cas-local".
+	noChainClient := NewClient(ClientConfig{
+		RegionalCASEndpoint:  "http://127.0.0.1:1",
+		DefaultSignerPrivKey: recipientPriv,
+	})
+	_, emptyChainCred, err := noChainClient.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noChainClient.FetchPrivateLoRA(context.Background(), loraSHA, [32]byte{}, emptyChainCred); !errors.Is(err, ErrCASMissingChainID) {
+		t.Fatalf("expected ErrCASMissingChainID when ChainID is empty, got %v", err)
+	}
+
+	// 2. R3-CX-01 & R3-CX-04 HTTP test server modes:
+	//   mode 1: truncate chunked alg=0x02 stream mid-transfer (after 50% of wire bytes) -> ErrCASServerFault (NOT ErrCASDecryptFailed!)
+	//   mode 2: tamper AEAD tag byte inside chunked alg=0x02 stream -> ErrCASDecryptFailed
+	//   mode 3: seal valid chunked alg=0x02 stream for wrongPriv -> ErrCASDecryptFailed
+	//   mode 4: old nexus rejecting CASAuthV2 with 401, accepting CASAuthV1 retry, and serving TVP1 -> ErrCASLegacyTVP1Unsupported
+	var srvMode atomic.Int32
+	var sawV2Attempt, sawV1Retry atomic.Bool
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch srvMode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(fullEnvelope[:len(fullEnvelope)/2])
+		case 2:
+			tampered := append([]byte(nil), fullEnvelope...)
+			tampered[len(tampered)-3] ^= 0xFF
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tampered)
+		case 3:
+			var wrongBuf bytes.Buffer
+			_ = SealTVP2Stream(&wrongBuf, bytes.NewReader(loraPlain), wrongPriv.PubKey(), KindLoRA, loraSHA, 8192)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wrongBuf.Bytes())
+		case 4:
+			// Simulate un-upgraded nexus: verifies ALL requests against V1 digest -> V2 signature gets HTTP 401!
+			if r.Header.Get(HeaderCASAuthVersion) == CASAuthVersionV2 {
+				sawV2Attempt.Store(true)
+			} else {
+				sawV1Retry.Store(true)
+			}
+			pub, _ := hex.DecodeString(r.Header.Get(HeaderCASPubKey))
+			sig, _ := hex.DecodeString(r.Header.Get(HeaderCASSignature))
+			tsSec, _ := strconv.ParseUint(r.Header.Get(HeaderCASTimestamp), 10, 64)
+			role := r.Header.Get(HeaderCASRole)
+			if err := dispatch.VerifyCASParticipantAuth(pub, string(KindLoRA), loraSHA, taskID, role, tsSec, sig); err != nil {
+				http.Error(w, "v1 signature check failed", http.StatusUnauthorized)
+				return
+			}
+			oldSharedKey := sha256.Sum256([]byte("legacy-nexus-shared-key"))
+			tvp1Blob, _, _ := SealPrivateCASBlob(oldSharedKey, KindLoRA, loraPlain)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tvp1Blob)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer casSrv.Close()
+
+	client := NewClient(ClientConfig{
+		RegionalCASEndpoint:  casSrv.URL,
+		ChainID:              "trueopen-devnet-1",
+		DefaultSignerPrivKey: recipientPriv,
+	})
+	_, cred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	destPath := filepath.Join(t.TempDir(), "lora.safetensors")
+
+	// Mode 1: Mid-stream disconnect / truncated alg=0x02 -> ErrCASServerFault, NOT ErrCASDecryptFailed!
+	srvMode.Store(1)
+	_, err = client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destPath, 0o644)
+	if !errors.Is(err, ErrCASServerFault) || errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("truncated alg=0x02 stream expected ErrCASServerFault without ErrCASDecryptFailed, got %v", err)
+	}
+	_, err = client.FetchPrivateLoRA(context.Background(), loraSHA, [32]byte{}, cred)
+	if !errors.Is(err, ErrCASServerFault) || errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("FetchPrivateLoRA truncated alg=0x02 expected ErrCASServerFault without ErrCASDecryptFailed, got %v", err)
+	}
+
+	// Mode 2: Tampered AEAD tag -> ErrCASDecryptFailed!
+	srvMode.Store(2)
+	_, err = client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destPath, 0o644)
+	if !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("tampered AEAD tag expected ErrCASDecryptFailed, got %v", err)
+	}
+
+	// Mode 3: Wrong recipient key -> ErrCASDecryptFailed!
+	srvMode.Store(3)
+	_, err = client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destPath, 0o644)
+	if !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("wrong recipient key expected ErrCASDecryptFailed, got %v", err)
+	}
+
+	// Mode 4: Mixed rollout old nexus (V2 -> 401 -> V1 retry -> 200 TVP1) -> ErrCASLegacyTVP1Unsupported!
+	srvMode.Store(4)
+	_, err = client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destPath, 0o644)
+	if !errors.Is(err, ErrCASLegacyTVP1Unsupported) {
+		t.Fatalf("mixed rollout old nexus expected ErrCASLegacyTVP1Unsupported after V1 retry, got %v", err)
+	}
+	if !sawV2Attempt.Load() || !sawV1Retry.Load() {
+		t.Fatalf("expected V2 attempt followed by V1 retry on 401, got sawV2=%v sawV1=%v", sawV2Attempt.Load(), sawV1Retry.Load())
 	}
 }

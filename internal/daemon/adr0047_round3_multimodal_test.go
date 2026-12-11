@@ -978,6 +978,18 @@ func TestPanelMediaCASErrorsNeverVoteOpeningUnavailableAgainstHonestWorker(t *te
 			w.WriteHeader(http.StatusInternalServerError)
 		case 503:
 			w.WriteHeader(http.StatusServiceUnavailable)
+		case 996: // R3-CX-01: mid-stream truncated chunked TVP2 alg=0x02 download
+			var streamBuf bytes.Buffer
+			switch {
+			case strings.Contains(r.URL.Path, "/voice/"):
+				_ = casclient.SealTVP2Stream(&streamBuf, bytes.NewReader(voicePlain), panelPriv.PubKey(), casclient.KindVoice, voiceSHA, 8)
+			case strings.Contains(r.URL.Path, "/audio-in/"):
+				_ = casclient.SealTVP2Stream(&streamBuf, bytes.NewReader(audioPlain), panelPriv.PubKey(), casclient.KindAudioIn, audioSHA, 8)
+			default:
+				_ = casclient.SealTVP2Stream(&streamBuf, bytes.NewReader(loraPlain), panelPriv.PubKey(), casclient.KindLoRA, loraSHA, 8)
+			}
+			full := streamBuf.Bytes()
+			_, _ = w.Write(full[:len(full)-10])
 		case 997: // legacy TVP1 response from un-upgraded CAS server (R2-CX-01, R2-CX-05)
 			staticKey := sha256.Sum256([]byte("legacy-tvp1-server-key"))
 			var blob []byte
@@ -1065,11 +1077,12 @@ func TestPanelMediaCASErrorsNeverVoteOpeningUnavailableAgainstHonestWorker(t *te
 		isStorage bool
 		wantErr   error
 	}{
-		{"401_unauthorized", 401, true, casclient.ErrCASUnauthorized},
+		{"401_unauthorized", 401, false, casclient.ErrCASAuthRejected},
 		{"403_forbidden", 403, true, casclient.ErrCASUnauthorized},
 		{"404_not_found", 404, true, casclient.ErrCASNotFound},
 		{"500_server_error", 500, true, casclient.ErrCASServerFault},
 		{"503_unavailable", 503, true, casclient.ErrCASServerFault},
+		{"midstream_truncated_tvp2", 996, true, casclient.ErrCASServerFault},
 		{"legacy_tvp1", 997, true, casclient.ErrCASLegacyTVP1Unsupported},
 		{"network_timeout", 998, true, casclient.ErrCASServerFault},
 		{"bad_decryption_key", 999, false, casclient.ErrCASDecryptFailed},
@@ -1410,6 +1423,7 @@ func TestServesProfileEnforcesMediaCASReadinessBeforeOfferAndSweepsStaleSpool(t 
 	}
 	wReady := newWorker(casclient.NewClient(casclient.ClientConfig{
 		RegionalCASEndpoint:  "https://cas.trueopen.example",
+		ChainID:              "trueopen-devnet-1",
 		DefaultSignerPrivKey: priv,
 		SpoolDir:             goodSpool,
 	}), goodSpool)
@@ -1913,12 +1927,25 @@ func TestWorkerTVP1ProtocolMismatchTripsHandraiseCircuitBreaker(t *testing.T) {
 	audioPlain := []byte("legacy-tvp1-audio")
 	audioSHA := sha256.Sum256(audioPlain)
 	audioHex := hex.EncodeToString(audioSHA[:])
+	var serverMode atomic.Int32 // 0 = old nexus (rejects V2 with 401, accepts V1 -> serves TVP1); 1 = hard 401
 	tvp1Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serverMode.Load() == 1 || r.Header.Get(casclient.HeaderCASAuthVersion) == casclient.CASAuthVersionV2 {
+			http.Error(w, "v1-only or auth rejected", http.StatusUnauthorized)
+			return
+		}
 		k := sha256.Sum256([]byte("old-shared-key"))
 		blob, _, _ := casclient.SealPrivateCASBlob(k, casclient.KindAudioIn, audioPlain)
 		_, _ = w.Write(blob)
 	}))
 	defer tvp1Server.Close()
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+	advanceClock := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
 
 	spoolDir := t.TempDir()
 	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
@@ -1927,9 +1954,16 @@ func TestWorkerTVP1ProtocolMismatchTripsHandraiseCircuitBreaker(t *testing.T) {
 		StateDir:      t.TempDir(),
 		PublicBaseURL: "https://worker.trueopen.example/ivc",
 		CASDir:        spoolDir,
+		ChainID:       "trueopen-devnet-1",
 		Chain:         noopAuditChain{},
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		},
 		MediaCAS: casclient.NewClient(casclient.ClientConfig{
 			RegionalCASEndpoint:  tvp1Server.URL,
+			ChainID:              "trueopen-devnet-1",
 			SpoolDir:             spoolDir,
 			DefaultSignerPrivKey: workerPriv,
 		}),
@@ -1981,5 +2015,290 @@ func TestWorkerTVP1ProtocolMismatchTripsHandraiseCircuitBreaker(t *testing.T) {
 	}
 	if err := dw.ServesProfile(legacyProf); err != nil {
 		t.Fatalf("expected non-CAS legacy profile to remain servable: %v", err)
+	}
+
+	// R3-CX-04: Advancing past the 5-minute TTL automatically recovers CAS profile handraises without process restart!
+	advanceClock(6 * time.Minute)
+	if dw.CASProtocolIncompatible() {
+		t.Fatal("expected CASProtocolIncompatible() to auto-recover after 5m TTL")
+	}
+	if err := dw.ServesProfile(asrProf); err != nil {
+		t.Fatalf("expected ServesProfile to auto-recover after 5m TTL: %v", err)
+	}
+
+	// Consecutive hard 401 rejections (where V1 retry ALSO returns 401) pause handraises for 5m and auto-recover!
+	serverMode.Store(1)
+	for i := 0; i < 2; i++ {
+		_, err401 := dw.Generator(regHashes["asr-v1"]).GenerateDiffusion(context.Background(), worker.DiffusionTask{
+			TaskID: strings.Repeat("e6", 32), SessionID: strings.Repeat("16", 32),
+			Input:      []byte(`{"audio_sha256":"` + audioHex + `","language":"en","task":"transcribe","temperature_milli":0}`),
+			Generation: nodewire.GenerationContext{TaskType: 10, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 45}},
+		})
+		if !errors.Is(err401, casclient.ErrCASAuthRejected) {
+			t.Fatalf("expected ErrCASAuthRejected on hard 401, got %v", err401)
+		}
+	}
+	if err := dw.ServesProfile(asrProf); err == nil {
+		t.Fatal("expected consecutive 401 rejections on audio-in to temporarily pause CAS profile handraises")
+	}
+	advanceClock(6 * time.Minute)
+	if err := dw.ServesProfile(asrProf); err != nil {
+		t.Fatalf("expected consecutive-401 pause to auto-recover after 5m TTL: %v", err)
+	}
+}
+
+func TestRound3TruncatedStreamMultiLoRAFallbackAndTempSweep(t *testing.T) {
+	workerPriv, _ := secp256k1.GeneratePrivateKey()
+	reg, regHashes := buildTestRegistry(t, map[string]map[string]any{
+		"asr-v1": {
+			"kind":   "speech",
+			"engine": "transcribe",
+			"speech": map[string]any{
+				"input": "speech-transcribe-v1", "sample_rate": 16000, "channels": 1, "chunk_samples": 480000,
+			},
+			"transcribe": map[string]any{
+				"languages": []string{"auto", "en"}, "tasks": []string{"transcribe"},
+				"n_mels": 128, "chunk_seconds": 30, "temperature_milli": 0,
+			},
+			"specs": []map[string]any{{"max_chunks": 4, "batch_cap": 1, "work_units": 45}},
+		},
+		"flux-2lora": {
+			"kind":           "image",
+			"calls_per_step": 1,
+			"order_input": map[string]any{
+				"form":               "imgvid-ref-v1",
+				"guidance_milli_min": 1000,
+				"guidance_milli_max": 10000,
+				"negative_prompt":    "empty",
+				"reference":          map[string]any{"format": "png-rgb8", "width": 1, "height": 1, "max_bytes": 4096},
+				"lora": map[string]any{
+					"form": "imgvid-lora-v1", "max_loras": 2, "scale_milli_min": 100, "scale_milli_max": 2000, "apply": "dit",
+					"file": map[string]any{"format": "safetensors-lora-v1", "max_bytes": 1 << 20},
+				},
+			},
+			"specs": []map[string]any{
+				{"width": 512, "height": 512, "frames": nil, "steps": 4, "batch_cap": 1, "work_units": 120, "references": 0, "loras": 1},
+				{"width": 512, "height": 512, "frames": nil, "steps": 4, "batch_cap": 1, "work_units": 140, "references": 0, "loras": 2},
+			},
+		},
+	})
+
+	audioPlain := bytes.Repeat([]byte("ASR-TRUNCATED-TEST-AUDIO-"), 64)
+	audioSHA := sha256.Sum256(audioPlain)
+	audioHex := hex.EncodeToString(audioSHA[:])
+	var audioChunked bytes.Buffer
+	if err := casclient.SealTVP2Stream(&audioChunked, bytes.NewReader(audioPlain), workerPriv.PubKey(), casclient.KindAudioIn, audioSHA, 128); err != nil {
+		t.Fatal(err)
+	}
+	truncatedAudioEnv := audioChunked.Bytes()[:len(audioChunked.Bytes())/2]
+
+	lora1Bytes := bytes.Repeat([]byte("CACHED-LORA-1-SAFETENSORS-"), 32)
+	lora1SHA := sha256.Sum256(lora1Bytes)
+	lora1Hex := hex.EncodeToString(lora1SHA[:])
+
+	lora2Bytes := bytes.Repeat([]byte("PUBLIC-LORA-2-SAFETENSORS-"), 32)
+	lora2SHA := sha256.Sum256(lora2Bytes)
+	lora2Hex := hex.EncodeToString(lora2SHA[:])
+
+	privateLora3Bytes := bytes.Repeat([]byte("PRIVATE-LORA-3-RETRY-CACHE-"), 32)
+	privateLora3SHA := sha256.Sum256(privateLora3Bytes)
+	privateLora3Hex := hex.EncodeToString(privateLora3SHA[:])
+	privateLora3Env, _, err := casclient.SealTVP2Envelope(workerPriv.PubKey(), casclient.KindLoRA, privateLora3Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var casStatusForLora2 atomic.Int32
+	casStatusForLora2.Store(http.StatusForbidden) // 403 first, then 503
+	var lora3CASDownloads atomic.Int32
+
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/audio-in/"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(truncatedAudioEnv)
+		case strings.HasSuffix(r.URL.Path, "/"+privateLora3Hex):
+			lora3CASDownloads.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(privateLora3Env)
+		default:
+			w.WriteHeader(int(casStatusForLora2.Load()))
+		}
+	}))
+	defer casSrv.Close()
+
+	publicStoreSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/"+lora1Hex):
+			_, _ = w.Write(lora1Bytes)
+		case strings.HasSuffix(r.URL.Path, "/"+lora2Hex):
+			_, _ = w.Write(lora2Bytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer publicStoreSrv.Close()
+
+	builderOp := "trueopen1r3builder"
+	stores := BuilderLoraStores{
+		Endpoints: mapEndpoints{builderOp: pinnedEndpoint(builderOp, publicStoreSrv)},
+		Selected:  staticTaskBuilders{builderOp},
+		HTTP:      publicStoreSrv.Client(),
+	}
+
+	workerLoraDir := t.TempDir()
+	// Pre-place LoRA #1 in local cache AND a stale .cas-stream-*.tmp file to verify R3-CX-06 startup sweep!
+	if err := os.WriteFile(filepath.Join(workerLoraDir, imgvid.LoraFileName(lora1Hex)), lora1Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleStreamTmp := filepath.Join(workerLoraDir, ".cas-stream-crashed99.tmp")
+	if err := os.WriteFile(staleStreamTmp, []byte("PARTIAL_ORPHAN_STREAM"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pngOut := []byte("\x89PNG-r3-multi-lora")
+	opOut := []byte("IVO1-R3-MULTI-LORA")
+	var failFirstLora3Generate atomic.Bool
+	failFirstLora3Generate.Store(true)
+
+	ivcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/generate":
+			var body struct {
+				Request imgvid.Request `json:"request"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			for _, lr := range body.Request.Loras {
+				if _, err := os.Stat(filepath.Join(workerLoraDir, imgvid.LoraFileName(lr.SHA256))); err != nil {
+					http.Error(w, "lora_unavailable", http.StatusConflict)
+					return
+				}
+			}
+			if len(body.Request.Loras) == 1 && body.Request.Loras[0].SHA256 == privateLora3Hex && failFirstLora3Generate.CompareAndSwap(true, false) {
+				http.Error(w, "service busy loading weights", http.StatusServiceUnavailable)
+				return
+			}
+			rid := body.Request.RequestID
+			fileLeaf, _ := imgvid.FileLeafHash(rid, pngOut)
+			leaves := make([][32]byte, 10)
+			for i := 0; i < 9; i++ {
+				leaves[i] = sha256.Sum256([]byte{byte(i), 0x71})
+			}
+			leaves[9] = fileLeaf
+			root, path := buildRFC6962MerkleProof(leaves, 9)
+			fSum, oSum := sha256.Sum256(pngOut), sha256.Sum256(opOut)
+			_ = json.NewEncoder(w).Encode(imgvid.ServiceCommitment{
+				RequestID: rid, Root: hex.EncodeToString(root[:]), NLeaves: 10,
+				OpeningSHA256: hex.EncodeToString(oSum[:]), OpeningBytes: uint64(len(opOut)),
+				FileSHA256: hex.EncodeToString(fSum[:]), FileBytes: uint64(len(pngOut)),
+				MediaType: "image/png", OutputFilePath: path,
+			})
+		case strings.HasPrefix(r.URL.Path, "/v1/file/"):
+			_, _ = w.Write(pngOut)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ivcSrv.Close()
+
+	spoolDir := t.TempDir()
+	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
+		Service:       &imgvid.Service{BaseURL: ivcSrv.URL},
+		Registry:      reg,
+		StateDir:      t.TempDir(),
+		PublicBaseURL: "https://worker.trueopen.example/ivc",
+		LoraDir:       workerLoraDir,
+		LoraSources:   stores.Sources,
+		CASDir:        spoolDir,
+		ChainID:       "trueopen-devnet-1",
+		Chain:         noopAuditChain{},
+		MediaCAS: casclient.NewClient(casclient.ClientConfig{
+			RegionalCASEndpoint:  casSrv.URL,
+			ChainID:              "trueopen-devnet-1",
+			SpoolDir:             spoolDir,
+			DefaultSignerPrivKey: workerPriv,
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// R3-CX-06: Stale .cas-stream-*.tmp MUST be swept on startup while valid cached LoRA #1 remains intact!
+	if _, err := os.Stat(staleStreamTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale .cas-stream-*.tmp swept on startup, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workerLoraDir, imgvid.LoraFileName(lora1Hex))); err != nil {
+		t.Fatalf("expected pre-cached LoRA #1 preserved on startup: %v", err)
+	}
+
+	// 1. R3-CX-01 (Worker): Mid-stream truncated TVP2 alg=0x02 download MUST be classified as retryable ErrCASServerFault!
+	_, truncErr := dw.Generator(regHashes["asr-v1"]).GenerateDiffusion(context.Background(), worker.DiffusionTask{
+		TaskID: strings.Repeat("f1", 32), SessionID: strings.Repeat("21", 32),
+		Input:      []byte(`{"audio_sha256":"` + audioHex + `","language":"en","task":"transcribe","temperature_milli":0}`),
+		Generation: nodewire.GenerationContext{TaskType: 10, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 45}},
+	})
+	if !builderclient.IsRetryable(truncErr) || !errors.Is(truncErr, casclient.ErrCASServerFault) || errors.Is(truncErr, casclient.ErrCASDecryptFailed) {
+		t.Fatalf("expected mid-stream truncated TVP2 on Worker to be retryable ErrCASServerFault (NOT ErrCASDecryptFailed), got retryable=%v err=%v",
+			builderclient.IsRetryable(truncErr), truncErr)
+	}
+
+	// 2. R3-CX-02 (a): 2-LoRA order where LoRA #1 hits local cache and LoRA #2 returns 403 from CAS -> falls back to public store!
+	twoLoraInput := []byte(`{"prompt":"two loras","negative_prompt":"","seed":"1","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + lora1Hex + `","scale_milli":700},{"sha256":"` + lora2Hex + `","scale_milli":600}]}`)
+	twoLoraTask := worker.DiffusionTask{
+		TaskID: strings.Repeat("f2", 32), SessionID: strings.Repeat("22", 32), Input: twoLoraInput,
+		Generation: nodewire.GenerationContext{ModelID: strings.Repeat("55", 32), ProfileVersion: 1, TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 140}},
+	}
+	var genErr error
+	for attempt := 0; attempt < 20; attempt++ {
+		_, genErr = dw.Generator(regHashes["flux-2lora"]).GenerateDiffusion(context.Background(), twoLoraTask)
+		if genErr == nil {
+			break
+		}
+		if !builderclient.IsRetryable(genErr) {
+			t.Fatalf("2-LoRA order (cached #1 + 403 #2) failed permanently instead of falling back: %v", genErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if genErr != nil {
+		t.Fatalf("2-LoRA order failed to complete via public fallback: %v", genErr)
+	}
+
+	// 3. R3-CX-02 (b): Remove LoRA #2 from local cache and switch MediaCAS to 503 -> falls back to public store and succeeds!
+	_ = os.Remove(filepath.Join(workerLoraDir, imgvid.LoraFileName(lora2Hex)))
+	casStatusForLora2.Store(http.StatusServiceUnavailable)
+	singleLora2Input := []byte(`{"prompt":"503 cas public fallback","negative_prompt":"","seed":"2","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + lora2Hex + `","scale_milli":600}]}`)
+	singleLora2Task := worker.DiffusionTask{
+		TaskID: strings.Repeat("f3", 32), SessionID: strings.Repeat("23", 32), Input: singleLora2Input,
+		Generation: nodewire.GenerationContext{ModelID: strings.Repeat("55", 32), ProfileVersion: 1, TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		_, genErr = dw.Generator(regHashes["flux-2lora"]).GenerateDiffusion(context.Background(), singleLora2Task)
+		if genErr == nil {
+			break
+		}
+		if !builderclient.IsRetryable(genErr) {
+			t.Fatalf("503 CAS fallback returned non-retryable error: %v", genErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if genErr != nil {
+		t.Fatalf("503 CAS failed to fall back to public Builder LoRA store: %v", genErr)
+	}
+
+	// 4. R3-CX-06: Retryable generate failure retains already-verified staged private LoRA without re-downloading!
+	lora3Input := []byte(`{"prompt":"retry keeps staged lora","negative_prompt":"","seed":"4","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + privateLora3Hex + `","scale_milli":800}]}`)
+	lora3Task := worker.DiffusionTask{
+		TaskID: strings.Repeat("f4", 32), SessionID: strings.Repeat("24", 32), Input: lora3Input,
+		Generation: nodewire.GenerationContext{ModelID: strings.Repeat("55", 32), ProfileVersion: 1, TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
+	}
+	_, firstErr := dw.Generator(regHashes["flux-2lora"]).GenerateDiffusion(context.Background(), lora3Task)
+	if !builderclient.IsRetryable(firstErr) {
+		t.Fatalf("expected first attempt 503 from ivc service to be retryable, got %v", firstErr)
+	}
+	if _, secondErr := dw.Generator(regHashes["flux-2lora"]).GenerateDiffusion(context.Background(), lora3Task); secondErr != nil {
+		t.Fatalf("expected second attempt to succeed, got %v", secondErr)
+	}
+	if gotDownloads := lora3CASDownloads.Load(); gotDownloads != 1 {
+		t.Fatalf("expected private LoRA downloaded only ONCE across retryable generate failure, got %d downloads", gotDownloads)
 	}
 }

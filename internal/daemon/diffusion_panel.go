@@ -230,6 +230,13 @@ func classifyPanelVoiceOrAudioCASErr(fErr error) error {
 	if fErr == nil {
 		return nil
 	}
+	// HTTP 401 (after both V2 and V1 attempts) means this Verifier's own signature / timestamp /
+	// ChainID was rejected by MediaCAS: local verifier auth misconfiguration -> log error and do NOT
+	// cast GATEWAY_FILE abstention (round-03/FINDINGS.md L550).
+	if errors.Is(fErr, casclient.ErrCASAuthRejected) {
+		slog.Default().Error("panel MediaCAS rejected verifier authentication (HTTP 401); leaving round without vote", "error", fErr)
+		return fErr
+	}
 	// Legacy TVP1 response from an un-upgraded CAS server is a Gateway / storage fault -> GATEWAY_FILE.
 	if errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) {
 		return fmt.Errorf("%w: %w", imgvid.ErrCASGatewayFileUnavailable, fErr)
@@ -238,12 +245,13 @@ func classifyPanelVoiceOrAudioCASErr(fErr error) error {
 	if errors.Is(fErr, casclient.ErrCASDecryptFailed) {
 		return fErr
 	}
-	// Regional CAS 404, 429/5xx, network/timeout, hash mismatch, or 401/403 (when local signer key
-	// IS configured) are Gateway / storage faults -> cast on-chain abstain("gateway_file") (R2-CX-01).
-	if errors.Is(fErr, casclient.ErrCASNotFound) ||
+	// Regional CAS 403 (unbound task on gateway), 404, 429/5xx, network/timeout/transport fault,
+	// or hash mismatch are Gateway / storage faults -> cast on-chain abstain("gateway_file")
+	// strictly on schema-3 diffusion/multimodal panels (R2-CX-01, R3-CX-01, R3-CX-04).
+	if errors.Is(fErr, casclient.ErrCASForbidden) ||
+		errors.Is(fErr, casclient.ErrCASNotFound) ||
 		errors.Is(fErr, casclient.ErrCASServerFault) ||
 		errors.Is(fErr, casclient.ErrCASHashMismatch) ||
-		errors.Is(fErr, casclient.ErrCASUnauthorized) ||
 		errors.Is(fErr, casclient.ErrCASFetchFailed) {
 		return fmt.Errorf("%w: %w", imgvid.ErrCASGatewayFileUnavailable, fErr)
 	}
@@ -442,19 +450,24 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			_, fErr := p.source.MediaCAS.FetchAndStageDecryptedFile(ctx, casclient.KindLoRA, loraSHA, casKey, cred, uint64(maxBytes), stagePath, 0o644)
 			if fErr != nil {
 				wipePartialLoRAs()
-				// On 404 or 403/401 when stagedCount == 0: treat as non-CAS / unbound LoRA and return
+				// HTTP 401 (verifier's own CAS signature rejected) is local verifier auth misconfiguration -> no vote.
+				if errors.Is(fErr, casclient.ErrCASAuthRejected) {
+					slog.Default().Error("panel MediaCAS rejected verifier authentication on LoRA (HTTP 401); leaving round without vote", "error", fErr)
+					return "", "", releaseAll, false, fErr
+				}
+				// On 404 or 403 when stagedCount == 0: treat as non-CAS / unbound LoRA and return
 				// loraDir="" so imgvid.Decide runs fetchLoras (Builders + Worker task-data endpoint),
 				// voting OpeningUnavailable if a dishonest Worker withholds the LoRA (R2-CX-02)!
-				if stagedCount == 0 && (errors.Is(fErr, casclient.ErrCASNotFound) || errors.Is(fErr, casclient.ErrCASUnauthorized)) {
+				if stagedCount == 0 && (errors.Is(fErr, casclient.ErrCASNotFound) || errors.Is(fErr, casclient.ErrCASForbidden)) {
 					return casDir, "", releaseAll, false, nil
 				}
 				// Local TVP2 ECDH/AEAD decryption failure (not legacy TVP1): Verifier's own local fault -> no vote.
 				if errors.Is(fErr, casclient.ErrCASDecryptFailed) && !errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) {
 					return "", "", releaseAll, false, fErr
 				}
-				// On CAS storage 5xx/timeout/hash-mismatch/TVP1: first try obtaining the LoRA from
+				// On CAS storage 5xx/timeout/transport/hash-mismatch/TVP1: first try obtaining the LoRA from
 				// Builders or the honest Worker's /lora/<sha> endpoint (R2-CX-03); if served there,
-				// proceed with verification; otherwise cast abstain("gateway_file") (R2-CX-01).
+				// proceed with verification; otherwise cast abstain("gateway_file") (R2-CX-01, R3-CX-01).
 				if fbDir, ok := tryWorkerOrBuilderLoRAs(); ok {
 					return casDir, fbDir, releaseAll, false, nil
 				}

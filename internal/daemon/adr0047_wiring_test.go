@@ -423,6 +423,7 @@ func TestDaemonPrivateMultimodalMediaCASTVP1AndCleanBaseWeightShadowZeroULP(t *t
 	}
 
 	acl := casclient.TaskAccessACL{
+		ChainID:            "trueopen-devnet-1",
 		TaskID:             taskID,
 		WinnerWorkerPubKey: workerPriv.PubKey().SerializeCompressed(),
 	}
@@ -473,6 +474,7 @@ func TestDaemonPrivateMultimodalMediaCASTVP1AndCleanBaseWeightShadowZeroULP(t *t
 		PrivateMultimodalTaskRequest{
 			Credential: casclient.AuthCredential{
 				Role:          casclient.RoleWinnerWorker,
+				ChainID:       cfg.ChainID,
 				TaskID:        taskID,
 				SignerPrivKey: workerPriv,
 			},

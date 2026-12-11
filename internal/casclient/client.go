@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -61,9 +62,8 @@ const (
 	HeaderCASTimestamp   = dispatch.HeaderCASTimestamp
 	HeaderCASSignature   = dispatch.HeaderCASSignature
 
-	CASAuthVersionV1      = dispatch.CASAuthVersionV1
-	CASAuthVersionV2      = dispatch.CASAuthVersionV2
-	DefaultTestCASChainID = "trueopen-cas-local"
+	CASAuthVersionV1 = dispatch.CASAuthVersionV1
+	CASAuthVersionV2 = dispatch.CASAuthVersionV2
 
 	RoleWinnerWorker  = dispatch.CASRoleWinnerWorker
 	RolePanelVerifier = dispatch.CASRolePanelVerifier
@@ -94,7 +94,11 @@ const (
 var (
 	ErrSecretAlreadyErased      = errors.New("casclient: voice_prompt / private secret buffer already zeroized")
 	ErrCASHashMismatch          = errors.New("casclient: decrypted payload SHA-256 does not match content address")
+	ErrCASContentHashMismatch   = ErrCASHashMismatch
 	ErrCASUnauthorized          = errors.New("casclient: unauthorized access to private LoRA or voice_prompt")
+	ErrCASAuthRejected          = errors.New("casclient: MediaCAS rejected participant authentication (HTTP 401)")
+	ErrCASForbidden             = errors.New("casclient: MediaCAS denied task object access (HTTP 403)")
+	ErrCASMissingChainID        = errors.New("casclient: ChainID must not be empty for MediaCAS authentication")
 	ErrCASNotFound              = errors.New("casclient: requested MediaCAS object not found")
 	ErrCASServerFault           = errors.New("casclient: MediaCAS server or transport fault")
 	ErrCASDecryptFailed         = errors.New("casclient: MediaCAS envelope decryption failed")
@@ -123,13 +127,17 @@ type AuthCredential struct {
 }
 
 func attachAuthHeaders(ctx context.Context, req *http.Request, cred AuthCredential, kind ObjectKind, expectedPlainSHA256 [32]byte, now time.Time) error {
+	return attachAuthHeadersWithVersion(ctx, req, cred, kind, expectedPlainSHA256, now, CASAuthVersionV2)
+}
+
+func attachAuthHeadersWithVersion(ctx context.Context, req *http.Request, cred AuthCredential, kind ObjectKind, expectedPlainSHA256 [32]byte, now time.Time, authVersion string) error {
 	role := strings.TrimSpace(cred.Role)
 	if role != RoleWinnerWorker && role != RolePanelVerifier {
 		return fmt.Errorf("casclient: unsupported auth role %q", cred.Role)
 	}
 	chainID := strings.TrimSpace(cred.ChainID)
-	if chainID == "" {
-		chainID = DefaultTestCASChainID
+	if authVersion == CASAuthVersionV2 && chainID == "" {
+		return ErrCASMissingChainID
 	}
 	targetHost := ""
 	if req.URL != nil {
@@ -152,68 +160,99 @@ func attachAuthHeaders(ctx context.Context, req *http.Request, cred AuthCredenti
 
 	unixSec := uint64(now.Unix())
 	var pub, sig []byte
-	switch {
-	case cred.SignerPrivKey != nil:
-		pub = cred.SignerPrivKey.PubKey().SerializeCompressed()
-		sig64, err := dispatch.SignCASParticipantAuthV2(
-			cred.SignerPrivKey,
-			chainID,
-			targetHost,
-			method,
-			path,
-			string(kind),
-			expectedPlainSHA256,
-			cred.TaskID,
-			role,
-			pub,
-			unixSec,
-		)
-		if err != nil {
-			return fmt.Errorf("casclient: SignCASParticipantAuthV2 failed: %w", err)
-		}
-		sig = sig64[:]
-	case cred.SignDigest != nil:
+	switch authVersion {
+	case CASAuthVersionV1:
 		switch {
-		case len(cred.SignerPubKey) == 33:
-			pub = append([]byte(nil), cred.SignerPubKey...)
-		case cred.DecryptionPrivKey != nil:
-			pub = cred.DecryptionPrivKey.PubKey().SerializeCompressed()
-		default:
-			probedPub, _, err := cred.SignDigest(ctx, [32]byte{})
+		case cred.SignerPrivKey != nil:
+			pub = cred.SignerPrivKey.PubKey().SerializeCompressed()
+			sig = dispatch.SignCASParticipantAuth(
+				cred.SignerPrivKey,
+				string(kind),
+				expectedPlainSHA256,
+				cred.TaskID,
+				role,
+				unixSec,
+			)
+		case cred.SignDigest != nil:
+			digest := dispatch.CASParticipantAuthDigest(string(kind), expectedPlainSHA256, cred.TaskID, role, unixSec)
+			var err error
+			pub, sig, err = cred.SignDigest(ctx, digest)
 			if err != nil {
-				return fmt.Errorf("casclient: SignDigest pubkey discovery failed: %w", err)
+				return fmt.Errorf("casclient: SignDigest V1 fallback failed: %w", err)
 			}
-			if len(probedPub) != 33 {
-				return fmt.Errorf("casclient: SignDigest returned pub=%dB, want 33B", len(probedPub))
+			if len(pub) != 33 || len(sig) != 64 {
+				return fmt.Errorf("casclient: SignDigest returned pub=%dB sig=%dB, want 33B/64B", len(pub), len(sig))
 			}
-			pub = probedPub
+		default:
+			return fmt.Errorf("casclient: credential requires SignerPrivKey or SignDigest")
 		}
-		digest := dispatch.CASParticipantAuthV2Digest(
-			chainID,
-			targetHost,
-			method,
-			path,
-			string(kind),
-			expectedPlainSHA256,
-			cred.TaskID,
-			role,
-			pub,
-			unixSec,
-		)
-		gotPub, gotSig, err := cred.SignDigest(ctx, digest)
-		if err != nil {
-			return fmt.Errorf("casclient: SignDigest failed: %w", err)
-		}
-		if len(gotPub) != 33 || !bytes.Equal(gotPub, pub) || len(gotSig) != 64 {
-			return fmt.Errorf("casclient: SignDigest returned pub=%dB sig=%dB, want matching 33B/64B", len(gotPub), len(gotSig))
-		}
-		sig = gotSig
+		req.Header.Del(HeaderCASAuthVersion)
+		req.Header.Del(HeaderCASChainID)
+
 	default:
-		return fmt.Errorf("casclient: credential requires SignerPrivKey or SignDigest")
+		switch {
+		case cred.SignerPrivKey != nil:
+			pub = cred.SignerPrivKey.PubKey().SerializeCompressed()
+			sig64, err := dispatch.SignCASParticipantAuthV2(
+				cred.SignerPrivKey,
+				chainID,
+				targetHost,
+				method,
+				path,
+				string(kind),
+				expectedPlainSHA256,
+				cred.TaskID,
+				role,
+				pub,
+				unixSec,
+			)
+			if err != nil {
+				return fmt.Errorf("casclient: SignCASParticipantAuthV2 failed: %w", err)
+			}
+			sig = sig64[:]
+		case cred.SignDigest != nil:
+			switch {
+			case len(cred.SignerPubKey) == 33:
+				pub = append([]byte(nil), cred.SignerPubKey...)
+			case cred.DecryptionPrivKey != nil:
+				pub = cred.DecryptionPrivKey.PubKey().SerializeCompressed()
+			default:
+				probedPub, _, err := cred.SignDigest(ctx, [32]byte{})
+				if err != nil {
+					return fmt.Errorf("casclient: SignDigest pubkey discovery failed: %w", err)
+				}
+				if len(probedPub) != 33 {
+					return fmt.Errorf("casclient: SignDigest returned pub=%dB, want 33B", len(probedPub))
+				}
+				pub = probedPub
+			}
+			digest := dispatch.CASParticipantAuthV2Digest(
+				chainID,
+				targetHost,
+				method,
+				path,
+				string(kind),
+				expectedPlainSHA256,
+				cred.TaskID,
+				role,
+				pub,
+				unixSec,
+			)
+			gotPub, gotSig, err := cred.SignDigest(ctx, digest)
+			if err != nil {
+				return fmt.Errorf("casclient: SignDigest failed: %w", err)
+			}
+			if len(gotPub) != 33 || !bytes.Equal(gotPub, pub) || len(gotSig) != 64 {
+				return fmt.Errorf("casclient: SignDigest returned pub=%dB sig=%dB, want matching 33B/64B", len(gotPub), len(gotSig))
+			}
+			sig = gotSig
+		default:
+			return fmt.Errorf("casclient: credential requires SignerPrivKey or SignDigest")
+		}
+		req.Header.Set(HeaderCASAuthVersion, CASAuthVersionV2)
+		req.Header.Set(HeaderCASChainID, chainID)
 	}
 
-	req.Header.Set(HeaderCASAuthVersion, CASAuthVersionV2)
-	req.Header.Set(HeaderCASChainID, chainID)
 	req.Header.Set(dispatch.HeaderCASPubKey, hex.EncodeToString(pub))
 	req.Header.Set(dispatch.HeaderCASTaskID, hex.EncodeToString(cred.TaskID[:]))
 	req.Header.Set(dispatch.HeaderCASRole, role)
@@ -235,10 +274,31 @@ func classifyTVP2Error(err error) error {
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "sha256 mismatch") {
-		return fmt.Errorf("%w: %v", ErrCASHashMismatch, err)
+	if errors.Is(err, ErrCASHashMismatch) || errors.Is(err, dispatch.ErrTVP2PlainSHA256Mismatch) {
+		return fmt.Errorf("%w: %w", ErrCASContentHashMismatch, err)
 	}
-	return fmt.Errorf("%w: %v", ErrCASDecryptFailed, err)
+	// Preserve maxPlainBytes overflow sentinels returned by maxBytesFileWriter inside ErrTVP2OutputWrite.
+	if errors.Is(err, ErrCASDecryptFailed) {
+		return err
+	}
+	// Local filesystem / output writer errors MUST NOT be misclassified as ErrCASDecryptFailed (R3-CX-01).
+	if errors.Is(err, dispatch.ErrTVP2OutputWrite) {
+		return err
+	}
+	var netErr net.Error
+	if errors.Is(err, ErrCASServerFault) ||
+		errors.Is(err, dispatch.ErrTVP2TransportRead) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.As(err, &netErr) {
+		return fmt.Errorf("%w: %w", ErrCASServerFault, err)
+	}
+	if errors.Is(err, dispatch.ErrTVP2AuthenticationFailed) {
+		return fmt.Errorf("%w: %w", ErrCASDecryptFailed, err)
+	}
+	return fmt.Errorf("%w: %w", ErrCASDecryptFailed, err)
 }
 
 // SealTVP2Envelope encrypts plaintext for a single authorized recipient's compressed secp256k1
@@ -270,11 +330,14 @@ func SealTVP2Stream(w io.Writer, r io.Reader, recipientPubKey *secp256k1.PublicK
 }
 
 // OpenTVP2Envelope decrypts a per-recipient `TVP2` asymmetric envelope (`alg=0x01` single-shot or
-// `alg=0x02` chunked stream) using recipientPrivKey via `dispatch.OpenTVP2Stream` and verifies
-// `SHA-256(plaintext) == expectedPlainSHA256`.
+// `alg=0x02` chunked stream) from a complete in-memory byte slice using recipientPrivKey via
+// `dispatch.OpenTVP2Stream` and verifies `SHA-256(plaintext) == expectedPlainSHA256`.
 func OpenTVP2Envelope(recipientPrivKey *secp256k1.PrivateKey, kind ObjectKind, expectedPlainSHA256 [32]byte, blob []byte) ([]byte, error) {
 	if recipientPrivKey == nil {
 		return nil, fmt.Errorf("%w: nil TVP2 recipient private key", ErrCASDecryptFailed)
+	}
+	if len(blob) < TVP2MinEnvelopeBytes {
+		return nil, fmt.Errorf("%w: invalid TVP2 envelope length %d", ErrCASDecryptFailed, len(blob))
 	}
 	pt, err := dispatch.OpenTVP2Envelope(recipientPrivKey, string(kind), expectedPlainSHA256, blob)
 	if err != nil {
@@ -892,26 +955,48 @@ func (c *Client) openSingleURLStream(
 		reqCtx, cancel = context.WithCancel(ctx)
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fullURL, nil)
+	doAttempt := func(authVersion string) (*http.Response, error) {
+		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodGet, fullURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if aErr := attachAuthHeadersWithVersion(reqCtx, req, cred, kind, expectedPlainSHA256, time.Now(), authVersion); aErr != nil {
+			return nil, aErr
+		}
+		resp, dErr := httpClient.Do(req)
+		if dErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCASServerFault, dErr)
+		}
+		return resp, nil
+	}
+
+	resp, err := doAttempt(CASAuthVersionV2)
 	if err != nil {
 		cancel()
 		return nil, 0, err
 	}
-	if err := attachAuthHeaders(reqCtx, req, cred, kind, expectedPlainSHA256, time.Now()); err != nil {
-		cancel()
-		return nil, 0, err
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		cancel()
-		return nil, 0, fmt.Errorf("%w: %w", ErrCASServerFault, err)
+	// R3-CX-04: An un-upgraded nexus server that only understands CASAuthV1 rejects CASAuthV2
+	// signatures with HTTP 401 before serving any envelope. Retry once with CASAuthV1 headers so
+	// an old server serves its TVP1 response and genuinely triggers ErrCASLegacyTVP1Unsupported.
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		retryResp, retryErr := doAttempt(CASAuthVersionV1)
+		if retryErr != nil {
+			cancel()
+			return nil, 0, retryErr
+		}
+		resp = retryResp
 	}
 
 	switch {
-	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized:
+	case resp.StatusCode == http.StatusUnauthorized:
 		_ = resp.Body.Close()
 		cancel()
-		return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrCASUnauthorized, resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("%w: %w: HTTP 401", ErrCASUnauthorized, ErrCASAuthRejected)
+	case resp.StatusCode == http.StatusForbidden:
+		_ = resp.Body.Close()
+		cancel()
+		return nil, resp.StatusCode, fmt.Errorf("%w: %w: HTTP 403", ErrCASUnauthorized, ErrCASForbidden)
 	case resp.StatusCode == http.StatusNotFound:
 		_ = resp.Body.Close()
 		cancel()
@@ -1038,10 +1123,7 @@ func (c *Client) streamDecryptToAtomicFile(
 		if errors.Is(err, ErrCASServerFault) {
 			return err
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("%w: truncated MediaCAS envelope header", ErrCASDecryptFailed)
-		}
-		return fmt.Errorf("%w: %w", ErrCASServerFault, err)
+		return fmt.Errorf("%w: truncated MediaCAS response stream: %w", ErrCASServerFault, err)
 	}
 
 	switch string(magic) {
@@ -1074,10 +1156,7 @@ func (c *Client) streamDecryptToAtomicFile(
 		boundedOut := &maxBytesFileWriter{w: tmp, limit: maxPlainBytes}
 		if _, err := dispatch.OpenTVP2Stream(boundedOut, br, priv, string(kind), expectedPlainSHA256); err != nil {
 			cleanupTmp()
-			if errors.Is(err, ErrCASDecryptFailed) || errors.Is(err, ErrCASServerFault) {
-				return err
-			}
-			if limitedWire.N <= 0 {
+			if limitedWire.N <= 0 && !errors.Is(err, ErrCASDecryptFailed) {
 				return fmt.Errorf("%w: object exceeds maxWireBytes (%d)", ErrCASServerFault, maxWireBytes)
 			}
 			return classifyTVP2Error(err)
@@ -1226,10 +1305,7 @@ func (c *Client) FetchAndOpenTVP1(
 			if errors.Is(pErr, ErrCASServerFault) {
 				return nil, pErr
 			}
-			if errors.Is(pErr, io.EOF) || errors.Is(pErr, io.ErrUnexpectedEOF) {
-				return nil, fmt.Errorf("%w: truncated MediaCAS envelope header", ErrCASDecryptFailed)
-			}
-			return nil, fmt.Errorf("%w: %w", ErrCASServerFault, pErr)
+			return nil, fmt.Errorf("%w: truncated MediaCAS response stream: %w", ErrCASServerFault, pErr)
 		}
 
 		switch string(magic) {
@@ -1242,10 +1318,7 @@ func (c *Client) FetchAndOpenTVP1(
 			boundedOut := &maxBytesFileWriter{w: &out, limit: maxPlainBytes}
 			if _, err := dispatch.OpenTVP2Stream(boundedOut, br, priv, string(kind), expectedPlainSHA256); err != nil {
 				segmentring.Zeroize(out.Bytes())
-				if errors.Is(err, ErrCASDecryptFailed) || errors.Is(err, ErrCASServerFault) {
-					return nil, err
-				}
-				if limitedWire.N <= 0 {
+				if limitedWire.N <= 0 && !errors.Is(err, ErrCASDecryptFailed) {
 					return nil, fmt.Errorf("%w: object exceeds maxWireBytes (%d)", ErrCASServerFault, maxWireBytes)
 				}
 				return nil, classifyTVP2Error(err)
@@ -1721,7 +1794,7 @@ func VerifyMediaCASReadRequest(
 			effChain = expectedChain
 		}
 		if effChain == "" {
-			effChain = DefaultTestCASChainID
+			return fmt.Errorf("%w: missing chain_id for TRUEOPEN_CAS_AUTH_V2", ErrCASUnauthorized)
 		}
 		targetHost := strings.TrimSpace(r.Host)
 		if targetHost == "" && r.URL != nil {

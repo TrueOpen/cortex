@@ -80,11 +80,12 @@ type DiffusionWorker struct {
 	activeLoRARefs  map[string]int
 	privateCASLoRAs map[string]bool
 
-	// casProtocolIncompatible trips when regional MediaCAS returns legacy TVP1
-	// envelopes, pausing CAS profile handraises until cortex and nexus are both
-	// upgraded to TVP2 (R2-CX-05).
-	casProtocolIncompatible atomic.Bool
-	casProtocolLogged       atomic.Bool
+	// casPauseUntilUnixNano pauses CAS profile handraises for defaultCASHandraisePauseTTL (5m)
+	// when regional MediaCAS returns legacy TVP1 envelopes or consecutive HTTP 401 auth rejections
+	// on voice/audio-in, auto-recovering once the TTL expires without requiring a restart (R3-CX-04).
+	casPauseUntilUnixNano atomic.Int64
+	consecutiveCAS401     atomic.Int64
+	casProtocolLogged     atomic.Bool
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -161,12 +162,37 @@ type DiffusionWorkerConfig struct {
 }
 
 const (
-	defaultDiffusionPoll      = 5 * time.Second
-	defaultDiffusionRecordTTL = 14 * 24 * time.Hour
+	defaultDiffusionPoll         = 5 * time.Second
+	defaultDiffusionRecordTTL    = 14 * 24 * time.Hour
+	defaultCASHandraisePauseTTL  = 5 * time.Minute
+	casConsecutive401PauseThresh = 2
 	// diffusionResubmitBlocks is how long a submitted opening is given to be
 	// included before it is sent again.
 	diffusionResubmitBlocks = 20
 )
+
+func sweepStaleLoRAStreamTemps(loraDir string, log *slog.Logger) {
+	cleanDir := strings.TrimSpace(loraDir)
+	if cleanDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".cas-stream-") && strings.HasSuffix(name, ".tmp") {
+			p := filepath.Join(cleanDir, name)
+			if zErr := casclient.ZeroizeAndRemoveFile(p); zErr != nil && log != nil {
+				log.Warn("failed to sweep stale LoRA stream temp file on startup", "path", p, "error", zErr)
+			}
+		}
+	}
+}
 
 // LoadDiffusionRegistry reads the step checker registry the operator pinned
 // and checks the SHA-256 of its exact bytes, the value the profile manifest's
@@ -232,6 +258,10 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		loraStageLocks:  map[string]*sync.Mutex{},
 		activeLoRARefs:  map[string]int{},
 		privateCASLoRAs: map[string]bool{},
+	}
+	if strings.TrimSpace(cfg.LoraDir) != "" {
+		// R3-CX-06: Sweep any leftover .cas-stream-*.tmp files left by an interrupted download.
+		sweepStaleLoRAStreamTemps(cfg.LoraDir, w.log)
 	}
 	if records, rErr := w.tasks.list(); rErr == nil {
 		for _, rec := range records {
@@ -365,36 +395,70 @@ func profileRequiresMediaCAS(profile chainclient.CurrentProfileSnapshot, entry i
 	return false
 }
 
-// CASProtocolIncompatible reports whether an upstream MediaCAS endpoint returned legacy TVP1
-// envelopes, tripping the R2-CX-05 circuit breaker that pauses CAS profile handraises.
+// CASProtocolIncompatible reports whether MediaCAS profile handraises are currently paused due to
+// an upstream legacy TVP1 response or consecutive HTTP 401 auth rejections (R2-CX-05, R3-CX-04).
 func (d *DiffusionWorker) CASProtocolIncompatible() bool {
 	if d == nil {
 		return false
 	}
-	return d.casProtocolIncompatible.Load()
+	until := d.casPauseUntilUnixNano.Load()
+	return until > 0 && d.cfg.Now().UnixNano() < until
 }
 
-func (d *DiffusionWorker) observeWorkerCASError(err error) {
-	if d == nil || err == nil {
+func (d *DiffusionWorker) observeWorkerCASOutcome(err error, track401 bool) {
+	if d == nil {
+		return
+	}
+	if err == nil {
+		if track401 {
+			d.consecutiveCAS401.Store(0)
+		}
+		d.casProtocolLogged.Store(false)
 		return
 	}
 	if errors.Is(err, casclient.ErrCASLegacyTVP1Unsupported) {
-		d.casProtocolIncompatible.Store(true)
+		d.casPauseUntilUnixNano.Store(d.cfg.Now().Add(defaultCASHandraisePauseTTL).UnixNano())
 		if d.casProtocolLogged.CompareAndSwap(false, true) {
 			d.log.Error("regional MediaCAS returned legacy TVP1; cortex and nexus must be upgraded to TVP2 together — pausing CAS profile handraises",
-				"regional_cas_endpoint", d.cfg.MediaCAS.RegionalEndpoint(), "error", err)
+				"regional_cas_endpoint", d.cfg.MediaCAS.RegionalEndpoint(), "pause_ttl", defaultCASHandraisePauseTTL, "error", err)
+		}
+		return
+	}
+	if track401 {
+		if errors.Is(err, casclient.ErrCASAuthRejected) {
+			if n := d.consecutiveCAS401.Add(1); n >= casConsecutive401PauseThresh {
+				d.casPauseUntilUnixNano.Store(d.cfg.Now().Add(defaultCASHandraisePauseTTL).UnixNano())
+				d.log.Error("consecutive MediaCAS HTTP 401 rejections on voice/audio-in — temporarily pausing CAS profile handraises",
+					"regional_cas_endpoint", d.cfg.MediaCAS.RegionalEndpoint(), "consecutive_401", n, "pause_ttl", defaultCASHandraisePauseTTL, "error", err)
+			}
+		} else {
+			d.consecutiveCAS401.Store(0)
 		}
 	}
 }
 
+func (d *DiffusionWorker) resolveWorkerAuthAndKey(taskIDBytes [32]byte) ([32]byte, casclient.AuthCredential, error) {
+	casKey, cred, err := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+	if err != nil {
+		return [32]byte{}, casclient.AuthCredential{}, err
+	}
+	if strings.TrimSpace(cred.ChainID) == "" && strings.TrimSpace(d.cfg.ChainID) != "" {
+		cred.ChainID = strings.TrimSpace(d.cfg.ChainID)
+	}
+	if strings.TrimSpace(cred.ChainID) == "" {
+		return [32]byte{}, casclient.AuthCredential{}, casclient.ErrCASMissingChainID
+	}
+	return casKey, cred, nil
+}
+
 func (d *DiffusionWorker) checkMediaCASOfferReadiness() error {
-	if d.casProtocolIncompatible.Load() {
-		return errors.New("regional MediaCAS returned legacy TVP1; cortex and nexus must be upgraded to TVP2 together — pausing CAS profile handraises")
+	if d.CASProtocolIncompatible() {
+		return errors.New("MediaCAS protocol/auth incompatibility active — pausing CAS profile handraises until TTL recovery")
 	}
 	if d.cfg.MediaCAS == nil || !d.cfg.MediaCAS.HasEndpoints() {
 		return errors.New("the profile requires MediaCAS and this node has no MediaCAS endpoint configured (adr0047.media_cas.regional_cas_endpoint)")
 	}
-	_, cred, err := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, [32]byte{1}, d.cfg.CASKey, d.cfg.CASCredential)
+	_, cred, err := d.resolveWorkerAuthAndKey([32]byte{1})
 	if err != nil {
 		return fmt.Errorf("the profile requires MediaCAS credentials: %w", err)
 	}
@@ -535,7 +599,11 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	var recordPersisted bool
 	releaseActiveLoRAs := g.d.acquireActiveLoRAs(request.Loras)
 	defer func() {
-		releaseActiveLoRAs(stagedPrivateCASLoRAs, recordPersisted)
+		// R3-CX-06: Retain already-verified staged LoRA files across retryable GenerateDiffusion
+		// attempts so local retries do not delete and re-download verified LoRAs; only prune
+		// unpersisted private CAS LoRAs immediately on terminal non-retryable failure.
+		keepStaged := recordPersisted || (retErr != nil && builderclient.IsRetryable(retErr))
+		releaseActiveLoRAs(stagedPrivateCASLoRAs, keepStaged)
 	}()
 
 	casRoot, workerLoraReadDir, privateLoRAStaged, privateLoRASHAs, cleanupCAS, err := g.d.prepareWorkerTaskCAS(ctx, task, request)
@@ -806,7 +874,7 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 	}
 
 	if needsVoice {
-		casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		casKey, cred, rErr := d.resolveWorkerAuthAndKey(taskIDBytes)
 		if rErr != nil {
 			return "", "", false, nil, releaseAll, rErr
 		}
@@ -815,8 +883,8 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 			return "", "", false, nil, releaseAll, hErr
 		}
 		secret, fErr := d.cfg.MediaCAS.FetchVoicePrompt(ctx, voiceSHA, casKey, cred)
+		d.observeWorkerCASOutcome(fErr, true)
 		if fErr != nil {
-			d.observeWorkerCASError(fErr)
 			return "", "", false, nil, releaseAll, classifyWorkerCASError(fErr)
 		}
 		spoolDir, dErr := ensureTaskSpoolDir()
@@ -835,7 +903,7 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 	}
 
 	if needsAudio {
-		casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		casKey, cred, rErr := d.resolveWorkerAuthAndKey(taskIDBytes)
 		if rErr != nil {
 			return "", "", false, nil, releaseAll, rErr
 		}
@@ -844,8 +912,8 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 			return "", "", false, nil, releaseAll, hErr
 		}
 		secret, fErr := d.cfg.MediaCAS.FetchAudioInput(ctx, audioSHA, casKey, cred)
+		d.observeWorkerCASOutcome(fErr, true)
 		if fErr != nil {
-			d.observeWorkerCASError(fErr)
 			return "", "", false, nil, releaseAll, classifyWorkerCASError(fErr)
 		}
 		spoolDir, dErr := ensureTaskSpoolDir()
@@ -874,14 +942,15 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 		if maxBytes <= 0 {
 			return "", "", false, nil, releaseAll, fmt.Errorf("entry %q registers non-positive lora max_bytes %d", request.Model, maxBytes)
 		}
-		_, _, keyErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+		_, _, keyErr := d.resolveWorkerAuthAndKey(taskIDBytes)
 		if keyErr != nil {
 			if d.cfg.LoraSources != nil {
 				return casRoot, "", false, nil, releaseAll, nil
 			}
 			return "", "", false, nil, releaseAll, keyErr
 		}
-		stagedCount := 0
+		casFetchedCount := 0
+		allReadyInLoraDir := true
 		for _, lora := range request.Loras {
 			destPath := filepath.Join(d.cfg.LoraDir, imgvid.LoraFileName(lora.SHA256))
 			shaMu := d.loraStageMutex(lora.SHA256)
@@ -891,10 +960,9 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 				if d.isPrivateCASLoRA(lora.SHA256) {
 					privateLoRASHAs = append(privateLoRASHAs, lora.SHA256)
 				}
-				stagedCount++
 				continue
 			}
-			casKey, cred, rErr := d.cfg.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, taskIDBytes, d.cfg.CASKey, d.cfg.CASCredential)
+			casKey, cred, rErr := d.resolveWorkerAuthAndKey(taskIDBytes)
 			if rErr != nil {
 				shaMu.Unlock()
 				return "", "", false, privateLoRASHAs, releaseAll, rErr
@@ -906,23 +974,29 @@ func (d *DiffusionWorker) prepareWorkerTaskCAS(ctx context.Context, _ worker.Dif
 			}
 			_, fErr := d.cfg.MediaCAS.FetchAndStageDecryptedFile(ctx, casclient.KindLoRA, loraSHA, casKey, cred, uint64(maxBytes), destPath, 0o644)
 			shaMu.Unlock()
+			d.observeWorkerCASOutcome(fErr, false)
 			if fErr != nil {
-				d.observeWorkerCASError(fErr)
-				// On HTTP 404 or 403/401 when stagedCount == 0 and public Builder LoRA stores are
-				// configured, treat as a public/non-CAS LoRA and fall back to d.lorasReady (R2-CX-02)!
-				if stagedCount == 0 && d.cfg.LoraSources != nil && (errors.Is(fErr, casclient.ErrCASNotFound) || errors.Is(fErr, casclient.ErrCASUnauthorized)) {
-					break
+				// R3-CX-02 & R2-CX-02: Track casFetchedCount (not local cache hits!) and fall back per-LoRA
+				// to public Builder LoRA stores (d.lorasReady) whenever MediaCAS does not serve a LoRA due to
+				// 404, 403/401, 5xx/timeout/transport fault (ErrCASServerFault), or legacy TVP1 mismatch!
+				if d.cfg.LoraSources != nil && (errors.Is(fErr, casclient.ErrCASNotFound) ||
+					errors.Is(fErr, casclient.ErrCASUnauthorized) ||
+					errors.Is(fErr, casclient.ErrCASServerFault) ||
+					errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported)) {
+					allReadyInLoraDir = false
+					continue
 				}
 				if errors.Is(fErr, casclient.ErrCASUnauthorized) || errors.Is(fErr, casclient.ErrCASHashMismatch) || errors.Is(fErr, casclient.ErrCASDecryptFailed) {
 					return "", "", false, privateLoRASHAs, releaseAll, fErr
 				}
 				return "", "", false, privateLoRASHAs, releaseAll, builderclient.Retryable(fErr)
 			}
+			casFetchedCount++
 			d.markPrivateCASLoRA(lora.SHA256)
 			privateLoRASHAs = append(privateLoRASHAs, lora.SHA256)
-			stagedCount++
 		}
-		if stagedCount == len(request.Loras) {
+		_ = casFetchedCount
+		if allReadyInLoraDir {
 			privateLoRAStaged = true
 			loraReadDir = d.cfg.LoraDir
 		}
