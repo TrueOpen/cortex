@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -277,6 +278,17 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		return fmt.Errorf("adr0047 init PreDispatchStreamAcceptor: %w", err)
 	}
 
+	casSpoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
+	if casSpoolDir == "" {
+		switch {
+		case strings.TrimSpace(cfg.Diffusion.StateDir) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Diffusion.StateDir), "cas-spool")
+		case strings.TrimSpace(cfg.Verifier.Audit.Checker.WorkDir) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Verifier.Audit.Checker.WorkDir), "cas-spool")
+		case strings.TrimSpace(cfg.Store.Path) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Store.Path), "cas-spool")
+		}
+	}
 	casCfg := casclient.ClientConfig{
 		P2PNeighborEndpoints: cfg.ADR0047.MediaCAS.P2PNeighborEndpoints,
 		RegionalCASEndpoint:  cfg.ADR0047.MediaCAS.RegionalCASEndpoint,
@@ -284,7 +296,7 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		MaxVoicePromptBytes:  cfg.ADR0047.MediaCAS.MaxVoicePromptBytes,
 		MaxAudioInputBytes:   cfg.ADR0047.MediaCAS.MaxAudioInputBytes,
 		ChainID:              chainID,
-		SpoolDir:             strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir),
+		SpoolDir:             casSpoolDir,
 		DefaultDigestSigner: func(ctx context.Context, digest [32]byte) ([]byte, []byte, error) {
 			_, pubHex := rt.WorkloadIdentity()
 			pubBytes, decErr := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(pubHex), "0x"))
@@ -298,18 +310,6 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 			return pubBytes, sig, nil
 		},
 	}
-	if keyHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.CASKeyHex); keyHex != "" {
-		rawKey, decErr := hex.DecodeString(strings.TrimPrefix(keyHex, "0x"))
-		if decErr != nil || len(rawKey) != 32 {
-			segmentring.Zeroize(rawKey)
-			_ = segRing.Close()
-			_ = kvMirror.Close()
-			return fmt.Errorf("adr0047.media_cas.cas_key_hex must be 64 hex chars")
-		}
-		copy(casCfg.DefaultCASKey[:], rawKey)
-		casCfg.HasDefaultCASKey = true
-		segmentring.Zeroize(rawKey)
-	}
 	casPrivHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.ServicePrivKeyHex)
 	if casPrivHex == "" {
 		casPrivHex = strings.TrimSpace(cfg.ADR0047.OpeningDA.ServicePrivKeyHex)
@@ -322,8 +322,19 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 			_ = kvMirror.Close()
 			return fmt.Errorf("adr0047.media_cas.service_privkey_hex must be 64 hex chars")
 		}
-		casCfg.DefaultSignerPrivKey = secp256k1.PrivKeyFromBytes(rawPriv)
+		priv := secp256k1.PrivKeyFromBytes(rawPriv)
+		casCfg.DefaultSignerPrivKey = priv
+		casCfg.DefaultDecryptionPrivKey = priv
 		segmentring.Zeroize(rawPriv)
+	} else if rt != nil && rt.signingClient != nil {
+		if pkProvider, ok := rt.signingClient.(interface {
+			PrivateKeyFor(keyRef string) (*secp256k1.PrivateKey, bool)
+		}); ok {
+			if priv, found := pkProvider.PrivateKeyFor(cfg.LocalIdentity.ServiceKeyRef); found && priv != nil {
+				casCfg.DefaultSignerPrivKey = priv
+				casCfg.DefaultDecryptionPrivKey = priv
+			}
+		}
 	}
 	mediaCAS := casclient.NewClient(casCfg)
 

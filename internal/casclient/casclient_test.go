@@ -337,3 +337,167 @@ func TestSharedStagedFileTableConcurrentLeaseRefCountAndZeroization(t *testing.T
 		t.Fatalf("sharedPath still exists after all leases released: %v", err)
 	}
 }
+
+func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testing.T) {
+	workerPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifierPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := sha256.Sum256([]byte("tvp2-asymmetric-task-01"))
+
+	// 1. Exact TVP2 layout & round-trip verification.
+	voicePlain := []byte("TVP2_PER_RECIPIENT_VOICE_PROMPT_PAYLOAD")
+	tvp2Blob, voiceSHA, err := SealTVP2Envelope(verifierPriv.PubKey(), KindVoice, voicePlain)
+	if err != nil {
+		t.Fatalf("SealTVP2Envelope: %v", err)
+	}
+	if len(tvp2Blob) != TVP2MinEnvelopeBytes+len(voicePlain) {
+		t.Fatalf("TVP2 wire len = %d, want %d", len(tvp2Blob), TVP2MinEnvelopeBytes+len(voicePlain))
+	}
+	if string(tvp2Blob[:4]) != TVP2EnvelopeMagic || tvp2Blob[4] != TVP2AlgSecp256k1AES256GCM {
+		t.Fatalf("unexpected TVP2 header: %x", tvp2Blob[:5])
+	}
+	opened, err := OpenTVP2Envelope(verifierPriv, KindVoice, voiceSHA, tvp2Blob)
+	if err != nil || !bytes.Equal(opened, voicePlain) {
+		t.Fatalf("OpenTVP2Envelope mismatch: err=%v", err)
+	}
+	// Wrong recipient key MUST fail with ErrCASDecryptFailed.
+	if _, err := OpenTVP2Envelope(wrongPriv, KindVoice, voiceSHA, tvp2Blob); !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("expected ErrCASDecryptFailed for wrong recipient key, got %v", err)
+	}
+	// Wrong kind (AAD mismatch) MUST fail with ErrCASDecryptFailed.
+	if _, err := OpenTVP2Envelope(verifierPriv, KindAudioIn, voiceSHA, tvp2Blob); !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("expected ErrCASDecryptFailed for wrong kind AAD, got %v", err)
+	}
+
+	// 2. CleanStaleSpool sweeps leftover task-*/panel-* directories on NewClient startup (CX-S4).
+	spoolDir := t.TempDir()
+	staleFile := filepath.Join(spoolDir, "task-crashed-1234", "cas", "voice", hex.EncodeToString(voiceSHA[:]))
+	if err := os.MkdirAll(filepath.Dir(staleFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleFile, []byte("LEFTOVER_CRASHED_PLAINTEXT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Verify HTTP redirects are disabled (CX-S6) and typed errors are preserved (CX-S1).
+	var leakedSignatureHeader atomic.Bool
+	attackerTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderCASSignature) != "" || r.Header.Get(HeaderCASPubKey) != "" {
+			leakedSignatureHeader.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerTarget.Close()
+
+	var mode atomic.Int32
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusUnauthorized)
+		case 2:
+			w.WriteHeader(http.StatusForbidden)
+		case 3:
+			http.NotFound(w, r)
+		case 4:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 5:
+			time.Sleep(120 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		case 6:
+			http.Redirect(w, r, attackerTarget.URL+"/steal", http.StatusFound)
+		case 7:
+			// Serve legacy TVP1 when caller did NOT pass an explicit overrideKey -> must reject!
+			staticKey := sha256.Sum256([]byte("static-shared-key"))
+			tvp1Blob, _, _ := SealPrivateCASBlob(staticKey, KindVoice, voicePlain)
+			_, _ = w.Write(tvp1Blob)
+		default:
+			_, _ = w.Write(tvp2Blob)
+		}
+	}))
+	defer casSrv.Close()
+
+	client := NewClient(ClientConfig{
+		RegionalCASEndpoint:  casSrv.URL,
+		SpoolDir:             spoolDir,
+		DefaultSignerPrivKey: verifierPriv,
+		RegionalHTTPClient:   &http.Client{Timeout: 40 * time.Millisecond},
+	})
+	if _, err := os.Stat(filepath.Join(spoolDir, "task-crashed-1234")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected NewClient to sweep stale spool subdir on startup, stat err=%v", err)
+	}
+
+	// ResolveAuthAndKey MUST succeed without any static cas_key_hex!
+	casKey, cred, err := client.ResolveAuthAndKey(RolePanelVerifier, taskID, nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveAuthAndKey without cas_key_hex failed: %v", err)
+	}
+
+	// TVP2 end-to-end fetch + ECDH decrypt succeeds with zero cas_key_hex.
+	mode.Store(0)
+	secBuf, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred)
+	if err != nil {
+		t.Fatalf("TVP2 FetchVoicePrompt failed: %v", err)
+	}
+	gotBytes, _ := secBuf.Bytes()
+	if !bytes.Equal(gotBytes, voicePlain) {
+		t.Fatalf("TVP2 decrypted voice mismatch")
+	}
+	_ = secBuf.Close()
+
+	// 401 -> ErrCASUnauthorized preserved.
+	mode.Store(1)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASUnauthorized) || !errors.Is(err, ErrCASFetchFailed) {
+		t.Fatalf("401 expected ErrCASUnauthorized + ErrCASFetchFailed, got %v", err)
+	}
+	// 403 -> ErrCASUnauthorized preserved.
+	mode.Store(2)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASUnauthorized) {
+		t.Fatalf("403 expected ErrCASUnauthorized, got %v", err)
+	}
+	// 404 -> ErrCASNotFound preserved.
+	mode.Store(3)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASNotFound) {
+		t.Fatalf("404 expected ErrCASNotFound, got %v", err)
+	}
+	// 503 -> ErrCASServerFault preserved.
+	mode.Store(4)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASServerFault) {
+		t.Fatalf("503 expected ErrCASServerFault, got %v", err)
+	}
+	// Timeout -> ErrCASServerFault preserved.
+	mode.Store(5)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASServerFault) {
+		t.Fatalf("timeout expected ErrCASServerFault, got %v", err)
+	}
+	// 302 Redirect -> blocked without following or leaking signature header (CX-S6).
+	mode.Store(6)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASServerFault) {
+		t.Fatalf("302 redirect expected ErrCASServerFault, got %v", err)
+	}
+	if leakedSignatureHeader.Load() {
+		t.Fatal("CRITICAL: MediaCAS client followed HTTP redirect and leaked X-TrueOpen-Cas-Signature!")
+	}
+	// Legacy TVP1 without explicit per-call overrideKey -> rejected with ErrCASDecryptFailed (CX-S3).
+	mode.Store(7)
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, casKey, cred); !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("TVP1 without per-call overrideKey expected ErrCASDecryptFailed, got %v", err)
+	}
+	// Bad decryption key on TVP2 (sealed for verifierPriv, decrypted by workerPriv) -> ErrCASDecryptFailed.
+	mode.Store(0)
+	_, badCred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, &AuthCredential{SignerPrivKey: workerPriv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.FetchVoicePrompt(context.Background(), voiceSHA, [32]byte{}, badCred); !errors.Is(err, ErrCASDecryptFailed) {
+		t.Fatalf("wrong recipient key on TVP2 expected ErrCASDecryptFailed, got %v", err)
+	}
+}

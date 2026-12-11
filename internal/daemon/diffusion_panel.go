@@ -280,14 +280,36 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 		return cleanErr
 	}
 
+	// MediaCAS (voice, audio-in, private lora) is hosted by the Builder / Gateway CAS,
+	// never by the Worker's opening server. Any MediaCAS fetch, timeout, auth, or decryption
+	// error MUST cause this Verifier to self-abstain (return an error -> cast no vote) rather
+	// than voting OpeningUnavailable against an honest Worker (CX-S1).
 	classifyPanelCASErr := func(fErr error) (bool, error) {
-		if errors.Is(fErr, casclient.ErrCASHashMismatch) || errors.Is(fErr, casclient.ErrCASFetchFailed) {
-			return true, nil
-		}
-		if ctx.Err() != nil {
-			return true, nil
-		}
 		return false, fErr
+	}
+
+	tryPublicLoraFallback := func() (string, bool) {
+		if p.source.Builders == nil {
+			return "", false
+		}
+		entry, eErr := registry.Entry(request.Model)
+		if eErr != nil || entry.OrderInput == nil || entry.OrderInput.Lora == nil {
+			return "", false
+		}
+		rootDir, dErr := ensureTaskRoot()
+		if dErr != nil {
+			return "", false
+		}
+		pubDir := filepath.Join(rootDir, "public-lora")
+		if err := os.MkdirAll(pubDir, 0o700); err != nil {
+			return "", false
+		}
+		for _, lora := range request.Loras {
+			if lErr := p.Lora(ctx, lora.SHA256, entry.OrderInput.Lora.File.MaxBytes, pubDir); lErr != nil {
+				return "", false
+			}
+		}
+		return pubDir, true
 	}
 
 	if needsVoice {
@@ -357,11 +379,10 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			return "", "", releaseAll, false, fmt.Errorf("entry %q registers no lora block", request.Model)
 		}
 		maxBytes := entry.OrderInput.Lora.File.MaxBytes
-		hasPublicFallback := p.source.Builders != nil || p.HTTPMaterial.AnchorCommitURI != ""
 		_, _, keyErr := p.source.MediaCAS.ResolveAuthAndKey(casclient.RolePanelVerifier, taskIDBytes, p.source.CASKey, p.source.CASCredential)
 		if keyErr != nil {
-			if hasPublicFallback {
-				return casDir, "", releaseAll, false, nil
+			if pubDir, ok := tryPublicLoraFallback(); ok {
+				return casDir, pubDir, releaseAll, false, nil
 			}
 			return "", "", releaseAll, false, keyErr
 		}
@@ -378,8 +399,10 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			}
 			secret, fErr := p.source.MediaCAS.FetchPrivateLoRA(ctx, loraSHA, casKey, cred)
 			if fErr != nil {
-				if stagedCount == 0 && hasPublicFallback && errors.Is(fErr, casclient.ErrCASFetchFailed) {
-					break
+				if stagedCount == 0 && errors.Is(fErr, casclient.ErrCASNotFound) {
+					if pubDir, ok := tryPublicLoraFallback(); ok {
+						return casDir, pubDir, releaseAll, false, nil
+					}
 				}
 				unavail, e := classifyPanelCASErr(fErr)
 				return "", "", releaseAll, unavail, e
@@ -391,7 +414,7 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			}
 			if maxBytes > 0 && int64(len(plain)) > maxBytes {
 				_ = secret.Close()
-				return "", "", releaseAll, true, nil
+				return "", "", releaseAll, false, fmt.Errorf("private LoRA %s (%d bytes) exceeds registered max_bytes %d", lora.SHA256, len(plain), maxBytes)
 			}
 			rootDir, dErr := ensureTaskRoot()
 			if dErr != nil {

@@ -194,7 +194,6 @@ func TestCortexdWiresMediaCASAndLoRAShadowIntoDiffusionWorkerAndPanelJudge(t *te
 	}
 
 	casPriv, _ := secp256k1.GeneratePrivateKey()
-	casKey := sha256.Sum256([]byte("cortexd-cas-key"))
 
 	cfg := config.Config{
 		Mode:    config.ModeFake,
@@ -232,7 +231,6 @@ func TestCortexdWiresMediaCASAndLoRAShadowIntoDiffusionWorkerAndPanelJudge(t *te
 	}
 	cfg.ADR0047.MediaCAS = config.ADR0047MediaCASConfig{
 		RegionalCASEndpoint: "https://cas.trueopen.example",
-		CASKeyHex:           hex.EncodeToString(casKey[:]),
 		ServicePrivKeyHex:   hex.EncodeToString(casPriv.Serialize()),
 	}
 

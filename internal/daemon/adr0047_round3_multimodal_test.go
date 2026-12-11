@@ -170,13 +170,11 @@ func TestBuildRuntimeWithOptionsAlwaysInitializesLoRAShadowAndMediaCAS(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("adr0047-round3-cas-dek"))
 
 	cfg := baseADR0047FakeRuntimeConfig(t)
 	cfg.ModelManagement.ModelName = "Wan2.2-FastWan"
 	cfg.ADR0047.MediaCAS = config.ADR0047MediaCASConfig{
 		RegionalCASEndpoint: "https://cas.trueopen.example",
-		CASKeyHex:           hex.EncodeToString(casKey[:]),
 		ServicePrivKeyHex:   hex.EncodeToString(privKey.Serialize()),
 	}
 
@@ -188,6 +186,10 @@ func TestBuildRuntimeWithOptionsAlwaysInitializesLoRAShadowAndMediaCAS(t *testin
 
 	if rt.MediaCAS == nil || !rt.MediaCAS.HasEndpoints() {
 		t.Fatal("expected initialized MediaCAS with configured RegionalCASEndpoint")
+	}
+	// ResolveAuthAndKey must succeed with zero cas_key_hex configured (TVP2 asymmetric mode).
+	if _, _, err := rt.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, [32]byte{1}, nil, nil); err != nil {
+		t.Fatalf("ResolveAuthAndKey without cas_key_hex failed: %v", err)
 	}
 	if rt.LoRAShadow == nil || rt.CurrentLoRAShadow() == nil {
 		t.Fatal("expected BuildRuntimeWithOptions to initialize non-nil LoRAShadow")
@@ -239,34 +241,27 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("round3-unified-tvp1-dek"))
-
 	voicePlain := []byte("biometric-voice-prompt-bf16-payload-v1")
-	voiceEnv, voiceSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindVoice, voicePlain)
-	if err != nil {
-		t.Fatal(err)
-	}
+	voiceSHA := sha256.Sum256(voicePlain)
 	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
 
 	audioPlain := []byte("RIFF-16khz-mono-asr-input-audio-bytes")
-	audioEnv, audioSHA, err := casclient.SealPrivateCASBlobWithAlg(casclient.TVP1AlgAES256GCM, casKey, casclient.KindAudioIn, audioPlain)
-	if err != nil {
-		t.Fatal(err)
-	}
+	audioSHA := sha256.Sum256(audioPlain)
 	audioSHAHex := hex.EncodeToString(audioSHA[:])
 
 	loraPlain := bytes.Repeat([]byte("private-safetensors-lora-weights-"), 64)
-	loraEnv, loraSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindLoRA, loraPlain)
-	if err != nil {
-		t.Fatal(err)
-	}
+	loraSHA := sha256.Sum256(loraPlain)
 	loraSHAHex := hex.EncodeToString(loraSHA[:])
 
-	// Build an authenticated MediaCAS HTTP server enforcing TRUEOPEN_CAS_AUTH_V1 roles per task!
-	casBlobs := map[string][]byte{
-		"voice/" + voiceSHAHex:    voiceEnv,
-		"audio-in/" + audioSHAHex: audioEnv,
-		"lora/" + loraSHAHex:      loraEnv,
+	// Build an authenticated MediaCAS HTTP server enforcing TRUEOPEN_CAS_AUTH_V1 roles per task
+	// and serving per-recipient TVP2 asymmetric envelopes sealed for the authenticated caller's pubkey!
+	casPlains := map[string]struct {
+		kind  casclient.ObjectKind
+		plain []byte
+	}{
+		"voice/" + voiceSHAHex:    {kind: casclient.KindVoice, plain: voicePlain},
+		"audio-in/" + audioSHAHex: {kind: casclient.KindAudioIn, plain: audioPlain},
+		"lora/" + loraSHAHex:      {kind: casclient.KindLoRA, plain: loraPlain},
 	}
 	var workerCASReads, panelCASReads atomic.Int64
 	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -305,9 +300,20 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		case casclient.RolePanelVerifier:
 			panelCASReads.Add(1)
 		}
-		blob, ok := casBlobs[parts[0]+"/"+parts[1]]
+		item, ok := casPlains[parts[0]+"/"+parts[1]]
 		if !ok {
 			http.NotFound(w, r)
+			return
+		}
+		pubRaw, _ := hex.DecodeString(strings.TrimSpace(r.Header.Get(casclient.HeaderCASPubKey)))
+		recipientPub, pErr := secp256k1.ParsePubKey(pubRaw)
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		blob, _, sErr := casclient.SealTVP2Envelope(recipientPub, item.kind, item.plain)
+		if sErr != nil {
+			http.Error(w, sErr.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -402,18 +408,18 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		},
 	})
 
+	workerDir := t.TempDir()
+	workerLoraDir := filepath.Join(workerDir, "loras")
+
 	workerMediaCAS := casclient.NewClient(casclient.ClientConfig{
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
+		SpoolDir:             filepath.Join(workerDir, "state", "cas-spool"),
 		DefaultSignerPrivKey: workerKey,
 	})
 	panelMediaCAS := casclient.NewClient(casclient.ClientConfig{
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
 		DefaultSignerPrivKey: panelKey,
 	})
 	workerShadow, err := lorahotswap.NewDefaultRuntimeShadow("flux-lora-worker")
@@ -424,9 +430,6 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	workerDir := t.TempDir()
-	workerLoraDir := filepath.Join(workerDir, "loras")
 
 	// Mock unified ivc / ivc_audio / ivc4 Worker HTTP service verifying staged CAS & LoRAShadow state!
 	type storedArtifact struct {
@@ -890,4 +893,320 @@ func mustDecodeHex(t *testing.T, s string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// TestPanelMediaCASErrorsNeverVoteOpeningUnavailableAgainstHonestWorker verifies CX-S1:
+// when a Panel Verifier hits 401/403, 404, 500/503, network timeout, or bad decryption key
+// on MediaCAS (voice, audio-in, or private lora), Judge/Decide MUST self-abstain (return an
+// error and produce no vote) and NEVER cast OpeningUnavailable against an honest Worker
+// whose opening and input are validly served, while genuine Worker opening unavailability
+// still casts UNAVAILABLE.
+func TestPanelMediaCASErrorsNeverVoteOpeningUnavailableAgainstHonestWorker(t *testing.T) {
+	panelPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg, regHashes := buildTestRegistry(t, map[string]map[string]any{
+		"qwen3tts-clone": {
+			"kind":              "speech",
+			"samples_per_frame": 1920,
+			"speech": map[string]any{
+				"input":               "qwen-clone",
+				"voice_prompt_policy": "adr0047",
+				"sample_rate":         24000,
+				"channels":            1,
+				"chunk_samples":       48000,
+				"units":               "weighted-v1",
+				"languages":           []string{"English"},
+			},
+			"specs": []map[string]any{
+				{"max_units": 64, "batch_cap": 1, "max_frames": 232, "work_units": 80},
+			},
+		},
+		"whisper-large-v3-turbo": {
+			"kind":   "speech",
+			"engine": "transcribe",
+			"speech": map[string]any{
+				"input":         "speech-transcribe-v1",
+				"sample_rate":   16000,
+				"channels":      1,
+				"chunk_samples": 480000,
+			},
+			"transcribe": map[string]any{
+				"languages":         []string{"auto", "en"},
+				"tasks":             []string{"transcribe"},
+				"n_mels":            128,
+				"chunk_seconds":     30,
+				"temperature_milli": 0,
+			},
+			"specs": []map[string]any{
+				{"max_chunks": 4, "batch_cap": 1, "work_units": 45},
+			},
+		},
+		"flux-lora": {
+			"kind":           "image",
+			"calls_per_step": 1,
+			"order_input": map[string]any{
+				"form":               "imgvid-ref-v1",
+				"guidance_milli_min": 1000,
+				"guidance_milli_max": 10000,
+				"negative_prompt":    "empty",
+				"reference": map[string]any{
+					"format":    "png-rgb8",
+					"width":     1,
+					"height":    1,
+					"max_bytes": 4096,
+				},
+				"lora": map[string]any{
+					"form":            "imgvid-lora-v1",
+					"max_loras":       1,
+					"scale_milli_min": 100,
+					"scale_milli_max": 2000,
+					"apply":           "dit",
+					"file": map[string]any{
+						"format":    "safetensors-lora-v1",
+						"max_bytes": 1 << 20,
+					},
+				},
+			},
+			"specs": []map[string]any{
+				{"width": 512, "height": 512, "frames": nil, "steps": 4, "batch_cap": 1, "work_units": 120, "references": 0, "loras": 1},
+			},
+		},
+	})
+
+	voicePlain := []byte("honest-worker-voice-prompt")
+	voiceSHA := sha256.Sum256(voicePlain)
+	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
+
+	audioPlain := []byte("honest-worker-audio-input")
+	audioSHA := sha256.Sum256(audioPlain)
+	audioSHAHex := hex.EncodeToString(audioSHA[:])
+
+	loraPlain := []byte("honest-worker-private-lora")
+	loraSHA := sha256.Sum256(loraPlain)
+	loraSHAHex := hex.EncodeToString(loraSHA[:])
+
+	var faultMode atomic.Int32
+	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch faultMode.Load() {
+		case 401:
+			w.WriteHeader(http.StatusUnauthorized)
+		case 403:
+			w.WriteHeader(http.StatusForbidden)
+		case 404:
+			http.NotFound(w, r)
+		case 500:
+			w.WriteHeader(http.StatusInternalServerError)
+		case 503:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 998: // timeout
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		case 999: // bad decryption key (TVP2 sealed for otherPriv instead of panelPriv)
+			var blob []byte
+			switch {
+			case strings.Contains(r.URL.Path, "/voice/"):
+				blob, _, _ = casclient.SealTVP2Envelope(otherPriv.PubKey(), casclient.KindVoice, voicePlain)
+			case strings.Contains(r.URL.Path, "/audio-in/"):
+				blob, _, _ = casclient.SealTVP2Envelope(otherPriv.PubKey(), casclient.KindAudioIn, audioPlain)
+			default:
+				blob, _, _ = casclient.SealTVP2Envelope(otherPriv.PubKey(), casclient.KindLoRA, loraPlain)
+			}
+			_, _ = w.Write(blob)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer casSrv.Close()
+
+	panelCAS := casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint:  casSrv.URL,
+		ChainID:              "trueopen-devnet-1",
+		DefaultSignerPrivKey: panelPriv,
+		RegionalHTTPClient:   &http.Client{Timeout: 40 * time.Millisecond},
+	})
+
+	modalities := []struct {
+		name         string
+		modelName    string
+		runtimeClass string
+		taskType     uint32
+		workUnits    uint64
+		input        []byte
+		delivered    []byte
+		opening      []byte
+	}{
+		{
+			name:         "voice",
+			modelName:    "qwen3tts-clone",
+			runtimeClass: chainclient.RuntimeClassDiffusionStepSample,
+			taskType:     8,
+			workUnits:    80,
+			input:        []byte(`{"text":"hello","language":"English","seed":"1","voice_prompt_sha256":"` + voiceSHAHex + `"}`),
+			delivered:    canonicalTestWAV(1920),
+			opening:      []byte("HONEST-WORKER-VOICE-OPENING"),
+		},
+		{
+			name:         "audio-in",
+			modelName:    "whisper-large-v3-turbo",
+			runtimeClass: chainclient.RuntimeClassSpeechTranscribeV1,
+			taskType:     10,
+			workUnits:    45,
+			input:        []byte(`{"audio_sha256":"` + audioSHAHex + `","language":"en","task":"transcribe","temperature_milli":0}`),
+			delivered:    []byte(`{"audio_sha256":"` + audioSHAHex + `","language":"en","model":"whisper-large-v3-turbo","segments":[{"chunk_index":0,"end_ms":1000,"start_ms":0,"text":"ok"}],"task":"transcribe","text":"ok"}`),
+			opening:      []byte("HONEST-WORKER-ASR-OPENING"),
+		},
+		{
+			name:         "private-lora",
+			modelName:    "flux-lora",
+			runtimeClass: chainclient.RuntimeClassDiffusionStepSample,
+			taskType:     5,
+			workUnits:    120,
+			input:        []byte(`{"prompt":"cat","negative_prompt":"","seed":"2","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + loraSHAHex + `","scale_milli":800}]}`),
+			delivered:    []byte("\x89PNG-honest-worker"),
+			opening:      []byte("HONEST-WORKER-LORA-OPENING"),
+		},
+	}
+
+	faults := []struct {
+		name    string
+		code    int32
+		wantErr error
+	}{
+		{"401_unauthorized", 401, casclient.ErrCASUnauthorized},
+		{"403_forbidden", 403, casclient.ErrCASUnauthorized},
+		{"404_not_found", 404, casclient.ErrCASNotFound},
+		{"500_server_error", 500, casclient.ErrCASServerFault},
+		{"503_unavailable", 503, casclient.ErrCASServerFault},
+		{"network_timeout", 998, casclient.ErrCASServerFault},
+		{"bad_decryption_key", 999, casclient.ErrCASDecryptFailed},
+	}
+
+	for _, mod := range modalities {
+		for _, flt := range faults {
+			t.Run(mod.name+"_"+flt.name, func(t *testing.T) {
+				faultMode.Store(flt.code)
+				taskID := strings.Repeat("aa", 32)
+				var serveWorkerOpening atomic.Bool
+				serveWorkerOpening.Store(true)
+
+				workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/opening":
+						if !serveWorkerOpening.Load() {
+							http.NotFound(w, r)
+							return
+						}
+						_, _ = w.Write(mod.opening)
+					case "/input":
+						_, _ = w.Write(mod.input)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer workerSrv.Close()
+
+				modelID := strings.Repeat("77", 32)
+				orderChain := staticPanelOrderChain{
+					facts: chainclient.DiffusionOrderFacts{
+						TaskID:         taskID,
+						ModelID:        modelID,
+						ProfileVersion: 1,
+						TaskType:       mod.taskType,
+						WorkUnits:      mod.workUnits,
+						InputHash:      sha256.Sum256(mod.input),
+						OutputHash:     sha256.Sum256(mod.delivered),
+						AnchorRoot:     sha256.Sum256([]byte("root")),
+					},
+					profile: chainclient.CurrentModelProfileSnapshot{
+						Profile: chainclient.CurrentProfileSnapshot{
+							ModelID:      modelID,
+							RuntimeClass: mod.runtimeClass,
+							VerificationProfile: chainclient.CurrentVerificationProfileSnapshot{
+								EvidenceSchema: chainclient.CurrentEvidenceSchemaSnapshot{
+									SchemaVersion: 1,
+									RequiredInferEvidence: []chainclient.CurrentInferEvidenceRequirementSnapshot{{
+										EvidenceKind:            int32(nodewire.EvidenceKindWorkerAnchorOpening),
+										CommitmentSchemaVersion: auditduty.DiffusionCommitmentSchemaVersion,
+										RegistrationHash:        regHashes[mod.modelName],
+									}},
+								},
+							},
+						},
+					},
+				}
+
+				panelDir := t.TempDir()
+				checker := &imgvid.Checker{
+					Program: "ivc", RegistryDir: panelDir, WorkDir: panelDir,
+					Run: func(_ context.Context, _ string, _ []string) ([]byte, int, error) {
+						t.Fatal("checker must not run when MediaCAS asset fetch fails")
+						return nil, 0, nil
+					},
+				}
+				judge := &auditduty.DiffusionJudge{
+					Order:    DiffusionPanelOrders{Chain: orderChain, Profiles: orderChain},
+					Registry: reg,
+					Material: NewDiffusionPanelMaterial(DiffusionPanelConfig{
+						Chain:    orderChain,
+						HTTP:     workerSrv.Client(),
+						SpoolDir: filepath.Join(panelDir, "cas-spool"),
+						MediaCAS: panelCAS,
+					}),
+					Store:   DiffusionPanelStore{Dir: filepath.Join(panelDir, "store")},
+					Checker: checker,
+				}
+				openSum := sha256.Sum256(mod.opening)
+				auditProto, err := proto.Marshal(&taskv1.AnchorAuditState{
+					TaskId:           mustDecodeHex(t, taskID),
+					Positions:        []uint64{1, 2},
+					OpeningHash:      openSum[:],
+					OpeningSizeBytes: uint64(len(mod.opening)),
+					OpeningUri:       workerSrv.URL + "/opening",
+					AnchorCommitUri:  workerSrv.URL + "/input",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				verdict, ok, jErr := judge.Judge(context.Background(), auditduty.AssignmentFile{
+					ChainID:          "trueopen-devnet-1",
+					TaskID:           taskID,
+					ModelID:          modelID,
+					PanelRound:       2,
+					VerifierOperator: "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut",
+					RegistrationHash: regHashes[mod.modelName],
+					AuditB64:         auditduty.EncodeAudit(auditProto),
+				})
+				if jErr == nil || ok || verdict.Vote != "" {
+					t.Fatalf("CRITICAL: MediaCAS %s on %s produced vote=%q ok=%v err=%v instead of Verifier self-abstain!",
+						flt.name, mod.name, verdict.Vote, ok, jErr)
+				}
+				if !errors.Is(jErr, flt.wantErr) {
+					t.Fatalf("expected error wrapping %v, got %v", flt.wantErr, jErr)
+				}
+
+				// Conversely, if the Worker ITSELF fails to serve its opening, Judge MUST still vote UNAVAILABLE!
+				serveWorkerOpening.Store(false)
+				unavailVerdict, uOK, uErr := judge.Judge(context.Background(), auditduty.AssignmentFile{
+					ChainID:          "trueopen-devnet-1",
+					TaskID:           taskID,
+					ModelID:          modelID,
+					PanelRound:       2,
+					VerifierOperator: "trueopen1j7r6u8nwvw93l2tc0wd75v07vu89lxyfqf8fut",
+					RegistrationHash: regHashes[mod.modelName],
+					AuditB64:         auditduty.EncodeAudit(auditProto),
+				})
+				if uErr != nil || !uOK || unavailVerdict.Vote != "UNAVAILABLE" {
+					t.Fatalf("expected Worker opening 404 to cast UNAVAILABLE, got vote=%q ok=%v err=%v",
+						unavailVerdict.Vote, uOK, uErr)
+				}
+			})
+		}
+	}
 }

@@ -3,11 +3,16 @@ package casclient
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,11 +39,20 @@ const (
 	KindAudioOut ObjectKind = "audio-out"
 	KindRef      ObjectKind = "ref"
 
-	// Unified 4-repo MediaCAS authentication & TVP1 envelope constants re-exported from wire/dispatch.
+	// Unified 4-repo MediaCAS authentication & TVP1/TVP2 envelope constants.
 	DomainCASParticipantAuthV1 = dispatch.DomainCASParticipantAuthV1
 	TVP1EnvelopeMagic          = dispatch.TVP1EnvelopeMagic
 	TVP1AlgChaCha20Poly1305    = dispatch.TVP1AlgChaCha20Poly1305
 	TVP1AlgAES256GCM           = dispatch.TVP1AlgAES256GCM
+
+	// TVP2 per-recipient asymmetric secp256k1 ECDH + HKDF-SHA256 + AES-256-GCM envelope constants.
+	TVP2EnvelopeMagic            = "TVP2"
+	TVP2AlgSecp256k1AES256GCM    = byte(0x01)
+	TVP2MinEnvelopeBytes         = 4 + 1 + 33 + 12 + 16 // 66B minimum wire length
+	tvp2SaltDomainV1             = "TRUEOPEN_CAS_TVP2_SALT_V1"
+	tvp2KeyInfoPrefixV1          = "TRUEOPEN_CAS_TVP2_KEY_V1:"
+	tvp2AADPrefixV2              = "TRUEOPEN_CAS_V2:"
+	maxEnvelopeWireOverheadBytes = uint64(128)
 
 	HeaderCASPubKey    = dispatch.HeaderCASPubKey
 	HeaderCASTaskID    = dispatch.HeaderCASTaskID
@@ -64,11 +78,15 @@ var (
 	ErrSecretAlreadyErased = errors.New("casclient: voice_prompt / private secret buffer already zeroized")
 	ErrCASHashMismatch     = errors.New("casclient: decrypted payload SHA-256 does not match content address")
 	ErrCASUnauthorized     = errors.New("casclient: unauthorized access to private LoRA or voice_prompt")
+	ErrCASNotFound         = errors.New("casclient: requested MediaCAS object not found")
+	ErrCASServerFault      = errors.New("casclient: MediaCAS server or transport fault")
+	ErrCASDecryptFailed    = errors.New("casclient: MediaCAS envelope decryption failed")
 	ErrCASFetchFailed      = errors.New("casclient: all P2P neighbors and Regional MediaCAS endpoints failed")
 )
 
 // AuthCredential carries the participant identity (`"winner_worker"` or `"panel_verifier"`)
-// signing `TRUEOPEN_CAS_AUTH_V1` requests for private `/v1/cas/{kind}/{plain_sha256}` objects.
+// signing `TRUEOPEN_CAS_AUTH_V1` requests and decrypting `TVP2` asymmetric envelopes for
+// private `/v1/cas/{kind}/{plain_sha256}` objects.
 type AuthCredential struct {
 	Role              string // RoleWinnerWorker or RolePanelVerifier
 	ChainID           string
@@ -78,8 +96,11 @@ type AuthCredential struct {
 	PanelRound        uint32
 	VerifierIndex     uint8 // 0, 1, or 2 within {V1, V2, V3}
 	SignerPrivKey     *secp256k1.PrivateKey
+	DecryptionPrivKey *secp256k1.PrivateKey
 	// SignDigest optionally delegates TRUEOPEN_CAS_AUTH_V1 signing to an external signer sidecar.
 	SignDigest func(ctx context.Context, digest [32]byte) (compressedPubKey []byte, sig64 []byte, err error)
+
+	forbidLegacyTVP1 bool
 }
 
 func attachAuthHeaders(ctx context.Context, req *http.Request, cred AuthCredential, kind ObjectKind, expectedPlainSHA256 [32]byte, now time.Time) error {
@@ -122,10 +143,154 @@ func attachAuthHeaders(ctx context.Context, req *http.Request, cred AuthCredenti
 	return nil
 }
 
-// SealPrivateCASBlob encrypts a private LoRA or biometric voice_prompt into the unified 4-repo
-// `TVP1` envelope (defaulting to ChaCha20-Poly1305 `alg=1`, `AAD = "TRUEOPEN_CAS_V1:<kind>:<plain_sha256_hex>"`)
-// and returns `(tvp1Envelope, canonicalPlainSHA256, err)`.
-// `{sha256}` in `/v1/cas/{kind}/{sha256}` and `TaskOrder.input` is ALWAYS `canonicalPlainSHA256`.
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func deriveTVP2AEADKeyAndAAD(ephemPub33, recipientPub33, x32 []byte, kind ObjectKind, expectedPlainSHA256 [32]byte) (aeadKey []byte, aad []byte) {
+	kindLower := strings.ToLower(string(kind))
+	hashLower := strings.ToLower(hex.EncodeToString(expectedPlainSHA256[:]))
+
+	saltPre := make([]byte, 0, len(tvp2SaltDomainV1)+len(ephemPub33)+len(recipientPub33))
+	saltPre = append(saltPre, tvp2SaltDomainV1...)
+	saltPre = append(saltPre, ephemPub33...)
+	saltPre = append(saltPre, recipientPub33...)
+	salt := sha256.Sum256(saltPre)
+	defer segmentring.Zeroize(salt[:])
+
+	info := make([]byte, 0, len(tvp2KeyInfoPrefixV1)+len(kindLower)+1+len(hashLower))
+	info = append(info, tvp2KeyInfoPrefixV1...)
+	info = append(info, kindLower...)
+	info = append(info, ':')
+	info = append(info, hashLower...)
+
+	hExtract := hmac.New(sha256.New, salt[:])
+	hExtract.Write(x32)
+	prk := hExtract.Sum(nil)
+	defer segmentring.Zeroize(prk)
+
+	hExpand := hmac.New(sha256.New, prk)
+	hExpand.Write(info)
+	hExpand.Write([]byte{0x01})
+	aeadKey = hExpand.Sum(nil)
+
+	aad = make([]byte, 0, len(tvp2AADPrefixV2)+len(kindLower)+1+len(hashLower)+len(ephemPub33)+len(recipientPub33))
+	aad = append(aad, tvp2AADPrefixV2...)
+	aad = append(aad, kindLower...)
+	aad = append(aad, ':')
+	aad = append(aad, hashLower...)
+	aad = append(aad, ephemPub33...)
+	aad = append(aad, recipientPub33...)
+	return aeadKey, aad
+}
+
+// SealTVP2Envelope encrypts plaintext for a single authorized recipient's compressed secp256k1
+// public key using the unified 4-repo `TVP2` asymmetric envelope layout:
+//
+//	"TVP2" (4B) || 0x01 (1B) || ephem_pub33 (33B) || nonce12 (12B) || aes_256_gcm_ciphertext || gcm_tag16 (16B)
+func SealTVP2Envelope(recipientPubKey *secp256k1.PublicKey, kind ObjectKind, plaintext []byte) ([]byte, [32]byte, error) {
+	var zero [32]byte
+	if recipientPubKey == nil {
+		return nil, zero, fmt.Errorf("%w: nil recipient public key", ErrCASDecryptFailed)
+	}
+	ephemPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		return nil, zero, fmt.Errorf("casclient: generate TVP2 ephemeral key: %w", err)
+	}
+	defer ephemPriv.Zero()
+
+	ephemPub33 := ephemPriv.PubKey().SerializeCompressed()
+	recipientPub33 := recipientPubKey.SerializeCompressed()
+	plainSHA := sha256.Sum256(plaintext)
+
+	x32 := secp256k1.GenerateSharedSecret(ephemPriv, recipientPubKey)
+	defer segmentring.Zeroize(x32)
+	if len(x32) != 32 || isAllZero(x32) {
+		return nil, zero, fmt.Errorf("%w: invalid TVP2 ECDH shared secret", ErrCASDecryptFailed)
+	}
+
+	aeadKey, aad := deriveTVP2AEADKeyAndAAD(ephemPub33, recipientPub33, x32, kind, plainSHA)
+	defer segmentring.Zeroize(aeadKey)
+
+	block, err := aes.NewCipher(aeadKey)
+	if err != nil {
+		return nil, zero, fmt.Errorf("casclient: aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, zero, fmt.Errorf("casclient: aes-gcm: %w", err)
+	}
+	var nonce12 [12]byte
+	if _, err := rand.Read(nonce12[:]); err != nil {
+		return nil, zero, fmt.Errorf("casclient: nonce csprng: %w", err)
+	}
+
+	out := make([]byte, 0, 4+1+33+12+len(plaintext)+gcm.Overhead())
+	out = append(out, TVP2EnvelopeMagic...)
+	out = append(out, TVP2AlgSecp256k1AES256GCM)
+	out = append(out, ephemPub33...)
+	out = append(out, nonce12[:]...)
+	out = gcm.Seal(out, nonce12[:], plaintext, aad)
+	return out, plainSHA, nil
+}
+
+// OpenTVP2Envelope decrypts a per-recipient `TVP2` asymmetric envelope using recipientPrivKey,
+// verifies `SHA-256(plaintext) == expectedPlainSHA256`, and zeroizes transient key material.
+func OpenTVP2Envelope(recipientPrivKey *secp256k1.PrivateKey, kind ObjectKind, expectedPlainSHA256 [32]byte, blob []byte) ([]byte, error) {
+	if recipientPrivKey == nil {
+		return nil, fmt.Errorf("%w: nil TVP2 recipient private key", ErrCASDecryptFailed)
+	}
+	if len(blob) < TVP2MinEnvelopeBytes || string(blob[:4]) != TVP2EnvelopeMagic {
+		return nil, fmt.Errorf("%w: invalid TVP2 envelope header", ErrCASDecryptFailed)
+	}
+	if blob[4] != TVP2AlgSecp256k1AES256GCM {
+		return nil, fmt.Errorf("%w: unsupported TVP2 algorithm %d", ErrCASDecryptFailed, blob[4])
+	}
+	ephemPub33 := blob[5:38]
+	if ephemPub33[0] != 0x02 && ephemPub33[0] != 0x03 {
+		return nil, fmt.Errorf("%w: non-compressed TVP2 ephemeral pubkey", ErrCASDecryptFailed)
+	}
+	ephemPub, err := secp256k1.ParsePubKey(ephemPub33)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid TVP2 ephemeral pubkey: %v", ErrCASDecryptFailed, err)
+	}
+	recipientPub33 := recipientPrivKey.PubKey().SerializeCompressed()
+	x32 := secp256k1.GenerateSharedSecret(recipientPrivKey, ephemPub)
+	defer segmentring.Zeroize(x32)
+	if len(x32) != 32 || isAllZero(x32) {
+		return nil, fmt.Errorf("%w: invalid TVP2 ECDH shared secret", ErrCASDecryptFailed)
+	}
+
+	aeadKey, aad := deriveTVP2AEADKeyAndAAD(ephemPub33, recipientPub33, x32, kind, expectedPlainSHA256)
+	defer segmentring.Zeroize(aeadKey)
+
+	block, err := aes.NewCipher(aeadKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCASDecryptFailed, err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCASDecryptFailed, err)
+	}
+	nonce12 := blob[38:50]
+	pt, err := gcm.Open(nil, nonce12, blob[50:], aad)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCASDecryptFailed, err)
+	}
+	if sha256.Sum256(pt) != expectedPlainSHA256 {
+		segmentring.Zeroize(pt)
+		return nil, fmt.Errorf("%w: TVP2 decrypted payload SHA-256 mismatch", ErrCASHashMismatch)
+	}
+	return pt, nil
+}
+
+// SealPrivateCASBlob encrypts a private LoRA or biometric voice_prompt into a legacy `TVP1`
+// envelope (ChaCha20-Poly1305 `alg=1`) for per-call override unit tests.
 func SealPrivateCASBlob(casKey [32]byte, kind ObjectKind, plaintext []byte) ([]byte, [32]byte, error) {
 	return dispatch.SealTVP1Envelope(dispatch.TVP1AlgChaCha20Poly1305, casKey, string(kind), plaintext)
 }
@@ -136,33 +301,61 @@ func SealPrivateCASBlobWithAlg(alg byte, casKey [32]byte, kind ObjectKind, plain
 	return dispatch.SealTVP1Envelope(alg, casKey, string(kind), plaintext)
 }
 
-// OpenPrivateCASBlob decrypts a `TVP1` envelope (`alg=1` ChaCha20-Poly1305 or `alg=2` AES-256-GCM)
-// and verifies `SHA-256(plaintext) == expectedPlainSHA256`.
-func OpenPrivateCASBlob(casKey [32]byte, kind ObjectKind, expectedPlainSHA256 [32]byte, tvp1Envelope []byte) ([]byte, error) {
-	pt, err := dispatch.OpenTVP1Envelope(casKey, string(kind), expectedPlainSHA256, tvp1Envelope)
-	if err != nil {
-		if strings.Contains(err.Error(), "sha256 mismatch") {
-			return nil, fmt.Errorf("%w: %v", ErrCASHashMismatch, err)
-		}
-		return nil, err
+// OpenPrivateCASBlob auto-dispatches on the 4-byte magic (`"TVP2"` -> `OpenTVP2Envelope`,
+// `"TVP1"` -> `dispatch.OpenTVP1Envelope` with an explicit non-zero override key) and verifies
+// `SHA-256(plaintext) == expectedPlainSHA256`.
+func OpenPrivateCASBlob(casKey [32]byte, kind ObjectKind, expectedPlainSHA256 [32]byte, envelope []byte) ([]byte, error) {
+	if len(envelope) < 4 {
+		return nil, fmt.Errorf("%w: truncated MediaCAS envelope", ErrCASDecryptFailed)
 	}
-	return pt, nil
+	switch string(envelope[:4]) {
+	case TVP2EnvelopeMagic:
+		if isAllZero(casKey[:]) {
+			return nil, fmt.Errorf("%w: TVP2 recipient private key is empty", ErrCASDecryptFailed)
+		}
+		priv := secp256k1.PrivKeyFromBytes(casKey[:])
+		defer priv.Zero()
+		return OpenTVP2Envelope(priv, kind, expectedPlainSHA256, envelope)
+	case dispatch.TVP1EnvelopeMagic:
+		if isAllZero(casKey[:]) {
+			return nil, fmt.Errorf("%w: legacy TVP1 requires an explicit non-zero override key", ErrCASDecryptFailed)
+		}
+		pt, err := dispatch.OpenTVP1Envelope(casKey, string(kind), expectedPlainSHA256, envelope)
+		if err != nil {
+			if strings.Contains(err.Error(), "sha256 mismatch") {
+				return nil, fmt.Errorf("%w: %v", ErrCASHashMismatch, err)
+			}
+			return nil, fmt.Errorf("%w: %v", ErrCASDecryptFailed, err)
+		}
+		return pt, nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported MediaCAS envelope magic %q", ErrCASDecryptFailed, string(envelope[:4]))
+	}
 }
 
-func validateTVP1EnvelopeHeader(envelope []byte) error {
+func validateEnvelopeHeader(envelope []byte) error {
+	if len(envelope) >= 4 && string(envelope[:4]) == TVP2EnvelopeMagic {
+		if len(envelope) < TVP2MinEnvelopeBytes {
+			return fmt.Errorf("%w: invalid TVP2 envelope length %d", ErrCASDecryptFailed, len(envelope))
+		}
+		if envelope[4] != TVP2AlgSecp256k1AES256GCM {
+			return fmt.Errorf("%w: unsupported TVP2 algorithm %d", ErrCASDecryptFailed, envelope[4])
+		}
+		return nil
+	}
 	if uint64(len(envelope)) < tvp1EnvelopeOverheadBytes || string(envelope[:4]) != dispatch.TVP1EnvelopeMagic {
-		return fmt.Errorf("casclient: invalid TVP1 envelope header")
+		return fmt.Errorf("%w: invalid MediaCAS envelope header", ErrCASDecryptFailed)
 	}
 	switch envelope[4] {
 	case dispatch.TVP1AlgChaCha20Poly1305, dispatch.TVP1AlgAES256GCM:
 		return nil
 	default:
-		return fmt.Errorf("casclient: unsupported TVP1 algorithm %d", envelope[4])
+		return fmt.Errorf("%w: unsupported TVP1 algorithm %d", ErrCASDecryptFailed, envelope[4])
 	}
 }
 
-// EphemeralSecretBuffer holds decrypted in-memory biometric voice_prompt or private LoRA weights
-// that NEVER touch disk and MUST be deterministically zeroized on task completion via Close().
+// EphemeralSecretBuffer holds decrypted in-memory biometric voice_prompt, ASR audio_in,
+// or private LoRA weights that MUST be deterministically zeroized on completion via Close().
 type EphemeralSecretBuffer struct {
 	mu      sync.RWMutex
 	buf     []byte
@@ -205,25 +398,23 @@ type ClientConfig struct {
 	// P2PNeighborEndpoints are local datacenter P2P cache peers queried first for low-latency / zero-egress hits.
 	P2PNeighborEndpoints []string
 	// RegionalCASEndpoint is the authoritative S3/R2 MediaCAS gateway fallback.
-	RegionalCASEndpoint  string
-	P2PHTTPClient        *http.Client
-	RegionalHTTPClient   *http.Client
-	MaxLoRABytes         uint64
-	MaxVoicePromptBytes  uint64
-	MaxAudioInputBytes   uint64
-	ChainID              string
-	SpoolDir             string
-	DefaultCASKey        [32]byte
-	HasDefaultCASKey     bool
-	DefaultSignerPrivKey *secp256k1.PrivateKey
-	DefaultDigestSigner  func(ctx context.Context, digest [32]byte) (compressedPubKey []byte, sig64 []byte, err error)
+	RegionalCASEndpoint      string
+	P2PHTTPClient            *http.Client
+	RegionalHTTPClient       *http.Client
+	MaxLoRABytes             uint64
+	MaxVoicePromptBytes      uint64
+	MaxAudioInputBytes       uint64
+	ChainID                  string
+	SpoolDir                 string
+	DefaultSignerPrivKey     *secp256k1.PrivateKey
+	DefaultDecryptionPrivKey *secp256k1.PrivateKey
+	DefaultDigestSigner      func(ctx context.Context, digest [32]byte) (compressedPubKey []byte, sig64 []byte, err error)
 }
 
 // Client fetches content-addressed MediaCAS objects (`/v1/cas/<kind>/<plain_sha256>`, with 404 fallback
 // to `/cas/<kind>/<plain_sha256>`) from datacenter P2P neighbor caches with Regional CAS fallback,
-// authenticates via `TRUEOPEN_CAS_AUTH_V1`, decrypts `TVP1` envelopes (`alg=1` ChaCha20-Poly1305 &
-// `alg=2` AES-256-GCM) strictly in RAM, verifies canonical plaintext SHA-256, and tracks active
-// biometric voice_prompt / private LoRA / ASR audio_in zeroization.
+// authenticates via `TRUEOPEN_CAS_AUTH_V1`, decrypts per-recipient `TVP2` asymmetric envelopes
+// strictly in RAM, verifies canonical plaintext SHA-256, and tracks active secret zeroization.
 type Client struct {
 	cfg                ClientConfig
 	p2pClient          *http.Client
@@ -235,7 +426,67 @@ type Client struct {
 	regionalFallbacks  atomic.Uint64
 }
 
-// NewClient constructs a tiered MediaCAS client.
+func withoutRedirects(base *http.Client, defaultTimeout time.Duration) *http.Client {
+	var cloned http.Client
+	if base != nil {
+		cloned = *base
+	} else {
+		cloned.Timeout = defaultTimeout
+	}
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+// CleanStaleSpool sweeps spoolDir on daemon startup, overwriting every leftover regular file
+// in-place with 0x00 bytes + fsync before unlinking and removing all leftover task/panel
+// spool subdirectories left behind by any prior crash or SIGKILL.
+func CleanStaleSpool(spoolDir string) error {
+	root := strings.TrimSpace(spoolDir)
+	if root == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(root)
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var errs []error
+	walkErr := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) {
+				return nil
+			}
+			return wErr
+		}
+		if filepath.Clean(path) == cleanRoot || d.IsDir() {
+			return nil
+		}
+		if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
+			if zErr := ZeroizeAndRemoveFile(path); zErr != nil {
+				errs = append(errs, zErr)
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		errs = append(errs, walkErr)
+	}
+	for _, entry := range entries {
+		child := filepath.Join(cleanRoot, entry.Name())
+		if rErr := os.RemoveAll(child); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			errs = append(errs, rErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// NewClient constructs a tiered MediaCAS client with HTTP redirects disabled on both P2P and
+// Regional transports and sweeps any stale spool subdirectories under cfg.SpoolDir.
 func NewClient(cfg ClientConfig) *Client {
 	if cfg.MaxLoRABytes == 0 {
 		cfg.MaxLoRABytes = DefaultMaxLoRABytes
@@ -246,19 +497,22 @@ func NewClient(cfg ClientConfig) *Client {
 	if cfg.MaxAudioInputBytes == 0 {
 		cfg.MaxAudioInputBytes = DefaultMaxAudioInputBytes
 	}
-	p2pC := cfg.P2PHTTPClient
-	if p2pC == nil {
-		p2pC = &http.Client{Timeout: 1500 * time.Millisecond}
-	}
-	regC := cfg.RegionalHTTPClient
-	if regC == nil {
-		regC = &http.Client{Timeout: 2 * time.Minute}
+	if strings.TrimSpace(cfg.SpoolDir) != "" {
+		_ = CleanStaleSpool(cfg.SpoolDir)
 	}
 	return &Client{
 		cfg:            cfg,
-		p2pClient:      p2pC,
-		regionalClient: regC,
+		p2pClient:      withoutRedirects(cfg.P2PHTTPClient, 1500*time.Millisecond),
+		regionalClient: withoutRedirects(cfg.RegionalHTTPClient, 2*time.Minute),
 	}
+}
+
+// CleanStaleSpool sweeps and securely wipes any leftover entries under the client's SpoolDir.
+func (c *Client) CleanStaleSpool() error {
+	if c == nil {
+		return nil
+	}
+	return CleanStaleSpool(c.cfg.SpoolDir)
 }
 
 // HasEndpoints reports whether at least one P2P neighbor or Regional MediaCAS endpoint is configured.
@@ -285,26 +539,23 @@ func (c *Client) SpoolDir() string {
 	return strings.TrimSpace(c.cfg.SpoolDir)
 }
 
-// ResolveAuthAndKey builds an AuthCredential for role and taskID and resolves the TVP1 DEK,
-// honoring per-call overrides and falling back to ClientConfig defaults.
+// ResolveAuthAndKey builds an AuthCredential for role and taskID without requiring any static
+// shared `cas_key_hex`. `TVP2` asymmetric ECDH decryption uses `DecryptionPrivKey` / `SignerPrivKey`;
+// legacy `"TVP1"` decryption is permitted ONLY when an explicit per-call `overrideKey` is supplied.
 func (c *Client) ResolveAuthAndKey(role string, taskID [32]byte, overrideKey *[32]byte, overrideCred *AuthCredential) ([32]byte, AuthCredential, error) {
 	var zero [32]byte
 	if c == nil {
 		return zero, AuthCredential{}, errors.New("casclient: nil client")
 	}
 	var key [32]byte
-	switch {
-	case overrideKey != nil:
+	if overrideKey != nil {
 		key = *overrideKey
-	case c.cfg.HasDefaultCASKey:
-		key = c.cfg.DefaultCASKey
-	default:
-		return zero, AuthCredential{}, errors.New("casclient: TVP1 decryption key is not configured")
 	}
 	var cred AuthCredential
 	if overrideCred != nil {
 		cred = *overrideCred
 	}
+	cred.forbidLegacyTVP1 = overrideKey == nil
 	if strings.TrimSpace(cred.Role) == "" {
 		cred.Role = role
 	}
@@ -321,9 +572,22 @@ func (c *Client) ResolveAuthAndKey(role string, taskID [32]byte, overrideKey *[3
 			cred.SignDigest = c.cfg.DefaultDigestSigner
 		}
 	}
+	if cred.DecryptionPrivKey == nil {
+		switch {
+		case cred.SignerPrivKey != nil:
+			cred.DecryptionPrivKey = cred.SignerPrivKey
+		case c.cfg.DefaultDecryptionPrivKey != nil:
+			cred.DecryptionPrivKey = c.cfg.DefaultDecryptionPrivKey
+		case c.cfg.DefaultSignerPrivKey != nil:
+			cred.DecryptionPrivKey = c.cfg.DefaultSignerPrivKey
+		}
+	}
 	if cred.SignerPrivKey == nil && cred.SignDigest == nil {
 		segmentring.Zeroize(key[:])
 		return zero, AuthCredential{}, errors.New("casclient: TRUEOPEN_CAS_AUTH_V1 signer is not configured")
+	}
+	if cred.DecryptionPrivKey == nil && overrideKey == nil {
+		return zero, AuthCredential{}, errors.New("casclient: TVP2 recipient secp256k1 private key is not configured")
 	}
 	return key, cred, nil
 }
@@ -342,9 +606,27 @@ func (c *Client) Metrics() (uint64, uint64) {
 	return c.p2pHits.Load(), c.regionalFallbacks.Load()
 }
 
-// FetchVerifiedCiphertext downloads the raw `TVP1` envelope from `/v1/cas/<kind>/<plain_sha256>`
-// (falling back to `/cas/<kind>/<plain_sha256>` on HTTP 404) across datacenter P2P peers first
-// and Regional MediaCAS second.
+func (c *Client) resolveRecipientPrivKey(cred AuthCredential) *secp256k1.PrivateKey {
+	if cred.DecryptionPrivKey != nil {
+		return cred.DecryptionPrivKey
+	}
+	if cred.SignerPrivKey != nil {
+		return cred.SignerPrivKey
+	}
+	if c != nil {
+		if c.cfg.DefaultDecryptionPrivKey != nil {
+			return c.cfg.DefaultDecryptionPrivKey
+		}
+		if c.cfg.DefaultSignerPrivKey != nil {
+			return c.cfg.DefaultSignerPrivKey
+		}
+	}
+	return nil
+}
+
+// FetchVerifiedCiphertext downloads the raw `TVP2` (or legacy `TVP1`) envelope from
+// `/v1/cas/<kind>/<plain_sha256>` (falling back to `/cas/<kind>/<plain_sha256>` on HTTP 404)
+// across datacenter P2P peers first and Regional MediaCAS second, preserving typed errors.
 func (c *Client) FetchVerifiedCiphertext(
 	ctx context.Context,
 	kind ObjectKind,
@@ -355,8 +637,8 @@ func (c *Client) FetchVerifiedCiphertext(
 	if maxPlainBytes == 0 {
 		maxPlainBytes = DefaultMaxLoRABytes
 	}
-	maxWireBytes := maxPlainBytes + tvp1EnvelopeOverheadBytes
-	var errs []string
+	maxWireBytes := maxPlainBytes + maxEnvelopeWireOverheadBytes
+	endpointErrs := []error{ErrCASFetchFailed}
 
 	for _, ep := range c.cfg.P2PNeighborEndpoints {
 		ep = strings.TrimSpace(ep)
@@ -365,40 +647,41 @@ func (c *Client) FetchVerifiedCiphertext(
 		}
 		blob, err := c.fetchEndpointWithV1Fallback(ctx, c.p2pClient, ep, kind, expectedPlainSHA256, cred, maxWireBytes)
 		if err == nil {
-			if hdrErr := validateTVP1EnvelopeHeader(blob); hdrErr != nil {
+			if hdrErr := validateEnvelopeHeader(blob); hdrErr != nil {
 				segmentring.Zeroize(blob)
-				errs = append(errs, "p2p("+ep+"): "+hdrErr.Error())
+				endpointErrs = append(endpointErrs, fmt.Errorf("p2p(%s): %w", ep, hdrErr))
 				continue
 			}
 			c.p2pHits.Add(1)
 			return blob, true, nil
 		}
-		errs = append(errs, "p2p("+ep+"): "+err.Error())
+		endpointErrs = append(endpointErrs, fmt.Errorf("p2p(%s): %w", ep, err))
 	}
 
 	if strings.TrimSpace(c.cfg.RegionalCASEndpoint) != "" {
 		ep := strings.TrimSpace(c.cfg.RegionalCASEndpoint)
 		blob, err := c.fetchEndpointWithV1Fallback(ctx, c.regionalClient, ep, kind, expectedPlainSHA256, cred, maxWireBytes)
 		if err == nil {
-			if hdrErr := validateTVP1EnvelopeHeader(blob); hdrErr != nil {
+			if hdrErr := validateEnvelopeHeader(blob); hdrErr != nil {
 				segmentring.Zeroize(blob)
-				errs = append(errs, "regional("+ep+"): "+hdrErr.Error())
+				endpointErrs = append(endpointErrs, fmt.Errorf("regional(%s): %w", ep, hdrErr))
 			} else {
 				c.regionalFallbacks.Add(1)
 				return blob, false, nil
 			}
 		} else {
-			errs = append(errs, "regional("+ep+"): "+err.Error())
+			endpointErrs = append(endpointErrs, fmt.Errorf("regional(%s): %w", ep, err))
 		}
 	}
 
-	return nil, false, fmt.Errorf("%w: %s", ErrCASFetchFailed, strings.Join(errs, "; "))
+	return nil, false, errors.Join(endpointErrs...)
 }
 
 // FetchAndOpenTVP1 downloads `/v1/cas/<kind>/<plain_sha256>` (with 404 fallback to `/cas/<kind>/<plain_sha256>`),
-// decrypts the `TVP1` envelope via `dispatch.OpenTVP1Envelope` (`alg=1` ChaCha20-Poly1305 or `alg=2` AES-256-GCM),
-// verifies `SHA-256(plaintext) == expectedPlainSHA256`, zeroizes the transient wire buffer immediately,
-// and seamlessly falls back from any corrupted P2P neighbor to the next P2P peer / Regional MediaCAS.
+// auto-dispatches `"TVP2"` asymmetric envelopes via `OpenTVP2Envelope` (using `cred.DecryptionPrivKey` /
+// `cred.SignerPrivKey` / `c.cfg.DefaultSignerPrivKey`) and legacy `"TVP1"` envelopes ONLY when an explicit
+// per-call override key is provided, verifies `SHA-256(plaintext) == expectedPlainSHA256`, zeroizes the
+// transient wire buffer immediately, and preserves all underlying typed errors via `errors.Join`.
 func (c *Client) FetchAndOpenTVP1(
 	ctx context.Context,
 	kind ObjectKind,
@@ -411,8 +694,8 @@ func (c *Client) FetchAndOpenTVP1(
 	if maxPlainBytes == 0 {
 		maxPlainBytes = DefaultMaxLoRABytes
 	}
-	maxWireBytes := maxPlainBytes + tvp1EnvelopeOverheadBytes
-	var errs []string
+	maxWireBytes := maxPlainBytes + maxEnvelopeWireOverheadBytes
+	endpointErrs := []error{ErrCASFetchFailed}
 
 	tryEndpoint := func(httpClient *http.Client, baseEP string) ([]byte, error) {
 		env, err := c.fetchEndpointWithV1Fallback(ctx, httpClient, baseEP, kind, expectedPlainSHA256, cred, maxWireBytes)
@@ -420,13 +703,25 @@ func (c *Client) FetchAndOpenTVP1(
 			return nil, err
 		}
 		defer segmentring.Zeroize(env)
-		pt, err := OpenPrivateCASBlob(casKey, kind, expectedPlainSHA256, env)
+
+		var pt []byte
+		switch {
+		case len(env) >= 4 && string(env[:4]) == TVP2EnvelopeMagic:
+			pt, err = OpenTVP2Envelope(c.resolveRecipientPrivKey(cred), kind, expectedPlainSHA256, env)
+		case len(env) >= 4 && string(env[:4]) == dispatch.TVP1EnvelopeMagic:
+			if cred.forbidLegacyTVP1 || isAllZero(casKey[:]) {
+				return nil, fmt.Errorf("%w: legacy TVP1 shared-key envelope rejected without explicit per-call override key", ErrCASDecryptFailed)
+			}
+			pt, err = OpenPrivateCASBlob(casKey, kind, expectedPlainSHA256, env)
+		default:
+			return nil, fmt.Errorf("%w: unrecognized MediaCAS envelope header", ErrCASDecryptFailed)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if uint64(len(pt)) > maxPlainBytes {
 			segmentring.Zeroize(pt)
-			return nil, fmt.Errorf("casclient: decrypted plaintext exceeds maxPlainBytes (%d)", maxPlainBytes)
+			return nil, fmt.Errorf("%w: decrypted plaintext exceeds maxPlainBytes (%d)", ErrCASDecryptFailed, maxPlainBytes)
 		}
 		if sha256.Sum256(pt) != expectedPlainSHA256 {
 			segmentring.Zeroize(pt)
@@ -446,7 +741,7 @@ func (c *Client) FetchAndOpenTVP1(
 			c.p2pHits.Add(1)
 			return pt, true, nil
 		}
-		errs = append(errs, "p2p("+ep+"): "+err.Error())
+		endpointErrs = append(endpointErrs, fmt.Errorf("p2p(%s): %w", ep, err))
 	}
 
 	// 2. Fallback to Regional MediaCAS Gateway.
@@ -457,10 +752,10 @@ func (c *Client) FetchAndOpenTVP1(
 			c.regionalFallbacks.Add(1)
 			return pt, false, nil
 		}
-		errs = append(errs, "regional("+ep+"): "+err.Error())
+		endpointErrs = append(endpointErrs, fmt.Errorf("regional(%s): %w", ep, err))
 	}
 
-	return nil, false, fmt.Errorf("%w: %s", ErrCASFetchFailed, strings.Join(errs, "; "))
+	return nil, false, errors.Join(endpointErrs...)
 }
 
 func (c *Client) fetchEndpointWithV1Fallback(
@@ -507,25 +802,29 @@ func (c *Client) fetchSingleURL(
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: %w", ErrCASServerFault, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+	switch {
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized:
 		return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrCASUnauthorized, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, resp.StatusCode, fmt.Errorf("%w: HTTP 404", ErrCASNotFound)
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrCASServerFault, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrCASServerFault, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxWireBytes)+1))
 	if err != nil {
 		segmentring.Zeroize(body)
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, fmt.Errorf("%w: %w", ErrCASServerFault, err)
 	}
 	if uint64(len(body)) > maxWireBytes {
 		segmentring.Zeroize(body)
-		return nil, resp.StatusCode, fmt.Errorf("casclient: object exceeds maxWireBytes (%d)", maxWireBytes)
+		return nil, resp.StatusCode, fmt.Errorf("%w: object exceeds maxWireBytes (%d)", ErrCASServerFault, maxWireBytes)
 	}
 	return body, http.StatusOK, nil
 }

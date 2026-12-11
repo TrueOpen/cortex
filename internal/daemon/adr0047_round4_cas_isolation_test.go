@@ -105,24 +105,22 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("round4-p1-r3-cortex-01-cas-dek"))
-
 	voicePlain := bytes.Repeat([]byte("BIOMETRIC-VOICE-PROMPT-BF16-NONZERO-"), 128)
-	voiceEnv, voiceSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindVoice, voicePlain)
+	voiceEnv, voiceSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindVoice, voicePlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
 
 	audioPlain := bytes.Repeat([]byte("RIFF-16KHZ-PCM-ASR-AUDIO-INPUT-NONZERO-"), 128)
-	audioEnv, audioSHA, err := casclient.SealPrivateCASBlobWithAlg(casclient.TVP1AlgAES256GCM, casKey, casclient.KindAudioIn, audioPlain)
+	audioEnv, audioSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindAudioIn, audioPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	audioSHAHex := hex.EncodeToString(audioSHA[:])
 
 	loraPlain := bytes.Repeat([]byte("PRIVATE-SAFETENSORS-LORA-ADAPTER-WEIGHTS-"), 128)
-	loraEnv, loraSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindLoRA, loraPlain)
+	loraEnv, loraSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindLoRA, loraPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +246,6 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
 		SpoolDir:             configuredCASDir,
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
 		DefaultSignerPrivKey: workerKey,
 	})
 
@@ -624,24 +620,22 @@ func TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("round4-panel-isolation-dek"))
-
 	voicePlain := bytes.Repeat([]byte("PANEL-VOICE-PROMPT-BF16-"), 96)
-	voiceEnv, voiceSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindVoice, voicePlain)
+	voiceEnv, voiceSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindVoice, voicePlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
 
 	audioPlain := bytes.Repeat([]byte("PANEL-ASR-AUDIO-INPUT-"), 96)
-	audioEnv, audioSHA, err := casclient.SealPrivateCASBlobWithAlg(casclient.TVP1AlgAES256GCM, casKey, casclient.KindAudioIn, audioPlain)
+	audioEnv, audioSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindAudioIn, audioPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	audioSHAHex := hex.EncodeToString(audioSHA[:])
 
 	loraPlain := bytes.Repeat([]byte("PANEL-PRIVATE-LORA-WEIGHTS-"), 96)
-	loraEnv, loraSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindLoRA, loraPlain)
+	loraEnv, loraSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindLoRA, loraPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,8 +743,6 @@ func TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation(t *testing.T)
 	panelMediaCAS := casclient.NewClient(casclient.ClientConfig{
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
 		DefaultSignerPrivKey: panelKey,
 	})
 

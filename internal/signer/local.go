@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 // ErrCosmosTxUnsupported is the refusal of a signer that cannot build Cosmos
@@ -104,6 +105,29 @@ func (s *LocalSigner) AddressFor(keyRef string) (string, bool) {
 		return "", false
 	}
 	return id.Address, true
+}
+
+// PrivateKeyFor returns a cloned secp256k1 private key for keyRef (or the sole loaded
+// key when keyRef is empty and only one key is loaded) so subsystems such as MediaCAS
+// TVP2 ECDH decryption can reuse the node's service key without static YAML secrets.
+func (s *LocalSigner) PrivateKeyFor(keyRef string) (*secp256k1.PrivateKey, bool) {
+	if s == nil {
+		return nil, false
+	}
+	var key *Key
+	if trimmed := strings.TrimSpace(keyRef); trimmed != "" {
+		key = s.keys[trimmed]
+	} else if len(s.keys) == 1 {
+		for _, k := range s.keys {
+			key = k
+		}
+	}
+	if key == nil || key.private == nil {
+		return nil, false
+	}
+	raw := key.private.Serialize()
+	defer zero(raw)
+	return secp256k1.PrivKeyFromBytes(raw), true
 }
 
 // Keys returns the public identity of every loaded key, safe to log.
