@@ -178,9 +178,8 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 			Endpoints:  rt.BuilderEndpoints,
 			TaskData:   rt.Dependencies.TaskData,
 			Auth:       rt.TaskDataAuth,
-			SpoolDir:   spoolDir,
-			MediaCAS:   rt.MediaCAS,
-			LoRAShadow: rt.CurrentLoRAShadow(),
+			SpoolDir:  spoolDir,
+			MediaCAS:  rt.MediaCAS,
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS},
 		}),

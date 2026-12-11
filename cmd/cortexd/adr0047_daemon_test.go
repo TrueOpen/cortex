@@ -243,8 +243,8 @@ func TestCortexdWiresMediaCASAndLoRAShadowIntoDiffusionWorkerAndPanelJudge(t *te
 	if rt.MediaCAS == nil || !rt.MediaCAS.HasEndpoints() {
 		t.Fatal("expected buildDaemonRuntime to initialize active MediaCAS")
 	}
-	if rt.CurrentLoRAShadow() == nil {
-		t.Fatal("expected buildDaemonRuntime to initialize non-nil LoRAShadow")
+	if rt.CurrentLoRAShadow() != nil {
+		t.Fatal("expected fake 4096-byte default LoRAShadow simulation to be disabled (CX-F1/CX-P1)")
 	}
 
 	rt.Dependencies.Keeper = judgeKeeper{}
@@ -260,7 +260,7 @@ func TestCortexdWiresMediaCASAndLoRAShadowIntoDiffusionWorkerAndPanelJudge(t *te
 	if !ok {
 		t.Fatalf("judge.Material = %T, want daemon.DiffusionPanelMaterial", judge.Material)
 	}
-	if panelMat.MediaCAS != rt.MediaCAS || panelMat.LoRAShadow != rt.CurrentLoRAShadow() {
-		t.Fatalf("DiffusionPanelMaterial did not receive rt.MediaCAS and rt.LoRAShadow: %+v", panelMat)
+	if panelMat.MediaCAS != rt.MediaCAS {
+		t.Fatalf("DiffusionPanelMaterial did not receive rt.MediaCAS: %+v", panelMat)
 	}
 }

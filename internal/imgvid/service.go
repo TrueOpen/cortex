@@ -171,6 +171,13 @@ func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, inpu
 // forwarded to local ivc_audio worker services when decrypted voice_prompt_sha256 / audio_sha256
 // payloads have been staged locally.
 func (s *Service) GenerateWithOptions(ctx context.Context, request Request, input []byte, casDir string, timeout time.Duration) (ServiceCommitment, error) {
+	return s.GenerateWithDirectories(ctx, request, input, casDir, "", timeout)
+}
+
+// GenerateWithDirectories forwards optional per-execution task-isolated `cas_dir` and `lora_dir`
+// paths to the local ivc / ivc4 / ivc_audio worker service so private MediaCAS assets never
+// enter a shared unleased directory.
+func (s *Service) GenerateWithDirectories(ctx context.Context, request Request, input []byte, casDir, loraDir string, timeout time.Duration) (ServiceCommitment, error) {
 	if timeout <= 0 {
 		timeout = orDefault(s.GenerateTimeout, DefaultGenerateTimeout)
 	}
@@ -184,7 +191,8 @@ func (s *Service) GenerateWithOptions(ctx context.Context, request Request, inpu
 		Request  Request `json:"request"`
 		InputHex string  `json:"input_hex"`
 		CASDir   string  `json:"cas_dir,omitempty"`
-	}{request, hex.EncodeToString(input), casDir})
+		LoraDir  string  `json:"lora_dir,omitempty"`
+	}{request, hex.EncodeToString(input), casDir, loraDir})
 	if err != nil {
 		return ServiceCommitment{}, fmt.Errorf("encode the generate request: %w", err)
 	}

@@ -19,7 +19,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/taskdataauth"
 )
 
@@ -89,9 +88,8 @@ func (o DiffusionPanelOrders) DiffusionOrder(ctx context.Context, taskID string)
 // The LoRA files a request names (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4)
 // come from the Task Builders' LoRA stores, in the same frozen order over the
 // same pinned TLS, and then from the Worker's <base>/lora/<sha256>.
-// DiffusionPanelConfig configures the 3-Verifier panel material fetcher,
-// MediaCAS TVP1 decryption (RolePanelVerifier), and LoRAShadow 0-ulp base-weight
-// lifecycle for diffusion / speech / ASR / ivc4 audits.
+// DiffusionPanelConfig configures the 3-Verifier panel material fetcher and
+// MediaCAS TVP2 decryption (RolePanelVerifier) for diffusion / speech / ASR / ivc4 audits.
 type DiffusionPanelConfig struct {
 	Chain         DiffusionOrderChain
 	Builders      chainclient.SelectedTaskBuildersReader
@@ -104,13 +102,15 @@ type DiffusionPanelConfig struct {
 	Transport     builderclient.TaskDataTransport
 	SpoolDir      string
 	MediaCAS      *casclient.Client
-	LoRAShadow    *lorahotswap.CleanBaseWeightShadow
 	CASKey        *[32]byte
 	CASCredential *casclient.AuthCredential
 }
 
-// NewDiffusionPanelMaterial constructs a DiffusionPanelMaterial wired with MediaCAS and LoRAShadow.
+// NewDiffusionPanelMaterial constructs a DiffusionPanelMaterial wired with MediaCAS and sweeps stale spool subdirectories.
 func NewDiffusionPanelMaterial(cfg DiffusionPanelConfig) DiffusionPanelMaterial {
+	if cfg.MediaCAS != nil && strings.TrimSpace(cfg.SpoolDir) != "" {
+		_ = casclient.CleanStaleSpool(cfg.SpoolDir)
+	}
 	return DiffusionPanelMaterial{
 		Chain:         cfg.Chain,
 		Builders:      cfg.Builders,
@@ -123,7 +123,6 @@ func NewDiffusionPanelMaterial(cfg DiffusionPanelConfig) DiffusionPanelMaterial 
 		Transport:     cfg.Transport,
 		SpoolDir:      cfg.SpoolDir,
 		MediaCAS:      cfg.MediaCAS,
-		LoRAShadow:    cfg.LoRAShadow,
 		CASKey:        cfg.CASKey,
 		CASCredential: cfg.CASCredential,
 	}
@@ -148,10 +147,8 @@ type DiffusionPanelMaterial struct {
 	// SpoolDir holds task-isolated decrypted MediaCAS blobs during panel verification,
 	// overwritten with 0x00 bytes and deleted on defer.
 	SpoolDir string
-	// MediaCAS pulls and decrypts TVP1 voice_prompt_sha256, audio_sha256, and private LoRAs as RolePanelVerifier.
-	MediaCAS *casclient.Client
-	// LoRAShadow mounts and unmounts (0-ulp restore) LoRA adapters during panel verification.
-	LoRAShadow    *lorahotswap.CleanBaseWeightShadow
+	// MediaCAS pulls and decrypts TVP2 voice_prompt_sha256, audio_sha256, and private LoRAs as RolePanelVerifier.
+	MediaCAS      *casclient.Client
 	CASKey        *[32]byte
 	CASCredential *casclient.AuthCredential
 }
@@ -197,10 +194,10 @@ func (m DiffusionPanelMaterial) Material(taskID, worker, openingURI, anchorCommi
 			if err != nil {
 				return nil, fmt.Errorf("read the task's profile for its LoRA downloads: %w", err)
 			}
-			return stores.Sources(ctx, taskID, facts.ModelID, facts.ProfileVersion)
+			return stores.SourcesForSession(ctx, facts.SessionID, taskID, facts.ModelID, facts.ProfileVersion)
 		}
 	}
-	if m.MediaCAS != nil || m.LoRAShadow != nil {
+	if m.MediaCAS != nil {
 		return panelMaterial{
 			HTTPMaterial: material,
 			source:       m,
@@ -215,10 +212,9 @@ type panelMaterial struct {
 }
 
 var (
-	_ imgvid.Material            = panelMaterial{}
-	_ imgvid.LoraMaterial        = panelMaterial{}
-	_ imgvid.CASMaterial         = panelMaterial{}
-	_ imgvid.LoRAShadowLifecycle = panelMaterial{}
+	_ imgvid.Material     = panelMaterial{}
+	_ imgvid.LoraMaterial = panelMaterial{}
+	_ imgvid.CASMaterial  = panelMaterial{}
 )
 
 func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, registry imgvid.Registry, request imgvid.Request) (casDir string, loraDir string, release func() error, unavailable bool, err error) {
@@ -437,36 +433,6 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 	}
 
 	return casDir, loraDir, releaseAll, false, nil
-}
-
-func (p panelMaterial) MountTaskLoRAs(ctx context.Context, taskID string, request imgvid.Request, loraDir string) (func() error, error) {
-	if p.source.LoRAShadow == nil || len(request.Loras) == 0 || strings.TrimSpace(loraDir) == "" {
-		return nil, nil
-	}
-	var allDeltas []lorahotswap.LoRALayerDelta
-	for _, lora := range request.Loras {
-		path := filepath.Join(loraDir, imgvid.LoraFileName(lora.SHA256))
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			for i := range allDeltas {
-				allDeltas[i].Zeroize()
-			}
-			return nil, fmt.Errorf("read panel LoRA %s for shadow mount: %w", lora.SHA256, err)
-		}
-		scale := float32(lora.ScaleMilli) / 1000.0
-		deltas, dErr := p.source.LoRAShadow.DeriveDeltasFromLoRAPayload(raw, scale)
-		for i := range raw {
-			raw[i] = 0
-		}
-		if dErr != nil {
-			for i := range allDeltas {
-				allDeltas[i].Zeroize()
-			}
-			return nil, dErr
-		}
-		allDeltas = append(allDeltas, deltas...)
-	}
-	return p.source.LoRAShadow.AcquireLoRALease(ctx, request.RequestID, allDeltas)
 }
 
 func (m DiffusionPanelMaterial) fromBuilders(ctx context.Context, taskID string, kind builderclient.DataKind) ([]byte, error) {

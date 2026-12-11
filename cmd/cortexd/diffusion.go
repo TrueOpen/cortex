@@ -61,12 +61,11 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		Service:       service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
 		LoraDir: d.LoraDir, LoraSources: loraSources, ChainID: cfg.ChainID, ServiceKeys: serviceKeys,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
-		FeeCap:     txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
-		PollEvery:  time.Duration(d.OpeningPollMS) * time.Millisecond,
-		MediaCAS:   rt.MediaCAS,
-		CASDir:     cfg.ADR0047.MediaCAS.SpoolDir,
-		LoRAShadow: rt.CurrentLoRAShadow(),
-		Logger:     slog.Default(),
+		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
+		PollEvery: time.Duration(d.OpeningPollMS) * time.Millisecond,
+		MediaCAS:  rt.MediaCAS,
+		CASDir:    cfg.ADR0047.MediaCAS.SpoolDir,
+		Logger:    slog.Default(),
 	})
 	if err != nil {
 		return nil, err

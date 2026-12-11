@@ -338,29 +338,12 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 	}
 	mediaCAS := casclient.NewClient(casCfg)
 
-	shadowModelID := strings.TrimSpace(cfg.ModelManagement.ModelName)
-	if shadowModelID == "" && len(specs) > 0 {
-		shadowModelID = strings.TrimSpace(specs[0].ModelID)
-	}
-	if shadowModelID == "" {
-		if refs, refErr := cfg.LocalIdentity.ModelProfiles(); refErr == nil && len(refs) > 0 {
-			shadowModelID = refs[0].ModelID
-		}
-	}
-	loraShadow, err := lorahotswap.NewDefaultRuntimeShadow(shadowModelID)
-	if err != nil {
-		_ = segRing.Close()
-		_ = kvMirror.Close()
-		return fmt.Errorf("adr0047 init CleanBaseWeightShadow: %w", err)
-	}
-
 	rt.KVMirror = kvMirror
 	rt.SegmentRing = segRing
 	rt.CapabilityGate = capGate
 	rt.ProfileGates = specByKey
 	rt.StreamAcceptor = acceptor
 	rt.MediaCAS = mediaCAS
-	rt.LoRAShadow = loraShadow
 	rt.closers = append(rt.closers, segRing, kvMirror)
 
 	// Activate 60% PanelCapacity work-unit gate immediately when Verifier.Audit is enabled.

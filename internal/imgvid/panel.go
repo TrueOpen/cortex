@@ -106,19 +106,12 @@ type LoraStore interface {
 }
 
 // CASMaterial is the optional part of a Material that pulls and decrypts
-// TVP1-protected MediaCAS assets (voice_prompt_sha256, audio_sha256, and
+// TVP2-protected MediaCAS assets (voice_prompt_sha256, audio_sha256, and
 // private LoRA adapters) as RolePanelVerifier into a task-isolated directory,
 // returning a release closure that zeroizes and deletes temporary files and
 // closes the in-RAM secret buffers once verification finishes.
 type CASMaterial interface {
 	PrepareTaskCAS(ctx context.Context, taskID string, registry Registry, request Request) (casDir string, loraDir string, release func() error, unavailable bool, err error)
-}
-
-// LoRAShadowLifecycle is the optional part of a Material that mounts a task's
-// LoRA deltas onto CleanBaseWeightShadow prior to checker.Verify and unmounts
-// + verifies 0-ulp base weight restoration on completion.
-type LoRAShadowLifecycle interface {
-	MountTaskLoRAs(ctx context.Context, taskID string, request Request, loraDir string) (release func() error, err error)
 }
 
 // ErrOwnMaterial is Decide's refusal to vote when the checker cannot read the
@@ -236,17 +229,6 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 			return Vote{Verdict: OpeningUnavailable}, nil
 		}
 		loraDir = dir
-	}
-	if needsLoRA {
-		if shadowMat, ok := material.(LoRAShadowLifecycle); ok {
-			releaseShadow, err := shadowMat.MountTaskLoRAs(ctx, task.TaskID, request, loraDir)
-			if err != nil {
-				return Vote{}, err
-			}
-			if releaseShadow != nil {
-				defer func() { _ = releaseShadow() }()
-			}
-		}
 	}
 
 	// A speech or transcription checker does not map recorded positions to image/video denoising steps.

@@ -62,9 +62,36 @@ func signedHeader(ctx context.Context, signer ServiceRequestSigner, audience, me
 	return http.Header{builderclient.ServiceRequestAuthHeader: {value}}, nil
 }
 
+type loraDownloadSessionCtxKey struct{}
+
+// WithLoraDownloadSessionID attaches a task's session ID to ctx so public Builder
+// LoRA fetches include X-Trueopen-Session-Id alongside X-Trueopen-Task-Id (NX-P1).
+func WithLoraDownloadSessionID(ctx context.Context, sessionID string) context.Context {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, loraDownloadSessionCtxKey{}, trimmed)
+}
+
+func loraDownloadSessionID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(loraDownloadSessionCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
 // Sources returns one source per Builder, the task's Task Builders first. A failure to read the task's list is
 // returned with the Extra sources, so the caller can still try those.
 func (s BuilderLoraStores) Sources(ctx context.Context, taskID, modelID string, profileVersion uint32) ([]imgvid.LoraSource, error) {
+	return s.SourcesForSession(ctx, loraDownloadSessionID(ctx), taskID, modelID, profileVersion)
+}
+
+// SourcesForSession builds public Builder LoRA download sources carrying explicit
+// X-Trueopen-Task-Id and (when non-empty) X-Trueopen-Session-Id headers so nexus
+// resolves participant authorization in O(1) without scanning all stored task refs.
+func (s BuilderLoraStores) SourcesForSession(ctx context.Context, sessionID, taskID, modelID string, profileVersion uint32) ([]imgvid.LoraSource, error) {
 	if s.Endpoints == nil {
 		return nil, errors.New("no Builder endpoint resolver for the LoRA stores")
 	}
@@ -94,6 +121,8 @@ func (s BuilderLoraStores) Sources(ctx context.Context, taskID, modelID string, 
 	if client == nil {
 		client = builderclient.NewLoraStoreHTTPClient()
 	}
+	normTaskID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(taskID), "0x"))
+	normSessionID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(sessionID), "0x"))
 	sources := make([]imgvid.LoraSource, 0, len(operators))
 	for _, operator := range operators {
 		sources = append(sources, imgvid.LoraSource{Name: "Builder " + operator,
@@ -103,9 +132,22 @@ func (s BuilderLoraStores) Sources(ctx context.Context, taskID, modelID string, 
 				if err != nil {
 					return nil, fmt.Errorf("sign the LoRA download: %w", err)
 				}
-				if header != nil {
+				if header == nil {
+					header = make(http.Header)
+				}
+				if strings.TrimSpace(modelID) != "" {
 					header.Set(builderclient.LoraModelIDHeader, strings.ToLower(strings.TrimPrefix(modelID, "0x")))
 					header.Set(builderclient.LoraProfileVersionHeader, strconv.FormatUint(uint64(profileVersion), 10))
+				}
+				if normTaskID != "" {
+					header.Set(builderclient.WorkerDataTaskHeader, normTaskID)
+				}
+				effSess := normSessionID
+				if effSess == "" {
+					effSess = strings.ToLower(strings.TrimPrefix(loraDownloadSessionID(ctx), "0x"))
+				}
+				if effSess != "" {
+					header.Set(builderclient.WorkerDataSessionHeader, effSess)
 				}
 				var body io.ReadCloser
 				err = dialBuilder(ctx, s.Endpoints, operator, func(ctx context.Context, endpoint BuilderEndpoint) error {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +24,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -191,15 +191,8 @@ func TestBuildRuntimeWithOptionsAlwaysInitializesLoRAShadowAndMediaCAS(t *testin
 	if _, _, err := rt.MediaCAS.ResolveAuthAndKey(casclient.RoleWinnerWorker, [32]byte{1}, nil, nil); err != nil {
 		t.Fatalf("ResolveAuthAndKey without cas_key_hex failed: %v", err)
 	}
-	if rt.LoRAShadow == nil || rt.CurrentLoRAShadow() == nil {
-		t.Fatal("expected BuildRuntimeWithOptions to initialize non-nil LoRAShadow")
-	}
-	stats := rt.LoRAShadow.Stats()
-	if stats.State != lorahotswap.StateCleanReady || stats.TotalLayerCount == 0 {
-		t.Fatalf("unexpected LoRAShadow initial stats: %+v", stats)
-	}
-	if err := rt.LoRAShadow.VerifyFullModelZeroULP(); err != nil {
-		t.Fatalf("LoRAShadow.VerifyFullModelZeroULP: %v", err)
+	if rt.LoRAShadow != nil || rt.CurrentLoRAShadow() != nil {
+		t.Fatal("expected fake 4096-byte synthetic LoRAShadow to be removed from production runtime initialization (CX-F1/CX-P1)")
 	}
 }
 
@@ -422,23 +415,14 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		ChainID:              "trueopen-devnet-1",
 		DefaultSignerPrivKey: panelKey,
 	})
-	workerShadow, err := lorahotswap.NewDefaultRuntimeShadow("flux-lora-worker")
-	if err != nil {
-		t.Fatal(err)
-	}
-	panelShadow, err := lorahotswap.NewDefaultRuntimeShadow("flux-lora-panel")
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	// Mock unified ivc / ivc_audio / ivc4 Worker HTTP service verifying staged CAS & LoRAShadow state!
+	// Mock unified ivc / ivc_audio / ivc4 Worker HTTP service verifying staged task-isolated CAS & LoRA state!
 	type storedArtifact struct {
 		file    []byte
 		opening []byte
 		input   []byte
 	}
 	artifacts := map[string]storedArtifact{}
-	var workerObservedShadowMounted atomic.Bool
 
 	ivcWorkerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -447,6 +431,7 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 				Request  imgvid.Request `json:"request"`
 				InputHex string         `json:"input_hex"`
 				CASDir   string         `json:"cas_dir"`
+				LoraDir  string         `json:"lora_dir"`
 			}
 			raw, _ := io.ReadAll(r.Body)
 			if err := json.Unmarshal(raw, &body); err != nil {
@@ -502,11 +487,17 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 				})
 
 			case "flux-lora":
-				// Verify private LoRA file is staged AND LoRAShadow is actively mounted during generation!
-				if workerShadow.Stats().State == lorahotswap.StateLoRAMounted {
-					workerObservedShadowMounted.Store(true)
+				// CX-S5: Private CAS LoRA MUST be staged ONLY in the per-execution task-isolated 0700 LoraDir
+				// and NEVER written into the shared workerLoraDir!
+				if filepath.Clean(body.LoraDir) == filepath.Clean(workerLoraDir) || body.LoraDir == "" {
+					http.Error(w, "expected task-isolated lora_dir distinct from shared workerLoraDir", http.StatusInternalServerError)
+					return
 				}
-				stagedLoRA := filepath.Join(workerLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
+				if _, sharedErr := os.Stat(filepath.Join(workerLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))); !errors.Is(sharedErr, os.ErrNotExist) {
+					http.Error(w, "CRITICAL CX-S5: private LoRA written into shared workerLoraDir!", http.StatusInternalServerError)
+					return
+				}
+				stagedLoRA := filepath.Join(body.LoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
 				gotLoRA, err := os.ReadFile(stagedLoRA)
 				if err != nil || !bytes.Equal(gotLoRA, loraPlain) {
 					http.Error(w, "staged private LoRA missing or mismatch", http.StatusInternalServerError)
@@ -580,7 +571,6 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		Operator:      "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
 		Chain:         noopAuditChain{},
 		MediaCAS:      workerMediaCAS,
-		LoRAShadow:    workerShadow,
 	})
 	if err != nil {
 		t.Fatalf("NewDiffusionWorker: %v", err)
@@ -660,11 +650,10 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 			Order:    DiffusionPanelOrders{Chain: orderChain, Profiles: orderChain},
 			Registry: reg,
 			Material: NewDiffusionPanelMaterial(DiffusionPanelConfig{
-				Chain:      orderChain,
-				HTTP:       matSrv.Client(),
-				SpoolDir:   spoolDir,
-				MediaCAS:   panelMediaCAS,
-				LoRAShadow: panelShadow,
+				Chain:    orderChain,
+				HTTP:     matSrv.Client(),
+				SpoolDir: spoolDir,
+				MediaCAS: panelMediaCAS,
 			}),
 			Store:   DiffusionPanelStore{Dir: filepath.Join(panelDir, "store")},
 			Checker: checker,
@@ -797,8 +786,8 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		}
 	})
 
-	// --- Case 3: Private LoRA via MediaCAS + LoRAShadow mount / 0-ulp unmount ---
-	t.Run("Private LoRA via MediaCAS and LoRAShadow 0-ulp lifecycle", func(t *testing.T) {
+	// --- Case 3: Private LoRA via MediaCAS in task-isolated spool (never shared lora_dir) ---
+	t.Run("Private LoRA via MediaCAS task-isolated spool lifecycle", func(t *testing.T) {
 		taskID := strings.Repeat("3c", 32)
 		input := []byte(`{"prompt":"studio portrait","negative_prompt":"","seed":"9","guidance_milli":3500,"reference_images":[],"loras":[{"sha256":"` + loraSHAHex + `","scale_milli":800}]}`)
 		delivery, err := dw.Generator(regHashes["flux-lora"]).GenerateDiffusion(context.Background(), worker.DiffusionTask{
@@ -808,44 +797,23 @@ func TestRound3WorkerAndPanelEndToEndMediaCASLoRAShadowASR1AndIVC4(t *testing.T)
 		if err != nil {
 			t.Fatalf("GenerateDiffusion private LoRA: %v", err)
 		}
-		if !workerObservedShadowMounted.Load() {
-			t.Fatal("expected workerShadow to be in StateLoRAMounted during /v1/generate")
-		}
-		wStats := workerShadow.Stats()
-		if wStats.State != lorahotswap.StateCleanReady || wStats.TotalMounts != 1 || wStats.TotalZeroULPRestores != 1 {
-			t.Fatalf("unexpected workerShadow stats after defer UnmountLoRA: %+v", wStats)
-		}
-		if err := workerShadow.VerifyFullModelZeroULP(); err != nil {
-			t.Fatalf("workerShadow 0-ulp audit failed: %v", err)
-		}
 		if workerMediaCAS.ActivePrivateLoRACount() != 0 {
 			t.Fatalf("worker ActivePrivateLoRACount = %d, want 0", workerMediaCAS.ActivePrivateLoRACount())
 		}
 		if _, err := os.Stat(filepath.Join(workerLoraDir, imgvid.LoraFileName(loraSHAHex))); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("staged private LoRA in workerLoraDir was not wiped/removed on defer: %v", err)
+			t.Fatalf("shared workerLoraDir should never hold private CAS LoRAs: %v", err)
 		}
 
-		var panelObservedShadowMounted atomic.Bool
 		verdict := runPanelRound(t, "flux-lora", chainclient.RuntimeClassDiffusionStepSample, taskID, 5, 120, input, delivery, artifacts[taskID].opening,
 			`{"request_id":"`+taskID+`","vote":"PASS","kind":null,"sampled":[1,3],"replay":{"1":true,"3":true}}`,
 			func(vt imgvid.VerifyTask) {
-				if panelShadow.Stats().State == lorahotswap.StateLoRAMounted {
-					panelObservedShadowMounted.Store(true)
-				}
 				got, err := os.ReadFile(filepath.Join(vt.LoraDir, imgvid.LoraFileName(loraSHAHex)))
 				if err != nil || !bytes.Equal(got, loraPlain) {
 					t.Fatalf("panel verifier did not stage decrypted private LoRA: %v", err)
 				}
 			})
-		if verdict.Vote != "PASS" || !panelObservedShadowMounted.Load() {
-			t.Fatalf("panel LoRA verdict=%s mounted=%v", verdict.Vote, panelObservedShadowMounted.Load())
-		}
-		pStats := panelShadow.Stats()
-		if pStats.State != lorahotswap.StateCleanReady || pStats.TotalMounts < 1 || pStats.TotalZeroULPRestores < 1 {
-			t.Fatalf("unexpected panelShadow stats after defer UnmountLoRA: %+v", pStats)
-		}
-		if err := panelShadow.VerifyFullModelZeroULP(); err != nil {
-			t.Fatalf("panelShadow 0-ulp audit failed: %v", err)
+		if verdict.Vote != "PASS" {
+			t.Fatalf("panel LoRA verdict=%s", verdict.Vote)
 		}
 		if panelMediaCAS.ActivePrivateLoRACount() != 0 {
 			t.Fatalf("panel ActivePrivateLoRACount = %d, want 0", panelMediaCAS.ActivePrivateLoRACount())
@@ -1208,5 +1176,242 @@ func TestPanelMediaCASErrorsNeverVoteOpeningUnavailableAgainstHonestWorker(t *te
 				}
 			})
 		}
+	}
+}
+
+func TestServesProfileEnforcesMediaCASReadinessBeforeOfferAndSweepsStaleSpool(t *testing.T) {
+	reg, regHashes := buildTestRegistry(t, map[string]map[string]any{
+		"asr-v1": {
+			"kind":   "speech",
+			"engine": "transcribe",
+			"speech": map[string]any{
+				"input":         "speech-transcribe-v1",
+				"sample_rate":   16000,
+				"channels":      1,
+				"chunk_samples": 480000,
+			},
+			"transcribe": map[string]any{
+				"languages":         []string{"auto", "en"},
+				"tasks":             []string{"transcribe"},
+				"n_mels":            128,
+				"chunk_seconds":     30,
+				"temperature_milli": 0,
+			},
+			"specs": []map[string]any{
+				{"max_chunks": 4, "batch_cap": 1, "work_units": 45},
+			},
+		},
+		"clone-cas": {
+			"kind":              "speech",
+			"samples_per_frame": 1920,
+			"speech": map[string]any{
+				"input":         "qwen-clone-cas",
+				"sample_rate":   24000,
+				"channels":      1,
+				"chunk_samples": 48000,
+				"units":         "weighted-v1",
+				"languages":     []string{"English"},
+			},
+			"specs": []map[string]any{
+				{"max_units": 64, "batch_cap": 1, "max_frames": 232, "work_units": 80},
+			},
+		},
+		"clone-default": {
+			"kind":              "speech",
+			"samples_per_frame": 1920,
+			"speech": map[string]any{
+				"input":              "qwen-clone",
+				"sample_rate":        24000,
+				"channels":           1,
+				"chunk_samples":      48000,
+				"units":              "weighted-v1",
+				"languages":          []string{"English"},
+				"spk_emb_dim":        2048,
+				"spk_emb_abs_max":    32,
+				"codebook_size":      4096,
+				"ref_frames":         []uint64{1, 120},
+				"ref_text_max_units": 64,
+			},
+			"specs": []map[string]any{
+				{"max_units": 64, "batch_cap": 1, "max_frames": 232, "work_units": 80},
+			},
+		},
+		"clone-legacy": {
+			"kind":              "speech",
+			"samples_per_frame": 1920,
+			"speech": map[string]any{
+				"input":               "qwen-clone",
+				"voice_prompt_policy": "legacy",
+				"sample_rate":         24000,
+				"channels":            1,
+				"chunk_samples":       48000,
+				"units":               "weighted-v1",
+				"languages":           []string{"English"},
+				"spk_emb_dim":         2048,
+				"spk_emb_abs_max":     32,
+				"codebook_size":       4096,
+				"ref_frames":          []uint64{1, 120},
+				"ref_text_max_units":  64,
+			},
+			"specs": []map[string]any{
+				{"max_units": 64, "batch_cap": 1, "max_frames": 232, "work_units": 80},
+			},
+		},
+	})
+
+	makeProfile := func(runtimeClass, regHash string) chainclient.CurrentProfileSnapshot {
+		return chainclient.CurrentProfileSnapshot{
+			RuntimeClass: runtimeClass,
+			VerificationProfile: chainclient.CurrentVerificationProfileSnapshot{
+				EvidenceSchema: chainclient.CurrentEvidenceSchemaSnapshot{
+					SchemaVersion: 1,
+					RequiredInferEvidence: []chainclient.CurrentInferEvidenceRequirementSnapshot{{
+						EvidenceKind:            int32(nodewire.EvidenceKindWorkerAnchorOpening),
+						CommitmentSchemaVersion: 3,
+						RegistrationHash:        regHash,
+					}},
+				},
+			},
+		}
+	}
+
+	asrProf := makeProfile(chainclient.RuntimeClassSpeechTranscribeV1, regHashes["asr-v1"])
+	cloneCASProf := makeProfile(chainclient.RuntimeClassDiffusionStepSample, regHashes["clone-cas"])
+	cloneDefaultProf := makeProfile(chainclient.RuntimeClassDiffusionStepSample, regHashes["clone-default"])
+	cloneLegacyProf := makeProfile(chainclient.RuntimeClassDiffusionStepSample, regHashes["clone-legacy"])
+
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newWorker := func(cas *casclient.Client, casDir string) *DiffusionWorker {
+		dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
+			Service:       &imgvid.Service{BaseURL: "http://127.0.0.1:1"},
+			Registry:      reg,
+			StateDir:      t.TempDir(),
+			PublicBaseURL: "https://worker.trueopen.example/ivc",
+			Chain:         noopAuditChain{},
+			MediaCAS:      cas,
+			CASDir:        casDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dw
+	}
+
+	// 1. Missing MediaCAS -> rejects CAS profiles, still serves legacy inline qwen-clone.
+	wNoCAS := newWorker(nil, "")
+	for _, p := range []chainclient.CurrentProfileSnapshot{asrProf, cloneCASProf, cloneDefaultProf} {
+		if err := wNoCAS.ServesProfile(p); err == nil {
+			t.Fatalf("expected ServesProfile to reject CAS profile when MediaCAS is nil")
+		}
+	}
+	if err := wNoCAS.ServesProfile(cloneLegacyProf); err != nil {
+		t.Fatalf("expected legacy inline qwen-clone profile served without MediaCAS: %v", err)
+	}
+
+	// 2. Missing SignerPrivKey (only remote SignDigest without private key for TVP2 ECDH) -> rejects CAS profiles.
+	wNoKey := newWorker(casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint: "https://cas.trueopen.example",
+		SpoolDir:            t.TempDir(),
+		DefaultDigestSigner: func(context.Context, [32]byte) ([]byte, []byte, error) {
+			return priv.PubKey().SerializeCompressed(), make([]byte, 64), nil
+		},
+	}), "")
+	if err := wNoKey.ServesProfile(asrProf); err == nil {
+		t.Fatal("expected ServesProfile to reject CAS profile without SignerPrivKey")
+	}
+
+	// 3. Missing SpoolDir -> rejects CAS profiles.
+	wNoSpool := newWorker(casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint:  "https://cas.trueopen.example",
+		DefaultSignerPrivKey: priv,
+	}), "")
+	if err := wNoSpool.ServesProfile(cloneCASProf); err == nil {
+		t.Fatal("expected ServesProfile to reject CAS profile without SpoolDir")
+	}
+
+	// 4. Unwritable SpoolDir (file instead of directory) -> rejects CAS profiles.
+	notADir := filepath.Join(t.TempDir(), "file-blocking-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wBadSpool := newWorker(casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint:  "https://cas.trueopen.example",
+		DefaultSignerPrivKey: priv,
+		SpoolDir:             filepath.Join(notADir, "spool"),
+	}), "")
+	if err := wBadSpool.ServesProfile(cloneDefaultProf); err == nil {
+		t.Fatal("expected ServesProfile to reject CAS profile with unwritable SpoolDir")
+	}
+
+	// 5. Fully configured MediaCAS + SignerPrivKey + writable SpoolDir (with stale crash residue) -> sweeps stale spool (CX-S4) and serves all CAS profiles!
+	goodSpool := t.TempDir()
+	staleSubdir := filepath.Join(goodSpool, "panel-stale-crash", "lora")
+	if err := os.MkdirAll(staleSubdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleSubdir, "secret.safetensors"), []byte("CRASHED_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wReady := newWorker(casclient.NewClient(casclient.ClientConfig{
+		RegionalCASEndpoint:  "https://cas.trueopen.example",
+		DefaultSignerPrivKey: priv,
+		SpoolDir:             goodSpool,
+	}), goodSpool)
+	if _, err := os.Stat(filepath.Join(goodSpool, "panel-stale-crash")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale crash subdir swept on startup, err=%v", err)
+	}
+	for _, p := range []chainclient.CurrentProfileSnapshot{asrProf, cloneCASProf, cloneDefaultProf, cloneLegacyProf} {
+		if err := wReady.ServesProfile(p); err != nil {
+			t.Fatalf("expected fully configured node to serve profile: %v", err)
+		}
+	}
+}
+
+func TestPublicLoRAFetchesAttachTaskIDAndSessionIDHeaders(t *testing.T) {
+	loraBytes := []byte("public-safetensors-lora-payload")
+	loraSum := sha256.Sum256(loraBytes)
+	loraHex := hex.EncodeToString(loraSum[:])
+	wantTaskID := strings.Repeat("ab", 32)
+	wantSessionID := strings.Repeat("cd", 32)
+	wantModelID := strings.Repeat("ef", 32)
+
+	var gotTaskHdr, gotSessionHdr, gotModelHdr string
+	var hdrMu sync.Mutex
+	storeSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		gotTaskHdr = r.Header.Get("X-Trueopen-Task-Id")
+		gotSessionHdr = r.Header.Get("X-Trueopen-Session-Id")
+		gotModelHdr = r.Header.Get("X-Lora-Model-Id")
+		hdrMu.Unlock()
+		_, _ = w.Write(loraBytes)
+	}))
+	defer storeSrv.Close()
+
+	builderOp := "trueopen1builderop"
+	endpoints := mapEndpoints{
+		builderOp: pinnedEndpoint(builderOp, storeSrv),
+	}
+	stores := BuilderLoraStores{
+		Endpoints: endpoints,
+		Selected:  staticTaskBuilders{builderOp},
+	}
+
+	ctx := WithLoraDownloadSessionID(context.Background(), wantSessionID)
+	sources, err := stores.Sources(ctx, wantTaskID, wantModelID, 2)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("Sources: len=%d err=%v", len(sources), err)
+	}
+	if _, err := imgvid.FetchLoraFile(ctx, t.TempDir(), loraHex, int64(len(loraBytes)+64), sources); err != nil {
+		t.Fatalf("FetchLoraFile: %v", err)
+	}
+	hdrMu.Lock()
+	defer hdrMu.Unlock()
+	if gotTaskHdr != wantTaskID || gotSessionHdr != wantSessionID || gotModelHdr != wantModelID {
+		t.Fatalf("expected X-Trueopen-Task-Id=%q X-Trueopen-Session-Id=%q X-Lora-Model-Id=%q, got task=%q session=%q model=%q",
+			wantTaskID, wantSessionID, wantModelID, gotTaskHdr, gotSessionHdr, gotModelHdr)
 	}
 }

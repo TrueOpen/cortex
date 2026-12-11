@@ -24,7 +24,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/casclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -309,6 +308,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 				Request  imgvid.Request `json:"request"`
 				InputHex string         `json:"input_hex"`
 				CASDir   string         `json:"cas_dir"`
+				LoraDir  string         `json:"lora_dir"`
 			}
 			raw, _ := io.ReadAll(r.Body)
 			if err := json.Unmarshal(raw, &body); err != nil {
@@ -382,11 +382,25 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 				})
 
 			case "flux-lora":
+				if err := checkIsolatedCASSubdir(body.CASDir); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				if filepath.Clean(body.LoraDir) != filepath.Join(filepath.Clean(body.CASDir), "lora") {
+					sharedDirViolations.Add(1)
+					http.Error(w, fmt.Sprintf("lora_dir %q is not inside isolated cas_dir %q", body.LoraDir, body.CASDir), http.StatusInternalServerError)
+					return
+				}
+				if _, sharedErr := os.Stat(filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))); !errors.Is(sharedErr, os.ErrNotExist) {
+					sharedDirViolations.Add(1)
+					http.Error(w, "private LoRA leaked into shared configuredLoraDir", http.StatusInternalServerError)
+					return
+				}
 				seq := loraGenSeq.Add(1)
 				if seq%2 == 0 {
 					time.Sleep(25 * time.Millisecond)
 				}
-				stagedLoRA := filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
+				stagedLoRA := filepath.Join(body.LoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
 				if err := verifyStagedBytes(stagedLoRA, loraPlain, loraSHA); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
@@ -534,65 +548,6 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 			enoentReads.Load(), zeroizeCorruptReads.Load(), shaMismatchReads.Load(), sharedDirViolations.Load())
 	}
 
-	// Phase B: 16 concurrent private LoRA tasks WITH CleanBaseWeightShadow active (exercising concurrent
-	// prepareWorkerTaskCAS staging ahead of LoRAShadow.AcquireLoRALease + 0-ulp base weight restoration).
-	workerShadow, err := lorahotswap.NewDefaultRuntimeShadow("round4-flux-lora-shadow")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dwShadow, err := NewDiffusionWorker(DiffusionWorkerConfig{
-		Service:       &imgvid.Service{BaseURL: ivcWorkerSrv.URL},
-		Registry:      reg,
-		StateDir:      filepath.Join(stateDir, "shadow"),
-		PublicBaseURL: "https://worker.trueopen.example/ivc",
-		LoraDir:       configuredLoraDir,
-		CASDir:        configuredCASDir,
-		ChainID:       "trueopen-devnet-1",
-		Operator:      "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
-		Chain:         noopAuditChain{},
-		MediaCAS:      workerMediaCAS,
-		LoRAShadow:    workerShadow,
-	})
-	if err != nil {
-		t.Fatalf("NewDiffusionWorker(dwShadow): %v", err)
-	}
-
-	shadowBarrier := make(chan struct{})
-	shadowErrCh := make(chan error, concurrency)
-	var shadowWG sync.WaitGroup
-	for i := 0; i < concurrency; i++ {
-		idx := i
-		shadowWG.Add(1)
-		go func() {
-			defer shadowWG.Done()
-			<-shadowBarrier
-			tid := round4TaskID(0xD4, idx)
-			if _, gErr := dwShadow.Generator(regHashes["flux-lora"]).GenerateDiffusion(context.Background(), worker.DiffusionTask{
-				TaskID: tid, SessionID: round4TaskID(0x44, idx), Input: loraInput,
-				Generation: nodewire.GenerationContext{TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
-			}); gErr != nil {
-				shadowErrCh <- fmt.Errorf("lora-shadow[%d] (%s): %w", idx, tid, gErr)
-			}
-		}()
-	}
-	close(shadowBarrier)
-	shadowWG.Wait()
-	close(shadowErrCh)
-
-	for e := range shadowErrCh {
-		t.Errorf("Phase B concurrent shadow LoRA failure: %v", e)
-	}
-	if enoentReads.Load() != 0 || zeroizeCorruptReads.Load() != 0 || shaMismatchReads.Load() != 0 || sharedDirViolations.Load() != 0 {
-		t.Fatalf("Phase B CAS/LoRA isolation race detected: enoent=%d zeroCorrupt=%d shaMismatch=%d dirViolations=%d",
-			enoentReads.Load(), zeroizeCorruptReads.Load(), shaMismatchReads.Load(), sharedDirViolations.Load())
-	}
-	if err := workerShadow.VerifyFullModelZeroULP(); err != nil {
-		t.Fatalf("workerShadow 0-ulp audit after 16 concurrent mounts: %v", err)
-	}
-	if stats := workerShadow.Stats(); stats.State != lorahotswap.StateCleanReady || stats.TotalMounts != concurrency || stats.TotalZeroULPRestores != concurrency {
-		t.Fatalf("unexpected workerShadow stats: %+v", stats)
-	}
-
 	// Verify 0 active in-RAM secret buffers and 0 residual plaintext files or subdirectories on disk!
 	if workerMediaCAS.ActiveVoicePromptCount() != 0 || workerMediaCAS.ActiveAudioInputCount() != 0 || workerMediaCAS.ActivePrivateLoRACount() != 0 {
 		t.Fatalf("active secret buffers leaked in RAM: voice=%d audio=%d lora=%d",
@@ -602,7 +557,6 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		configuredCASDir,
 		configuredLoraDir,
 		filepath.Join(stateDir, "parallel", "cas-spool"),
-		filepath.Join(stateDir, "shadow", "cas-spool"),
 	} {
 		files, dirs, names := countResidualEntries(t, checkDir)
 		if files != 0 || dirs != 0 {
