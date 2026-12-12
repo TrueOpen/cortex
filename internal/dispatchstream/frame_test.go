@@ -88,7 +88,7 @@ func TestInnerRawAndEnvelopeBound(t *testing.T) {
 		t.Fatal(variantName(variantRevoke))
 	}
 	// The largest frame wire accepts, wrapped, is exactly the bound.
-	max := wrapEnvelope(make([]byte, dispatch.MaxMessageBytes))
+	max := wrapEnvelope(make([]byte, dispatch.MaxStreamFrameBytes))
 	if len(max) != maxEnvelopeBytes {
 		t.Fatalf("bound %d, largest envelope %d", maxEnvelopeBytes, len(max))
 	}

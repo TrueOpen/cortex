@@ -93,6 +93,62 @@ type offerInputResult struct {
 	input   []byte // the verified input
 }
 
+// startInlineOfferInputCheck runs the diffusion input check directly over an
+// inline_input payload already verified against input_hash and input_size_bytes
+// (D3 1-RTT handshake), sparing the extra DispatchInputRequestV1 round trip.
+func (d *Dispatcher) startInlineOfferInputCheck(rec layout.DispatchRecord, t *taskv1.DispatchTicketV1,
+	o *taskv1.TaskOrderV3, nonce uint64, registration string, inline []byte) (started bool, err error) {
+	if d.cfg.OfferInputCheckOff || d.cfg.Diffusion == nil {
+		return false, nil
+	}
+	now := d.cfg.Now()
+	answerBy := d.acceptDeadline(rec).Add(-d.cfg.AcceptSignMargin - d.cfg.OfferInputAnswerMargin)
+	if !now.Before(answerBy) {
+		d.cfg.Logger.Info("inline offer-stage input check skipped: the accept window is too short; accepting with inline input",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String(), "left", d.acceptDeadline(rec).Sub(now).String())
+		return false, nil
+	}
+	c := &offerInputCheck{
+		builder: rec.Builder, ticket: t, ticketHash: rec.TicketHash, nonce: nonce, registration: registration,
+		workUnits: o.GetGenerationParams().GetMaxOutputTokens(), taskType: uint32(o.GetTaskType()),
+		taskID: hex.EncodeToString(rec.TaskID[:]), inputHash: rec.InputHash, inputSize: rec.InputSizeBytes,
+		answerBy: answerBy, requestedAt: now, checking: true,
+	}
+	d.offerMu.Lock()
+	if old := d.offerChecks[rec.TicketHash]; old != nil && !old.done {
+		d.offerMu.Unlock()
+		return true, nil
+	}
+	d.offerChecks[rec.TicketHash] = c
+	d.offerMu.Unlock()
+	stop := d.afterFunc(answerBy.Sub(now), func() {
+		d.finishOfferInputCheck(c, offerInputResult{why: "the inline input was not checked in time", input: bytes.Clone(inline)})
+	})
+	d.offerMu.Lock()
+	c.stop = stop
+	d.offerMu.Unlock()
+	go d.runOfferInputCheck(c, bytes.Clone(inline))
+	return true, nil
+}
+
+// putInlineInput stages verified inline_input bytes for sendAccept to commit
+// right after enqueueing DispatchAcceptV1.
+func (d *Dispatcher) putInlineInput(ticket layout.StoredHash, input []byte) {
+	if len(input) == 0 {
+		return
+	}
+	d.offerMu.Lock()
+	d.inlineInputs[ticket] = bytes.Clone(input)
+	d.offerMu.Unlock()
+}
+
+// dropInlineInput clears any unconsumed inline_input staged for ticket.
+func (d *Dispatcher) dropInlineInput(ticket layout.StoredHash) {
+	d.offerMu.Lock()
+	delete(d.inlineInputs, ticket)
+	d.offerMu.Unlock()
+}
+
 // startOfferInputCheck asks the Builder for the input of the offer the caller
 // is about to accept (the caller holds the work lock and the lease). started
 // is false when there is no time left for a read: the caller accepts at once.
@@ -282,11 +338,17 @@ func (d *Dispatcher) answerOfferInputCheck(ctx context.Context, c *offerInputChe
 	return err
 }
 
-// takeOfferInput hands sendAccept the input an offer-stage check verified for
-// ticket, once.
+// takeOfferInput hands sendAccept the verified input staged for ticket (either
+// inline_input from DispatchOfferV1 or an offer-stage input read), once.
 func (d *Dispatcher) takeOfferInput(ticket layout.StoredHash) []byte {
 	d.offerMu.Lock()
 	defer d.offerMu.Unlock()
+	if in, ok := d.inlineInputs[ticket]; ok {
+		delete(d.inlineInputs, ticket)
+		if len(in) > 0 {
+			return in
+		}
+	}
 	c := d.offerChecks[ticket]
 	if c == nil || c.input == nil {
 		return nil

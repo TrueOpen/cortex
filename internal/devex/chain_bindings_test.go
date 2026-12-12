@@ -56,6 +56,7 @@ func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
 		want.SourceCodeInfo = nil
 		// Buf adds file-level compiler metadata (field 8042), omitted by protoc.
 		want.ProtoReflect().SetUnknown(nil)
+		applyCandidateDescriptorOverlay(want)
 		got := protodesc.ToFileDescriptorProto(actual)
 		got.SourceCodeInfo = nil
 		if !proto.Equal(want, got) {
@@ -65,6 +66,48 @@ func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
 	}
 	if checked < 40 {
 		t.Fatalf("unexpectedly small descriptor coverage: %d", checked)
+	}
+}
+
+// applyCandidateDescriptorOverlay adds the D3 inline-dispatch candidate fields
+// (DispatchOfferV1.inline_input = 3, inline_input_media_type = 4) onto the
+// pinned v0.6.3 nexus/v1/dispatch.proto descriptor until the next wire tag
+// replaces wire-v0.6.3.binpb (see proto/CHAIN_BINDINGS.md).
+func applyCandidateDescriptorOverlay(want *descriptorpb.FileDescriptorProto) {
+	if want.GetName() != "nexus/v1/dispatch.proto" {
+		return
+	}
+	var base64BytesOpts *descriptorpb.FieldOptions
+	for _, msg := range want.MessageType {
+		if msg.GetName() == "DispatchInputResponseV1" {
+			for _, f := range msg.Field {
+				if f.GetNumber() == 5 && f.Options != nil {
+					base64BytesOpts = proto.Clone(f.Options).(*descriptorpb.FieldOptions)
+				}
+			}
+		}
+	}
+	for _, msg := range want.MessageType {
+		if msg.GetName() != "DispatchOfferV1" || len(msg.Field) != 2 {
+			continue
+		}
+		msg.Field = append(msg.Field,
+			&descriptorpb.FieldDescriptorProto{
+				Name:     proto.String("inline_input"),
+				Number:   proto.Int32(3),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
+				JsonName: proto.String("inlineInput"),
+				Options:  base64BytesOpts,
+			},
+			&descriptorpb.FieldDescriptorProto{
+				Name:     proto.String("inline_input_media_type"),
+				Number:   proto.Int32(4),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				JsonName: proto.String("inlineInputMediaType"),
+			},
+		)
 	}
 }
 

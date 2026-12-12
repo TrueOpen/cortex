@@ -440,6 +440,13 @@ func (s *Session) serve(ctx context.Context) (progressed bool, err error) {
 			if err != nil {
 				return progressed, err
 			}
+			select {
+			case <-s.kick:
+				if err := s.sendPending(ctx, c); err != nil {
+					return progressed, err
+				}
+			default:
+			}
 		}
 	}
 }

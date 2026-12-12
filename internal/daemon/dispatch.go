@@ -252,12 +252,14 @@ type Dispatcher struct {
 	gcAt            uint64
 	gcCursor        layout.StoredHash
 
-	// offerMu guards offerChecks, the offer-stage input reads in flight by
-	// ticket (offerInputCheck); afterFunc runs a function after a delay and
+	// offerMu guards offerChecks (the offer-stage input reads in flight by
+	// ticket) and inlineInputs (verified inline_input payloads staged between
+	// HandleOffer and sendAccept); afterFunc runs a function after a delay and
 	// returns its stop (time.AfterFunc; tests replace it).
-	offerMu     sync.Mutex
-	offerChecks map[layout.StoredHash]*offerInputCheck
-	afterFunc   func(time.Duration, func()) func() bool
+	offerMu      sync.Mutex
+	offerChecks  map[layout.StoredHash]*offerInputCheck
+	inlineInputs map[layout.StoredHash][]byte
+	afterFunc    func(time.Duration, func()) func() bool
 }
 
 // NewDispatcher validates cfg and fills local defaults.
@@ -338,7 +340,8 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		profiles: profiles, deadline: map[layout.StoredHash]time.Time{}, received: map[layout.StoredHash]time.Time{},
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
 		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
-		afterFunc: func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
+		inlineInputs: map[layout.StoredHash][]byte{},
+		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
 	}
 	if err := d.recoverLeases(ctx); err != nil {
 		return nil, err

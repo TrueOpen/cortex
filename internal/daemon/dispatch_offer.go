@@ -13,6 +13,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/dispatchstream"
@@ -50,6 +52,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			return err
 		}
 		defer d.unlock()
+		if in := offer.GetInlineInput(); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resumeCurrent(ctx, enq, ticket)
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -80,6 +86,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	switch rec, err = layout.GetDispatchRecord(ctx, d.cfg.Store, ticket); {
 	case err == nil && rec.State != layout.DispatchOffered:
+		if in := offer.GetInlineInput(); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resume(ctx, enq, rec) // answered or revoked while we read
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -108,6 +118,18 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, ev.verdict)
+	}
+	inline := offer.GetInlineInput()
+	if len(inline) > 0 {
+		// D3 (V1.6 §3 step 3): verify inline_input size and SHA-256 against the
+		// ticket/order input_hash before superseding an earlier round or taking
+		// a slot; mismatch immediately rejects INVALID_TICKET without calling
+		// the inference engine.
+		if err := dispatch.VerifyInlineOfferInput(inline, rec.InputSizeBytes, rec.InputHash[:]); err != nil {
+			v := refuse(reasonInvalid, classInlineInputMismatch, "%v", err)
+			v.builderSide = true
+			return d.reject(ctx, enq, rec, t, ev.nonce, v)
+		}
 	}
 	// W3: only a round that passed every check replaces an older one, and
 	// before capacity is judged (M2).
@@ -158,6 +180,16 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
+	}
+	if len(inline) > 0 {
+		if ev.diffusion != "" {
+			if started, err := d.startInlineOfferInputCheck(rec, t, so.GetOrder(), ev.nonce, ev.diffusion, inline); started || err != nil {
+				return err
+			}
+		}
+		d.putInlineInput(ticket, inline)
+		defer d.dropInlineInput(ticket)
+		return d.accept(ctx, enq, rec, t, ev.nonce)
 	}
 	if ev.diffusion != "" {
 		// The input is read and checked first; the answer follows the check

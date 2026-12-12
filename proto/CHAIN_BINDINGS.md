@@ -15,8 +15,12 @@ The pin lets `github.com/TrueOpen/wire/dispatch` decode
 `TaskOrderV3.task_type` 8 (`TASK_TYPE_SPEECH_GENERATION`), which v0.6.3
 refuses.
 
-The generated bindings are **not** regenerated and still come from
-`proto/testdata/wire-v0.6.3.binpb`: Cortex carries task types as numbers on
+The generated bindings are **not** regenerated in bulk and still come from
+`proto/testdata/wire-v0.6.3.binpb`, with one targeted candidate regeneration:
+`proto/nexus/v1/dispatch.pb.go` includes the D3 inline-dispatch extension on
+`nexus.v1.DispatchOfferV1` (`inline_input = 3`, `inline_input_media_type = 4`),
+verified by `applyCandidateDescriptorOverlay` in
+`internal/devex/chain_bindings_test.go`. Cortex carries task types as numbers on
 every path it signs or hashes, and `internal/chainclient/bond_multiple.go`
 reads `ServiceParamsV1.worker_bond_order_value_multiple` (field 29) from
 `ProtoReflect()` or `GetUnknown()` until the bindings are regenerated from the
