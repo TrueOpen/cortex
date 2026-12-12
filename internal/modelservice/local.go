@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -39,7 +40,37 @@ const (
 	defaultLocalMetricProofVersion      = "PREFILL_METRIC_AGGREGATE_PROOF_V1"
 	defaultLocalTokenScope              = "ALL_GENERATED_OUTPUT_TOKENS"
 	defaultLocalNumericScale            = "FP_1E6"
+
+	localEngineMinIdleConns        = 256
+	localEngineMinIdleConnsPerHost = 128
+	localEngineIdleConnTimeout     = 90 * time.Second
+	localEngineDialTimeout         = 10 * time.Second
+	localEngineKeepAlive           = 30 * time.Second
 )
+
+// newLocalEngineHTTPClient builds a pooled HTTP client for loopback engine
+// requests. A zero-config http.Client inherits http.DefaultTransport's
+// MaxIdleConnsPerHost=2, causing concurrent generation, health, metrics, and
+// detokenize requests to churn TCP connections under load.
+func newLocalEngineHTTPClient(maxConcurrency uint32) *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   localEngineDialTimeout,
+		KeepAlive: localEngineKeepAlive,
+	}
+	transport.DialContext = dialer.DialContext
+	idlePerHost := max(localEngineMinIdleConnsPerHost, int(maxConcurrency)*2)
+	transport.MaxIdleConnsPerHost = idlePerHost
+	transport.MaxIdleConns = max(localEngineMinIdleConns, idlePerHost)
+	transport.MaxConnsPerHost = 0
+	transport.IdleConnTimeout = localEngineIdleConnTimeout
+	return &http.Client{Transport: transport}
+}
 
 // LocalService is an in-process model service that fulfils Infer/Verify by
 // calling a local vLLM OpenAI-compatible /v1/completions endpoint. Produced
@@ -187,7 +218,7 @@ func NewLocalService(baseURL, serviceID string, maxConcurrency uint32, inferTime
 		apiKey:          defaultVLLMAPIKey,
 		serviceID:       serviceID,
 		maxConcurrency:  maxConcurrency,
-		http:            &http.Client{},
+		http:            newLocalEngineHTTPClient(maxConcurrency),
 		artifacts:       make(map[string][]byte),
 		artifactAt:      make(map[string]time.Time),
 		models:          make(map[string]string),
@@ -306,22 +337,23 @@ func (s *LocalService) inferObserver() InferStreamObserver {
 
 // InferStreamFrame is the incremental delta carried by one vLLM SSE chunk during
 // a streaming Infer, tagged with the originating request's identity so a consumer
-// can route it. Slice fields alias the accumulator and must not be retained past
-// the ObserveInferFrame call.
+// can route it. Logprobs are stripped here before any downstream delivery:
+// Cortex retains them locally for verification commitments (PositionValuesV1)
+// and never forwards them on the user-facing output stream. Slice fields alias
+// the accumulator and must not be retained past the ObserveInferFrame call.
 type InferStreamFrame struct {
 	RequestID string
 	JobID     string
 	TaskID    string
 	ModelID   string
 
-	// TextDelta is the text emitted by this chunk. TokenIDs / TokenLogprobs /
-	// TopLogprobs are the generated-token deltas of this chunk, positionally
-	// aligned. FinishReason is set only on the terminal chunk.
-	TextDelta     string
-	TokenIDs      []int
-	TokenLogprobs []float64
-	TopLogprobs   []TopLogprobRow
-	FinishReason  string
+	// TextDelta is the text emitted by this chunk (with logprobs stripped).
+	// TokenIDs are the generated-token deltas of this chunk, used locally to
+	// stamp cumulative_generated_tokens. FinishReason is set only on the
+	// terminal chunk.
+	TextDelta    string
+	TokenIDs     []int
+	FinishReason string
 	// Done is true on the final frame (the [DONE] sentinel or stream EOF).
 	Done bool
 }
@@ -1628,6 +1660,7 @@ func (s *LocalService) checkVLLMHealth(ctx context.Context) (*ServiceError, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, nil
 	}
 	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -1905,10 +1938,6 @@ func (s *LocalService) reassembleCompletionStream(ctx context.Context, r io.Read
 				TextDelta:    cc.Text,
 				TokenIDs:     cc.TokenIDs,
 				FinishReason: cc.FinishReason,
-			}
-			if cc.Logprobs != nil {
-				frame.TokenLogprobs = cc.Logprobs.TokenLogprobs
-				frame.TopLogprobs = cc.Logprobs.TopLogprobs
 			}
 			if err := observer.ObserveInferFrame(ctx, frame); err != nil {
 				// Best-effort: a failed downstream must not fail the committed

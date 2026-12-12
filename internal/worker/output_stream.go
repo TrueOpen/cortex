@@ -109,6 +109,20 @@ type outputStreamRecorder struct {
 	// the stream is released (release, or Worker.closeOutputStream once the
 	// stream was handed over).
 	cancelOpen context.CancelFunc
+
+	// Background batch persistence state. Signed frames are sent on the output
+	// stream immediately and queued here for asynchronous batched disk writes;
+	// finish() and receipt barriers block on stopPersistence/flushPersistence so
+	// no Fin or InferReceipt ever leaves the Worker with unpersisted frames.
+	persistMu       sync.Mutex
+	persistCond     *sync.Cond
+	persistQueue    []builderclient.OutputChunk
+	persistEnqueued uint64
+	persistFlushed  uint64
+	durableFrames   int
+	persistErr      error
+	persistStop     bool
+	persistDone     chan struct{}
 }
 
 type deferredFrameError struct{ err error }
@@ -117,7 +131,10 @@ func (e deferredFrameError) Error() string { return e.err.Error() }
 func (e deferredFrameError) Unwrap() error { return e.err }
 
 // Retain the completed model response before fetching artifacts so a transient
-// artifact failure can resume the same signed generation.
+// artifact failure can resume the same signed generation. UnsavedFrames retains
+// any signed frames already sent on the wire whose background disk batch failed
+// transiently before finish, so recovery persists the exact original signatures
+// rather than re-signing a different ECDSA nonce or re-chunking.
 type completedModelInference struct {
 	RequestDigest codec.Hash
 	TaskHash      codec.Hash
@@ -125,6 +142,7 @@ type completedModelInference struct {
 	FrameCount    uint64
 	Pending       []byte
 	ObservedBytes uint64
+	UnsavedFrames []builderclient.OutputChunk `json:"UnsavedFrames,omitempty"`
 }
 
 // signedOutputFin is journaled before the network Fin is sent. Signers are not
@@ -142,6 +160,7 @@ func (w *Worker) resumeOutputRecorder(ctx context.Context, event chainclient.Ass
 	if w.cfg.StreamLimits == nil || w.cfg.StreamLimits.MinOutputStreamFrameBytes == 0 || w.cfg.StreamLimits.MaxOutputMMRLeaves == 0 {
 		return nil, fmt.Errorf("committed output stream limits are required")
 	}
+	w.stopActiveRecorder(event.TaskID)
 	facts, err := w.taskFacts(ctx, event.TaskID)
 	if err != nil {
 		return nil, err
@@ -153,7 +172,8 @@ func (w *Worker) resumeOutputRecorder(ctx context.Context, event chainclient.Ass
 	if err != nil {
 		return nil, err
 	}
-	if uint64(len(frames)) < saved.FrameCount || uint64(len(frames)) > saved.FrameCount+1 {
+	maxExpectedFrames := saved.FrameCount + uint64(len(saved.UnsavedFrames)) + 1
+	if uint64(len(frames)) < saved.FrameCount || uint64(len(frames)) > maxExpectedFrames {
 		return nil, fmt.Errorf("completed model response and signed frame journal disagree")
 	}
 	mmr, err := codec.NewMMR(codec.DomainOutputMMRV1)
@@ -184,7 +204,54 @@ func (w *Worker) resumeOutputRecorder(ctx context.Context, event chainclient.Ass
 		}
 	}
 	pending := append([]byte(nil), saved.Pending...)
-	if uint64(len(frames)) == saved.FrameCount {
+	effectiveFrameCount := saved.FrameCount + uint64(len(saved.UnsavedFrames))
+	if len(saved.UnsavedFrames) > 0 {
+		var toPersist []EvidenceRecord
+		for idx, uf := range saved.UnsavedFrames {
+			wantSeq := saved.FrameCount + uint64(idx)
+			if uf.Seq != wantSeq || !utf8.Valid(uf.Text) || len(uf.Attachment) != 0 || len(uf.AttachmentSignature) != 0 || !bytes.HasPrefix(pending, uf.Text) {
+				return nil, fmt.Errorf("completed model unsaved signed frame is invalid")
+			}
+			pending = pending[len(uf.Text):]
+			if wantSeq < uint64(len(frames)) {
+				existing := frames[wantSeq]
+				if !bytes.Equal(existing.Text, uf.Text) || existing.MMRRoot != uf.MMRRoot || !bytes.Equal(existing.WorkerSignature, uf.WorkerSignature) {
+					return nil, fmt.Errorf("completed model unsaved signed frame conflicts with journal")
+				}
+				continue
+			}
+			if uint64(len(uf.Text)) > ^uint64(0)-total {
+				return nil, fmt.Errorf("completed model output size overflows")
+			}
+			total += uint64(len(uf.Text))
+			if err := mmr.Append(uf.Text); err != nil {
+				return nil, err
+			}
+			if mmr.Root() != uf.MMRRoot {
+				return nil, fmt.Errorf("completed model unsaved frame root mismatch")
+			}
+			digest, err := nodewire.OutputChunkSigningDigest(w.cfg.ChainID, saved.TaskHash[:], w.cfg.DispatchTicketHash[:], uf.Seq, uf.MMRRoot[:])
+			if err != nil {
+				return nil, err
+			}
+			if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, digest, uf.WorkerSignature); err != nil {
+				return nil, err
+			}
+			cloned := cloneOutputChunk(uf)
+			encoded, err := json.Marshal(cloned)
+			if err != nil {
+				return nil, err
+			}
+			toPersist = append(toPersist, EvidenceRecord{TaskID: event.TaskID, Kind: OutputStreamFrameKind(cloned.Seq), Data: encoded})
+			frames = append(frames, cloned)
+		}
+		if len(toPersist) > 0 {
+			if _, err := persistEvidenceBatch(ctx, w.cfg.Persistence, toPersist); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if uint64(len(frames)) == effectiveFrameCount {
 		if uint64(len(pending)) > ^uint64(0)-total || total+uint64(len(pending)) != saved.ObservedBytes {
 			return nil, fmt.Errorf("completed model pending suffix is inconsistent")
 		}
@@ -199,6 +266,7 @@ func (w *Worker) resumeOutputRecorder(ctx context.Context, event chainclient.Ass
 	// no first-frame latency left to measure, only frames to re-send.
 	r := &outputStreamRecorder{w: w, ctx: ctx, event: event, taskHash: saved.TaskHash, mmr: mmr, frames: frames, pending: pending, total: total,
 		tokens: lastFrameTokens(frames), firstFrameTraced: len(frames) > 0}
+	r.startPersistence(len(frames))
 	if w.deliveryPaused(ctx) {
 		// Opening replays every journaled frame: a paused ticket sends none
 		// (CD §8.6); they are replayed when delivery resumes.
@@ -245,8 +313,225 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 		return nil, err
 	}
 	r := &outputStreamRecorder{w: w, ctx: ctx, event: event, taskHash: codec.Hash(facts.AcceptedTaskHash), mmr: mmr}
+	r.startPersistence(0)
 	r.openStreamConcurrently(ctx)
 	return r, nil
+}
+
+func cloneOutputChunk(c builderclient.OutputChunk) builderclient.OutputChunk {
+	c.Text = append([]byte(nil), c.Text...)
+	c.WorkerSignature = append([]byte(nil), c.WorkerSignature...)
+	if len(c.Attachment) > 0 {
+		c.Attachment = append([]byte(nil), c.Attachment...)
+	}
+	if len(c.AttachmentSignature) > 0 {
+		c.AttachmentSignature = append([]byte(nil), c.AttachmentSignature...)
+	}
+	return c
+}
+
+func persistEvidenceBatch(ctx context.Context, p Persistence, records []EvidenceRecord) (int, error) {
+	if len(records) == 0 {
+		return 0, nil
+	}
+	if batcher, ok := p.(BatchEvidencePersistence); ok && len(records) > 1 {
+		if err := batcher.WriteEvidenceBatch(ctx, records); err != nil {
+			return 0, err
+		}
+		return len(records), nil
+	}
+	for i, rec := range records {
+		if err := p.WriteEvidence(ctx, rec); err != nil {
+			return i, err
+		}
+	}
+	return len(records), nil
+}
+
+func (w *Worker) registerActiveRecorder(taskID string, r *outputStreamRecorder) {
+	w.activeRecordersMu.Lock()
+	if w.activeRecorders == nil {
+		w.activeRecorders = make(map[string]*outputStreamRecorder)
+	}
+	prev := w.activeRecorders[taskID]
+	w.activeRecorders[taskID] = r
+	w.activeRecordersMu.Unlock()
+	if prev != nil && prev != r {
+		_, _ = prev.stopPersistence()
+	}
+}
+
+func (w *Worker) unregisterActiveRecorder(taskID string, r *outputStreamRecorder) {
+	w.activeRecordersMu.Lock()
+	if w.activeRecorders[taskID] == r {
+		delete(w.activeRecorders, taskID)
+	}
+	w.activeRecordersMu.Unlock()
+}
+
+func (w *Worker) stopActiveRecorder(taskID string) {
+	w.activeRecordersMu.Lock()
+	active := w.activeRecorders[taskID]
+	delete(w.activeRecorders, taskID)
+	w.activeRecordersMu.Unlock()
+	if active != nil {
+		_, _ = active.stopPersistence()
+	}
+}
+
+func (w *Worker) flushActiveRecorder(taskID string) {
+	w.activeRecordersMu.Lock()
+	active := w.activeRecorders[taskID]
+	w.activeRecordersMu.Unlock()
+	if active != nil {
+		_, _ = active.flushPersistence()
+	}
+}
+
+func (r *outputStreamRecorder) startPersistence(initialDurable int) {
+	r.durableFrames = initialDurable
+	r.persistCond = sync.NewCond(&r.persistMu)
+	r.persistDone = make(chan struct{})
+	r.w.registerActiveRecorder(r.event.TaskID, r)
+	go r.persistLoop()
+}
+
+func (r *outputStreamRecorder) persistLoop() {
+	defer close(r.persistDone)
+	for {
+		r.persistMu.Lock()
+		for len(r.persistQueue) == 0 && !r.persistStop {
+			r.persistCond.Wait()
+		}
+		if len(r.persistQueue) == 0 && r.persistStop {
+			r.persistMu.Unlock()
+			return
+		}
+		batch := r.persistQueue
+		r.persistQueue = nil
+		alreadyFailed := r.persistErr != nil
+		r.persistMu.Unlock()
+
+		if alreadyFailed {
+			r.persistMu.Lock()
+			r.persistFlushed += uint64(len(batch))
+			r.persistCond.Broadcast()
+			r.persistMu.Unlock()
+			continue
+		}
+
+		records := make([]EvidenceRecord, 0, len(batch))
+		var marshalErr error
+		for _, chunk := range batch {
+			encoded, err := json.Marshal(chunk)
+			if err != nil {
+				marshalErr = err
+				break
+			}
+			records = append(records, EvidenceRecord{
+				TaskID: r.event.TaskID,
+				Kind:   OutputStreamFrameKind(chunk.Seq),
+				Data:   encoded,
+			})
+		}
+
+		var written int
+		var writeErr error
+		if len(records) > 0 {
+			written, writeErr = persistEvidenceBatch(r.ctx, r.w.cfg.Persistence, records)
+		}
+		if writeErr == nil && marshalErr != nil {
+			writeErr = marshalErr
+		}
+
+		r.persistMu.Lock()
+		r.durableFrames += written
+		if writeErr != nil && r.persistErr == nil {
+			r.persistErr = writeErr
+		}
+		r.persistFlushed += uint64(len(batch))
+		r.persistCond.Broadcast()
+		r.persistMu.Unlock()
+	}
+}
+
+// enqueuePersistence hands a signed OutputChunk to the background batch
+// persistence worker without blocking the streaming hot path.
+func (r *outputStreamRecorder) enqueuePersistence(chunk builderclient.OutputChunk) {
+	if r.persistDone == nil {
+		return
+	}
+	r.persistMu.Lock()
+	if !r.persistStop {
+		r.persistQueue = append(r.persistQueue, chunk)
+		r.persistEnqueued++
+		r.persistCond.Signal()
+	}
+	r.persistMu.Unlock()
+}
+
+// flushPersistence blocks until every frame enqueued so far has been drained
+// and written (or failed) by the background batch-persistence goroutine.
+func (r *outputStreamRecorder) flushPersistence() (int, error) {
+	if r.persistDone == nil {
+		return len(r.frames), nil
+	}
+	r.persistMu.Lock()
+	target := r.persistEnqueued
+	for r.persistFlushed < target {
+		r.persistCond.Wait()
+	}
+	durable, err := r.durableFrames, r.persistErr
+	r.persistMu.Unlock()
+	return durable, err
+}
+
+// stopPersistence drains all remaining queued frames to disk, stops the
+// background persistence goroutine, and returns the durable frame count and
+// any persistence error. It is the crash-safety barrier before Fin and Receipt.
+func (r *outputStreamRecorder) stopPersistence() (int, error) {
+	r.w.unregisterActiveRecorder(r.event.TaskID, r)
+	if r.persistDone == nil {
+		return len(r.frames), nil
+	}
+	r.persistMu.Lock()
+	r.persistStop = true
+	r.persistCond.Broadcast()
+	r.persistMu.Unlock()
+	<-r.persistDone
+	r.persistMu.Lock()
+	durable, err := r.durableFrames, r.persistErr
+	r.persistMu.Unlock()
+	return durable, err
+}
+
+func (r *outputStreamRecorder) snapshotCompletedInference(requestDigest codec.Hash, resp modelservice.InferResponse) completedModelInference {
+	durable, _ := r.flushPersistence()
+	r.streamMu.Lock()
+	frames := append([]builderclient.OutputChunk(nil), r.frames...)
+	r.streamMu.Unlock()
+	if durable > len(frames) {
+		durable = len(frames)
+	}
+	var unsaved []builderclient.OutputChunk
+	var pendingSuffix []byte
+	if durable < len(frames) {
+		unsaved = make([]builderclient.OutputChunk, len(frames)-durable)
+		for i, f := range frames[durable:] {
+			unsaved[i] = cloneOutputChunk(f)
+			pendingSuffix = append(pendingSuffix, f.Text...)
+		}
+	}
+	pendingSuffix = append(pendingSuffix, r.pending...)
+	return completedModelInference{
+		RequestDigest: requestDigest,
+		TaskHash:      r.taskHash,
+		Response:      resp,
+		FrameCount:    uint64(durable),
+		Pending:       pendingSuffix,
+		ObservedBytes: r.total,
+		UnsavedFrames: unsaved,
+	}
 }
 
 // openStreamConcurrently opens the output stream while the model starts
@@ -340,6 +625,7 @@ func (r *outputStreamRecorder) awaitOpen() {
 // cancels the context it was opened under. A pending open is cancelled first
 // and waited for, so nothing is left running.
 func (r *outputStreamRecorder) release() {
+	_, _ = r.stopPersistence()
 	// cancelOpen is still set only when the stream was not handed over, so
 	// whatever it opened is being discarded.
 	if r.cancelOpen != nil {
@@ -482,6 +768,7 @@ func (r *outputStreamRecorder) ObserveInferFrame(ctx context.Context, frame mode
 	}
 	if frame.TaskID != r.event.TaskID || frame.RequestID != "infer-"+r.event.TaskID {
 		r.err = fmt.Errorf("model stream frame identity mismatch")
+		_, _ = r.stopPersistence()
 		return r.err
 	}
 	if frame.Done {
@@ -490,6 +777,7 @@ func (r *outputStreamRecorder) ObserveInferFrame(ctx context.Context, frame mode
 	r.tokens += uint64(len(frame.TokenIDs))
 	if !utf8.ValidString(frame.TextDelta) {
 		r.err = fmt.Errorf("model stream text is not UTF-8")
+		_, _ = r.stopPersistence()
 		return r.err
 	}
 	if len(frame.TextDelta) > 0 && r.firstDeltaAt.IsZero() {
@@ -506,6 +794,7 @@ func (r *outputStreamRecorder) ObserveInferFrame(ctx context.Context, frame mode
 	}
 	if uint64(len(frame.TextDelta)) > limit-r.total {
 		r.err = fmt.Errorf("streamed output exceeds local byte limit")
+		_, _ = r.stopPersistence()
 		return r.err
 	}
 	r.total += uint64(len(frame.TextDelta))
@@ -517,6 +806,7 @@ func (r *outputStreamRecorder) ObserveInferFrame(ctx context.Context, frame mode
 				r.deferredErr = deferred.err
 			} else {
 				r.err = err
+				_, _ = r.stopPersistence()
 			}
 		} else {
 			r.pending = nil
@@ -547,22 +837,18 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		return err
 	}
 	chunk := builderclient.OutputChunk{Seq: seq, Text: append([]byte(nil), text...), MMRRoot: root, WorkerSignature: signature, CumulativeGeneratedTokens: r.tokens}
-	encoded, err := json.Marshal(chunk)
-	if err != nil {
-		return err
-	}
-	if err := r.w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamFrameKind(seq), Data: encoded}); err != nil {
-		return deferredFrameError{err: err}
-	}
-	// The append and the send are one step under streamMu, so a stream that
-	// lands from a concurrent open in between either replays this frame or
-	// lets it be sent here, never both and never neither.
+	// Send first, persist asynchronously in batches: the append and the send are
+	// one step under streamMu, so a stream that lands from a concurrent open in
+	// between either replays this frame from memory or lets it be sent here,
+	// never both and never neither. Disk persistence (JSON encoding, file fsync,
+	// and metadata index update) runs off the hot path in persistLoop and is
+	// synchronized at finish() before any Fin or InferReceipt is produced.
 	r.streamMu.Lock()
 	r.mmr = candidate
 	r.frames = append(r.frames, chunk)
 	attached, pending := r.stream != nil, r.openPending
-	// Keep collecting durable model output after a network failure. The same
-	// signed frames can then resume without rerunning generation or rechunking.
+	// Keep collecting model output after a network failure. The same signed
+	// frames can then resume without rerunning generation or rechunking.
 	// While an open is pending the frame waits in frames and the opener sends it.
 	sentAt := time.Now()
 	if r.stream != nil && !r.openPending {
@@ -576,6 +862,7 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		}
 	}
 	r.streamMu.Unlock()
+	r.enqueuePersistence(chunk)
 	if !r.firstFrameTraced && !r.inferStartedAt.IsZero() {
 		r.firstFrameTraced = true
 		now := sentAt
@@ -652,6 +939,16 @@ func (r *outputStreamRecorder) finish(ctx context.Context, output []byte, genera
 		}
 		r.pending = nil
 	}
+	// Crash-safety barrier: block until the background batch-persistence worker
+	// has flushed and synced every emitted frame to durable storage before
+	// handing over the stream for Fin or constructing/submitting the InferReceipt.
+	durable, persistErr := r.stopPersistence()
+	if persistErr != nil {
+		return nil, persistErr
+	}
+	if durable != len(r.frames) {
+		return nil, fmt.Errorf("output stream frame journal incomplete: durable=%d emitted=%d", durable, len(r.frames))
+	}
 	if r.stream != nil {
 		// The signed receipt is relayed before waiting for the Builder's Fin
 		// acknowledgement. Transfer this stream to that later finalization step.
@@ -706,6 +1003,7 @@ func (w *Worker) ensureFinDelivered(ctx context.Context, event chainclient.Assig
 }
 
 func (w *Worker) ensureOutputStreamStored(ctx context.Context, event chainclient.AssignmentFinalized, want outputCommit) error {
+	w.flushActiveRecorder(event.TaskID)
 	frames, err := w.cfg.Persistence.OutputStreamFrames(ctx, event.TaskID)
 	if err != nil {
 		return err

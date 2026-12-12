@@ -279,7 +279,7 @@ func (f *FakeService) Infer(ctx context.Context, req InferRequest) (InferRespons
 	if err != nil {
 		return InferResponse{}, err
 	}
-	generatedIDs, generatedLogprobs, values := fakeGeneratedTokens()
+	generatedIDs, _, values := fakeGeneratedTokens()
 	tokenIDs, err := EncodeTokenIDsArtifact(TokenIDs{Input: []uint32{1}, Generated: generatedIDs})
 	if err != nil {
 		return InferResponse{}, err
@@ -301,7 +301,7 @@ func (f *FakeService) Infer(ctx context.Context, req InferRequest) (InferRespons
 		frameIDs[i] = int(id)
 	}
 	if observer, ok := ctx.Value(inferStreamObserverKey{}).(InferStreamObserver); ok {
-		frame := InferStreamFrame{RequestID: req.RequestID, JobID: req.JobID, TaskID: req.TaskID, ModelID: req.ModelID, TextDelta: string(output), TokenIDs: frameIDs, TokenLogprobs: generatedLogprobs}
+		frame := InferStreamFrame{RequestID: req.RequestID, JobID: req.JobID, TaskID: req.TaskID, ModelID: req.ModelID, TextDelta: string(output), TokenIDs: frameIDs}
 		if observer.ObserveInferFrame(ctx, frame) == nil {
 			_ = observer.ObserveInferFrame(ctx, InferStreamFrame{RequestID: req.RequestID, JobID: req.JobID, TaskID: req.TaskID, ModelID: req.ModelID, Done: true, FinishReason: "stop"})
 		}

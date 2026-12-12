@@ -779,10 +779,12 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 			// The text is read off the accumulated sequence, not this chunk
 			// alone: committedTextStream holds back the most recent token until
 			// it is known not to be a trailing EOS, and any bytes that do not
-			// yet end a UTF-8 character. TokenIDs / logprobs stay per-frame.
-			// This is transient delivery, so an alignment error only stops the
-			// text -- the authoritative check runs over the full reassembled
-			// sequence in projectChatToCompletion, and fails the inference.
+			// yet end a UTF-8 character. Logprobs stay inside the local
+			// accumulator for verification material and are stripped from the
+			// downstream stream delta. This is transient delivery, so an
+			// alignment error only stops the text -- the authoritative check
+			// runs over the full reassembled sequence in projectChatToCompletion,
+			// and fails the inference.
 			textDelta := text.push(dst.TokenIDs, dst.Logprobs)
 			frame := InferStreamFrame{
 				RequestID:    ident.requestID,
@@ -792,9 +794,6 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 				TextDelta:    textDelta,
 				TokenIDs:     cc.TokenIDs,
 				FinishReason: cc.FinishReason,
-			}
-			if cc.Logprobs != nil {
-				frame.TokenLogprobs, frame.TopLogprobs = chatLogprobDeltas(cc.Logprobs)
 			}
 			if err := observer.ObserveInferFrame(ctx, frame); err != nil {
 				// Best-effort: a failed downstream must not fail the committed
@@ -936,19 +935,6 @@ func defaultChatRole(role string) string {
 		return "assistant"
 	}
 	return role
-}
-
-// chatLogprobDeltas projects a chunk's logprobs.content into the positional
-// (token_logprobs, top_logprobs) shape InferStreamFrame carries, matching what the
-// raw-text path emits.
-func chatLogprobDeltas(lp *chatRespLogprobs) ([]float64, []TopLogprobRow) {
-	tokenLogprobs := make([]float64, 0, len(lp.Content))
-	topLogprobs := make([]TopLogprobRow, 0, len(lp.Content))
-	for _, entry := range lp.Content {
-		tokenLogprobs = append(tokenLogprobs, entry.Logprob)
-		topLogprobs = append(topLogprobs, chatTopLogprobRow(entry.TopLogprobs))
-	}
-	return tokenLogprobs, topLogprobs
 }
 
 // chatTopLogprobRow carries chat's top_logprobs list in the engine's order (the

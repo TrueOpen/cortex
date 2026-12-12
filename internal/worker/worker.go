@@ -125,6 +125,12 @@ type Worker struct {
 	streamsMu sync.Mutex
 	streams   map[string]handedOverStream
 
+	// activeRecordersMu guards active in-process outputStreamRecorders keyed by
+	// taskID so a same-process resume or verification barrier flushes and stops
+	// any unclosed recorder before reading the frame journal.
+	activeRecordersMu sync.Mutex
+	activeRecorders   map[string]*outputStreamRecorder
+
 	receiptsMu sync.Mutex
 	receipts   map[string]ReceiptState
 
@@ -211,6 +217,13 @@ type Persistence interface {
 	// WorkerBundle reads a published Worker bundle back: the exact manifest
 	// bytes and its artifacts keyed by artifact id.
 	WorkerBundle(ctx context.Context, taskID string, kind nodewire.EvidenceKind) ([]byte, map[string][]byte, error)
+}
+
+// BatchEvidencePersistence is an optional extension implemented by persistence
+// backends that can commit multiple task-scoped evidence records in a single
+// durable batch (sharing one directory fsync and one index merge).
+type BatchEvidencePersistence interface {
+	WriteEvidenceBatch(context.Context, []EvidenceRecord) error
 }
 
 var ErrCheckpointNotFound = errors.New("worker checkpoint not found")
@@ -603,7 +616,7 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 		}
 	}
 	if savedErr != nil {
-		completed, err := json.Marshal(completedModelInference{RequestDigest: requestDigest, TaskHash: recorder.taskHash, Response: resp, FrameCount: uint64(recorder.frameCount()), Pending: append([]byte(nil), recorder.pending...), ObservedBytes: recorder.total})
+		completed, err := json.Marshal(recorder.snapshotCompletedInference(requestDigest, resp))
 		if err != nil {
 			return nil, nil, nil, outputDescriptor{}, err
 		}

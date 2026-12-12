@@ -1,0 +1,409 @@
+package modelservice
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/modelmanifest"
+	"github.com/TrueOpen/cortex/internal/nodewire"
+)
+
+func TestLocalServiceHTTPClientUsesConnectionPool(t *testing.T) {
+	svc := NewLocalService("http://127.0.0.1:8000", "pool-default", 16, 5*time.Second, time.Second)
+	transport, ok := svc.http.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("LocalService.http.Transport = %T, want *http.Transport", svc.http.Transport)
+	}
+	if transport.MaxIdleConnsPerHost < 128 || transport.MaxIdleConns < 256 || transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("pool config = MaxIdleConns:%d MaxIdleConnsPerHost:%d IdleConnTimeout:%s, want >=256 / >=128 / 90s",
+			transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout)
+	}
+
+	high := NewLocalService("http://127.0.0.1:8000", "pool-high", 128, 5*time.Second, time.Second)
+	highTr := high.http.Transport.(*http.Transport)
+	if highTr.MaxIdleConnsPerHost < 256 || highTr.MaxIdleConns < 256 {
+		t.Fatalf("high-concurrency pool = MaxIdleConns:%d MaxIdleConnsPerHost:%d, want >=256",
+			highTr.MaxIdleConns, highTr.MaxIdleConnsPerHost)
+	}
+
+	// Verify connection reuse across two waves of 32 concurrent requests: wave 2
+	// must reuse idle connections from wave 1 rather than churning past Go's
+	// default MaxIdleConnsPerHost=2.
+	const concurrency = 32
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	pooled := NewLocalService(srv.URL, "pool-live", concurrency, 5*time.Second, 5*time.Second)
+	runWave := func() {
+		ready := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, concurrency)
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-ready
+				var out map[string]string
+				if err := pooled.getJSON(context.Background(), "/health", &out); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		close(ready)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("wave request failed: %v", err)
+		}
+	}
+
+	runWave()
+	afterWave1 := newConns.Load()
+	for i := 0; i < 4; i++ {
+		runWave()
+	}
+	afterWave5 := newConns.Load()
+	// Across 5 waves * 32 requests = 160 total requests, a DefaultTransport pool
+	// (MaxIdleConnsPerHost=2) churns >120 TCP connections, whereas the pooled
+	// transport caps total TCP connections across all 5 waves to at most concurrency+2.
+	if afterWave5 > concurrency+2 {
+		t.Fatalf("TCP connections grew to %d across 5 waves of %d requests (wave1=%d); idle pool did not retain %d connections",
+			afterWave5, concurrency, afterWave1, concurrency)
+	}
+}
+
+type fixedTopKProfileResolver struct {
+	snapshot chainclient.CurrentProfileSnapshot
+}
+
+func (r fixedTopKProfileResolver) ResolveLocalProfile(context.Context, string, string) (chainclient.CurrentProfileSnapshot, error) {
+	return r.snapshot, nil
+}
+
+type fixedOutputDecodingSource struct {
+	eos []uint32
+}
+
+func (s fixedOutputDecodingSource) OutputDecoding(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.OutputDecoding, error) {
+	return modelmanifest.OutputDecoding{
+		Decoder:             "HF_TOKENIZERS_V1",
+		EOSTokenIDs:         s.eos,
+		RenderSpecialTokens: true,
+		StripTrailingEOS:    true,
+	}, nil
+}
+
+func topKProfileSnapshot(modelID string, topK uint32) chainclient.CurrentProfileSnapshot {
+	snap := chainclient.CurrentProfileSnapshot{
+		ModelID:        modelID,
+		ProfileVersion: chainclient.NewProfileVersion(1),
+		ManifestHash:   bytes.Repeat([]byte{0xab}, 32),
+		RuntimeClass:   "CAUSAL_LM_PREFILL_LOGPROBS_V1",
+		RequiredTopK:   topK,
+	}
+	snap.VerificationProfile.IncludeGeneratedSpecialTokens = true
+	m := &snap.VerificationProfile.Metrics
+	m.ComparedTopK = topK
+	m.CompareLogprobDiff = true
+	m.CompareRankDelta = true
+	m.CompareTopKJaccard = true
+	m.CompareUnionJS = true
+	snap.VerificationThresholds.PassMinFiniteCount = 1
+	return snap
+}
+
+func buildChatSSEPayload(numTokens, topK int) ([]byte, string) {
+	var sse bytes.Buffer
+	var expectedText strings.Builder
+	word := " token"
+	wordBytes := []int{32, 116, 111, 107, 101, 110}
+	for i := 0; i < numTokens; i++ {
+		tokID := 1000 + i
+		expectedText.WriteString(word)
+		top := make([]chatRespTopLogprob, 0, topK)
+		top = append(top, chatRespTopLogprob{Token: fmt.Sprintf("token_id:%d", tokID), Logprob: -0.123456})
+		for k := 1; k < topK; k++ {
+			top = append(top, chatRespTopLogprob{Token: fmt.Sprintf("token_id:%d", 50000+k), Logprob: -0.5 - float64(k)*0.25})
+		}
+		chunk := map[string]any{
+			"id":      "chatcmpl-bench",
+			"created": 1700000000,
+			"model":   "Qwen/Qwen3-8B",
+			"choices": []any{map[string]any{
+				"index":     0,
+				"delta":     map[string]any{"content": word},
+				"token_ids": []int{tokID},
+				"logprobs": map[string]any{
+					"content": []any{map[string]any{
+						"token":        fmt.Sprintf("token_id:%d", tokID),
+						"logprob":      -0.123456,
+						"bytes":        wordBytes,
+						"top_logprobs": top,
+					}},
+				},
+			}},
+		}
+		if i == 0 {
+			chunk["prompt_token_ids"] = []int{11, 22, 33}
+		}
+		raw, _ := json.Marshal(chunk)
+		sse.WriteString("data: ")
+		sse.Write(raw)
+		sse.WriteString("\n\n")
+	}
+	// Terminal EOS token (248046), stripped from delivered text, kept in token_ids/logprobs.
+	eosTop := make([]chatRespTopLogprob, 0, topK)
+	eosTop = append(eosTop, chatRespTopLogprob{Token: "token_id:248046", Logprob: -0.05})
+	for k := 1; k < topK; k++ {
+		eosTop = append(eosTop, chatRespTopLogprob{Token: fmt.Sprintf("token_id:%d", 50000+k), Logprob: -1.0 - float64(k)*0.25})
+	}
+	eosChunk := map[string]any{
+		"id":      "chatcmpl-bench",
+		"created": 1700000000,
+		"model":   "Qwen/Qwen3-8B",
+		"choices": []any{map[string]any{
+			"index":         0,
+			"delta":         map[string]any{"content": ""},
+			"finish_reason": "stop",
+			"token_ids":     []int{248046},
+			"logprobs": map[string]any{
+				"content": []any{map[string]any{
+					"token":        "token_id:248046",
+					"logprob":      -0.05,
+					"bytes":        []int{60, 124, 105, 109, 95, 101, 110, 100, 124, 62},
+					"top_logprobs": eosTop,
+				}},
+			},
+		}},
+	}
+	rawEOS, _ := json.Marshal(eosChunk)
+	sse.WriteString("data: ")
+	sse.Write(rawEOS)
+	sse.WriteString("\n\n")
+
+	usageChunk := map[string]any{
+		"id":      "chatcmpl-bench",
+		"created": 1700000000,
+		"model":   "Qwen/Qwen3-8B",
+		"choices": []any{},
+		"usage":   map[string]any{"prompt_tokens": 3, "completion_tokens": numTokens + 1, "total_tokens": numTokens + 4},
+	}
+	rawUsage, _ := json.Marshal(usageChunk)
+	sse.WriteString("data: ")
+	sse.Write(rawUsage)
+	sse.WriteString("\n\ndata: [DONE]\n\n")
+	return sse.Bytes(), expectedText.String()
+}
+
+func TestLocalServiceRequestsTopKFromChainProfileAndStripsLogprobsDownstream(t *testing.T) {
+	// Ensure InferStreamFrame carries no logprob fields at the Go type boundary.
+	ft := reflect.TypeOf(InferStreamFrame{})
+	for i := 0; i < ft.NumField(); i++ {
+		name := strings.ToLower(ft.Field(i).Name)
+		if strings.Contains(name, "logprob") {
+			t.Fatalf("InferStreamFrame still exposes logprob field %q to downstream observers", ft.Field(i).Name)
+		}
+	}
+
+	for _, topK := range []int{5, 20} {
+		t.Run(fmt.Sprintf("top_k_%d", topK), func(t *testing.T) {
+			ssePayload, wantText := buildChatSSEPayload(8, topK)
+			var seenTopLogprobs atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":[{"id":"Qwen/Qwen3-8B"}]}`))
+				case "/v1/chat/completions":
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode engine request: %v", err)
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					if body["logprobs"] != true {
+						t.Errorf("engine request logprobs = %v, want true", body["logprobs"])
+					}
+					if gotK, ok := body["top_logprobs"].(float64); !ok || int(gotK) != topK {
+						t.Errorf("engine request top_logprobs = %v, want %d", body["top_logprobs"], topK)
+					} else {
+						seenTopLogprobs.Store(int32(gotK))
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write(ssePayload)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			modelID := testQwenModelID()
+			svc := newBoundLocalService(srv.URL, "local-svc", 8, 5*time.Second, time.Second)
+			svc.SetProfileResolver(fixedTopKProfileResolver{snapshot: topKProfileSnapshot(modelID, uint32(topK))})
+			svc.SetOutputDecodingSource(fixedOutputDecodingSource{eos: []uint32{248046}})
+
+			obs := &recordingObserver{}
+			ctx := WithInferStreamObserver(context.Background(), obs)
+
+			gen := &nodewire.GenerationContext{
+				ModelID:            modelID,
+				ProfileVersion:     1,
+				TaskType:           2,
+				OutputBudgetBucket: 1,
+				Params: nodewire.GenerationParamsV1{
+					SchemaVersion:     1,
+					MaxOutputTokens:   32,
+					MaxOutputDuration: 5000,
+					DecodingParams: nodewire.DecodingParamsV1{
+						SamplingEnabled:      true,
+						TemperatureMilli:     700,
+						TopPPPM:              950000,
+						Seed:                 42,
+						RepetitionPenaltyPPM: 1000000,
+					},
+				},
+			}
+			genDigest, err := gen.Digest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := svc.Infer(ctx, InferRequest{
+				RequestID:              "strip-req",
+				JobID:                  "strip-job",
+				TaskID:                 "strip-task",
+				ModelID:                modelID,
+				ProfileVersion:         "1",
+				Capability:             CapabilityLLMTextV1,
+				Input:                  []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+				Generation:             gen,
+				GenerationParamsDigest: genDigest[:],
+			})
+			if err != nil {
+				t.Fatalf("Infer() error = %v", err)
+			}
+			if int(seenTopLogprobs.Load()) != topK {
+				t.Fatalf("engine saw top_logprobs=%d, want %d", seenTopLogprobs.Load(), topK)
+			}
+
+			var streamed strings.Builder
+			for _, f := range obs.frames {
+				if strings.Contains(f.TextDelta, "logprobs") || strings.Contains(f.TextDelta, "token_id:") {
+					t.Fatalf("downstream TextDelta leaked logprobs metadata: %q", f.TextDelta)
+				}
+				streamed.WriteString(f.TextDelta)
+			}
+			if streamed.String() != wantText {
+				t.Fatalf("downstream streamed text = %q, want %q", streamed.String(), wantText)
+			}
+
+			outArt, err := svc.FetchArtifact(context.Background(), FetchArtifactRequest{Ref: resp.OutputRef})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(outArt.Data) != wantText {
+				t.Fatalf("committed output = %q, want %q", outArt.Data, wantText)
+			}
+
+			// Local verification evidence MUST still hold every token's own logprob + top-k list.
+			pvArt, err := svc.FetchArtifact(context.Background(), FetchArtifactRequest{Ref: resp.PositionValuesRef})
+			if err != nil {
+				t.Fatal(err)
+			}
+			values, err := DecodePositionValuesArtifact(pvArt.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(values) != 9 { // 8 content tokens + 1 EOS token
+				t.Fatalf("position values len = %d, want 9", len(values))
+			}
+			for pos, v := range values {
+				if v.Missing || len(v.TopK) != topK {
+					t.Fatalf("position %d value = %+v, want non-missing with %d top-k entries", pos, v, topK)
+				}
+			}
+
+			upstreamPerTok := len(ssePayload) / 9
+			downstreamPerTok := len(wantText) / 8
+			t.Logf("top_k=%d: upstream SSE = %d B/tok, downstream stripped text = %d B/tok (saved %d B/tok)",
+				topK, upstreamPerTok, downstreamPerTok, upstreamPerTok-downstreamPerTok)
+		})
+	}
+}
+
+type noopStreamObserver struct{}
+
+func (noopStreamObserver) ObserveInferFrame(context.Context, InferStreamFrame) error { return nil }
+
+func benchmarkChatStreamLogprobParseAndStrip(b *testing.B, topK int) {
+	const numTokens = 128
+	ssePayload, _ := buildChatSSEPayload(numTokens, topK)
+	svc := NewLocalService("http://127.0.0.1:8000", "bench-svc", 16, time.Minute, time.Second)
+	decoding := modelmanifest.OutputDecoding{
+		Decoder:             "HF_TOKENIZERS_V1",
+		EOSTokenIDs:         []uint32{248046},
+		RenderSpecialTokens: true,
+		StripTrailingEOS:    true,
+	}
+	profile := defaultQwenSingleSampleProfile(testQwenModelID(), "1", "Qwen/Qwen3-8B")
+	profile.RequiredTopK = topK
+	profile.Sampling.Logprobs = topK
+	profile.Verification.ComparedTopK = topK
+	profile.OutputDecoding = decoding
+
+	ctx := WithInferStreamObserver(context.Background(), noopStreamObserver{})
+	ident := inferStreamIdentity{requestID: "req", jobID: "job", taskID: "task", modelID: profile.ModelID}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(ssePayload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var chatResp chatCompletionResponse
+		if err := svc.reassembleChatStream(ctx, bytes.NewReader(ssePayload), &chatResp, ident, time.Time{}, decoding); err != nil {
+			b.Fatal(err)
+		}
+		projected, err := projectChatToCompletion(chatResp, decoding)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Include local top-k PositionValue extraction so the benchmark covers the
+		// full parse + extract verification commitment + strip downstream delta path.
+		choice := projected.Choices[0]
+		for pos, id := range choice.TokenIDs {
+			if _, err := completionTopK(pos, uint32(id), choice.Logprobs.TopLogprobs[pos], topK); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(numTokens+1)/1000.0, "us/token")
+	b.ReportMetric(float64(len(ssePayload))/float64(numTokens+1), "sse_B/token")
+}
+
+func BenchmarkChatStreamLogprobParseAndStrip_Top5(b *testing.B) {
+	benchmarkChatStreamLogprobParseAndStrip(b, 5)
+}
+
+func BenchmarkChatStreamLogprobParseAndStrip_Top20(b *testing.B) {
+	benchmarkChatStreamLogprobParseAndStrip(b, 20)
+}

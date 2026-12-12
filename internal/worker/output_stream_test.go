@@ -200,18 +200,9 @@ func TestWorkerStreamsPersistedSignedPrefixBeforeGenerationCompletes(t *testing.
 	data := &observedTaskData{recordingTaskData: h.taskData}
 	h.worker.cfg.TaskData = data
 	var firstSent sync.Once
+	var sentChunks []builderclient.OutputChunk
 	data.onSend = func(chunk builderclient.OutputChunk) error {
-		stored, err := h.persistence.ReadArtifact(context.Background(), event.TaskID, OutputStreamFrameKind(chunk.Seq))
-		if err != nil {
-			return fmt.Errorf("sent frame before persistence: %w", err)
-		}
-		var durable builderclient.OutputChunk
-		if err := json.Unmarshal(stored, &durable); err != nil {
-			return err
-		}
-		if !reflect.DeepEqual(durable, chunk) {
-			return errors.New("sent frame differs from durable bytes")
-		}
+		sentChunks = append(sentChunks, cloneOutputChunk(chunk))
 		facts := workerTestServedTaskFacts(event.TaskID)
 		digest, err := nodewire.OutputChunkSigningDigest("chain-A", facts.AcceptedTaskHash, h.worker.cfg.DispatchTicketHash[:], chunk.Seq, chunk.MMRRoot[:])
 		if err != nil {
@@ -225,6 +216,24 @@ func TestWorkerStreamsPersistedSignedPrefixBeforeGenerationCompletes(t *testing.
 				return errors.New("first signed frame arrived after generation completed")
 			}
 			firstSent.Do(func() { close(prefixSent) })
+		}
+		return nil
+	}
+	data.onFinish = func() error {
+		// Crash-safety barrier invariant: every sent frame must be flushed and
+		// durable in Persistence before Fin (and before SubmitInferReceipt).
+		for _, chunk := range sentChunks {
+			stored, err := h.persistence.ReadArtifact(context.Background(), event.TaskID, OutputStreamFrameKind(chunk.Seq))
+			if err != nil {
+				return fmt.Errorf("frame %d not durable before Fin: %w", chunk.Seq, err)
+			}
+			var durable builderclient.OutputChunk
+			if err := json.Unmarshal(stored, &durable); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(durable, chunk) {
+				return errors.New("sent frame differs from durable bytes at Fin barrier")
+			}
 		}
 		return nil
 	}
@@ -677,5 +686,118 @@ func TestWorkerCompletesGenerationAfterDeferredFrameFailureAndResumesSuffix(t *t
 				t.Fatal("recovery regenerated or changed signed output")
 			}
 		})
+	}
+}
+
+// TestWorkerStreamsBeforeDiskFlushAndBlocksReceiptUntilFlushCompletes proves
+// both halves of D4.2:
+//  1.SendChunk fires on the live stream immediately without waiting for slow
+//    disk persistence (WriteEvidence blocked on persistGate);
+//  2.Neither Fin nor SubmitInferReceipt can proceed until the background
+//    batch-persistence worker finishes flushing every frame to storage.
+func TestWorkerStreamsBeforeDiskFlushAndBlocksReceiptUntilFlushCompletes(t *testing.T) {
+	const servedModel = "test/async-persist"
+	modelID := codec.HashBytes([]byte("huggingface:" + servedModel)).String()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": servedModel}}})
+			return
+		}
+		if request.URL.Path != "/v1/completions" {
+			http.NotFound(w, request)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for idx, part := range []string{"first-frame-text", "second-frame-text-that-is-32-b!!"} {
+			var finish any
+			if idx == 1 {
+				finish = "stop"
+			}
+			payload, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+				"text": part, "finish_reason": finish, "prompt_token_ids": []int{42}, "token_ids": []int{idx + 7},
+				"logprobs": map[string]any{"token_logprobs": []float64{-0.25}, "top_logprobs": []modelservice.TopLogprobRow{engineTopLogprobs(idx+7, -0.25)}},
+			}}})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			w.(http.Flusher).Flush()
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	h, _, _ := generationBoundHarness(t, 8, modelID)
+	enableEvidenceSchema(&h)
+	event := finalizedTask()
+	event.ModelID = modelID
+	h.snapshotReader.seedFrom(event)
+	service := modelservice.NewLocalService(server.URL, "async-persist", 1, 5*time.Second, time.Second)
+	if err := service.BindModel(modelID, modelservice.LocalModelProvider, servedModel); err != nil {
+		t.Fatal(err)
+	}
+	service.SetStreamInference(true)
+	h.worker.cfg.Model, h.worker.cfg.ModelServiceID = service, "async-persist"
+
+	persistEntered := make(chan struct{})
+	var persistOnce sync.Once
+	persistRelease := make(chan struct{})
+	h.persistence.evidenceWriteError = func(record EvidenceRecord) error {
+		if strings.HasPrefix(record.Kind, OutputStreamFramePrefix) {
+			persistOnce.Do(func() { close(persistEntered) })
+			<-persistRelease
+		}
+		return nil
+	}
+
+	data := &observedTaskData{recordingTaskData: h.taskData}
+	h.worker.cfg.TaskData = data
+	bothFramesSent := make(chan struct{})
+	var sentCount atomic.Int32
+	var finReached atomic.Bool
+	data.onSend = func(chunk builderclient.OutputChunk) error {
+		if sentCount.Add(1) == 2 {
+			close(bothFramesSent)
+		}
+		return nil
+	}
+	data.onFinish = func() error {
+		finReached.Store(true)
+		frames, err := h.persistence.OutputStreamFrames(context.Background(), event.TaskID)
+		if err != nil || len(frames) != 2 {
+			return fmt.Errorf("Fin reached before all 2 frames flushed: len=%d err=%v", len(frames), err)
+		}
+		return nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.worker.HandleAssignmentFinalized(context.Background(), event)
+		done <- err
+	}()
+
+	// Both frames must stream out to the Builder while disk persistence is still blocked.
+	select {
+	case <-bothFramesSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SendChunk blocked waiting for disk persistence")
+	}
+	select {
+	case <-persistEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background persistence worker never started")
+	}
+	if finReached.Load() || len(h.taskData.relays) != 0 {
+		t.Fatal("Fin or InferReceipt proceeded before background frame persistence flushed")
+	}
+
+	close(persistRelease)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("HandleAssignmentFinalized = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("HandleAssignmentFinalized did not complete after releasing persistence gate")
+	}
+	if !finReached.Load() || len(h.taskData.relays) != 1 {
+		t.Fatalf("finReached=%v relays=%d, want Fin and 1 relayed receipt after flush", finReached.Load(), len(h.taskData.relays))
 	}
 }

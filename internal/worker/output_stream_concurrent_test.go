@@ -101,17 +101,11 @@ func TestFramesSignedBeforeTheStreamOpensAreSentInOrderOnce(t *testing.T) {
 	if len(recorder.frames) != 2 {
 		t.Fatalf("frames = %d, want two signed while the stream was opening", len(recorder.frames))
 	}
-	journaled := 0
-	for _, record := range h.persistence.evidence {
-		if strings.HasPrefix(record.Kind, OutputStreamFramePrefix) {
-			journaled++
-		}
-	}
-	if journaled != 2 {
-		t.Fatalf("journaled frames = %d, want both frames durable before any transport", journaled)
-	}
 	if sent := gated.sentSeqs(); len(sent) != 0 {
 		t.Fatalf("frames sent before the stream opened: %v", sent)
+	}
+	if durable, err := recorder.flushPersistence(); err != nil || durable != 2 {
+		t.Fatalf("durable frames = %d, err = %v; want both frames persisted by background worker", durable, err)
 	}
 
 	close(gated.release)
