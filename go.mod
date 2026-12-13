@@ -6,6 +6,7 @@ require (
 	connectrpc.com/connect v1.18.1
 	github.com/TrueOpen/wire v0.6.4-0.20261211185143-65c35ca07e2e
 	github.com/cockroachdb/pebble/v2 v2.1.6
+	github.com/cosmos/btcutil v1.0.5
 	github.com/cosmos/gogoproto v1.4.12
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/google/go-cmp v0.7.0
@@ -46,7 +47,6 @@ require (
 )
 
 require (
-	github.com/cosmos/btcutil v1.0.5 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.18.5 // indirect
 	github.com/oasisprotocol/curve25519-voi v0.0.0-20230904125328-1f23a7beb09a // indirect
