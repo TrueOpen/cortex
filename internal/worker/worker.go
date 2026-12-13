@@ -578,6 +578,11 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 			RequireAnchorCommit: builderclient.ProfileRequiresAnchorOpening(w.cfg.ProfileEvidenceRequirements),
 			ChainID:             w.cfg.ChainID,
 		})
+		// The started marker was written beside the request. The engine has
+		// answered, so nothing is gained by leaving that write in flight: from
+		// here on this goroutine uses the persistence again, and it does so
+		// one writer at a time.
+		recorder.awaitStartMarker()
 	}
 	if err != nil {
 		_ = w.persistModelServiceJob(ctx, jobID, event.TaskID, "failed", "infer")

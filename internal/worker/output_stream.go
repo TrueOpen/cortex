@@ -511,6 +511,18 @@ func (r *outputStreamRecorder) beginStartMarker(ctx context.Context, attempt uin
 	return nil
 }
 
+// awaitStartMarker waits for the started-marker write to finish, whatever its
+// outcome. The marker write is the one persistence call that runs beside the
+// attempt's own goroutine; the attempt waits for it here before it touches the
+// persistence again, so a Persistence implementation sees this attempt's
+// non-frame writes one at a time, as it did before the write was made
+// concurrent.
+func (r *outputStreamRecorder) awaitStartMarker() {
+	if r.startDone != nil {
+		<-r.startDone
+	}
+}
+
 // beginFrameSigning must be called before every frame signature is requested,
 // and paired with endFrameSigning. It holds the first signature until the
 // started marker is durable, and refuses outright when the marker write failed
