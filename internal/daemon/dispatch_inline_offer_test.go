@@ -425,3 +425,31 @@ func TestDispatchPlaneE2ERevokeOfAnInlineAcceptCancelsTheRunningInference(t *tes
 		return err == nil && len(held) == 0
 	})
 }
+
+// D8: the answer's writes are committed without a WAL sync each and synced
+// once before the accept leaves the process: at the flush nothing deferred is
+// pending, and after the Handler returns (offer with or without inline input,
+// accept or reject) nothing is pending either.
+func TestOfferAnswerWritesAreDurableBeforeTheAcceptIsSent(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 2, inlineOn)
+	var pendingAtFlush []bool
+	x.a.onFlush = func() { pendingAtFlush = append(pendingAtFlush, x.st.SyncPending()) }
+	if err := x.d.HandleOffer(ctx, hrBuilderA, inlineOffer(x)); err != nil {
+		t.Fatalf("HandleOffer inline: %v", err)
+	}
+	if len(pendingAtFlush) == 0 {
+		t.Fatal("the accept was never flushed")
+	}
+	for i, pending := range pendingAtFlush {
+		if pending {
+			t.Fatalf("flush %d ran with deferred dispatch writes not yet synced", i)
+		}
+	}
+	if x.st.SyncPending() {
+		t.Fatal("deferred dispatch writes still unsynced after HandleOffer returned")
+	}
+	if rec := x.record(t); rec.State != layout.DispatchAccepted || rec.AcceptSeq == 0 {
+		t.Fatalf("record = %+v, want an accepted, enqueued answer", rec)
+	}
+}

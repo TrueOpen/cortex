@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"sync"
@@ -77,6 +78,24 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		return err
 	}
 	defer d.unlock()
+	// The answer's local writes (W1 offer, supersede, lease, signed answer,
+	// outbox entry) are committed without a WAL sync each and made durable by
+	// one sync right before the answer can leave the process: before an accept
+	// is flushed onto the stream (flushDurable) and, for everything else the
+	// session sends after this Handler returns, here at return -- before the
+	// work lock is released, so neither the sweep nor a redelivery acts on a
+	// record that is not durable yet. A crash before that sync leaves a prefix
+	// of these writes, i.e. a state the per-write syncs could also have left;
+	// see store.WithDeferredSync. Only the writes of this Handler and of what it
+	// calls synchronously are deferred; the input commit (commitVerifiedInput)
+	// and the diffusion input check keep their own synced writes.
+	base := ctx
+	ctx = store.WithDeferredSync(ctx)
+	defer func() {
+		if err := d.cfg.Store.SyncWAL(base); err != nil {
+			d.cfg.Logger.Error("dispatch offer: WAL sync before release failed", "ticket", ticket.String(), "err", err)
+		}
+	}()
 	if dropErr != nil {
 		return d.drop(ctx, builder, ticket, dropErr)
 	}
@@ -191,8 +210,12 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	if ev.diffusion != "" {
 		// The input is read and checked first; the answer follows the check
-		// (offerInputCheck), the lease held meanwhile.
-		if started, err := d.startOfferInputCheck(ctx, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
+		// (offerInputCheck), the lease held meanwhile. It runs on its own and
+		// keeps synced writes: the deferred writes so far are synced first.
+		if err := d.cfg.Store.SyncWAL(base); err != nil {
+			return builderclient.Retryable(fmt.Errorf("sync dispatch writes: %w", err))
+		}
+		if started, err := d.startOfferInputCheck(base, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
 			return err
 		}
 	}
@@ -730,7 +753,9 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			// The accept of an inline offer goes onto the stream now, ahead of
 			// the writes below and of the input commit: the Builder's accept
 			// window is running, and nothing local is worth a late accept.
-			enq.Flush(ctx, seq)
+			if err := d.flushDurable(ctx, enq, rec.TicketHash, seq); err != nil {
+				return err
+			}
 		}
 		if rec, err = layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 			r.AcceptSeq, r.AcceptEnqueuing = seq, false
@@ -748,7 +773,10 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			// otherwise this node would compute an order whose Builder never
 			// took the accept.
 			if !inline || d.acceptOnTheWire(ctx, enq, rec, deadline) {
-				err := d.commitVerifiedInput(ctx, rec, input)
+				// The input commit keeps its own synced writes (evidence files,
+				// the assignment the runner starts from); the first of them also
+				// makes any deferred write before it durable.
+				err := d.commitVerifiedInput(store.WithoutDeferredSync(ctx), rec, input)
 				if err == nil {
 					return nil
 				}
@@ -758,6 +786,26 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 		// W5: the first input request rides right behind the accept and
 		// expires with it, so it never goes out without the accept.
 		return d.requestInput(ctx, enq, rec, deadline)
+	}
+	return nil
+}
+
+// flushDurable makes this Handler's deferred writes durable (one WAL sync) and
+// then writes the outbox up to seq onto the stream. Nothing may reach the
+// stream before the sync: the accept it carries is only answerable after a
+// crash if its record survived.
+func (d *Dispatcher) flushDurable(ctx context.Context, enq DispatchEnqueuer, ticket layout.StoredHash, seq uint64) error {
+	if err := d.cfg.Store.SyncWAL(ctx); err != nil {
+		return builderclient.Retryable(fmt.Errorf("sync dispatch writes before sending: %w", err))
+	}
+	written := enq.Flush(ctx, seq)
+	if d.cfg.Logger.Enabled(ctx, slog.LevelDebug) {
+		d.mu.Lock()
+		received, deadline := d.received[ticket], d.deadline[ticket]
+		d.mu.Unlock()
+		now := d.cfg.Now()
+		d.cfg.Logger.Debug("dispatch accept flushed", "ticket", ticket.String(), "written", written,
+			"since_received_ms", now.Sub(received).Milliseconds(), "left_ms", deadline.Sub(now).Milliseconds())
 	}
 	return nil
 }
@@ -772,6 +820,11 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 // received the accept too late answers it with a revoke (HandleRevoke), which
 // stops an inference started here and returns the lease.
 func (d *Dispatcher) acceptOnTheWire(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, deadline time.Time) bool {
+	if err := d.cfg.Store.SyncWAL(ctx); err != nil {
+		d.cfg.Logger.Warn("inline input not used: the dispatch writes could not be synced before the accept is sent",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String(), "err", err)
+		return false
+	}
 	if !enq.Flush(ctx, rec.AcceptSeq) {
 		d.cfg.Logger.Info("inline input not used: the accept is not on the stream; the input is requested after it",
 			"builder", rec.Builder, "ticket", rec.TicketHash.String())

@@ -38,6 +38,9 @@ type Store struct {
 	readOnly     bool
 	path         string
 	artifactLock sync.Mutex
+	// unsynced: a write under WithDeferredSync committed since the WAL was
+	// last synced (guarded by mu). SyncWAL is a no-op while it is false.
+	unsynced bool
 }
 
 type InferTask struct {
@@ -452,10 +455,11 @@ func (s *Store) put(ctx context.Context, key, value []byte, label string) error 
 	if s.closed {
 		return ErrClosed
 	}
-	err := s.db.Set(key, value, pebble.Sync)
+	err := s.db.Set(key, value, s.writeOptionsLocked(ctx))
 	if err != nil {
 		return fmt.Errorf("put %s: %w", label, err)
 	}
+	s.syncedLocked(ctx)
 	return nil
 }
 
@@ -468,10 +472,11 @@ func (s *Store) delete(ctx context.Context, key []byte, label string) error {
 	if s.closed {
 		return ErrClosed
 	}
-	err := s.db.Delete(key, pebble.Sync)
+	err := s.db.Delete(key, s.writeOptionsLocked(ctx))
 	if err != nil {
 		return fmt.Errorf("delete %s: %w", label, err)
 	}
+	s.syncedLocked(ctx)
 	return nil
 }
 
@@ -594,9 +599,97 @@ func (s *Store) ApplyBatch(ctx context.Context, fn func(*Batch) error) error {
 	if err := fn(b); err != nil {
 		return err
 	}
-	if err := b.batch.Commit(pebble.Sync); err != nil {
+	if err := b.batch.Commit(s.writeOptionsLocked(ctx)); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
 	}
+	s.syncedLocked(ctx)
+	return nil
+}
+
+// deferredSyncKey marks a context whose writes may skip their own WAL sync.
+type deferredSyncKey struct{}
+
+// WithDeferredSync returns a context under which put, delete and ApplyBatch
+// commit without syncing the WAL (pebble.NoSync); everything else about them is
+// unchanged (the Store lock, atomicity, read-your-writes, visibility). Such a
+// write is durable only once a later synced write, or SyncWAL, has returned:
+// Pebble's WAL is one append-only log, so syncing it makes every record before
+// it durable too, and a crash leaves a prefix of the writes, never a later
+// write without an earlier one.
+//
+// It is for a sequence of writes made by one owner before one external effect
+// (a frame sent, a signature handed out): the owner calls SyncWAL right before
+// that effect, so what a crash can leave is exactly a state the fully synced
+// sequence could also have left -- a crash between two of its writes -- and
+// the peer never sees an effect whose cause was not durable. The owner must
+// not let anything else act on the not-yet-durable state in the meantime
+// without its own synced write (which then makes it durable as well).
+func WithDeferredSync(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredSyncKey{}, true)
+}
+
+// WithoutDeferredSync undoes WithDeferredSync for the writes made under the
+// returned context.
+func WithoutDeferredSync(ctx context.Context) context.Context {
+	if !syncDeferred(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, deferredSyncKey{}, false)
+}
+
+func syncDeferred(ctx context.Context) bool {
+	v, _ := ctx.Value(deferredSyncKey{}).(bool)
+	return v
+}
+
+// writeOptionsLocked picks the write's sync mode. A deferred write marks the
+// WAL unsynced before it is committed (a failed commit then only costs one
+// extra sync); a synced write clears the mark once it has committed
+// (syncedLocked), since syncing the WAL makes every earlier record durable.
+// Caller holds mu.
+func (s *Store) writeOptionsLocked(ctx context.Context) *pebble.WriteOptions {
+	if syncDeferred(ctx) {
+		s.unsynced = true
+		return pebble.NoSync
+	}
+	return pebble.Sync
+}
+
+// syncedLocked records that a write made under ctx committed. Caller holds mu.
+func (s *Store) syncedLocked(ctx context.Context) {
+	if !syncDeferred(ctx) {
+		s.unsynced = false
+	}
+}
+
+// SyncPending reports whether a write under WithDeferredSync is not yet known
+// to be durable (diagnostics and tests).
+func (s *Store) SyncPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsynced
+}
+
+// SyncWAL makes every write committed so far durable (one WAL sync). It is
+// the barrier a WithDeferredSync owner places before its external effect.
+func (s *Store) SyncWAL(ctx context.Context) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if !s.unsynced {
+		return nil
+	}
+	// LogData appends a log-only record (no key is written) and, with Sync,
+	// syncs the WAL up to and including it.
+	if err := s.db.LogData(nil, pebble.Sync); err != nil {
+		return fmt.Errorf("sync wal: %w", err)
+	}
+	s.unsynced = false
 	return nil
 }
 
