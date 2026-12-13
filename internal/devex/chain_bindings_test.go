@@ -152,7 +152,7 @@ func TestVendoredChainBindingsKeepImportsLocalised(t *testing.T) {
 // when the wire release carrying C1/C2/C4 is tagged: regenerate every binding
 // from that release, delete wire-c4-candidate.binpb, the -c4-candidate mode of
 // wiregen and these two tests.
-const c4CandidateDescriptorSHA256 = "b4899712df87f9822733d53a28b39b4cda70f84a60a1eaa8f32649a04026d836"
+const c4CandidateDescriptorSHA256 = "717d017f4d882d2bbe63b59873f5656971e5cb7182fc14f101d6cd4268da7919"
 
 var c4CandidateFiles = []string{
 	"cortex/v1/audit_key.proto",

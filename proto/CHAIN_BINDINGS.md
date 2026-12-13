@@ -448,10 +448,12 @@ read-only `task.v1.Query/V1AuditMaterial` and `V1DrawHeightSeed` with
 Worker-to-Builder `nexus.v1.AuditMaterialService` and the Builder-to-Worker
 `cortex.v1.AuditKeyService`. They come from the unreleased candidate
 descriptor `proto/testdata/wire-c4-candidate.binpb` (SHA-256
-`b4899712df87f9822733d53a28b39b4cda70f84a60a1eaa8f32649a04026d836`,
-`buf build` v1.71.0 of TrueOpen/wire `feat/v1-C4-materials` at `35c05e5`,
-which is the C4 contract `00e0a6b` merged with the D3 integration wire
-`fd1972f`). `go.mod` points `replace github.com/TrueOpen/wire` at the sibling
+`717d017f4d882d2bbe63b59873f5656971e5cb7182fc14f101d6cd4268da7919`,
+`buf build` v1.71.0 of TrueOpen/wire `feat/v1-C4-materials` at `c2a4e2b`:
+the C4 contract `00e0a6b` merged with the D3 integration wire `fd1972f`
+(`35c05e5`), plus the additive C4 `VerificationParamsV1` fields 106/107). The
+six generated files are byte-for-byte what `35c05e5` (`b4899712…`) produced.
+`go.mod` points `replace github.com/TrueOpen/wire` at the sibling
 `../v1-C4-wire` checkout for the same reason (`wire/auditmaterial`).
 
 `go run ./scripts/wiregen -c4-candidate -out <empty dir>` regenerates exactly
