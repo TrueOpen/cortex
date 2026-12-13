@@ -89,14 +89,19 @@ func (c auditMaterialChain) TaskBuilders(ctx context.Context, taskID [32]byte) (
 	return c.keeper.SelectedTaskBuilders(ctx, hex.EncodeToString(taskID[:]))
 }
 
-// auditMaterialSource builds the bundle of a text/ASR task from what the
-// Worker kept: the order input (task-input), the delivered output
-// (worker-output) and the published Worker evidence bundles. A profile that
-// requires WORKER_ANCHOR_OPENING (diffusion, MM7 step samples) is refused:
-// its output and step-sample layout are not sourced here yet.
+// auditMaterialSource builds the bundle of a task from what the Worker kept.
+// A text task: the order input (task-input), the delivered output
+// (worker-output) and the published Worker token and value evidence bundles.
+// An image, video or speech generation task (diffusion set, a record of the
+// DiffusionWorker): the order input, the delivered file and the opening
+// (AuditMaterialOpeningName). A text profile that requires
+// WORKER_ANCHOR_OPENING, and the ADR-0047 (MM7) diffusion entries, are
+// refused with ErrUnsupportedProfile: their material is not sourced here yet,
+// and their models are not registered as V1-audit capable.
 type auditMaterialSource struct {
-	evidence *evidence.Store
-	store    *store.Store
+	evidence  *evidence.Store
+	store     *store.Store
+	diffusion *DiffusionWorker
 }
 
 // Evidence file names inside the bundle: per Worker bundle kind (token,
@@ -106,11 +111,34 @@ type auditMaterialSource struct {
 func evidenceFileName(kind, artifactID string) string { return "evidence-" + kind + "-" + artifactID }
 
 func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) (auditmaterial.Bundle, error) {
-	taskHash, rec, ok, err := findInferRecord(ctx, s.store, task.TaskID)
+	taskHash, rec, haveRecord, err := findInferRecord(ctx, s.store, task.TaskID)
 	if err != nil {
 		return auditmaterial.Bundle{}, err
 	}
-	if !ok {
+	if s.diffusion != nil {
+		input, file, opening, found, err := s.diffusion.auditMaterialFiles(ctx, hex.EncodeToString(task.TaskID[:]))
+		if err != nil {
+			return auditmaterial.Bundle{}, err
+		}
+		if found {
+			if haveRecord {
+				// The local records the receipt was built from must agree.
+				if tr, err := layout.GetTaskRecord(ctx, s.store, taskHash); err == nil && !tr.AcceptedInputHash.IsZero() &&
+					codec.HashBytes(input) != codec.Hash(tr.AcceptedInputHash) {
+					return auditmaterial.Bundle{}, fmt.Errorf("kept task input does not hash to the accepted input hash")
+				}
+				if !rec.OutputDigest.IsZero() && codec.HashBytes(file) != codec.Hash(rec.OutputDigest) {
+					return auditmaterial.Bundle{}, fmt.Errorf("kept file does not hash to the recorded output digest")
+				}
+			}
+			return auditmaterial.Bundle{Files: []auditmaterial.File{
+				{Name: auditmaterial.InputName, Data: input},
+				{Name: auditmaterial.OutputName, Data: file},
+				{Name: AuditMaterialOpeningName, Data: opening},
+			}}, nil
+		}
+	}
+	if !haveRecord {
 		return auditmaterial.Bundle{}, fmt.Errorf("no local infer record for task %x", task.TaskID)
 	}
 	tr, err := layout.GetTaskRecord(ctx, s.store, taskHash)
@@ -122,7 +150,7 @@ func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) 
 		scope = codec.Hash(taskHash)
 	}
 	if _, _, err := s.evidence.ReadBundleManifest(evidence.WorkerAnchorBundle(scope)); err == nil {
-		return auditmaterial.Bundle{}, auditmat.ErrUnsupportedProfile
+		return auditmaterial.Bundle{}, fmt.Errorf("%w: text profile with the anchor opening", auditmat.ErrUnsupportedProfile)
 	}
 	input, err := s.evidence.ReadTaskKind(ctx, codec.Hash(taskHash), string(layout.ArtifactTaskInput))
 	if err != nil {
@@ -172,12 +200,18 @@ type manifestArtifact struct {
 	size   int64
 }
 
+// findInferRecord finds the local infer record of a task through the task-id
+// index, falling back to a scan of the records (read once per task and phase,
+// when its material is prepared, never per poll).
 func findInferRecord(ctx context.Context, st *store.Store, taskID [32]byte) (layout.StoredHash, layout.InferRecord, bool, error) {
+	want := hex.EncodeToString(taskID[:])
+	if h, rec, err := layout.FindInferRecordByTaskID(ctx, st, want); err == nil && !h.IsZero() && strings.EqualFold(rec.TaskID, want) {
+		return h, rec, true, nil
+	}
 	hashes, records, err := layout.ListInferRecords(ctx, st)
 	if err != nil {
 		return layout.StoredHash{}, layout.InferRecord{}, false, err
 	}
-	want := hex.EncodeToString(taskID[:])
 	for i, rec := range records {
 		if strings.EqualFold(rec.TaskID, want) && !hashes[i].IsZero() {
 			return hashes[i], rec, true, nil
@@ -272,6 +306,9 @@ type AuditMaterialPlaneConfig struct {
 	UploadHTTP  *http.Client
 	Runtime     *Runtime
 	Logger      *slog.Logger
+	// Diffusion, when this node works image, video or speech generation
+	// orders, sources their material.
+	Diffusion *DiffusionWorker
 }
 
 // AuditMaterialPlane runs the Worker side of C4.
@@ -324,7 +361,7 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 		Sign: cfg.Runtime.DispatchSigner(), Keys: keys, HTTP: cfg.UploadHTTP,
 		RescueMarginBlocks: cfg.RescueMargin, LifecycleCapBlocks: cfg.LifecycleCap, Log: cfg.Logger,
 		KeyServiceEndpoint: cfg.KeyEndpoint, KeyServiceCertSHA256: identity.LeafSHA256,
-	}, auditMaterialChain{keeper: cfg.Keeper}, auditMaterialSource{evidence: cfg.Evidence, store: cfg.Store},
+	}, auditMaterialChain{keeper: cfg.Keeper}, auditMaterialSource{evidence: cfg.Evidence, store: cfg.Store, diffusion: cfg.Diffusion},
 		auditMaterialBuilders{endpoints: cfg.Endpoints, transport: cfg.Transport, http: cfg.BuilderHTTP},
 		auditMaterialRescuer{submitter: cfg.Runtime.WorkloadSubmitter})
 	if err != nil {
