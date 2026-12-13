@@ -143,6 +143,9 @@ type daemonFlags struct {
 	dispatchBuilders             string
 	anchorAdmissionFile          string
 	anchorAdmissionMaxAgeS       string
+	billingAttachTokenMetadata   bool
+	inlineOutputMaxBytes         string
+	asrEnforcePaidDurationCap    bool
 }
 
 func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
@@ -193,6 +196,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"dispatch-builders":               "dispatch_builders",
 				"anchor-admission-file":           "anchor_admission_file",
 				"anchor-admission-max-age-s":      "anchor_admission_max_age_s",
+				"billing-attach-token-metadata":   "billing_attach_token_metadata",
+				"inline-output-max-bytes":         "inline_output_max_bytes",
+				"asr-enforce-paid-duration-cap":   "asr_enforce_paid_duration_cap",
 			} {
 				if cmd.Flags().Changed(flagName) {
 					overrides[key] = cmd.Flags().Lookup(flagName).Value.String()
@@ -260,6 +266,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.dispatchBuilders, "dispatch-builders", "", "comma-separated Builder operators to keep a standing handraise with (dispatch.builders)")
 	flags.StringVar(&values.anchorAdmissionFile, "anchor-admission-file", "", "anchor sidecar admission signal; while it refuses, is missing or stale, no task is taken under a Profile requiring WORKER_ANCHOR_OPENING (dispatch.anchor_admission.file)")
 	flags.StringVar(&values.anchorAdmissionMaxAgeS, "anchor-admission-max-age-s", "", "oldest anchor admission signal still trusted, in seconds; 0 takes the default of 45, three write periods of the anchor sidecar (dispatch.anchor_admission.max_age_s)")
+	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
+	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
+	flags.BoolVar(&values.asrEnforcePaidDurationCap, "asr-enforce-paid-duration-cap", false, "enforce paid duration budget cap on ASR inputs and attach measured_audio_duration_ms (diffusion.enforce_asr_paid_duration_cap)")
 	return cmd
 }
 
@@ -961,9 +970,11 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		RetryDelay:           intervalFromMillis(cfg.TaskExecution.RetryDelayMS),
 		MaxRetryDelay:        intervalFromMillis(cfg.TaskExecution.MaxRetryDelayMS),
 		ChainStatus:          rt,
-		MaxRetryAttempts:     cfg.TaskExecution.MaxRetryAttempts,
-		MaxOutputBytes:       cfg.TaskExecution.MaxOutputBytes,
-		InputResolver:        rt.TaskInputResolver,
+		MaxRetryAttempts:           cfg.TaskExecution.MaxRetryAttempts,
+		MaxOutputBytes:             cfg.TaskExecution.MaxOutputBytes,
+		AttachBillingTokenMetadata: cfg.TaskExecution.AttachBillingTokenMetadata,
+		InlineOutputMaxBytes:       cfg.Diffusion.InlineOutputMaxBytes,
+		InputResolver:              rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
 		TaskDataAuth:         rt.TaskDataAuth,
 		ReceivingBuilder:     receivingBuilderProvider(rt),

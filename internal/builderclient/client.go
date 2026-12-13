@@ -9,6 +9,8 @@ import (
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"strings"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/codec"
 )
 
@@ -302,6 +304,9 @@ type UploadTaskResultRequest struct {
 	// OutputFilePath is the audit path of the delivered file's leaf: sibling
 	// hashes from the leaf up, at most MaxOutputFilePathLength.
 	OutputFilePath [][32]byte
+	// MeasuredAudioDurationMS is the optional off-chain Worker-measured audio
+	// duration (ms) attached in Trueopen-Billing-Audio-Duration-Ms when enabled.
+	MeasuredAudioDurationMS uint64
 }
 
 // MaxOutputFilePathLength is the longest audit path the wire field carries.
@@ -339,7 +344,27 @@ type FinalizeVerifierEvidenceResponse struct {
 	EvidenceBundleConfirmation StorageConfirmation
 }
 
-type SubmitInferReceiptRequest struct{ Receipt SignedInferReceipt }
+type SubmitInferReceiptRequest struct {
+	Receipt SignedInferReceipt
+	// PromptTokens and GeneratedTokenIDs carry optional off-chain billing verification
+	// metadata when task_execution.attach_billing_token_metadata is enabled.
+	PromptTokens      *uint64
+	GeneratedTokenIDs []uint32
+}
+
+// WorkerBillingMetaDeliverer is an optional extension implemented by ConnectTaskDataClient
+// to push Worker-signed off-chain billing metadata (prompt_tokens, generated_token_ids)
+// immediately at stream Fin with zero chain-block wait.
+type WorkerBillingMetaDeliverer interface {
+	SubmitWorkerBillingMetadata(ctx context.Context, endpoint string, proof dispatch.WorkerBillingMetadataProofV1, generatedTokenIDs []uint32) error
+}
+
+// InlineMediaDeliverer is an optional extension implemented by ConnectTaskDataClient
+// to stream small multimedia outputs (<= InlineOutputMaxBytes) inline to the dispatching
+// Builder immediately upon generation without waiting for on-chain record or receipt blocks.
+type InlineMediaDeliverer interface {
+	DeliverInlineMedia(ctx context.Context, endpoint string, proof dispatch.InlineMediaDeliveryProofV1, data []byte) error
+}
 type SubmitVerifyCommitRequest struct{ Commit nodewire.VerifyCommitV1 }
 type SubmitVerifyResultRequest struct{ Receipt nodewire.ResultReceiptV3 }
 

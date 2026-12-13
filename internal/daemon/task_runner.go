@@ -92,7 +92,9 @@ type TaskRunnerConfig struct {
 	InferDeadlineDeltaHeights, VerifyDeadlineDeltaHeight              uint64
 	// MaxOutputBytes bounds the verifier's output artifact fetch. Zero lets the
 	// verifier apply its own default; it never means unbounded.
-	MaxOutputBytes           uint64
+	MaxOutputBytes             uint64
+	AttachBillingTokenMetadata bool
+	InlineOutputMaxBytes       uint64
 	BatchSize                int
 	MaxConcurrency           uint32
 	PollInterval, RetryDelay time.Duration

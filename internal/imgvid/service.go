@@ -12,9 +12,31 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/TrueOpen/wire/dispatch"
 )
+
+type maxAudioDurationContextKey struct{}
+
+// WithMaxAudioDurationMS attaches an optional paid-budget audio decode/inference cap
+// (milliseconds) to ctx, forwarded to the local ivc_audio service via Trueopen-Max-Audio-Duration-Ms.
+func WithMaxAudioDurationMS(ctx context.Context, maxMS uint64) context.Context {
+	if maxMS == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, maxAudioDurationContextKey{}, maxMS)
+}
+
+func maxAudioDurationMSFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(maxAudioDurationContextKey{}).(uint64)
+	return v, ok && v > 0
+}
 
 // Service is a client of the long-running step checker service (`python -m
 // ivc.service --role worker`), which keeps the model loaded, batches the
@@ -342,6 +364,9 @@ func (s *Service) do(ctx context.Context, method, path string, body io.Reader, l
 	}
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
+	}
+	if maxMS, ok := maxAudioDurationMSFromContext(ctx); ok {
+		request.Header.Set(dispatch.MaxAudioDurationMSHeader, strconv.FormatUint(maxMS, 10))
 	}
 	client := s.Client
 	if client == nil {

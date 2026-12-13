@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -58,12 +60,13 @@ func (t DiffusionTask) WorkUnits() uint64 { return t.Generation.Params.MaxOutput
 // file, the anchor root, the file's audit path and the opening the Worker
 // keeps until the audit ends.
 type DiffusionDelivery struct {
-	File             []byte
-	MediaType        string
-	AnchorRoot       [32]byte
-	FilePath         [][32]byte
-	OpeningHash      [32]byte
-	OpeningSizeBytes uint64
+	File                    []byte
+	MediaType               string
+	AnchorRoot              [32]byte
+	FilePath                [][32]byte
+	OpeningHash             [32]byte
+	OpeningSizeBytes        uint64
+	MeasuredAudioDurationMS uint64
 }
 
 // DiffusionGenerator produces the delivery of one task. It must be idempotent
@@ -162,6 +165,12 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 		tasktrace.Hash("anchor_root", codec.Hash(delivery.AnchorRoot)),
 		tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
 		tasktrace.Millis("generate_ms", time.Since(generatedAt)))
+
+	if w.cfg.InlineOutputMaxBytes > 0 && uint64(len(delivery.File)) <= w.cfg.InlineOutputMaxBytes {
+		if err := w.deliverInlineMediaPreChain(ctx, event, delivery, mediaType, task.WorkUnits()); err != nil {
+			return InferResult{}, err
+		}
+	}
 
 	// The receipt signs the record's infer_deadline_height as its expiry
 	// height (S5 Q1), so it waits for the record as a text receipt does.
@@ -408,6 +417,7 @@ func (w *Worker) uploadDiffusionAt(ctx context.Context, event chainclient.Assign
 	metadata, err := w.cfg.TaskData.UploadTaskResultObject(dialCtx, endpoint.Endpoint, builderclient.UploadTaskResultRequest{
 		Key: key, SizeBytes: size, MediaType: mediaType, Auth: auth, Data: delivery.File,
 		InferReceipt: &signed, OutputFilePath: delivery.FilePath,
+		MeasuredAudioDurationMS: delivery.MeasuredAudioDurationMS,
 	})
 	if err != nil {
 		return err
@@ -470,4 +480,98 @@ func (w *Worker) confirmedDiffusionBuilders(ctx context.Context, event chainclie
 		done[record.BuilderOperator] = true
 	}
 	return done, nil
+}
+
+func (w *Worker) deliverInlineMediaPreChain(
+	ctx context.Context,
+	event chainclient.AssignmentFinalized,
+	delivery DiffusionDelivery,
+	mediaType string,
+	workUnits uint64,
+) error {
+	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-inline-media-delivered"); err == nil && len(existing) > 0 {
+		return nil
+	}
+	deliverer, ok := w.cfg.TaskData.(builderclient.InlineMediaDeliverer)
+	if !ok {
+		return nil
+	}
+	facts, err := w.taskFacts(ctx, event.TaskID)
+	if err != nil {
+		return err
+	}
+	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	if err != nil {
+		return err
+	}
+	outputHash := codec.HashBytes(delivery.File)
+	pathHex := make([]string, 0, len(delivery.FilePath))
+	for _, sib := range delivery.FilePath {
+		pathHex = append(pathHex, "0x"+hex.EncodeToString(sib[:]))
+	}
+	proof := dispatch.InlineMediaDeliveryProofV1{
+		ChainID:                   w.cfg.ChainID,
+		SessionID:                 event.SessionID,
+		TaskID:                    builderclient.ToIngressHash32(event.TaskID),
+		TaskHash:                  builderclient.ToIngressHash32(facts.AcceptedTaskHash.Hex()),
+		DispatchTicketHash:        builderclient.ToIngressHash32(w.cfg.DispatchTicketHash.String()),
+		WorkerOperatorAddress:     w.cfg.WorkerAddress,
+		ServiceAuthorizationNonce: nonce,
+		MediaType:                 mediaType,
+		OutputHash:                builderclient.ToIngressHash32(outputHash.String()),
+		OutputSizeBytes:           uint64(len(delivery.File)),
+		WorkUnits:                 workUnits,
+		AnchorRoot:                builderclient.ToIngressHash32(hex.EncodeToString(delivery.AnchorRoot[:])),
+		OpeningSizeBytes:          delivery.OpeningSizeBytes,
+		OutputFilePath:            pathHex,
+		MeasuredAudioDurationMS:   delivery.MeasuredAudioDurationMS,
+	}
+	digest, err := proof.SigningDigest()
+	if err != nil {
+		return err
+	}
+	sig, err := w.signDigest(ctx, codec.Hash(digest))
+	if err != nil {
+		return err
+	}
+	if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, codec.Hash(digest), sig); err != nil {
+		return fmt.Errorf("locally verify inline media proof signature: %w", err)
+	}
+	proof.ServiceSignature = hex.EncodeToString(sig)
+
+	ref := receivingBuilderRef(event)
+	relay, err := w.receivingBuilder(ctx, ref)
+	if err != nil {
+		return err
+	}
+	send := func(endpoint BuilderEndpoint) error {
+		return deliverer.DeliverInlineMedia(
+			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash),
+			endpoint.Endpoint,
+			proof,
+			delivery.File,
+		)
+	}
+	if err := send(relay); err != nil {
+		if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
+			if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
+				err = send(fresh)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID,
+		Kind:   "worker-inline-media-delivered",
+		Data:   []byte(outputHash.String()),
+	}); err != nil {
+		return err
+	}
+	w.cfg.Trace.Event("diffusion_inline_delivered",
+		tasktrace.Str("task", event.TaskID),
+		tasktrace.Hash("output_hash", outputHash),
+		tasktrace.Int("output_size_bytes", len(delivery.File)))
+	return nil
 }

@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+
+	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/nodewire"
@@ -314,6 +319,9 @@ func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endp
 	}
 	stream := client.UploadTaskResultObject(ctx)
 	c.authorize(stream.RequestHeader())
+	if request.MeasuredAudioDurationMS > 0 {
+		stream.RequestHeader().Set(dispatch.BillingAudioDurationMSHeader, strconv.FormatUint(request.MeasuredAudioDurationMS, 10))
+	}
 	header := &nexusv1.UploadTaskResultObjectHeaderV1{ObjectRef: taskDataKeyToProto(request.Key), SizeBytes: request.SizeBytes, MediaType: request.MediaType, RequestAuth: taskDataRequestAuthToProto(request.Auth)}
 	if request.InferReceipt != nil {
 		header.InferReceipt = signedInferReceiptToProto(*request.InferReceipt)
@@ -496,12 +504,120 @@ func (c *ConnectTaskDataClient) SubmitInferReceipt(ctx context.Context, endpoint
 	}
 	req := connect.NewRequest(&nexusv1.SubmitInferReceiptRequest{Receipt: signedInferReceiptToProto(request.Receipt)})
 	c.authorize(req.Header())
+	if request.PromptTokens != nil {
+		req.Header().Set(dispatch.BillingPromptTokensHeader, strconv.FormatUint(*request.PromptTokens, 10))
+	}
+	if len(request.GeneratedTokenIDs) > 0 && len(request.GeneratedTokenIDs) <= dispatch.MaxInlineHeaderTokenIDs {
+		if encoded, encErr := dispatch.EncodeTokenIDsHeader(request.GeneratedTokenIDs); encErr == nil {
+			req.Header().Set(dispatch.BillingTokenIDsHeader, encoded)
+		}
+	}
 	response, err := client.SubmitInferReceipt(ctx, req)
 	if err != nil {
 		return classifyConnectError(nexusv1connect.IngressAPISubmitInferReceiptProcedure, err)
 	}
 	if response == nil || response.Msg == nil || !response.Msg.RelayAccepted || response.Msg.InferReceiptHash != ToIngressHash32(hex.EncodeToString(digest[:])) {
 		return fmt.Errorf("infer receipt relay acknowledgment has wrong material digest")
+	}
+	return nil
+}
+
+// SubmitWorkerBillingMetadata sends Worker-signed off-chain billing metadata (prompt_tokens
+// and raw EncodeTokenIDs(generatedTokenIDs)) to Nexus right after stream Fin or for large
+// token sequences (> MaxInlineHeaderTokenIDs) with zero chain-block wait.
+func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
+	ctx context.Context,
+	endpoint string,
+	proof dispatch.WorkerBillingMetadataProofV1,
+	generatedTokenIDs []uint32,
+) error {
+	baseURL, err := c.dialOrigin(endpoint)
+	if err != nil {
+		return err
+	}
+	hdr, err := dispatch.EncodeWorkerBillingMetaHeader(proof)
+	if err != nil {
+		return err
+	}
+	rawIDs, err := dispatch.EncodeTokenIDs(generatedTokenIDs)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimRight(baseURL, "/") + "/v1/billing/worker-meta/" +
+		url.PathEscape(proof.SessionID) + "/" + url.PathEscape(ToIngressHash32(proof.TaskID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawIDs))
+	if err != nil {
+		return err
+	}
+	c.authorize(req.Header)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set(dispatch.BillingWorkerMetaProofHeader, hdr)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return Retryable(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+		// Rolling-upgrade compatibility: Builder has D5 billing check disabled.
+		return nil
+	}
+	if resp.StatusCode >= 500 {
+		return Retryable(fmt.Errorf("submit worker billing metadata answered HTTP %d", resp.StatusCode))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("submit worker billing metadata refused HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// DeliverInlineMedia streams a small multimedia artifact (<= InlineOutputMaxBytes) and its
+// Worker-signed InlineMediaDeliveryProofV1 directly to the dispatching Builder immediately
+// upon generation completion with zero chain-block wait.
+func (c *ConnectTaskDataClient) DeliverInlineMedia(
+	ctx context.Context,
+	endpoint string,
+	proof dispatch.InlineMediaDeliveryProofV1,
+	data []byte,
+) error {
+	baseURL, err := c.dialOrigin(endpoint)
+	if err != nil {
+		return err
+	}
+	if uint64(len(data)) != proof.OutputSizeBytes {
+		return fmt.Errorf("inline media data size %d != proof output_size_bytes %d", len(data), proof.OutputSizeBytes)
+	}
+	hdr, err := dispatch.EncodeInlineMediaProofHeader(proof)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimRight(baseURL, "/") + "/v1/media/inline/" +
+		url.PathEscape(proof.SessionID) + "/" + url.PathEscape(ToIngressHash32(proof.TaskID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = int64(len(data))
+	c.authorize(req.Header)
+	req.Header.Set("Content-Type", proof.MediaType)
+	req.Header.Set(dispatch.InlineMediaProofHeader, hdr)
+	req.Header.Set(dispatch.InlineMediaOutputHashHeader, ToIngressHash32(proof.OutputHash))
+	req.Header.Set(dispatch.InlineMediaOutputSizeHeader, strconv.FormatUint(proof.OutputSizeBytes, 10))
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return Retryable(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusRequestEntityTooLarge {
+		// Builder has inline media disabled or configured with a smaller limit; fall back cleanly to TaskData upload.
+		return nil
+	}
+	if resp.StatusCode >= 500 {
+		return Retryable(fmt.Errorf("deliver inline media answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("deliver inline media refused HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

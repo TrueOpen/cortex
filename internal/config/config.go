@@ -200,6 +200,16 @@ type DiffusionConfig struct {
 	// every task that used it is final. Empty means the node offers no
 	// profile whose orders name LoRA files.
 	LoraDir string `yaml:"lora_dir"`
+	// InlineOutputMaxBytes is the largest multimedia output file (bytes) this
+	// Worker streams inline to the dispatching Builder immediately upon step-checker
+	// generation without waiting for the on-chain dispatch record or receipt block.
+	// 0 (the default) turns inline multimedia delivery off; 2097152 (2 MiB) is the
+	// recommended limit when enabled; MaxInlineOutputBytes (16 MiB) is the ceiling.
+	InlineOutputMaxBytes uint64 `yaml:"inline_output_max_bytes"`
+	// EnforceASRPaidDurationCap enables the hard paid-duration decode/inference cap
+	// (max_chunks * chunk_seconds) on SPEECH_TRANSCRIPTION audio inputs and attaches
+	// actual measured_audio_duration_ms to receipt delivery metadata. Off by default.
+	EnforceASRPaidDurationCap bool `yaml:"enforce_asr_paid_duration_cap"`
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -209,6 +219,9 @@ func (c DiffusionConfig) Enabled() bool { return strings.TrimSpace(c.ServiceURL)
 // image profile and could not serve the opening of a sampled task would be
 // timed out and slashed for it.
 func (c DiffusionConfig) Validate() error {
+	if c.InlineOutputMaxBytes > dispatch.MaxInlineOutputBytes {
+		return fmt.Errorf("diffusion.inline_output_max_bytes must not exceed %d; 0 turns it off", dispatch.MaxInlineOutputBytes)
+	}
 	if !c.Enabled() {
 		return nil
 	}
@@ -1042,6 +1055,10 @@ type TaskExecutionConfig struct {
 	// before the output hash can reject anything. Zero takes the built-in
 	// default; there is deliberately no way to express "unbounded".
 	MaxOutputBytes uint64 `yaml:"max_output_bytes"`
+	// AttachBillingTokenMetadata attaches engine-reported prompt_tokens and
+	// generated_token_ids (uint32[]) to off-chain pre-chain Fin metadata and
+	// receipt delivery for Nexus async token billing verification. Off by default.
+	AttachBillingTokenMetadata bool `yaml:"attach_billing_token_metadata"`
 }
 
 // InputResolverMode returns the canonical resolver mode.
@@ -1482,6 +1499,9 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_DISPATCH_BUILDERS":                  "dispatch_builders",
 	"CORTEX_ANCHOR_ADMISSION_FILE":              "anchor_admission_file",
 	"CORTEX_ANCHOR_ADMISSION_MAX_AGE_S":         "anchor_admission_max_age_s",
+	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
+	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
+	"CORTEX_ASR_ENFORCE_PAID_DURATION_CAP":      "asr_enforce_paid_duration_cap",
 }
 
 func setDeploymentValue(cfg *Config, key, value string) error {
@@ -1657,6 +1677,24 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Dispatch.AnchorAdmission.MaxAgeS = parsed
+	case "billing_attach_token_metadata":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid billing_attach_token_metadata %q: %w", value, err)
+		}
+		cfg.TaskExecution.AttachBillingTokenMetadata = parsed
+	case "inline_output_max_bytes":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineOutputMaxBytes = parsed
+	case "asr_enforce_paid_duration_cap":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid asr_enforce_paid_duration_cap %q: %w", value, err)
+		}
+		cfg.Diffusion.EnforceASRPaidDurationCap = parsed
 	default:
 		return fmt.Errorf("unknown deployment override %q", key)
 	}
