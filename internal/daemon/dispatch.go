@@ -217,7 +217,7 @@ type DispatcherConfig struct {
 	// AsyncInlineInputCommit commits an inline offer's input on its own
 	// goroutine after the accept is on the stream (commitInlineInputAsync)
 	// instead of on the stream loop. The zero value keeps the input commit on
-	// the loop; production sets it unless dispatch.sync_inline_input_commit.
+	// the loop; dispatch.async_inline_input_commit (off by default) sets it.
 	AsyncInlineInputCommit bool
 	// OfferInputAnswerMargin is how much of the accept window, besides
 	// AcceptSignMargin, is kept for answering after the offer-stage input
