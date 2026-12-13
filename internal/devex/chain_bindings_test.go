@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -152,7 +153,7 @@ func TestVendoredChainBindingsKeepImportsLocalised(t *testing.T) {
 // when the wire release carrying C1/C2/C4 is tagged: regenerate every binding
 // from that release, delete wire-c4-candidate.binpb, the -c4-candidate mode of
 // wiregen and these two tests.
-const c4CandidateDescriptorSHA256 = "717d017f4d882d2bbe63b59873f5656971e5cb7182fc14f101d6cd4268da7919"
+const c4CandidateDescriptorSHA256 = "f0a4c8c965a8c0eafe8f1a029d75b66229c89d1a3b2b1db7c7c8be6f5e22431d"
 
 var c4CandidateFiles = []string{
 	"cortex/v1/audit_key.proto",
@@ -235,7 +236,7 @@ func TestC4CandidateBindingsMatchCandidateDescriptor(t *testing.T) {
 			if !ok {
 				t.Fatalf("type %s reached from a C4 candidate file is not released", full)
 			}
-			if !proto.Equal(rel, def) {
+			if !proto.Equal(rel, def) && !candidateOnlyAddsEnumValues(full, rel, def) {
 				t.Fatalf("type %s differs between the release and the C4 candidate", full)
 			}
 		}
@@ -253,6 +254,38 @@ func TestC4CandidateBindingsMatchCandidateDescriptor(t *testing.T) {
 			walk("." + file.GetPackage() + "." + m.GetName())
 		}
 	}
+}
+
+// c4AdditiveEnumValues lists the enum values the C4 candidate adds to a
+// released enum that a C4 candidate message reaches. An open proto3 enum
+// encodes an added value exactly as the released binding does (as its number),
+// so the released binding still encodes what the candidate encodes; only these
+// listed values may differ, every released value must stay as it is.
+//
+// wire b9a10d1: DISPATCH_REJECT_CODE_V1_MODEL_V1_AUDIT_UNSUPPORTED = 46, reached
+// through a task.v1.msg_verification message's reject_code.
+var c4AdditiveEnumValues = map[string][]int32{
+	".task.v1.DispatchRejectCodeV1": {46},
+}
+
+func candidateOnlyAddsEnumValues(full string, released, candidate proto.Message) bool {
+	extra, listed := c4AdditiveEnumValues[full]
+	rel, ok1 := released.(*descriptorpb.EnumDescriptorProto)
+	cand, ok2 := candidate.(*descriptorpb.EnumDescriptorProto)
+	if !listed || !ok1 || !ok2 {
+		return false
+	}
+	trimmed := proto.Clone(cand).(*descriptorpb.EnumDescriptorProto)
+	trimmed.Value = nil
+	removed := 0
+	for _, v := range cand.Value {
+		if slices.Contains(extra, v.GetNumber()) {
+			removed++
+			continue
+		}
+		trimmed.Value = append(trimmed.Value, v)
+	}
+	return removed == len(extra) && proto.Equal(rel, trimmed)
 }
 
 // indexTypes maps every top-level and nested message and enum by full name.

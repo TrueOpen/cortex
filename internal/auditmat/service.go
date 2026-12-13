@@ -102,6 +102,11 @@ type Config struct {
 	RescueMarginBlocks   uint64
 	LifecycleCapBlocks   uint64
 	RetryInterval        time.Duration
+	// KeyServiceEndpoint is the https URL of this Worker's AuditKeyService and
+	// KeyServiceCertSHA256 the SHA-256 of its TLS leaf certificate (DER); both
+	// are signed into every ConfirmAuditMaterialUpload.
+	KeyServiceEndpoint   string
+	KeyServiceCertSHA256 [32]byte
 	Now                  func() time.Time
 	Log                  *slog.Logger
 }
@@ -420,6 +425,7 @@ func (s *Service) upload(ctx context.Context, task TaskRef, m *taskv1.MaterialLo
 		SchemaVersion: 1, ChainId: s.cfg.ChainID, TaskId: task.TaskID[:], WorkerOperatorAddress: s.cfg.WorkerOperator,
 		UploadNonce: ticket.Msg.GetUploadNonce(), AuditKey: keyBytes,
 		IssuedUnixMs: uint64(s.cfg.Now().UnixMilli()), ServiceAuthorizationNonce: nonce,
+		KeyServiceEndpoint: s.cfg.KeyServiceEndpoint, KeyServiceTlsCertSha256: append([]byte(nil), s.cfg.KeyServiceCertSHA256[:]...),
 	}
 	if err := s.signed(ctx, confirmReq, func(b []byte) { confirmReq.ServiceSignature = b }); err != nil {
 		return 0, err

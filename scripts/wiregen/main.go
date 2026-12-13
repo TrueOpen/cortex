@@ -32,11 +32,12 @@ import (
 const descriptorSHA256 = "5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be"
 
 // c4CandidateSHA256 pins `buf build` (buf v1.71.0) of the unreleased C4 wire
-// candidate, TrueOpen/wire feat/v1-C4-materials at c2a4e2b (C4 audit
-// material contract 00e0a6b merged with the D3 integration wire fd1972f, then VerificationParamsV1 106/107). It
+// candidate, TrueOpen/wire feat/v1-C4-materials at b9a10d1 (C4 audit
+// material contract 00e0a6b merged with the D3 integration wire fd1972f, then
+// VerificationParamsV1 106/107 and the audit round 1 changes). It
 // is only read with -c4-candidate, which regenerates exactly C4CandidateFiles
 // and nothing else; see proto/CHAIN_BINDINGS.md "C4 candidate overlay".
-const c4CandidateSHA256 = "717d017f4d882d2bbe63b59873f5656971e5cb7182fc14f101d6cd4268da7919"
+const c4CandidateSHA256 = "f0a4c8c965a8c0eafe8f1a029d75b66229c89d1a3b2b1db7c7c8be6f5e22431d"
 
 // C4CandidateFiles are the files whose bindings come from the C4 candidate
 // descriptor instead of the released one. msg_verification.proto is the only

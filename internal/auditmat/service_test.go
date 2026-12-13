@@ -319,8 +319,9 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{t: t, chain: chain, builder: fb, rescuer: &fakeRescuer{}, keys: keys, task: TaskRef{TaskID: task, Builder: builder}, now: time.Unix(1_765_000_000, 0), worker: worker}
 	svc, err := New(Config{
 		ChainID: testChain, WorkerOperator: worker, WorkerServiceAddress: addr(t, 0x12), Keys: keys, HTTP: fb.srv.Client(),
-		Sign: func(_ context.Context, d [32]byte) ([]byte, error) { return dispatch.SignDigest(workerPriv, d), nil },
-		Now:  func() time.Time { return f.now },
+		Sign:               func(_ context.Context, d [32]byte) ([]byte, error) { return dispatch.SignDigest(workerPriv, d), nil },
+		KeyServiceEndpoint: "https://worker.example:8443", KeyServiceCertSHA256: sha256.Sum256([]byte("leaf")),
+		Now: func() time.Time { return f.now },
 	}, chain, fakeSource{bundle: content}, fb, f.rescuer)
 	if err != nil {
 		t.Fatal(err)
