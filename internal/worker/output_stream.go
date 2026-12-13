@@ -19,6 +19,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/signer"
+	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/tasktrace"
 )
 
@@ -174,14 +175,14 @@ type outputStreamRecorder struct {
 	// the Worker with unpersisted frames.
 	asyncPersistence bool
 	persistMu        sync.Mutex
-	persistCond     *sync.Cond
-	persistQueue    []builderclient.OutputChunk
-	persistEnqueued uint64
-	persistFlushed  uint64
-	durableFrames   int
-	persistErr      error
-	persistStop     bool
-	persistDone     chan struct{}
+	persistCond      *sync.Cond
+	persistQueue     []builderclient.OutputChunk
+	persistEnqueued  uint64
+	persistFlushed   uint64
+	durableFrames    int
+	persistErr       error
+	persistStop      bool
+	persistDone      chan struct{}
 
 	// Signing guard of a fresh attempt under asynchronous persistence (see
 	// outputStreamStartedMarker). startDone is nil when this recorder wrote no
@@ -503,7 +504,10 @@ func (r *outputStreamRecorder) beginStartMarker(ctx context.Context, attempt uin
 	}
 	r.startDone = make(chan struct{})
 	record := EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamStartedKind(attempt), Data: data}
-	writeCtx := context.WithoutCancel(ctx)
+	// The marker must be durable before the first frame is signed (D4): never a deferred-sync
+	// write, whatever context reached here (store.WithDeferredSync rides on ctx values, which
+	// WithoutCancel keeps).
+	writeCtx := store.WithoutDeferredSync(context.WithoutCancel(ctx))
 	go func() {
 		defer close(r.startDone)
 		r.startErr = r.w.cfg.Persistence.WriteEvidence(writeCtx, record)
@@ -598,7 +602,7 @@ func (r *outputStreamRecorder) abortCleanly() {
 	if err == nil {
 		// Detached from the attempt's context: a cancelled or timed-out attempt
 		// is exactly the one that needs this record.
-		err = r.w.cfg.Persistence.WriteEvidence(context.WithoutCancel(r.ctx), EvidenceRecord{
+		err = r.w.cfg.Persistence.WriteEvidence(store.WithoutDeferredSync(context.WithoutCancel(r.ctx)), EvidenceRecord{
 			TaskID: r.event.TaskID, Kind: OutputStreamAbortedKind(r.startAttempt), Data: data,
 		})
 	}
@@ -631,13 +635,13 @@ func persistEvidenceBatch(ctx context.Context, p Persistence, records []Evidence
 		return 0, nil
 	}
 	if batcher, ok := p.(BatchEvidencePersistence); ok && len(records) > 1 {
-		if err := batcher.WriteEvidenceBatch(ctx, records); err != nil {
+		if err := batcher.WriteEvidenceBatch(store.WithoutDeferredSync(ctx), records); err != nil {
 			return 0, err
 		}
 		return len(records), nil
 	}
 	for i, rec := range records {
-		if err := p.WriteEvidence(ctx, rec); err != nil {
+		if err := p.WriteEvidence(store.WithoutDeferredSync(ctx), rec); err != nil {
 			return i, err
 		}
 	}
@@ -1163,7 +1167,7 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := r.w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamFrameKind(seq), Data: encoded}); err != nil {
+		if err := r.w.cfg.Persistence.WriteEvidence(store.WithoutDeferredSync(ctx), EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamFrameKind(seq), Data: encoded}); err != nil {
 			return deferredFrameError{err: err}
 		}
 	} else if perr := r.persistenceError(); perr != nil {

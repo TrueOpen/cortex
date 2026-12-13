@@ -589,6 +589,14 @@ func (s *Session) Flush(ctx context.Context, seq uint64) bool {
 func (s *Session) sendPending(ctx context.Context, c *conn) error {
 	c.outMu.Lock()
 	defer c.outMu.Unlock()
+	// Nothing leaves the process before it is durable: a writer that committed its outbox entry
+	// (or the record behind it) under store.WithDeferredSync is synced here, whichever goroutine
+	// sends. A no-op (no fsync) when no deferred write is pending.
+	if st := s.outbox.st; st != nil {
+		if err := st.SyncWAL(ctx); err != nil {
+			return fmt.Errorf("dispatchstream: sync before send: %w", err)
+		}
+	}
 	ps, err := s.outbox.replayable(ctx, s.cfg.Now().UnixMilli(), s.cfg.Height(), c.sentSeq)
 	if err != nil {
 		return err

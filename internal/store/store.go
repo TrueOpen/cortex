@@ -637,6 +637,9 @@ func WithoutDeferredSync(ctx context.Context) context.Context {
 	return context.WithValue(ctx, deferredSyncKey{}, false)
 }
 
+// IsDeferredSync reports whether writes under ctx skip their own WAL sync (WithDeferredSync).
+func IsDeferredSync(ctx context.Context) bool { return syncDeferred(ctx) }
+
 func syncDeferred(ctx context.Context) bool {
 	v, _ := ctx.Value(deferredSyncKey{}).(bool)
 	return v
