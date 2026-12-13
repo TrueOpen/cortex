@@ -87,8 +87,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	// record that is not durable yet. A crash before that sync leaves a prefix
 	// of these writes, i.e. a state the per-write syncs could also have left;
 	// see store.WithDeferredSync. Only the writes of this Handler and of what it
-	// calls synchronously are deferred; the input commit (commitVerifiedInput)
-	// and the diffusion input check keep their own synced writes.
+	// calls synchronously are deferred; the diffusion input check keeps its own
+	// synced writes, and the runner is woken only after a sync
+	// (StartDispatchedInfer).
 	base := ctx
 	ctx = store.WithDeferredSync(ctx)
 	defer func() {
@@ -773,10 +774,13 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			// otherwise this node would compute an order whose Builder never
 			// took the accept.
 			if !inline || d.acceptOnTheWire(ctx, enq, rec, deadline) {
-				// The input commit keeps its own synced writes (evidence files,
-				// the assignment the runner starts from); the first of them also
-				// makes any deferred write before it durable.
-				err := d.commitVerifiedInput(store.WithoutDeferredSync(ctx), rec, input)
+				// The input commit's Pebble writes (the input's evidence index,
+				// the assignment, InputCommitted) are deferred too; the input's
+				// files keep their own fsyncs. StartDispatchedInfer syncs the WAL
+				// before it wakes the runner, so the inference never starts from
+				// a record that is not durable, and the Handler's exit sync covers
+				// InputCommitted.
+				err := d.commitVerifiedInput(ctx, rec, input)
 				if err == nil {
 					return nil
 				}

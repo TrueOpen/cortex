@@ -60,6 +60,9 @@ func (r *TaskRunner) StartDispatchedInfer(ctx context.Context, e DispatchInferEn
 	// (I5). Another ticket's responsibility for the task is a conflict.
 	switch cur, err := layout.GetInferRecord(ctx, r.cfg.Store, e.TaskHash); {
 	case err == nil && cur.DispatchTicketHash == e.TicketHash:
+		if err := r.cfg.Store.SyncWAL(ctx); err != nil {
+			return fmt.Errorf("sync before starting the inference: %w", err)
+		}
 		r.Wake()
 		return nil
 	case err == nil:
@@ -83,6 +86,12 @@ func (r *TaskRunner) StartDispatchedInfer(ctx context.Context, e DispatchInferEn
 	}
 	if err := layout.InferAssignmentBatch(ctx, r.cfg.Store, e.TaskHash, task, infer); err != nil {
 		return fmt.Errorf("admit dispatched infer: %w", err)
+	}
+	// The runner never starts on an assignment (or an input) that is not
+	// durable: a caller that committed them under store.WithDeferredSync gets
+	// them synced here, in one WAL sync; for everyone else this is a no-op.
+	if err := r.cfg.Store.SyncWAL(ctx); err != nil {
+		return fmt.Errorf("sync before starting the inference: %w", err)
 	}
 	r.Wake()
 	return nil
