@@ -99,6 +99,18 @@ type Config struct {
 	Trace          *tasktrace.Trace
 	StreamLimits   *chainclient.OutputStreamLimitsSnapshot
 	MaxOutputBytes uint64
+	// AsyncFramePersistence controls whether signed output stream frames are
+	// persisted asynchronously in batches off the streaming hot path (nil or
+	// *true: enabled by default; *false: synchronous per-frame persistence
+	// before each network send).
+	AsyncFramePersistence *bool
+}
+
+func (w *Worker) asyncFramePersistenceEnabled() bool {
+	if w.cfg.AsyncFramePersistence == nil {
+		return true
+	}
+	return *w.cfg.AsyncFramePersistence
 }
 
 // SnapshotReader reads the current canonical task state from the chain.
@@ -124,6 +136,12 @@ type Worker struct {
 	// HandleAssignmentFinalized keeps its stream on its execution-local context.
 	streamsMu sync.Mutex
 	streams   map[string]handedOverStream
+
+	// activeRecordersMu guards active in-process outputStreamRecorders keyed by
+	// taskID so a same-process resume or verification barrier flushes and stops
+	// any unclosed recorder before reading the frame journal.
+	activeRecordersMu sync.Mutex
+	activeRecorders   map[string]*outputStreamRecorder
 
 	receiptsMu sync.Mutex
 	receipts   map[string]ReceiptState
@@ -211,6 +229,13 @@ type Persistence interface {
 	// WorkerBundle reads a published Worker bundle back: the exact manifest
 	// bytes and its artifacts keyed by artifact id.
 	WorkerBundle(ctx context.Context, taskID string, kind nodewire.EvidenceKind) ([]byte, map[string][]byte, error)
+}
+
+// BatchEvidencePersistence is an optional extension implemented by persistence
+// backends that can commit multiple task-scoped evidence records in a single
+// durable batch (sharing one directory fsync and one index merge).
+type BatchEvidencePersistence interface {
+	WriteEvidenceBatch(context.Context, []EvidenceRecord) error
 }
 
 var ErrCheckpointNotFound = errors.New("worker checkpoint not found")
@@ -553,6 +578,11 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 			RequireAnchorCommit: builderclient.ProfileRequiresAnchorOpening(w.cfg.ProfileEvidenceRequirements),
 			ChainID:             w.cfg.ChainID,
 		})
+		// The started marker was written beside the request. The engine has
+		// answered, so nothing is gained by leaving that write in flight: from
+		// here on this goroutine uses the persistence again, and it does so
+		// one writer at a time.
+		recorder.awaitStartMarker()
 	}
 	if err != nil {
 		_ = w.persistModelServiceJob(ctx, jobID, event.TaskID, "failed", "infer")
@@ -603,7 +633,7 @@ func (w *Worker) runInferenceAndPersistArtifacts(ctx context.Context, event chai
 		}
 	}
 	if savedErr != nil {
-		completed, err := json.Marshal(completedModelInference{RequestDigest: requestDigest, TaskHash: recorder.taskHash, Response: resp, FrameCount: uint64(recorder.frameCount()), Pending: append([]byte(nil), recorder.pending...), ObservedBytes: recorder.total})
+		completed, err := json.Marshal(recorder.snapshotCompletedInference(requestDigest, resp))
 		if err != nil {
 			return nil, nil, nil, outputDescriptor{}, err
 		}

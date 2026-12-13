@@ -860,6 +860,10 @@ type ModelManagementConfig struct {
 	// ProbeTimeoutMs bounds /health, /v1/models, and /metrics probes. It should
 	// stay short so readiness decisions do not stall on a stuck vLLM.
 	ProbeTimeoutMs uint32 `yaml:"probe_timeout_ms"`
+	// IdleConnTimeoutMs bounds how long pooled HTTP keep-alive connections to
+	// the local engine sit idle before being evicted. Zero uses the model
+	// service default (4 s, strictly below uvicorn/vLLM's default 5 s keep-alive).
+	IdleConnTimeoutMs uint32 `yaml:"idle_conn_timeout_ms"`
 	// APIKeyFile names a file holding the bearer key the local transport sends
 	// to the engine (vLLM --api-key), for an engine that is shared with other
 	// clients and so requires one. The file is read once at startup and its
@@ -925,6 +929,12 @@ func (m ModelManagementConfig) AnchorCommitTimeout() time.Duration {
 // means "use the model service default".
 func (m ModelManagementConfig) ProbeTimeout() time.Duration {
 	return time.Duration(m.ProbeTimeoutMs) * time.Millisecond
+}
+
+// IdleConnTimeout returns the engine HTTP connection-pool idle timeout as a
+// time.Duration. Zero means "use the model service default (4 s)".
+func (m ModelManagementConfig) IdleConnTimeout() time.Duration {
+	return time.Duration(m.IdleConnTimeoutMs) * time.Millisecond
 }
 
 type NodeConfig struct {
@@ -1042,6 +1052,22 @@ type TaskExecutionConfig struct {
 	// before the output hash can reject anything. Zero takes the built-in
 	// default; there is deliberately no way to express "unbounded".
 	MaxOutputBytes uint64 `yaml:"max_output_bytes"`
+	// AsyncOutputFramePersistence controls whether signed output stream frames
+	// are persisted asynchronously in batches off the streaming hot path (with
+	// a per-attempt started marker made durable before the first frame is
+	// signed, and a full flush barrier before Fin/Receipt). Defaults to true
+	// when omitted; set to false to revert to synchronous per-frame disk
+	// persistence before each network send, which writes no marker.
+	AsyncOutputFramePersistence *bool `yaml:"async_output_frame_persistence"`
+}
+
+// AsyncFramePersistenceEnabled reports whether asynchronous batched output
+// frame persistence is enabled (default true when unset).
+func (c TaskExecutionConfig) AsyncFramePersistenceEnabled() bool {
+	if c.AsyncOutputFramePersistence == nil {
+		return true
+	}
+	return *c.AsyncOutputFramePersistence
 }
 
 // InputResolverMode returns the canonical resolver mode.
@@ -1437,7 +1463,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_ADMIN_SOCKET":                       "admin_socket",
 	"CORTEX_MODEL_ENDPOINT":                     "model_endpoint",
 	"CORTEX_MODEL_TRANSPORT":                    "model_transport",
-	"CORTEX_MODEL_MAX_CONCURRENCY":              "model_max_concurrency",
+	"CORTEX_MODEL_MAX_CONCURRENCY":                   "model_max_concurrency",
+	"CORTEX_MODEL_IDLE_CONN_TIMEOUT_MS":              "model_idle_conn_timeout_ms",
 	"CORTEX_NODE_RPC":                           "node_rpc",
 	"CORTEX_NODE_REST":                          "node_rest",
 	"CORTEX_KEEPER_API":                         "keeper_api",
@@ -1455,7 +1482,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_TASK_MAX_RETRY_ATTEMPTS":            "task_max_retry_attempts",
 	"CORTEX_TASK_INPUT_RESOLVER":                "task_input_resolver",
 	"CORTEX_TASK_FIXTURE_ROOT":                  "task_fixture_root",
-	"CORTEX_TASK_MAX_OUTPUT_BYTES":              "task_max_output_bytes",
+	"CORTEX_TASK_MAX_OUTPUT_BYTES":                   "task_max_output_bytes",
+	"CORTEX_TASK_ASYNC_OUTPUT_FRAME_PERSISTENCE":     "task_async_output_frame_persistence",
 	"CORTEX_NEXUS_INGRESS":                      "nexus_ingress",
 	"CORTEX_NEXUS_AUTH_TOKEN_FILE":              "nexus_auth_token_file",
 	"CORTEX_MODEL_API_KEY_FILE":                 "model_api_key_file",
@@ -1505,6 +1533,15 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return fmt.Errorf("model_max_concurrency %d exceeds uint32", parsed)
 		}
 		cfg.ModelManagement.MaxConcurrency = uint32(parsed)
+	case "model_idle_conn_timeout_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		if parsed > math.MaxUint32 {
+			return fmt.Errorf("model_idle_conn_timeout_ms %d exceeds uint32", parsed)
+		}
+		cfg.ModelManagement.IdleConnTimeoutMs = uint32(parsed)
 	case "node_rpc":
 		cfg.Node.RPCEndpoint = value
 	case "node_rest":
@@ -1545,6 +1582,12 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.TaskExecution.MaxOutputBytes = parsed
+	case "task_async_output_frame_persistence":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid task_async_output_frame_persistence %q: %w", value, err)
+		}
+		cfg.TaskExecution.AsyncOutputFramePersistence = &parsed
 	case "inventory_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -2054,7 +2097,8 @@ func defaults() Config {
 			MaxRetryDelayMS: 900000,
 			// Roughly an hour at the retry delay above. It only bounds queue
 			// rows with no protocol deadline to compare against.
-			MaxRetryAttempts: 120,
+			MaxRetryAttempts:            120,
+			AsyncOutputFramePersistence: boolPtr(true),
 		},
 		Artifacts: ArtifactsConfig{
 			SweepGracePeriod: time.Hour,
@@ -2067,6 +2111,10 @@ func defaults() Config {
 			Bind: "127.0.0.1:8081",
 		},
 	}
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 func splitCSV(value string) []string {

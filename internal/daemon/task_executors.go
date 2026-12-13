@@ -245,6 +245,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 		wcfg.GenerationReader = e.cfg.GenerationReader
 	}
 	wcfg.MaxOutputBytes = e.cfg.MaxOutputBytes
+	wcfg.AsyncFramePersistence = e.cfg.AsyncFramePersistence
 	from, until := dispatched.localHeights(task)
 	// OrderDigest is sha256 of the SignedOrderV2 bytes (S5 Q14): it only
 	// feeds the local legacy envelope, as do the two heights.
@@ -793,6 +794,7 @@ type inferReceiptRef struct {
 // commits their references through the provided persist callback. It keeps no
 // phase field; presence of an artifact in the store is the state.
 type evidenceWorkerPersistence struct {
+	mu       sync.Mutex
 	taskHash codec.Hash
 	// evidenceKey is the ticket's evidence namespace (layout.
 	// DispatchEvidenceScope, S4 Q13 / S5 Q8); zero: the task hash.
@@ -852,10 +854,7 @@ func (p *evidenceWorkerPersistence) commitManifest(ctx context.Context) error {
 	return nil
 }
 
-func (p *evidenceWorkerPersistence) trackArtifact(kind string, data []byte) {
-	if p.evidenceRef == nil {
-		p.evidenceRef = make(map[string]layout.EvidenceArtifact)
-	}
+func (p *evidenceWorkerPersistence) trackArtifact(kind string, data []byte) bool {
 	var ak layout.ArtifactKind
 	switch {
 	case kind == "task-input":
@@ -875,18 +874,63 @@ func (p *evidenceWorkerPersistence) trackArtifact(kind string, data []byte) {
 	case kind == "worker-infer-receipt", strings.HasPrefix(kind, "worker-infer-receipt:"):
 		ak = layout.ArtifactInferReceipt
 	default:
-		// Operational artifacts such as storage confirmations and their metadata
-		// are durable in the evidence store but are not part of the evidence manifest.
-		return
+		// Operational artifacts such as output stream frames, storage confirmations
+		// and their metadata are durable in the evidence store but are not part of
+		// the evidence manifest.
+		return false
+	}
+	if p.evidenceRef == nil {
+		p.evidenceRef = make(map[string]layout.EvidenceArtifact)
 	}
 	p.evidenceRef[kind] = layout.EvidenceArtifact{Kind: ak, Digest: layout.StoredHash(codec.HashBytes(data)), Size: uint64(len(data))}
+	return true
 }
 
 func (p *evidenceWorkerPersistence) WriteEvidence(ctx context.Context, r worker.EvidenceRecord) error {
 	if err := writeTaskEvidence(ctx, p.evidence, p.key(r.Kind), p.task.SessionID, p.task.TaskID, r.Kind, r.Data); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.trackArtifact(r.Kind, r.Data)
+	if strings.HasPrefix(r.Kind, worker.OutputStreamFramePrefix) {
+		return nil
+	}
+	return p.commitManifest(ctx)
+}
+
+func (p *evidenceWorkerPersistence) WriteEvidenceBatch(ctx context.Context, records []worker.EvidenceRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if p.evidence == nil {
+		return fmt.Errorf("task runner evidence store is required")
+	}
+	reqs := make([]evidence.WriteRequest, len(records))
+	for i, r := range records {
+		reqs[i] = evidence.WriteRequest{
+			TaskHash:  p.key(r.Kind),
+			SessionID: p.task.SessionID,
+			TaskID:    p.task.TaskID,
+			Kind:      r.Kind,
+			Data:      r.Data,
+		}
+	}
+	if _, err := p.evidence.WriteBatch(ctx, reqs); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	onlyOutputFrames := true
+	for _, r := range records {
+		p.trackArtifact(r.Kind, r.Data)
+		if !strings.HasPrefix(r.Kind, worker.OutputStreamFramePrefix) {
+			onlyOutputFrames = false
+		}
+	}
+	if onlyOutputFrames {
+		return nil
+	}
 	return p.commitManifest(ctx)
 }
 
@@ -1083,6 +1127,8 @@ func (p *evidenceWorkerPersistence) CheckpointInferReceipt(ctx context.Context, 
 	if err := writeTaskEvidence(ctx, p.evidence, p.key("worker-infer-receipt:"+r.MaterialDigest), p.task.SessionID, r.TaskID, "worker-infer-receipt:"+r.MaterialDigest, r.Payload); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.trackArtifact("worker-infer-receipt:"+r.MaterialDigest, r.Payload)
 	return p.commitManifest(ctx)
 }
@@ -1148,6 +1194,8 @@ func (p *evidenceWorkerPersistence) CheckpointStorageConfirmation(ctx context.Co
 		if !bytes.Equal(current, previous) {
 			return fmt.Errorf("storage confirmation checkpoint conflicts with persisted material")
 		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		return p.commitManifest(ctx)
 	}
 	metaBytes, err := json.Marshal(meta)
@@ -1157,6 +1205,8 @@ func (p *evidenceWorkerPersistence) CheckpointStorageConfirmation(ctx context.Co
 	if err := writeTaskEvidence(ctx, p.evidence, p.key(kind), p.task.SessionID, r.TaskID, kind, metaBytes); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.commitManifest(ctx)
 }
 
@@ -1214,6 +1264,8 @@ func (p *evidenceWorkerPersistence) CheckpointInferInput(ctx context.Context, r 
 	if err := writeTaskEvidence(ctx, p.evidence, p.key("worker-input"), p.task.SessionID, p.task.TaskID, "worker-input", r.Payload); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.trackArtifact("worker-input", r.Payload)
 	return p.commitManifest(ctx)
 }
@@ -1297,6 +1349,7 @@ func writeTaskEvidence(ctx context.Context, s *evidence.Store, taskHash codec.Ha
 }
 
 var _ worker.Persistence = (*evidenceWorkerPersistence)(nil)
+var _ worker.BatchEvidencePersistence = (*evidenceWorkerPersistence)(nil)
 var _ verifier.Persistence = (*evidenceVerifierPersistence)(nil)
 
 // verifierValuesUnavailable decides a round whose own prefill left nothing

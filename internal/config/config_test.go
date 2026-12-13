@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadFileMinimalConfig(t *testing.T) {
@@ -362,6 +363,70 @@ func TestMaxOutputBytesIsDeploymentConfigurable(t *testing.T) {
 	}
 	if cfg.TaskExecution.MaxOutputBytes != 1048576 {
 		t.Fatalf("MaxOutputBytes = %d, want the override applied", cfg.TaskExecution.MaxOutputBytes)
+	}
+}
+
+func TestAsyncOutputFramePersistenceAndIdleConnTimeoutAreConfigurable(t *testing.T) {
+	cfg := defaults()
+	if !cfg.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("defaults() AsyncFramePersistenceEnabled = false, want true by default")
+	}
+	if (TaskExecutionConfig{}).AsyncFramePersistenceEnabled() != true {
+		t.Fatal("zero-value TaskExecutionConfig AsyncFramePersistenceEnabled = false, want true by default")
+	}
+	if cfg.ModelManagement.IdleConnTimeout() != 0 {
+		t.Fatalf("defaults() IdleConnTimeout = %s, want 0 (service default 4s)", cfg.ModelManagement.IdleConnTimeout())
+	}
+
+	path := writeConfig(t, `
+chain_id: trueopen-devnet-1
+admin:
+  uds_path: /tmp/cortexd.sock
+model_management:
+  transport: fake
+  idle_conn_timeout_ms: 3500
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+keeper:
+  api_url: http://127.0.0.1:1317
+task_execution:
+  input_resolver: fixture
+  fixture_root: /tmp/fixtures
+  async_output_frame_persistence: false
+nexus:
+  ingress_url: http://127.0.0.1:8080
+  auth_token_file: /tmp/nexus.token
+artifacts:
+  root: /tmp/cortex/artifacts
+store:
+  path: /tmp/cortex/cortex.kv
+signer:
+  uri: file:///tmp/cortex/signer.key
+`)
+	loaded, err := LoadFileWithOverrides(path, nil)
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides() error = %v", err)
+	}
+	if loaded.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("YAML async_output_frame_persistence: false did not disable async persistence")
+	}
+	if loaded.ModelManagement.IdleConnTimeout() != 3500*time.Millisecond {
+		t.Fatalf("YAML idle_conn_timeout_ms = %s, want 3.5s", loaded.ModelManagement.IdleConnTimeout())
+	}
+
+	overridden, err := LoadFileWithOverrides(path, map[string]string{
+		"task_async_output_frame_persistence": "true",
+		"model_idle_conn_timeout_ms":          "2500",
+	})
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides(overrides) error = %v", err)
+	}
+	if !overridden.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("override task_async_output_frame_persistence=true did not re-enable async persistence")
+	}
+	if overridden.ModelManagement.IdleConnTimeout() != 2500*time.Millisecond {
+		t.Fatalf("override model_idle_conn_timeout_ms = %s, want 2.5s", overridden.ModelManagement.IdleConnTimeout())
 	}
 }
 

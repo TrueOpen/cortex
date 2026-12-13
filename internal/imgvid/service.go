@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,7 +68,33 @@ const (
 	// maxServiceJSONBytes bounds a JSON answer; a commitment's audit path is
 	// at most 64 siblings, so this is generous.
 	maxServiceJSONBytes = 1 << 20
+
+	localIVCMaxIdleConns        = 128
+	localIVCMaxIdleConnsPerHost = 64
+	localIVCIdleConnTimeout     = 4 * time.Second
+	localIVCDialTimeout         = 10 * time.Second
+	localIVCKeepAlive           = 30 * time.Second
 )
+
+var defaultServiceHTTPClient = newDefaultServiceHTTPClient()
+
+func newDefaultServiceHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   localIVCDialTimeout,
+		KeepAlive: localIVCKeepAlive,
+	}
+	transport.DialContext = dialer.DialContext
+	transport.MaxIdleConns = localIVCMaxIdleConns
+	transport.MaxIdleConnsPerHost = localIVCMaxIdleConnsPerHost
+	transport.IdleConnTimeout = localIVCIdleConnTimeout
+	return &http.Client{Transport: transport}
+}
 
 // ServiceError is a non-200 answer of the service. A 4xx is the service
 // refusing what it was asked (an unregistered request, an input that does not
@@ -345,7 +372,7 @@ func (s *Service) do(ctx context.Context, method, path string, body io.Reader, l
 	}
 	client := s.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultServiceHTTPClient
 	}
 	response, err := client.Do(request)
 	if err != nil {

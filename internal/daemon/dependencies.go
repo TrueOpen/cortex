@@ -186,6 +186,9 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// readiness check (bindLocalModels), which keeps the node unready
 		// until every configured model is bound and served.
 		local := modelservice.NewLocalService(cfg.ModelManagement.Endpoint, cfg.LocalIdentity.ModelServiceID, cfg.ModelManagement.MaxConcurrency, cfg.ModelManagement.InferTimeout(), cfg.ModelManagement.ProbeTimeout())
+		if d := cfg.ModelManagement.IdleConnTimeout(); d > 0 {
+			local.SetIdleConnTimeout(d)
+		}
 		// An engine shared with other clients may require a bearer key. A
 		// configured file that cannot be read, or holds no key, stops startup:
 		// running on would only show every request refused with 401.
