@@ -909,13 +909,13 @@ func (p *diskBackedCrashTestPersistence) OutputStreamFrames(ctx context.Context,
 	return frames, nil
 }
 
-// TestCrashAfterFirstFrameSentBeforeAsyncFlushRefusesRegeneration verifies
-// Audit Finding #1:
-//  1. Before calling the inference engine, newOutputRecorder synchronously
-//     persists and fsyncs OutputStreamStartedKind ("worker-output-stream-started").
+// TestCrashAfterFirstFrameSentBeforeAsyncFlushRefusesRegeneration verifies:
+//  1. The attempt's started marker (OutputStreamStartedKind(0)) is durable
+//     before frame 0 is signed.
 //  2. Frame 0 is signed and sent to Nexus (SendChunk) while the first
 //     asynchronous disk batch flush has NOT yet completed, and the Worker
-//     process crashes/restarts (0 frames durable on disk!).
+//     process crashes/restarts (0 frames durable on disk!). Having signed, the
+//     attempt records no clean abort.
 //  3. After reopening PebbleDB and evidence.Store from disk, re-entering
 //     newOutputRecorder / HandleAssignmentFinalized strictly refuses to
 //     regenerate or sign a second prefix with RegenerationForbidden
@@ -1046,14 +1046,18 @@ func TestCrashAfterFirstFrameSentBeforeAsyncFlushRefusesRegeneration(t *testing.
 		sessionID:            event.SessionID,
 	}
 
-	// Confirm 0 frames made it to disk before the crash, yet the pre-engine
+	// Confirm 0 frames made it to disk before the crash, yet the attempt's
 	// started marker IS durable on disk.
 	persistedFrames, err := diskPersist2.OutputStreamFrames(context.Background(), event.TaskID)
 	if err != nil || len(persistedFrames) != 0 {
 		t.Fatalf("persistedFrames after pre-flush crash = %d (err=%v), want 0", len(persistedFrames), err)
 	}
-	if _, err := diskPersist2.ReadArtifact(context.Background(), event.TaskID, OutputStreamStartedKind); err != nil {
-		t.Fatalf("OutputStreamStartedKind missing on disk after crash: %v", err)
+	if _, err := diskPersist2.ReadArtifact(context.Background(), event.TaskID, OutputStreamStartedKind(0)); err != nil {
+		t.Fatalf("OutputStreamStartedKind(0) missing on disk after crash: %v", err)
+	}
+	// Frame 0 was signed and sent, so the attempt must not have recorded a clean abort.
+	if _, err := diskPersist2.ReadArtifact(context.Background(), event.TaskID, OutputStreamAbortedKind(0)); !errors.Is(err, ErrCheckpointNotFound) {
+		t.Fatalf("OutputStreamAbortedKind(0) after a signed frame: err=%v, want not found", err)
 	}
 
 	restartedCfg := h.worker.cfg

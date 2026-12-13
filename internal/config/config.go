@@ -1039,9 +1039,10 @@ type TaskExecutionConfig struct {
 	MaxOutputBytes uint64 `yaml:"max_output_bytes"`
 	// AsyncOutputFramePersistence controls whether signed output stream frames
 	// are persisted asynchronously in batches off the streaming hot path (with
-	// a pre-engine started marker and a full flush barrier before Fin/Receipt).
-	// Defaults to true when omitted; set to false to revert to synchronous
-	// per-frame disk persistence before each network send.
+	// a per-attempt started marker made durable before the first frame is
+	// signed, and a full flush barrier before Fin/Receipt). Defaults to true
+	// when omitted; set to false to revert to synchronous per-frame disk
+	// persistence before each network send, which writes no marker.
 	AsyncOutputFramePersistence *bool `yaml:"async_output_frame_persistence"`
 }
 

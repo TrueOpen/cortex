@@ -184,7 +184,8 @@ func TestWriteEvidenceSkipsCommitManifestOnlyForOutputFrames(t *testing.T) {
 
 	// Non-frame operational kinds must preserve baseline commitManifest behavior.
 	for i, kind := range []string{
-		worker.OutputStreamStartedKind,
+		worker.OutputStreamStartedKind(0),
+		worker.OutputStreamAbortedKind(0),
 		"worker-model-result",
 		worker.OutputStreamFinKind,
 		"worker-output-stream-stored",

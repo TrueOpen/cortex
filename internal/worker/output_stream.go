@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,17 +24,59 @@ import (
 
 const OutputStreamFramePrefix = "worker-output-frame:"
 const OutputStreamFinKind = "worker-output-fin"
-const OutputStreamStartedKind = "worker-output-stream-started"
 
-// outputStreamStartedMarker is persisted and fsynced synchronously before the
-// model generation request is dispatched to the engine (off the post-first-token
-// streaming hot path). Its presence proves this Worker may already have signed
-// and emitted output frames under (TaskHash, DispatchTicketHash) even if the
-// process crashed before the first asynchronous batch flush completed, so
+// OutputStreamStartedPrefix and OutputStreamAbortedPrefix name the two halves
+// of the per-attempt signing guard used while frames are persisted
+// asynchronously. The evidence store is write-once per kind, so each
+// generation attempt takes the next free attempt number and the two records of
+// one attempt share it.
+const OutputStreamStartedPrefix = "worker-output-stream-started:"
+const OutputStreamAbortedPrefix = "worker-output-stream-aborted:"
+
+// legacyOutputStreamStartedKind is the unnumbered marker an earlier revision of
+// this branch wrote. It has no abort counterpart, so it always reads as an
+// attempt that may have signed.
+const legacyOutputStreamStartedKind = "worker-output-stream-started"
+
+// OutputStreamStartedKind is the "this attempt may sign frames" marker of one
+// generation attempt.
+func OutputStreamStartedKind(attempt uint64) string {
+	return fmt.Sprintf("%s%06d", OutputStreamStartedPrefix, attempt)
+}
+
+// OutputStreamAbortedKind is the "this attempt ended without ever obtaining a
+// frame signature" record that pairs with OutputStreamStartedKind(attempt).
+func OutputStreamAbortedKind(attempt uint64) string {
+	return fmt.Sprintf("%s%06d", OutputStreamAbortedPrefix, attempt)
+}
+
+// outputStreamStartedMarker is written durably (fsync) concurrently with the
+// generation request, and the first frame is not signed until that write has
+// succeeded. A started marker without its abort record therefore means: this
+// Worker may have signed and emitted frames under (TaskHash,
+// DispatchTicketHash) that never reached the frame journal, so
 // newOutputRecorder refuses to regenerate and sign a conflicting prefix.
+//
+// Nonce makes the record unique to one recorder. Two attempts that picked the
+// same attempt number cannot both own it: the store binds a kind to its first
+// content, the second write fails, and an attempt whose marker write failed
+// neither signs nor writes an abort record.
 type outputStreamStartedMarker struct {
 	TaskHash           codec.Hash `json:"task_hash"`
 	DispatchTicketHash codec.Hash `json:"dispatch_ticket_hash"`
+	Attempt            uint64     `json:"attempt"`
+	Nonce              string     `json:"nonce"`
+}
+
+// outputStreamAbortedRecord pairs with the started marker of the same attempt
+// and nonce. It is written only by the recorder that owns that marker, and only
+// after it has sealed itself against signing with no frame signature ever
+// obtained.
+type outputStreamAbortedRecord struct {
+	TaskHash           codec.Hash `json:"task_hash"`
+	DispatchTicketHash codec.Hash `json:"dispatch_ticket_hash"`
+	Attempt            uint64     `json:"attempt"`
+	Nonce              string     `json:"nonce"`
 }
 
 func OutputStreamFrameKind(seq uint64) string {
@@ -139,6 +182,25 @@ type outputStreamRecorder struct {
 	persistErr      error
 	persistStop     bool
 	persistDone     chan struct{}
+
+	// Signing guard of a fresh attempt under asynchronous persistence (see
+	// outputStreamStartedMarker). startDone is nil when this recorder wrote no
+	// marker: a resumed generation, or synchronous persistence, where every
+	// frame is journaled before it is sent and the journal itself is the guard.
+	// startErr is the marker write's result and is read only after startDone is
+	// closed.
+	startAttempt uint64
+	startNonce   string
+	startDone    chan struct{}
+	startErr     error
+	// gateMu orders frame signing against the clean abort. signing counts sign
+	// calls in flight, signed latches once any frame signature was obtained,
+	// and sealed latches once the attempt ended with neither: a sealed recorder
+	// never signs, which is what entitles it to write the abort record.
+	gateMu  sync.Mutex
+	signing int
+	signed  bool
+	sealed  bool
 }
 
 type deferredFrameError struct{ err error }
@@ -320,18 +382,9 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 			modelservice.FaultInt("signed_frames", len(frames)),
 			modelservice.FaultStr("task", event.TaskID))
 	}
-	if _, startedErr := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, OutputStreamStartedKind); startedErr == nil {
-		// A previous attempt entered generation for this ticket and may already
-		// have signed and streamed frame 0 before crashing ahead of the first
-		// asynchronous disk batch flush. Refuse regeneration to prevent signing
-		// a conflicting prefix (OutputChunkEquivocation / ObjectiveForgery).
-		return nil, modelservice.RegenerationForbidden(
-			modelservice.FaultCodeOutputFramesAlreadySigned,
-			fmt.Errorf("inference interrupted after signing output frames started; cannot regenerate a different prefix for this task"),
-			modelservice.FaultInt("signed_frames", 0),
-			modelservice.FaultStr("task", event.TaskID))
-	} else if !errors.Is(startedErr, ErrCheckpointNotFound) {
-		return nil, startedErr
+	attempt, err := w.nextOutputStreamAttempt(ctx, event.TaskID)
+	if err != nil {
+		return nil, err
 	}
 	facts, err := w.taskFacts(ctx, event.TaskID)
 	if err != nil {
@@ -342,20 +395,6 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 		return nil, err
 	}
 	taskHash := codec.Hash(facts.AcceptedTaskHash)
-	startedBytes, err := json.Marshal(outputStreamStartedMarker{
-		TaskHash:           taskHash,
-		DispatchTicketHash: w.cfg.DispatchTicketHash,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
-		TaskID: event.TaskID,
-		Kind:   OutputStreamStartedKind,
-		Data:   startedBytes,
-	}); err != nil {
-		return nil, err
-	}
 	r := &outputStreamRecorder{
 		w:                w,
 		ctx:              ctx,
@@ -364,9 +403,203 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 		mmr:              mmr,
 		asyncPersistence: w.asyncFramePersistenceEnabled(),
 	}
+	if r.asyncPersistence {
+		// Synchronous persistence journals every frame before it is sent, so a
+		// restart finds the frames themselves and needs no marker; only the
+		// asynchronous path can have a signed frame on the wire and nothing on
+		// disk.
+		if err := r.beginStartMarker(ctx, attempt); err != nil {
+			return nil, err
+		}
+	}
 	r.startPersistence(0)
 	r.openStreamConcurrently(ctx)
 	return r, nil
+}
+
+// signedFramesMayExist is the refusal for an attempt that started and has no
+// clean-abort record.
+func signedFramesMayExist(taskID, kind string) error {
+	return modelservice.RegenerationForbidden(
+		modelservice.FaultCodeOutputFramesAlreadySigned,
+		fmt.Errorf("inference interrupted after signing output frames started; cannot regenerate a different prefix for this task"),
+		modelservice.FaultInt("signed_frames", 0),
+		modelservice.FaultStr("unpaired_marker", kind),
+		modelservice.FaultStr("task", taskID))
+}
+
+// nextOutputStreamAttempt walks the attempt markers of this ticket and returns
+// the first free attempt number, or the refusal if any earlier attempt may have
+// signed a frame.
+//
+// Attempt n is settled when its abort record exists: that record is written
+// only after the owning recorder sealed itself with no signature obtained, and
+// a number with an abort record is never handed out again. Attempt n is
+// unsettled -- regeneration forbidden -- when its started marker exists without
+// the abort record: the attempt signed, or the process died before it could
+// say it had not. The first n with neither record is free. An earlier attempt
+// may have used that number with a marker write that never became durable; it
+// did not sign, because signing waits for that write to succeed.
+//
+// A read failure other than "not found" fails the attempt without classifying
+// it: nothing is known, so nothing is generated, and the scheduler may ask
+// again.
+func (w *Worker) nextOutputStreamAttempt(ctx context.Context, taskID string) (uint64, error) {
+	exists := func(kind string) (bool, error) {
+		_, err := w.cfg.Persistence.ReadArtifact(ctx, taskID, kind)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, ErrCheckpointNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if legacy, err := exists(legacyOutputStreamStartedKind); err != nil {
+		return 0, err
+	} else if legacy {
+		return 0, signedFramesMayExist(taskID, legacyOutputStreamStartedKind)
+	}
+	for attempt := uint64(0); ; attempt++ {
+		aborted, err := exists(OutputStreamAbortedKind(attempt))
+		if err != nil {
+			return 0, err
+		}
+		if aborted {
+			continue
+		}
+		started, err := exists(OutputStreamStartedKind(attempt))
+		if err != nil {
+			return 0, err
+		}
+		if started {
+			return 0, signedFramesMayExist(taskID, OutputStreamStartedKind(attempt))
+		}
+		return attempt, nil
+	}
+}
+
+// beginStartMarker starts the durable write of this attempt's started marker
+// and returns without waiting for it, so the write runs beside the generation
+// request instead of ahead of it. beginFrameSigning is where it is waited for.
+//
+// The write is detached from the attempt's cancellation: a cancelled or timed
+// out attempt still has to learn whether its marker landed, because that
+// decides whether it owns the attempt number and may write the abort record.
+func (r *outputStreamRecorder) beginStartMarker(ctx context.Context, attempt uint64) error {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("output stream start marker nonce: %w", err)
+	}
+	r.startAttempt, r.startNonce = attempt, hex.EncodeToString(nonce[:])
+	data, err := json.Marshal(outputStreamStartedMarker{
+		TaskHash:           r.taskHash,
+		DispatchTicketHash: r.w.cfg.DispatchTicketHash,
+		Attempt:            attempt,
+		Nonce:              r.startNonce,
+	})
+	if err != nil {
+		return err
+	}
+	r.startDone = make(chan struct{})
+	record := EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamStartedKind(attempt), Data: data}
+	writeCtx := context.WithoutCancel(ctx)
+	go func() {
+		defer close(r.startDone)
+		r.startErr = r.w.cfg.Persistence.WriteEvidence(writeCtx, record)
+	}()
+	return nil
+}
+
+// beginFrameSigning must be called before every frame signature is requested,
+// and paired with endFrameSigning. It holds the first signature until the
+// started marker is durable, and refuses outright when the marker write failed
+// or the attempt has already declared itself clean: in both cases a signature
+// would be one no restart could know about.
+func (r *outputStreamRecorder) beginFrameSigning(ctx context.Context) error {
+	if r.startDone != nil {
+		select {
+		case <-r.startDone:
+		case <-ctx.Done():
+			return fmt.Errorf("output stream start marker not yet durable; no frame signed: %w", ctx.Err())
+		}
+		if r.startErr != nil {
+			return fmt.Errorf("output stream start marker was not persisted; no frame signed: %w", r.startErr)
+		}
+	}
+	r.gateMu.Lock()
+	defer r.gateMu.Unlock()
+	if r.sealed {
+		return fmt.Errorf("output stream attempt already ended without signing; no frame signed")
+	}
+	r.signing++
+	return nil
+}
+
+// endFrameSigning records whether the sign call returned a signature. A call
+// that returned an error handed this process nothing it could send, which is
+// the same position the synchronous path is in when its signer fails.
+func (r *outputStreamRecorder) endFrameSigning(obtained bool) {
+	r.gateMu.Lock()
+	r.signing--
+	if obtained {
+		r.signed = true
+	}
+	r.gateMu.Unlock()
+}
+
+// abortCleanly pairs this attempt's started marker with an abort record when,
+// and only when, the attempt provably never obtained a frame signature, so the
+// next attempt may generate again. Every other outcome leaves the marker
+// unpaired, which reads as "may have signed":
+//
+//   - a signature was obtained, or a sign call is still in flight;
+//   - the marker write failed, so this recorder does not own the attempt
+//     number (another recorder's marker may sit under it);
+//   - the abort record could not be written.
+//
+// The recorder seals itself first, under the same lock beginFrameSigning takes,
+// so no signature can be requested after the decision to write the record.
+func (r *outputStreamRecorder) abortCleanly() {
+	if r.startDone == nil {
+		return
+	}
+	r.gateMu.Lock()
+	clean := !r.signed && r.signing == 0 && !r.sealed
+	if clean {
+		r.sealed = true
+	}
+	r.gateMu.Unlock()
+	if !clean {
+		return
+	}
+	<-r.startDone
+	if r.startErr != nil {
+		return
+	}
+	data, err := json.Marshal(outputStreamAbortedRecord{
+		TaskHash:           r.taskHash,
+		DispatchTicketHash: r.w.cfg.DispatchTicketHash,
+		Attempt:            r.startAttempt,
+		Nonce:              r.startNonce,
+	})
+	if err == nil {
+		// Detached from the attempt's context: a cancelled or timed-out attempt
+		// is exactly the one that needs this record.
+		err = r.w.cfg.Persistence.WriteEvidence(context.WithoutCancel(r.ctx), EvidenceRecord{
+			TaskID: r.event.TaskID, Kind: OutputStreamAbortedKind(r.startAttempt), Data: data,
+		})
+	}
+	if err != nil {
+		r.w.cfg.Trace.ErrorEvent("output_stream_clean_abort_not_recorded",
+			tasktrace.Str("task", r.event.TaskID),
+			tasktrace.Uint("attempt", r.startAttempt),
+			tasktrace.Err("error", err))
+		return
+	}
+	r.w.cfg.Trace.Event("output_stream_clean_abort_recorded",
+		tasktrace.Str("task", r.event.TaskID),
+		tasktrace.Uint("attempt", r.startAttempt))
 }
 
 func cloneOutputChunk(c builderclient.OutputChunk) builderclient.OutputChunk {
@@ -604,11 +837,11 @@ func (r *outputStreamRecorder) snapshotCompletedInference(requestDigest codec.Ha
 //
 // Nothing about the frames depends on the stream. A frame's seq, MMR root and
 // signature depend only on the task hash, which is already known; anti-resign
-// crash protection is anchored before calling the engine by synchronously
-// syncing OutputStreamStartedKind, while per-frame disk writes run in batches
-// in persistLoop (or synchronously before send when AsyncFramePersistence is
-// disabled) and synchronize at finish() before any Fin or InferReceipt is
-// emitted. A frame signed before the stream is up waits in frames, and the
+// crash protection is the attempt's started marker, written durably beside the
+// generation request and waited for before the first frame is signed, while
+// per-frame disk writes run in batches in persistLoop (or synchronously before
+// send when AsyncFramePersistence is disabled, where no marker is written) and
+// synchronize at finish() before any Fin or InferReceipt is emitted. A frame signed before the stream is up waits in frames, and the
 // opener sends the waiting frames, in order, the moment the stream is up --
 // stopping immediately if background persistence has recorded an error.
 //
@@ -693,6 +926,7 @@ func (r *outputStreamRecorder) awaitOpen() {
 // and waited for, so nothing is left running.
 func (r *outputStreamRecorder) release() {
 	_, _ = r.stopPersistence()
+	r.abortCleanly()
 	// cancelOpen is still set only when the stream was not handed over, so
 	// whatever it opened is being discarded.
 	if r.cancelOpen != nil {
@@ -900,7 +1134,11 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := r.beginFrameSigning(ctx); err != nil {
+		return err
+	}
 	signature, err := r.w.signDigest(ctx, digest)
+	r.endFrameSigning(err == nil)
 	if err != nil {
 		if errors.Is(err, signer.ErrRetryable) || builderclient.IsRetryable(err) {
 			return deferredFrameError{err: err}
