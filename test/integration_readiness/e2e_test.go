@@ -322,8 +322,8 @@ func TestFakeBackedIntegrationReadinessWorkerPath(t *testing.T) {
 	if len(builder.ValidatedPackages) != 1 {
 		t.Fatalf("validated packages = %d, want the inference to have completed", len(builder.ValidatedPackages))
 	}
-	if len(persistence.evidence) != 10 {
-		t.Fatalf("evidence records = %d, want completed model response, result artifacts, model material, signed output frame and Fin, and stored acknowledgement", len(persistence.evidence))
+	if len(persistence.evidence) != 11 {
+		t.Fatalf("evidence records = %d, want pre-engine stream-started marker, completed model response, result artifacts, model material, signed output frame and Fin, and stored acknowledgement", len(persistence.evidence))
 	}
 	// The protocol artifacts live in the two published Worker bundles.
 	if len(persistence.bundles) != 2 {
@@ -333,7 +333,7 @@ func TestFakeBackedIntegrationReadinessWorkerPath(t *testing.T) {
 	for _, record := range persistence.evidence {
 		evidenceKinds[record.Kind] = record.TaskID == taskID
 	}
-	for _, kind := range []string{"worker-output", "worker-token-ids-material", "worker-position-values-material", "worker-output-descriptor", "worker-infer-receipt", "worker-result", worker.OutputStreamFinKind, "worker-output-stream-stored", "worker-model-result", worker.OutputStreamFrameKind(0)} {
+	for _, kind := range []string{worker.OutputStreamStartedKind, "worker-output", "worker-token-ids-material", "worker-position-values-material", "worker-output-descriptor", "worker-infer-receipt", "worker-result", worker.OutputStreamFinKind, "worker-output-stream-stored", "worker-model-result", worker.OutputStreamFrameKind(0)} {
 		if !evidenceKinds[kind] {
 			t.Fatalf("evidence kinds = %#v, want task-bound %s", evidenceKinds, kind)
 		}
