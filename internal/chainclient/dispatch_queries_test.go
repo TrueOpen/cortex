@@ -204,6 +204,27 @@ func TestDispatchParamsAndWorkerLiabilityParams(t *testing.T) {
 	}
 }
 
+// With the V1 protocol on the chain's Task params are schema 3 (2 added the
+// isolated-session group); the dispatch group reads the same in each.
+func TestDispatchParamsAcceptTaskParamsSchemas2And3(t *testing.T) {
+	for _, schema := range []uint32{1, 2, 3} {
+		snap, err := dispatchParamsSnapshot(900, &taskv1.TaskParamsV1{SchemaVersion: schema, Dispatch: &taskv1.DispatchParamsV1{RecordDeadlineBlocks: 20, MaxOrderLifetimeBlocks: 40}})
+		if err != nil || snap.RecordDeadlineBlocks != 20 || snap.MaxOrderLifetimeBlocks != 40 || snap.Height != 900 {
+			t.Fatalf("schema %d: %+v %v", schema, snap, err)
+		}
+	}
+	server := newABCITestServer(t, func(path, _ string, _ []byte) (proto.Message, uint32, string) {
+		return &taskv1.QueryTaskParamsResponse{Params: &taskv1.TaskParamsV1{SchemaVersion: 3, Dispatch: &taskv1.DispatchParamsV1{RecordDeadlineBlocks: 20}}}, 0, ""
+	})
+	t.Cleanup(server.Close)
+	if p, err := NewKeeperABCIClient(server.URL).DispatchParams(context.Background()); err != nil || p.RecordDeadlineBlocks != 20 {
+		t.Fatalf("schema 3 response: %+v %v", p, err)
+	}
+	if _, err := dispatchParamsSnapshot(900, &taskv1.TaskParamsV1{Dispatch: &taskv1.DispatchParamsV1{RecordDeadlineBlocks: 20}}); err == nil {
+		t.Fatal("params without a schema version accepted")
+	}
+}
+
 func TestDispatchParamsRefuseMissingOrMalformedValues(t *testing.T) {
 	for name, answer := range map[string]proto.Message{
 		"no record deadline": &taskv1.QueryTaskParamsResponse{Params: &taskv1.TaskParamsV1{SchemaVersion: 1, Dispatch: &taskv1.DispatchParamsV1{}}},

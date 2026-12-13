@@ -23,7 +23,9 @@ func TestOutputStreamLimitsRequireCommittedCurrentParams(t *testing.T) {
 	}{
 		{"current", &taskv1.TaskParamsV1{SchemaVersion: 1, Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000, MinOutputStreamFrameBytes: 256}}, false},
 		{"missing params", nil, true},
-		{"wrong schema", &taskv1.TaskParamsV1{SchemaVersion: 2, Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000, MinOutputStreamFrameBytes: 256}}, true},
+		{"schema 2", &taskv1.TaskParamsV1{SchemaVersion: 2, Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000, MinOutputStreamFrameBytes: 256}}, false},
+		{"schema 3 (V1 on)", &taskv1.TaskParamsV1{SchemaVersion: 3, Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000, MinOutputStreamFrameBytes: 256}}, false},
+		{"no schema", &taskv1.TaskParamsV1{Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000, MinOutputStreamFrameBytes: 256}}, true},
 		{"missing evidence", &taskv1.TaskParamsV1{SchemaVersion: 1}, true},
 		{"missing leaf cap", &taskv1.TaskParamsV1{SchemaVersion: 1, Evidence: &taskv1.EvidenceLimitParamsV1{MinOutputStreamFrameBytes: 256}}, true},
 		{"missing frame minimum", &taskv1.TaskParamsV1{SchemaVersion: 1, Evidence: &taskv1.EvidenceLimitParamsV1{MaxOutputMmrLeaves: 1000}}, true},
