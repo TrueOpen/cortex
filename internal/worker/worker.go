@@ -1180,31 +1180,13 @@ func (w *Worker) relayReceiptAndUpload(ctx context.Context, event chainclient.As
 	return nil
 }
 
+// extractCanonicalSegments splits the committed output into the three canonical segments with the
+// wire function the Builder runs on the streamed bytes (dispatch.ExtractCanonicalTextSegments): the
+// profile's declared parsers first, then the shared marker auto-detection. An uncovered template
+// returns the whole output as visible text, which the Builder classifies as rule-uncovered itself.
 func (w *Worker) extractCanonicalSegments(rawOutput []byte) *dispatch.CanonicalTextSegmentsV1 {
-	spec := dispatch.BillingTemplateSpecV1{
-		ReasoningParser:        w.cfg.SegmentParserSpec.ReasoningParser,
-		StartsInReasoningBlock: w.cfg.SegmentParserSpec.StartsInReasoningBlock,
-		ReasoningOpenTag:       []byte(w.cfg.SegmentParserSpec.ReasoningOpenTag),
-		ReasoningCloseTag:      []byte(w.cfg.SegmentParserSpec.ReasoningCloseTag),
-		ToolCallParser:         w.cfg.SegmentParserSpec.ToolCallParser,
-	}
-	if spec.ReasoningParser == "" && !spec.StartsInReasoningBlock && len(spec.ReasoningOpenTag) == 0 && bytes.Contains(rawOutput, []byte("<think>")) && bytes.Contains(rawOutput, []byte("</think>")) {
-		spec.ReasoningOpenTag = []byte("<think>")
-		spec.ReasoningCloseTag = []byte("</think>")
-	}
-	if spec.ToolCallParser == "" && bytes.Contains(rawOutput, []byte("<tool_call>")) && bytes.Contains(rawOutput, []byte("</tool_call>")) {
-		if bytes.Contains(rawOutput, []byte("<function=")) {
-			spec.ToolCallParser = "qwen3_coder@1"
-		} else {
-			spec.ToolCallParser = "hermes@1"
-		}
-	}
-	seg, uncovered := dispatch.SplitCanonicalTextSegments(rawOutput, &spec)
-	if uncovered != "" {
-		// Uncovered template variation: fall back to raw visible bytes so Nexus
-		// classifies uncovered templates cleanly via its own BillingTemplateSpecV1.
-		seg = dispatch.CanonicalTextSegmentsV1{VisibleUTF8: append([]byte(nil), rawOutput...)}
-	}
+	base := dispatch.ApplySegmentParserSpec(dispatch.BillingTemplateSpecV1{}, w.cfg.SegmentParserSpec)
+	seg, _, _ := dispatch.ExtractCanonicalTextSegments(rawOutput, base)
 	return &seg
 }
 
