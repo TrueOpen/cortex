@@ -838,7 +838,7 @@ func TestSessionAtLeastOnce(t *testing.T) {
 		h := startSession(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(logs, nil)) })
 		c, nonce := h.bind(t)
 		c.send(&nexusv1.DispatchStreamFrameV1{StreamNonce: nonce, Cursor: 1, Message: &nexusv1.DispatchStreamFrameV1_InputResponse{
-			InputResponse: &nexusv1.DispatchInputResponseV1{TaskId: h32(1), Input: make([]byte, dispatch.MaxStreamFrameBytes)},
+			InputResponse: &nexusv1.DispatchInputResponseV1{TaskId: h32(1), Input: make([]byte, dispatch.MaxMessageBytes)},
 		}})
 		c.waitGone()
 		h.bind(t)

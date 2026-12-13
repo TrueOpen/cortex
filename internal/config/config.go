@@ -472,6 +472,18 @@ type DispatchConfig struct {
 	// refuse such an input INVALID_TICKET, which no one counts, instead of
 	// accepting it and timing out on it.
 	OfferInputCheckOff bool `yaml:"offer_input_check_off"`
+	// InlineInputMaxBytes is the largest order input this node takes inline
+	// in a dispatch offer (wire DispatchOfferV1.inline_input), so that a text
+	// order starts without a separate input read. 0, the default, takes
+	// none: the node declares nothing and Builders send it offers as before.
+	// A positive value is declared to every Builder on the dispatch stream
+	// call; a Builder then sends inline input up to that many bytes, for
+	// text orders (TEXT_GENERATION, CHAT) only. The recommended value is
+	// 262144 (256 KiB); the protocol ceiling is 524288. It does not change
+	// the size of the frames this node reads: an inline offer fits the one
+	// frame bound of the stream (1 MiB). Inline input that is above this
+	// bound, or that comes with another kind of order, is not used.
+	InlineInputMaxBytes uint64 `yaml:"inline_input_max_bytes"`
 	// AnchorMaxSequenceTokens is, for a Profile that requires the anchor
 	// commitment, the longest sequence (prompt plus generated tokens) of an
 	// order this node takes; 0 sets no limit. An audit opening grows with the
@@ -757,6 +769,9 @@ func (c *Config) dispatchProblems() []string {
 	}
 	if s.MaxMissed < 1 {
 		problems = append(problems, "dispatch.stream.max_missed must be at least 1 (deployment setting; no built-in default)")
+	}
+	if d.InlineInputMaxBytes > dispatch.MaxInlineInputBytes {
+		problems = append(problems, fmt.Sprintf("dispatch.inline_input_max_bytes must not exceed %d (the protocol ceiling of inline offer input); 0 turns it off", dispatch.MaxInlineInputBytes))
 	}
 	if s.ReconnectMaxMS != 0 && s.ReconnectMinMS > s.ReconnectMaxMS {
 		problems = append(problems, "dispatch.stream.reconnect_min_ms must not exceed dispatch.stream.reconnect_max_ms")

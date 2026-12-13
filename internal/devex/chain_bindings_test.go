@@ -69,10 +69,14 @@ func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
 	}
 }
 
-// applyCandidateDescriptorOverlay adds the D3 inline-dispatch candidate fields
-// (DispatchOfferV1.inline_input = 3, inline_input_media_type = 4) onto the
-// pinned v0.6.3 nexus/v1/dispatch.proto descriptor until the next wire tag
-// replaces wire-v0.6.3.binpb (see proto/CHAIN_BINDINGS.md).
+// applyCandidateDescriptorOverlay adds, onto the pinned v0.6.3
+// nexus/v1/dispatch.proto descriptor, the one change of the unreleased wire
+// this module builds against that the bindings carry: DispatchOfferV1 gains
+// inline_input = 3 and reserves field 4 (and the name
+// inline_input_media_type). Every other message, and every other file, must
+// still equal the released descriptor exactly. It goes away, with the
+// `replace` line in go.mod, when the wire release that carries the field is
+// tagged and proto/testdata holds its descriptor (see proto/CHAIN_BINDINGS.md).
 func applyCandidateDescriptorOverlay(want *descriptorpb.FileDescriptorProto) {
 	if want.GetName() != "nexus/v1/dispatch.proto" {
 		return
@@ -91,23 +95,16 @@ func applyCandidateDescriptorOverlay(want *descriptorpb.FileDescriptorProto) {
 		if msg.GetName() != "DispatchOfferV1" || len(msg.Field) != 2 {
 			continue
 		}
-		msg.Field = append(msg.Field,
-			&descriptorpb.FieldDescriptorProto{
-				Name:     proto.String("inline_input"),
-				Number:   proto.Int32(3),
-				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-				Type:     descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
-				JsonName: proto.String("inlineInput"),
-				Options:  base64BytesOpts,
-			},
-			&descriptorpb.FieldDescriptorProto{
-				Name:     proto.String("inline_input_media_type"),
-				Number:   proto.Int32(4),
-				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-				Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-				JsonName: proto.String("inlineInputMediaType"),
-			},
-		)
+		msg.Field = append(msg.Field, &descriptorpb.FieldDescriptorProto{
+			Name:     proto.String("inline_input"),
+			Number:   proto.Int32(3),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
+			JsonName: proto.String("inlineInput"),
+			Options:  base64BytesOpts,
+		})
+		msg.ReservedRange = append(msg.ReservedRange, &descriptorpb.DescriptorProto_ReservedRange{Start: proto.Int32(4), End: proto.Int32(5)})
+		msg.ReservedName = append(msg.ReservedName, "inline_input_media_type")
 	}
 }
 

@@ -85,6 +85,9 @@ var _ DispatchHandraise = (*StandingHandraiser)(nil)
 type DispatchEnqueuer interface {
 	Enqueue(context.Context, dispatchstream.Outgoing) (uint64, error)
 	WasSent(seq uint64) bool
+	// Flush sends what is pending on the stream now and reports whether the
+	// message Enqueue returned seq for was written to it by this process.
+	Flush(ctx context.Context, seq uint64) bool
 }
 
 var _ DispatchEnqueuer = (*dispatchstream.Session)(nil)
@@ -205,6 +208,12 @@ type DispatcherConfig struct {
 	// offer-stage input read (config dispatch.offer_input_check_off): their
 	// input is then first checked after the accept.
 	OfferInputCheckOff bool
+	// InlineInputMaxBytes is the largest DispatchOfferV1.inline_input this
+	// node uses (config dispatch.inline_input_max_bytes); 0 uses none. It is
+	// the bound the node's streams declare to their Builders. Inline input of
+	// an order that is not a text order, or above the bound, is not used: the
+	// input is then read after the accept, as before.
+	InlineInputMaxBytes uint64
 	// OfferInputAnswerMargin is how much of the accept window, besides
 	// AcceptSignMargin, is kept for answering after the offer-stage input
 	// check: the check is given up (and the offer accepted as before) when
@@ -254,7 +263,8 @@ type Dispatcher struct {
 
 	// offerMu guards offerChecks (the offer-stage input reads in flight by
 	// ticket) and inlineInputs (verified inline_input payloads staged between
-	// HandleOffer and sendAccept); afterFunc runs a function after a delay and
+	// HandleOffer and sendAccept, each at most InlineInputMaxBytes and dropped
+	// when HandleOffer returns); afterFunc runs a function after a delay and
 	// returns its stop (time.AfterFunc; tests replace it).
 	offerMu      sync.Mutex
 	offerChecks  map[layout.StoredHash]*offerInputCheck

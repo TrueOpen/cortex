@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TrueOpen/wire/dispatch"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -149,6 +150,7 @@ func newPlaneE2E(t *testing.T) *planeE2E {
 		Stream:    config.DispatchStreamConfig{KeepaliveMS: 3_600_000, MaxMissed: 3, ReconnectMinMS: 10, ReconnectMaxMS: 50},
 		Endpoints: e2eEndpoints{url: x.srv.URL(), pin: x.srv.Pin()}, HTTP: builderclient.NewDispatchStreamHTTPClient(),
 		Keys: e2eKeys{x.hc}, Sign: hrSigner(hrCortexKey), Height: func() uint64 { return 150 }, Store: st,
+		InlineInputMaxBytes: dispatch.RecommendedInlineInputMaxBytes,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +164,8 @@ func newPlaneE2E(t *testing.T) *planeE2E {
 		Streams: x.streams, Runner: x.runner, Evidence: ev, Store: st,
 		ChainID: dpChainID, Operator: hrCortex, FeeDenom: dpFeeDenom, Profiles: hrProfileRefs(),
 		Dispatch: config.DispatchConfig{EvidenceRetentionBlocks: 1_000, MinPriceBid: hrBids(), ReceiptRescueMarginBlocks: 2,
-			Handraise: config.HandraiseConfig{HeartbeatMS: 10_000, TTLMS: 60_000, MinChangeIntervalMS: 500}},
+			InlineInputMaxBytes: dispatch.RecommendedInlineInputMaxBytes,
+			Handraise:           config.HandraiseConfig{HeartbeatMS: 10_000, TTLMS: 60_000, MinChangeIntervalMS: 500}},
 		Capacity: 2, Local: &fakeHandraiseLocal{ready: true, freeOK: true}, Sign: hrSigner(hrCortexKey),
 		Submitter:      func() (txclient.Client, string) { return x.tx, e2eServiceAddress },
 		HandraiseChain: x.hc, DispatchChain: x.dc, VerifierChain: x.hc,

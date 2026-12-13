@@ -50,6 +50,7 @@ func TestDispatchS9EverySettingIsRequired(t *testing.T) {
 		"keepalive":       {func(c *Config) { c.Dispatch.Stream.KeepaliveMS = 0 }, "dispatch.stream.keepalive_ms is required"},
 		"max missed":      {func(c *Config) { c.Dispatch.Stream.MaxMissed = 0 }, "dispatch.stream.max_missed must be at least 1"},
 		"handler timeout": {func(c *Config) { c.Dispatch.Stream.HandlerTimeoutMS = 15_000 }, "dispatch.stream.handler_timeout_ms must be below dispatch.stream.keepalive_ms"},
+		"inline bound":    {func(c *Config) { c.Dispatch.InlineInputMaxBytes = 524_289 }, "dispatch.inline_input_max_bytes must not exceed 524288"},
 		"backoff":         {func(c *Config) { c.Dispatch.Stream.ReconnectMinMS, c.Dispatch.Stream.ReconnectMaxMS = 500, 100 }, "dispatch.stream.reconnect_min_ms must not exceed"},
 		"rescue":          {func(c *Config) { c.Dispatch.ReceiptRescueMarginBlocks = 0 }, "dispatch.receipt_rescue_margin_blocks is required with tx.enabled"},
 		"omission":        {func(c *Config) { c.Dispatch.Omission.RosterGraceBlocks = 0 }, "dispatch.omission.roster_grace_blocks and dispatch.omission.challenge_margin_blocks are required"},

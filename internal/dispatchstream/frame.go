@@ -123,11 +123,10 @@ func innerRaw(frame []byte, v variant) ([]byte, error) {
 	return nil, fmt.Errorf("dispatchstream: frame has no variant %d", v)
 }
 
-// maxEnvelopeBytes bounds one received DispatchStreamResponse: wire caps an
-// inline offer frame at dispatch.MaxStreamFrameBytes (non-offer frames remain
-// capped at dispatch.MaxMessageBytes by strict decode) and the envelope adds
-// only field 1's tag and length prefix.
-var maxEnvelopeBytes = protowire.SizeTag(envelopeFrameField) + protowire.SizeVarint(dispatch.MaxStreamFrameBytes) + dispatch.MaxStreamFrameBytes
+// maxEnvelopeBytes bounds one received DispatchStreamResponse: wire caps the
+// frame at dispatch.MaxMessageBytes and the envelope adds only field 1's tag
+// and length prefix.
+var maxEnvelopeBytes = protowire.SizeTag(envelopeFrameField) + protowire.SizeVarint(dispatch.MaxMessageBytes) + dispatch.MaxMessageBytes
 
 // encodeFrame builds DispatchStreamFrameV1 bytes around an already encoded
 // inner message, so a replayed business message goes out byte-for-byte as it

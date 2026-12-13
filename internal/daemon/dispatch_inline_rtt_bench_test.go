@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
+	"net"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,94 @@ import (
 	"github.com/TrueOpen/cortex/proto/nexus/v1/nexusv1connect"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
+
+// shapedLink is a TCP relay in front of the Builder test server that shapes
+// both directions of every connection like one network path: bytes leave at
+// rateBps (a single queue per direction, 0: unlimited) and arrive oneWay
+// later. It works on the byte stream below TLS and HTTP/2, so every frame,
+// header and acknowledgement of the real transport pays for its size. It is a
+// userspace model on the loopback interface, not a kernel qdisc: TCP itself
+// still sees a lossless, instant loopback, so slow start and retransmissions
+// are not modelled.
+type shapedLink struct {
+	ln       net.Listener
+	upstream string
+	rateBps  atomic.Int64
+	oneWayNs atomic.Int64
+}
+
+func startShapedLink(t *testing.T, upstream string) *shapedLink {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &shapedLink{ln: ln, upstream: upstream}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			down, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", l.upstream)
+			if err != nil {
+				_ = down.Close()
+				continue
+			}
+			go l.pump(up, down)
+			go l.pump(down, up)
+		}
+	}()
+	return l
+}
+
+// set shapes the link from now on: rateBps bits per second (0: unlimited) and
+// rtt/2 of propagation delay in each direction.
+func (l *shapedLink) set(rateBps int64, rtt time.Duration) {
+	l.rateBps.Store(rateBps)
+	l.oneWayNs.Store(int64(rtt / 2))
+}
+
+func (l *shapedLink) pump(dst, src net.Conn) {
+	type chunk struct {
+		at time.Time
+		b  []byte
+	}
+	queue := make(chan chunk, 1<<14)
+	go func() {
+		for c := range queue {
+			if d := time.Until(c.at); d > 0 {
+				time.Sleep(d)
+			}
+			if _, err := dst.Write(c.b); err != nil {
+				break
+			}
+		}
+		_ = dst.Close()
+		for range queue {
+		}
+	}()
+	defer close(queue)
+	var free time.Time // when the link has sent everything queued so far
+	buf := make([]byte, 16<<10)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			if free.Before(now) {
+				free = now
+			}
+			if rate := l.rateBps.Load(); rate > 0 {
+				free = free.Add(time.Duration(int64(n) * 8 * int64(time.Second) / rate))
+			}
+			queue <- chunk{at: free.Add(time.Duration(l.oneWayNs.Load())), b: bytes.Clone(buf[:n])}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
 type delayedFrame struct {
 	deliverAt time.Time
@@ -378,7 +468,10 @@ type benchWorkerNode struct {
 	rootHash [32]byte
 }
 
-func startBenchWorkerNode(t *testing.T, srv *latencyBuilderServer) *benchWorkerNode {
+// startBenchWorkerNode starts a real Cortex dispatch plane (stream session,
+// Dispatcher, task runner over a real store) that reaches the Builder test
+// server at url; inlineMax is its dispatch.inline_input_max_bytes.
+func startBenchWorkerNode(t *testing.T, srv *latencyBuilderServer, url string, inlineMax uint64) *benchWorkerNode {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	st, err := store.Open(ctx, t.TempDir())
@@ -402,7 +495,6 @@ func startBenchWorkerNode(t *testing.T, srv *latencyBuilderServer) *benchWorkerN
 
 	tx := &e2eTx{f: txclienttest.NewFake()}
 	infer := newTimedInferExecutor(st)
-	url := srv.srv.URL
 	pin := builderclient.TLSPubkeyHash(srv.srv.Certificate())
 
 	streams, err := NewDispatchStreams(DispatchStreamsConfig{
@@ -410,6 +502,7 @@ func startBenchWorkerNode(t *testing.T, srv *latencyBuilderServer) *benchWorkerN
 		Stream:    config.DispatchStreamConfig{KeepaliveMS: 3_600_000, MaxMissed: 3, ReconnectMinMS: 10, ReconnectMaxMS: 50},
 		Endpoints: e2eEndpoints{url: url, pin: pin}, HTTP: builderclient.NewDispatchStreamHTTPClient(),
 		Keys: e2eKeys{hc}, Sign: hrSigner(hrCortexKey), Height: func() uint64 { return 150 }, Store: st,
+		InlineInputMaxBytes: inlineMax,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +520,8 @@ func startBenchWorkerNode(t *testing.T, srv *latencyBuilderServer) *benchWorkerN
 		ChainID: dpChainID, Operator: hrCortex, FeeDenom: dpFeeDenom, Profiles: hrProfileRefs(),
 		Dispatch: config.DispatchConfig{
 			EvidenceRetentionBlocks: 1_000, MinPriceBid: hrBids(), ReceiptRescueMarginBlocks: 2,
-			Handraise: config.HandraiseConfig{HeartbeatMS: 60_000, TTLMS: 180_000, MinChangeIntervalMS: 60_000},
+			InlineInputMaxBytes: inlineMax,
+			Handraise:           config.HandraiseConfig{HeartbeatMS: 60_000, TTLMS: 180_000, MinChangeIntervalMS: 60_000},
 		},
 		Capacity:       64,
 		Local:          &fakeHandraiseLocal{ready: true, freeOK: true},
@@ -515,7 +609,6 @@ func (w *benchWorkerNode) buildSignedOffer(t *testing.T, seq uint64, payload []b
 	offer := w.fx.offer()
 	if inline {
 		offer.InlineInput = bytes.Clone(payload)
-		offer.InlineInputMediaType = "application/json"
 	}
 	return offer, w.fx.ticketHash()
 }
@@ -597,92 +690,77 @@ func runSingleOrderSample(t *testing.T, w *benchWorkerNode, conn *latencyConn, s
 	}
 }
 
-func TestDispatchInline1RTTvsLegacy3RTTBenchmarkAndLargeFallback(t *testing.T) {
+// benchPayload is an input of exactly size bytes, different for every seq. It
+// is pseudo-random, so the stream's gzip (Connect compresses the Builder's
+// frames for a client that accepts it, as the Cortex client does) cannot
+// shrink it: every input byte crosses the shaped link. A real text prompt
+// compresses several times over and crosses faster.
+func benchPayload(size int, seq uint64) []byte {
+	p := make([]byte, size)
+	_, _ = rand.New(rand.NewSource(int64(seq))).Read(p)
+	return p
+}
+
+// TestDispatchInlineHandshakeTimings measures, for one order, the time from
+// the Builder handing the offer to its stream until (a) it holds the Worker's
+// DispatchAcceptV1 and (b) the Worker's inference executor is called, with
+// inline offer input on and off, over a shaped link.
+//
+// What is real: the Cortex side (dispatchstream.Session over TLS+HTTP/2, the
+// Dispatcher, the task runner, a Pebble store with synced writes, signatures).
+// What is not: the Builder is a test stub that pushes pre-signed frames and
+// answers input requests from memory (no Nexus dispatcher, no stream hub
+// store), the inference executor only records its start, and the link is
+// shapedLink on loopback. "Off" is the same binary with the node's inline
+// bound at what the offer does not carry, not the code before this change.
+// Each figure is the mean of benchRuns consecutive orders.
+func TestDispatchInlineHandshakeTimings(t *testing.T) {
+	const benchRuns = 5
 	srv := startLatencyBuilderServer(t)
-	w := startBenchWorkerNode(t, srv)
+	link := startShapedLink(t, srv.srv.Listener.Addr().String())
+	w := startBenchWorkerNode(t, srv, "https://"+link.ln.Addr().String(), dispatch.RecommendedInlineInputMaxBytes)
 	conn := srv.nextOperator(t, hrCortex)
 	w.bootstrapHandraise(t, conn)
 
-	// Warm up one order so Pebble/goroutines/RunWarm are hot before measurement.
-	warmPayload := bytes.Repeat([]byte("w"), 1024)
-	_ = runSingleOrderSample(t, w, conn, 1, warmPayload, dispatch.DefaultInlineInputMaxBytes, 256<<10)
+	// One order first, so the store, the goroutines and the read-ahead are warm.
+	_ = runSingleOrderSample(t, w, conn, 1, benchPayload(1024, 1), dispatch.RecommendedInlineInputMaxBytes, 256<<10)
 
-	smallPrompt := bytes.Repeat([]byte(`{"role":"user","content":"TrueOpen V1 D3 inline handshake benchmark"}`), 32)
 	var seq uint64 = 10
-
-	for _, rtt := range []time.Duration{0, 25 * time.Millisecond, 50 * time.Millisecond} {
-		srv.setSimulatedRTT(rtt)
-
-		var legacyEngineSum, legacyAcceptSum time.Duration
-		const runs = 5
-		for i := 0; i < runs; i++ {
-			seq++
-			payload := append(bytes.Clone(smallPrompt), fmt.Appendf(nil, "/*seq=%d*/", seq)...)
-			s := runSingleOrderSample(t, w, conn, seq, payload, 0, 256<<10)
-			if s.inputRequests != 1 || s.inputResponses != 1 || s.crossingsBeforeEngine != 3 {
-				t.Fatalf("legacy sample = %+v, want 3 crossings and 1 input request/response", s)
+	for _, tc := range []struct {
+		name    string
+		size    int
+		rateBps int64
+		rtt     time.Duration
+	}{
+		{"2208 B input, loopback, no shaping", 2208, 0, 0},
+		{"2208 B input, 100 Mbps, RTT 50 ms", 2208, 100_000_000, 50 * time.Millisecond},
+		{"256 KiB input, loopback, no shaping", 256 << 10, 0, 0},
+		{"256 KiB input, 100 Mbps, RTT 50 ms", 256 << 10, 100_000_000, 50 * time.Millisecond},
+	} {
+		link.set(tc.rateBps, tc.rtt)
+		mean := func(inlineMax uint64) (accept, engine time.Duration) {
+			var acceptSum, engineSum time.Duration
+			for i := 0; i < benchRuns; i++ {
+				seq++
+				s := runSingleOrderSample(t, w, conn, seq, benchPayload(tc.size, seq), inlineMax, 256<<10)
+				if inlineMax == 0 && (s.inputRequests != 1 || s.inputResponses != 1) {
+					t.Fatalf("%s, inline off: sample = %+v, want one input request and one response", tc.name, s)
+				}
+				if inlineMax != 0 && (s.inputRequests != 0 || s.inputResponses != 0) {
+					t.Fatalf("%s, inline on: sample = %+v, want no input request", tc.name, s)
+				}
+				t.Logf("[SAMPLE %s] inline=%v run=%d dispatch->accept=%v dispatch->engine=%v", tc.name, inlineMax != 0, i+1, s.dispatchToAccept, s.dispatchToEngine)
+				acceptSum += s.dispatchToAccept
+				engineSum += s.dispatchToEngine
 			}
-			legacyEngineSum += s.dispatchToEngine
-			legacyAcceptSum += s.dispatchToAccept
+			return acceptSum / benchRuns, engineSum / benchRuns
 		}
-
-		var inlineEngineSum, inlineAcceptSum time.Duration
-		for i := 0; i < runs; i++ {
-			seq++
-			payload := append(bytes.Clone(smallPrompt), fmt.Appendf(nil, "/*seq=%d*/", seq)...)
-			s := runSingleOrderSample(t, w, conn, seq, payload, dispatch.DefaultInlineInputMaxBytes, 256<<10)
-			if s.inputRequests != 0 || s.inputResponses != 0 || s.crossingsBeforeEngine != 1 {
-				t.Fatalf("inline sample = %+v, want strictly 1 crossing and 0 input requests/responses", s)
-			}
-			inlineEngineSum += s.dispatchToEngine
-			inlineAcceptSum += s.dispatchToAccept
-		}
-
-		legacyEngineAvg := legacyEngineSum / runs
-		legacyAcceptAvg := legacyAcceptSum / runs
-		inlineEngineAvg := inlineEngineSum / runs
-		inlineAcceptAvg := inlineAcceptSum / runs
-
-		t.Logf("[BENCH RTT=%v payload=%dB] Legacy(3-crossing): dispatch->engine=%v dispatch->accept=%v | D3-Inline(1-RTT): dispatch->engine=%v dispatch->accept=%v",
-			rtt, len(smallPrompt), legacyEngineAvg, legacyAcceptAvg, inlineEngineAvg, inlineAcceptAvg)
-
-		if rtt >= 25*time.Millisecond && inlineEngineAvg >= legacyEngineAvg {
-			t.Fatalf("RTT=%v: inline dispatch->engine (%v) was not faster than legacy 3-crossing (%v)",
-				rtt, inlineEngineAvg, legacyEngineAvg)
+		offAccept, offEngine := mean(0)
+		onAccept, onEngine := mean(dispatch.RecommendedInlineInputMaxBytes)
+		t.Logf("[BENCH %s] mean of %d: inline OFF dispatch->accept=%v dispatch->engine=%v | inline ON dispatch->accept=%v dispatch->engine=%v",
+			tc.name, benchRuns, offAccept, offEngine, onAccept, onEngine)
+		if tc.rtt > 0 && onEngine >= offEngine {
+			t.Fatalf("%s: with inline input the engine started after %v, without it after %v", tc.name, onEngine, offEngine)
 		}
 	}
-
-	// Large input (> 8 MiB = 8 MiB + 64 KiB = 8,454,144 bytes) automatic fallback over TLS+HTTP/2 DispatchStream.
-	srv.setSimulatedRTT(0)
-	seq++
-	largePayload := bytes.Repeat([]byte("L"), dispatch.DefaultInlineInputMaxBytes+(64<<10))
-	largeSample := runSingleOrderSample(t, w, conn, seq, largePayload, dispatch.DefaultInlineInputMaxBytes, 512<<10)
-	if largeSample.inputRequests != 1 || largeSample.inputResponses != 17 || largeSample.crossingsBeforeEngine != 3 {
-		t.Fatalf("large (>8MiB) fallback sample = %+v, want 3 crossings, 1 inputReq, 17 inputResp chunks", largeSample)
-	}
-	t.Logf("[BENCH >8MiB FALLBACK payload=%dB] mode=%s crossings=%d inputReqs=%d inputResps=%d dispatch->engine=%v",
-		largeSample.payloadBytes, largeSample.mode, largeSample.crossingsBeforeEngine, largeSample.inputRequests, largeSample.inputResponses, largeSample.dispatchToEngine)
-
-	// 300ms timeout failover E2E across two workers: Card 1 stalls (>300ms without response),
-	// Builder times out Card 1 at 300ms and switches immediately to healthy Card 2 (w), which
-	// accepts inline in 1-RTT and starts inference.
-	seq++
-	failoverPayload := []byte(`{"messages":[{"role":"user","content":"300ms card failover to second worker E2E"}]}`)
-	const failoverBudget = 300 * time.Millisecond
-	failoverStart := time.Now()
-	stalledCard1Chan := make(chan *nexusv1.DispatchStreamFrameV1) // never answers
-	var card1TimedOutAt time.Duration
-	select {
-	case <-stalledCard1Chan:
-		t.Fatal("stalled card 1 should not answer")
-	case <-time.After(failoverBudget):
-		card1TimedOutAt = time.Since(failoverStart)
-	}
-	failoverSample := runSingleOrderSample(t, w, conn, seq, failoverPayload, dispatch.DefaultInlineInputMaxBytes, 256<<10)
-	totalFailoverToEngine := time.Since(failoverStart)
-	if failoverSample.inputRequests != 0 || failoverSample.inputResponses != 0 || failoverSample.crossingsBeforeEngine != 1 {
-		t.Fatalf("failover card 2 sample = %+v, want 1-RTT inline accept with 0 input requests", failoverSample)
-	}
-	t.Logf("[BENCH 300ms FAILOVER] card1_timeout=%v card2_inline_dispatch_to_engine=%v card2_dispatch_to_accept=%v total_failover_to_engine=%v",
-		card1TimedOutAt, failoverSample.dispatchToEngine, failoverSample.dispatchToAccept, totalFailoverToEngine)
 }
