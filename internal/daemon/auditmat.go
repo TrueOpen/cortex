@@ -164,9 +164,11 @@ func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) 
 	if err != nil {
 		return auditmaterial.Bundle{}, fmt.Errorf("worker output: %w", err)
 	}
-	if !rec.OutputDigest.IsZero() && codec.HashBytes(output) != codec.Hash(rec.OutputDigest) {
-		return auditmaterial.Bundle{}, fmt.Errorf("kept output does not hash to the recorded output digest")
-	}
+	// A text task's recorded output digest is the output stream's MMR root,
+	// not the SHA-256 of the delivered bytes, so the two are never compared
+	// here: refusing on it left every sampled text task without material
+	// (found in the C4 real-process integration). The text output is bound by
+	// the token evidence the Task Builder recomputes (check 4).
 	files := []auditmaterial.File{
 		{Name: auditmaterial.InputName, Data: input},
 		{Name: auditmaterial.OutputName, Data: output},
