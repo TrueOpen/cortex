@@ -59,4 +59,4 @@ require (
 )
 
 // local sibling D3 wire checkout until the inline-dispatch wire release is tagged
-replace github.com/TrueOpen/wire => ../wire
+replace github.com/TrueOpen/wire => ../v1-INTEG1-wire
