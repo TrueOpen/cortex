@@ -648,7 +648,7 @@ type chatChunkDelta struct {
 // profile's output_decoding, which the streamed text must follow exactly as the
 // committed output does.
 func (s *LocalService) postStreamingChat(ctx context.Context, path string, body any, out *chatCompletionResponse, ident inferStreamIdentity, budget time.Time, decoding modelmanifest.OutputDecoding) error {
-	resp, err := s.doPost(ctx, path, body)
+	resp, err := s.doPost(ctx, path, body, postRetryStaleIdleConn)
 	if err != nil {
 		return err
 	}

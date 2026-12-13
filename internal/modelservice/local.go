@@ -1751,24 +1751,37 @@ func (s *LocalService) getJSON(ctx context.Context, path string, out any) error 
 	return nil
 }
 
-// isStaleReusedConnPostError reports whether a failed POST attempt died on a
-// pooled keep-alive connection that the peer closed before emitting a single
-// response byte (the keep-alive race between Go's transport pool and uvicorn's
-// idle connection reaper). Only requests on a reused connection with zero
-// response bytes received qualify, guaranteeing the engine has not started
-// responding and making a single fresh-connection retry safe.
-func isStaleReusedConnPostError(err error, reused, gotFirstRespByte bool) bool {
-	if err == nil || gotFirstRespByte {
+// staleIdleConnRetryWindow bounds how long after the request was handed to a
+// reused connection a failure may still be read as the keep-alive race (the
+// engine's idle reaper closed the connection while it sat in this pool).
+//
+// In that race the peer's FIN is already in the socket when the request is
+// written, or its RST comes back one round trip later: well under a
+// millisecond on loopback and a few milliseconds on a LAN, so the failure
+// surfaces almost at once. An engine that accepted the request and then
+// dropped the connection does so after doing some work, and for a streaming
+// generation it has sent headers or a first event long before a failure this
+// early. 50 ms sits an order of magnitude above the race's own latency, with
+// room for a scheduling stall on a loaded host, and far below the time any
+// generation needs before it produces its first byte or fails on its own.
+const staleIdleConnRetryWindow = 50 * time.Millisecond
+
+// isStaleReusedConnPostError reports whether a failed POST attempt looks like
+// the keep-alive race between this pool and the engine's idle connection
+// reaper: the connection was a reused one, not a single response byte arrived,
+// the error is a connection close or reset, and it surfaced within
+// staleIdleConnRetryWindow of the request being written (sinceWrite). None of
+// this proves the engine did not see the request -- it narrows the retry to the
+// window in which the race lives, and doPost further restricts it to streaming
+// generation requests.
+func isStaleReusedConnPostError(err error, reused, gotFirstRespByte bool, sinceWrite time.Duration) bool {
+	if err == nil || gotFirstRespByte || !reused {
+		return false
+	}
+	if sinceWrite < 0 || sinceWrite > staleIdleConnRetryWindow {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "server closed idle connection") {
-		return true
-	}
-	if !reused {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -1776,20 +1789,36 @@ func isStaleReusedConnPostError(err error, reused, gotFirstRespByte bool) bool {
 		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) {
 		return true
 	}
-	return strings.Contains(msg, "EOF") ||
+	msg := err.Error()
+	return strings.Contains(msg, "server closed idle connection") ||
+		strings.Contains(msg, "EOF") ||
 		strings.Contains(msg, "connection reset by peer") ||
 		strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "use of closed network connection")
 }
 
+// postRetryPolicy says whether doPost may resend a request once after the
+// keep-alive race.
+type postRetryPolicy bool
+
+const (
+	// postNoRetry is every unary request: it has no response bytes until the
+	// engine is done computing, so "no response byte yet" says nothing about
+	// whether the engine is working on it, and a resend could run it twice.
+	postNoRetry postRetryPolicy = false
+	// postRetryStaleIdleConn is a streaming generation request.
+	postRetryStaleIdleConn postRetryPolicy = true
+)
+
 // doPost issues the JSON POST and returns the response on a 2xx. The caller owns
-// resp.Body and must close it. If a pooled idle connection was closed by the
-// engine before any response byte arrived, doPost evicts stale idle connections
-// and retries once on a freshly dialed connection. Transport failures and
+// resp.Body and must close it. Under postRetryStaleIdleConn, a request that
+// fails on a reused connection with no response byte, within
+// staleIdleConnRetryWindow of being written, is resent once on a fresh
+// connection. Transport failures and
 // non-2xx statuses are mapped to errors with the body drained and closed before
 // returning: 429 and 5xx are retryable, a request the service refused as invalid
 // (400, 413, 422) is a deterministic fault, anything else stays unclassified.
-func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http.Response, error) {
+func (s *LocalService) doPost(ctx context.Context, path string, body any, retry postRetryPolicy) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("modelservice local: marshal request %s: %w", path, err)
@@ -1806,23 +1835,44 @@ func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http
 		return req, nil
 	}
 
+	reqCtx := ctx
 	var reusedConn, gotFirstRespByte atomic.Bool
-	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn:              func(info httptrace.GotConnInfo) { reusedConn.Store(info.Reused) },
-		GotFirstResponseByte: func() { gotFirstRespByte.Store(true) },
-	})
-	req, err := newPostReq(traceCtx)
+	// writtenAt is when the request finished being written, or failed to be;
+	// gotConnAt stands in for it if the transport reported neither.
+	var gotConnAt, writtenAt atomic.Int64
+	if retry == postRetryStaleIdleConn {
+		reqCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				reusedConn.Store(info.Reused)
+				gotConnAt.Store(time.Now().UnixNano())
+			},
+			WroteRequest:         func(httptrace.WroteRequestInfo) { writtenAt.Store(time.Now().UnixNano()) },
+			GotFirstResponseByte: func() { gotFirstRespByte.Store(true) },
+		})
+	}
+	req, err := newPostReq(reqCtx)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := s.http.Do(req)
-	if err != nil && ctx.Err() == nil && isStaleReusedConnPostError(err, reusedConn.Load(), gotFirstRespByte.Load()) {
-		s.http.CloseIdleConnections()
-		retryReq, retryCreateErr := newPostReq(ctx)
-		if retryCreateErr != nil {
-			return nil, retryCreateErr
+	if err != nil && retry == postRetryStaleIdleConn && ctx.Err() == nil {
+		failedAt := time.Now().UnixNano()
+		from := writtenAt.Load()
+		if from == 0 {
+			from = gotConnAt.Load()
 		}
-		resp, err = s.http.Do(retryReq)
+		sinceWrite := time.Duration(-1)
+		if from != 0 {
+			sinceWrite = time.Duration(failedAt - from)
+		}
+		if isStaleReusedConnPostError(err, reusedConn.Load(), gotFirstRespByte.Load(), sinceWrite) {
+			s.http.CloseIdleConnections()
+			retryReq, retryCreateErr := newPostReq(ctx)
+			if retryCreateErr != nil {
+				return nil, retryCreateErr
+			}
+			resp, err = s.http.Do(retryReq)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1851,7 +1901,7 @@ func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http
 }
 
 func (s *LocalService) post(ctx context.Context, path string, body any, out any) error {
-	resp, err := s.doPost(ctx, path, body)
+	resp, err := s.doPost(ctx, path, body, postNoRetry)
 	if err != nil {
 		return err
 	}
@@ -1869,7 +1919,7 @@ func (s *LocalService) post(ctx context.Context, path string, body any, out any)
 // stream (Content-Type is not text/event-stream -- a stub, or a vLLM that ignored
 // stream:true), it falls back to the plain JSON decode.
 func (s *LocalService) postStreamingCompletion(ctx context.Context, path string, body any, out *completionResponse, ident inferStreamIdentity, budget time.Time) error {
-	resp, err := s.doPost(ctx, path, body)
+	resp, err := s.doPost(ctx, path, body, postRetryStaleIdleConn)
 	if err != nil {
 		return err
 	}

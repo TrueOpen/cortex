@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -557,5 +558,123 @@ func TestLocalServiceRetriesOnceOnServerClosedIdleConnection(t *testing.T) {
 	}
 	if freshDrops.Load() != 1 {
 		t.Fatalf("fresh-connection POST attempts = %d, want 1 (must not retry non-reused connection)", freshDrops.Load())
+	}
+}
+
+// reusedConnDropServer answers /health normally (so a test can seed one pooled
+// connection) and drops every POST to dropPath without writing a response byte,
+// after waiting delay. It counts those POSTs and the connections it accepted.
+func reusedConnDropServer(t *testing.T, dropPath string, delay time.Duration) (srv *httptest.Server, posts, conns *atomic.Int32) {
+	t.Helper()
+	posts, conns = new(atomic.Int32), new(atomic.Int32)
+	srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case dropPath:
+			posts.Add(1)
+			time.Sleep(delay)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("ResponseWriter does not support Hijacker")
+				return
+			}
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, posts, conns
+}
+
+// A unary POST has no response bytes until the engine has finished computing,
+// so a connection lost on a reused socket says nothing about whether the engine
+// is working on the request. It must fail to the caller, never be resent.
+func TestLocalServiceDoesNotRetryUnaryPostOnReusedConnectionClose(t *testing.T) {
+	srv, posts, conns := reusedConnDropServer(t, "/v1/completions", 0)
+	svc := NewLocalService(srv.URL, "unary-no-retry", 4, 5*time.Second, time.Second)
+	if svcErr, err := svc.checkVLLMHealth(context.Background()); err != nil || svcErr != nil {
+		t.Fatalf("checkVLLMHealth() = (%v, %v), want nil", svcErr, err)
+	}
+	var out map[string]any
+	if err := svc.post(context.Background(), "/v1/completions", map[string]any{"prompt": "hi"}, &out); err == nil {
+		t.Fatal("unary POST on a dropped reused connection unexpectedly succeeded")
+	}
+	if posts.Load() != 1 || conns.Load() != 1 {
+		t.Fatalf("unary POSTs = %d on %d connections, want 1 on 1 (the request must reuse the pooled connection and must not be resent)", posts.Load(), conns.Load())
+	}
+}
+
+// A streaming request that dies on a reused connection only after the engine
+// held it for longer than staleIdleConnRetryWindow is not the keep-alive race:
+// the engine had the request and may be generating. It must not be resent.
+func TestLocalServiceDoesNotRetryStreamingPostFailingAfterTheRaceWindow(t *testing.T) {
+	srv, posts, conns := reusedConnDropServer(t, "/v1/chat/completions", 4*staleIdleConnRetryWindow)
+	svc := NewLocalService(srv.URL, "late-no-retry", 4, 5*time.Second, time.Second)
+	if svcErr, err := svc.checkVLLMHealth(context.Background()); err != nil || svcErr != nil {
+		t.Fatalf("checkVLLMHealth() = (%v, %v), want nil", svcErr, err)
+	}
+	resp, err := svc.doPost(context.Background(), "/v1/chat/completions", map[string]any{"stream": true}, postRetryStaleIdleConn)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("streaming POST dropped after the race window unexpectedly succeeded")
+	}
+	if posts.Load() != 1 || conns.Load() != 1 {
+		t.Fatalf("streaming POSTs = %d on %d connections, want 1 on 1 (a late failure must not be resent)", posts.Load(), conns.Load())
+	}
+}
+
+// The same drop inside the window, on the same reused connection, is resent
+// exactly once -- and the resend failing too is final.
+func TestLocalServiceRetriesStreamingPostOnceInsideTheRaceWindow(t *testing.T) {
+	srv, posts, conns := reusedConnDropServer(t, "/v1/chat/completions", 0)
+	svc := NewLocalService(srv.URL, "early-one-retry", 4, 5*time.Second, time.Second)
+	if svcErr, err := svc.checkVLLMHealth(context.Background()); err != nil || svcErr != nil {
+		t.Fatalf("checkVLLMHealth() = (%v, %v), want nil", svcErr, err)
+	}
+	resp, err := svc.doPost(context.Background(), "/v1/chat/completions", map[string]any{"stream": true}, postRetryStaleIdleConn)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("streaming POST against a server that always drops unexpectedly succeeded")
+	}
+	if posts.Load() != 2 || conns.Load() != 2 {
+		t.Fatalf("streaming POSTs = %d on %d connections, want 2 on 2 (one resend on a fresh connection, then give up)", posts.Load(), conns.Load())
+	}
+}
+
+func TestIsStaleReusedConnPostErrorConditions(t *testing.T) {
+	eof := fmt.Errorf("Post \"http://x\": %w", io.EOF)
+	cases := []struct {
+		name            string
+		err             error
+		reused, gotByte bool
+		since           time.Duration
+		want            bool
+	}{
+		{"reused, no byte, immediate", eof, true, false, time.Millisecond, true},
+		{"at the window", eof, true, false, staleIdleConnRetryWindow, true},
+		{"past the window", eof, true, false, staleIdleConnRetryWindow + time.Millisecond, false},
+		{"write time unknown", eof, true, false, -1, false},
+		{"fresh connection", eof, false, false, time.Millisecond, false},
+		{"response byte seen", eof, true, true, time.Millisecond, false},
+		{"cancelled", context.Canceled, true, false, time.Millisecond, false},
+		{"deadline", context.DeadlineExceeded, true, false, time.Millisecond, false},
+		{"unrelated error", fmt.Errorf("tls: bad certificate"), true, false, time.Millisecond, false},
+		{"nil", nil, true, false, time.Millisecond, false},
+	}
+	for _, c := range cases {
+		if got := isStaleReusedConnPostError(c.err, c.reused, c.gotByte, c.since); got != c.want {
+			t.Errorf("%s: isStaleReusedConnPostError = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
