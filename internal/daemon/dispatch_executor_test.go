@@ -156,6 +156,48 @@ func TestWorkerMaterialIsScopedPerTicket(t *testing.T) {
 	}
 }
 
+func TestWriteEvidenceSkipsCommitManifestOnlyForOutputFrames(t *testing.T) {
+	ctx := context.Background()
+	var commits int
+	p := newTestEvidenceWorkerPersistence(func(_ context.Context, _ codec.Hash, _ store.InferTask, _ layout.Evidence) error {
+		commits++
+		return nil
+	})
+	p.evidenceKey = codec.Hash(layout.DispatchEvidenceScope(layout.StoredHash(p.taskHash), layout.StoredHash{7}))
+
+	// Frame writes (both single and batch) must NOT invoke commitManifest.
+	frame0, _ := json.Marshal(builderclient.OutputChunk{Seq: 0, Text: []byte("a"), WorkerSignature: []byte{1}})
+	if err := p.WriteEvidence(ctx, worker.EvidenceRecord{TaskID: "task-1", Kind: worker.OutputStreamFrameKind(0), Data: frame0}); err != nil {
+		t.Fatal(err)
+	}
+	frame1, _ := json.Marshal(builderclient.OutputChunk{Seq: 1, Text: []byte("b"), WorkerSignature: []byte{2}})
+	frame2, _ := json.Marshal(builderclient.OutputChunk{Seq: 2, Text: []byte("c"), WorkerSignature: []byte{3}})
+	if err := p.WriteEvidenceBatch(ctx, []worker.EvidenceRecord{
+		{TaskID: "task-1", Kind: worker.OutputStreamFrameKind(1), Data: frame1},
+		{TaskID: "task-1", Kind: worker.OutputStreamFrameKind(2), Data: frame2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if commits != 0 {
+		t.Fatalf("commitManifest calls after output frames = %d, want 0", commits)
+	}
+
+	// Non-frame operational kinds must preserve baseline commitManifest behavior.
+	for i, kind := range []string{
+		worker.OutputStreamStartedKind,
+		"worker-model-result",
+		worker.OutputStreamFinKind,
+		"worker-output-stream-stored",
+	} {
+		if err := p.WriteEvidence(ctx, worker.EvidenceRecord{TaskID: "task-1", Kind: kind, Data: []byte(`{"ok":true}`)}); err != nil {
+			t.Fatalf("WriteEvidence(%s) = %v", kind, err)
+		}
+		if commits != i+1 {
+			t.Fatalf("commitManifest calls after %s = %d, want %d", kind, commits, i+1)
+		}
+	}
+}
+
 func TestTaskRunnerWaitsForTheRecordWithoutSpendingRetries(t *testing.T) {
 	st, err := store.Open(context.Background(), t.TempDir())
 	if err != nil {

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,9 +20,12 @@ import (
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/evidence"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/signer"
+	"github.com/TrueOpen/cortex/internal/store"
+	"github.com/TrueOpen/cortex/internal/store/layout"
 )
 
 type observedTaskData struct {
@@ -799,5 +804,461 @@ func TestWorkerStreamsBeforeDiskFlushAndBlocksReceiptUntilFlushCompletes(t *test
 	}
 	if !finReached.Load() || len(h.taskData.relays) != 1 {
 		t.Fatalf("finReached=%v relays=%d, want Fin and 1 relayed receipt after flush", finReached.Load(), len(h.taskData.relays))
+	}
+}
+
+// diskBackedCrashTestPersistence wraps recordingPersistence with a real
+// PebbleDB store.Store + evidence.Store on disk for EvidenceRecord and
+// OutputStreamFrames operations, so process crash/restart tests verify real
+// filesystem fsync durability rather than in-memory slices.
+type diskBackedCrashTestPersistence struct {
+	*recordingPersistence
+	evStore   *evidence.Store
+	scopeHash codec.Hash
+	sessionID string
+	blockCh   <-chan struct{}
+	onFrame   func()
+}
+
+func (p *diskBackedCrashTestPersistence) WriteEvidence(ctx context.Context, r EvidenceRecord) error {
+	if strings.HasPrefix(r.Kind, OutputStreamFramePrefix) {
+		if p.onFrame != nil {
+			p.onFrame()
+		}
+		if p.blockCh != nil {
+			select {
+			case <-p.blockCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	_, err := p.evStore.Write(ctx, evidence.WriteRequest{
+		TaskHash:  p.scopeHash,
+		SessionID: p.sessionID,
+		TaskID:    r.TaskID,
+		Kind:      r.Kind,
+		Data:      r.Data,
+	})
+	return err
+}
+
+func (p *diskBackedCrashTestPersistence) WriteEvidenceBatch(ctx context.Context, records []EvidenceRecord) error {
+	for _, r := range records {
+		if strings.HasPrefix(r.Kind, OutputStreamFramePrefix) {
+			if p.onFrame != nil {
+				p.onFrame()
+			}
+			if p.blockCh != nil {
+				select {
+				case <-p.blockCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			break
+		}
+	}
+	reqs := make([]evidence.WriteRequest, len(records))
+	for i, r := range records {
+		reqs[i] = evidence.WriteRequest{
+			TaskHash:  p.scopeHash,
+			SessionID: p.sessionID,
+			TaskID:    r.TaskID,
+			Kind:      r.Kind,
+			Data:      r.Data,
+		}
+	}
+	_, err := p.evStore.WriteBatch(ctx, reqs)
+	return err
+}
+
+func (p *diskBackedCrashTestPersistence) ReadArtifact(ctx context.Context, taskID, kind string) ([]byte, error) {
+	data, err := p.evStore.ReadTaskKind(ctx, p.scopeHash, kind)
+	if errors.Is(err, evidence.ErrArtifactNotFound) {
+		return p.recordingPersistence.ReadArtifact(ctx, taskID, kind)
+	}
+	return data, err
+}
+
+func (p *diskBackedCrashTestPersistence) OutputStreamFrames(ctx context.Context, _ string) ([]builderclient.OutputChunk, error) {
+	artifacts, err := p.evStore.TaskArtifacts(ctx, p.scopeHash)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var frames []builderclient.OutputChunk
+	for _, a := range artifacts {
+		kind := string(a.Kind)
+		if !strings.HasPrefix(kind, OutputStreamFramePrefix) {
+			continue
+		}
+		raw, rErr := p.evStore.ReadTaskKind(ctx, p.scopeHash, kind)
+		if rErr != nil {
+			return nil, rErr
+		}
+		var chunk builderclient.OutputChunk
+		if uErr := json.Unmarshal(raw, &chunk); uErr != nil {
+			return nil, uErr
+		}
+		frames = append(frames, chunk)
+	}
+	sort.Slice(frames, func(i, j int) bool { return frames[i].Seq < frames[j].Seq })
+	return frames, nil
+}
+
+// TestCrashAfterFirstFrameSentBeforeAsyncFlushRefusesRegeneration verifies
+// Audit Finding #1:
+//  1. Before calling the inference engine, newOutputRecorder synchronously
+//     persists and fsyncs OutputStreamStartedKind ("worker-output-stream-started").
+//  2. Frame 0 is signed and sent to Nexus (SendChunk) while the first
+//     asynchronous disk batch flush has NOT yet completed, and the Worker
+//     process crashes/restarts (0 frames durable on disk!).
+//  3. After reopening PebbleDB and evidence.Store from disk, re-entering
+//     newOutputRecorder / HandleAssignmentFinalized strictly refuses to
+//     regenerate or sign a second prefix with RegenerationForbidden
+//     (FaultCodeOutputFramesAlreadySigned).
+func TestCrashAfterFirstFrameSentBeforeAsyncFlushRefusesRegeneration(t *testing.T) {
+	const servedModel = "test/crash-before-first-flush"
+	modelID := codec.HashBytes([]byte("huggingface:" + servedModel)).String()
+	var engineCalls atomic.Int32
+	holdSecondToken := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": servedModel}}})
+			return
+		}
+		if request.URL.Path != "/v1/completions" {
+			http.NotFound(w, request)
+			return
+		}
+		engineCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		firstPayload, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+			"text": "first-frame-prefix-A", "finish_reason": nil, "prompt_token_ids": []int{42}, "token_ids": []int{7},
+			"logprobs": map[string]any{"token_logprobs": []float64{-0.25}, "top_logprobs": []modelservice.TopLogprobRow{engineTopLogprobs(7, -0.25)}},
+		}}})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", firstPayload)
+		w.(http.Flusher).Flush()
+		select {
+		case <-holdSecondToken:
+		case <-request.Context().Done():
+			return
+		}
+	}))
+	defer server.Close()
+	defer close(holdSecondToken)
+
+	h, _, _ := generationBoundHarness(t, 8, modelID)
+	enableEvidenceSchema(&h)
+	event := finalizedTask()
+	event.ModelID = modelID
+	h.snapshotReader.seedFrom(event)
+	service := modelservice.NewLocalService(server.URL, "crash-guard", 1, 5*time.Second, time.Second)
+	if err := service.BindModel(modelID, modelservice.LocalModelProvider, servedModel); err != nil {
+		t.Fatal(err)
+	}
+	service.SetStreamInference(true)
+	h.worker.cfg.Model, h.worker.cfg.ModelServiceID = service, "crash-guard"
+
+	kvDir := filepath.Join(t.TempDir(), "cortex.kv")
+	evDir := filepath.Join(t.TempDir(), "evidence")
+	db1, err := store.Open(context.Background(), kvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evStore1, err := evidence.NewStore(evDir, db1)
+	if err != nil {
+		_ = db1.Close()
+		t.Fatal(err)
+	}
+	facts := workerTestServedTaskFacts(event.TaskID)
+	scopeHash := codec.Hash(layout.DispatchEvidenceScope(
+		layout.StoredHash(codec.Hash(facts.AcceptedTaskHash)),
+		layout.StoredHash(h.worker.cfg.DispatchTicketHash),
+	))
+
+	blockAsyncFlush := make(chan struct{})
+	asyncFlushEntered := make(chan struct{})
+	var flushOnce sync.Once
+	diskPersist1 := &diskBackedCrashTestPersistence{
+		recordingPersistence: h.persistence,
+		evStore:              evStore1,
+		scopeHash:            scopeHash,
+		sessionID:            event.SessionID,
+		blockCh:              blockAsyncFlush,
+		onFrame:              func() { flushOnce.Do(func() { close(asyncFlushEntered) }) },
+	}
+	h.worker.cfg.Persistence = diskPersist1
+
+	data := &observedTaskData{recordingTaskData: h.taskData}
+	h.worker.cfg.TaskData = data
+	frame0Sent := make(chan builderclient.OutputChunk, 1)
+	var sentOnce sync.Once
+	data.onSend = func(chunk builderclient.OutputChunk) error {
+		sentOnce.Do(func() { frame0Sent <- cloneOutputChunk(chunk) })
+		return nil
+	}
+
+	attempt1Ctx, cancelAttempt1 := context.WithCancel(context.Background())
+	attempt1Done := make(chan error, 1)
+	go func() {
+		_, runErr := h.worker.HandleAssignmentFinalized(attempt1Ctx, event)
+		attempt1Done <- runErr
+	}()
+
+	var signedFrame0 builderclient.OutputChunk
+	select {
+	case signedFrame0 = <-frame0Sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("frame 0 was not streamed before crash")
+	}
+	select {
+	case <-asyncFlushEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background persistence loop never picked up frame 0")
+	}
+
+	// Simulate abrupt process death right after frame 0 left on the wire while
+	// the first async disk batch is still unpersisted.
+	cancelAttempt1()
+	<-attempt1Done
+	if err := db1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen PebbleDB + evidence.Store from disk in a fresh "restarted process".
+	db2, err := store.Open(context.Background(), kvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	evStore2, err := evidence.NewStore(evDir, db2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskPersist2 := &diskBackedCrashTestPersistence{
+		recordingPersistence: &recordingPersistence{},
+		evStore:              evStore2,
+		scopeHash:            scopeHash,
+		sessionID:            event.SessionID,
+	}
+
+	// Confirm 0 frames made it to disk before the crash, yet the pre-engine
+	// started marker IS durable on disk.
+	persistedFrames, err := diskPersist2.OutputStreamFrames(context.Background(), event.TaskID)
+	if err != nil || len(persistedFrames) != 0 {
+		t.Fatalf("persistedFrames after pre-flush crash = %d (err=%v), want 0", len(persistedFrames), err)
+	}
+	if _, err := diskPersist2.ReadArtifact(context.Background(), event.TaskID, OutputStreamStartedKind); err != nil {
+		t.Fatalf("OutputStreamStartedKind missing on disk after crash: %v", err)
+	}
+
+	restartedCfg := h.worker.cfg
+	restartedCfg.Persistence = diskPersist2
+	restarted := New(restartedCfg)
+
+	// Direct newOutputRecorder entry must refuse immediately with RegenerationForbidden.
+	if _, recErr := restarted.newOutputRecorder(context.Background(), event); modelservice.ClassOf(recErr) != modelservice.FaultRegenerationForbidden ||
+		modelservice.FaultCode(recErr) != modelservice.FaultCodeOutputFramesAlreadySigned {
+		t.Fatalf("restarted newOutputRecorder err = %v (code=%q), want RegenerationForbidden(%s)",
+			recErr, modelservice.FaultCode(recErr), modelservice.FaultCodeOutputFramesAlreadySigned)
+	}
+
+	// Full HandleAssignmentFinalized entry must likewise refuse without calling the engine or signing any frame.
+	var secondRunSent atomic.Int32
+	data.onSend = func(builderclient.OutputChunk) error {
+		secondRunSent.Add(1)
+		return nil
+	}
+	if _, runErr := restarted.HandleAssignmentFinalized(context.Background(), event); modelservice.ClassOf(runErr) != modelservice.FaultRegenerationForbidden ||
+		modelservice.FaultCode(runErr) != modelservice.FaultCodeOutputFramesAlreadySigned {
+		t.Fatalf("restarted HandleAssignmentFinalized err = %v, want RegenerationForbidden(%s)",
+			runErr, modelservice.FaultCodeOutputFramesAlreadySigned)
+	}
+	if engineCalls.Load() != 1 || secondRunSent.Load() != 0 || len(signedFrame0.WorkerSignature) == 0 {
+		t.Fatalf("engineCalls=%d secondRunSent=%d: restarted Worker must never re-invoke engine or sign a conflicting prefix",
+			engineCalls.Load(), secondRunSent.Load())
+	}
+}
+
+// TestPersistLoopErrorImmediatelyHaltsOutboundFrameStreaming verifies Audit
+// Finding #4: once persistLoop records a disk persistence error (e.g. ENOSPC),
+// emit must stop sending subsequent frames immediately rather than streaming
+// the full response for free and only failing at finish().
+func TestPersistLoopErrorImmediatelyHaltsOutboundFrameStreaming(t *testing.T) {
+	const servedModel = "test/persist-err-halts-stream"
+	modelID := codec.HashBytes([]byte("huggingface:" + servedModel)).String()
+	// 6 chunks, each large enough to exceed the ramped minFrameBytes up to 256 B.
+	chunks := make([]string, 6)
+	for i := range chunks {
+		chunks[i] = fmt.Sprintf("chunk-%d-%s", i, strings.Repeat("x", 260))
+	}
+	persistFailed := make(chan struct{})
+	var persistFailOnce sync.Once
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": servedModel}}})
+			return
+		}
+		if request.URL.Path != "/v1/completions" {
+			http.NotFound(w, request)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for idx, part := range chunks {
+			var finish any
+			if idx == len(chunks)-1 {
+				finish = "stop"
+			}
+			payload, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+				"text": part, "finish_reason": finish, "prompt_token_ids": []int{42}, "token_ids": []int{idx + 10},
+				"logprobs": map[string]any{"token_logprobs": []float64{-0.25}, "top_logprobs": []modelservice.TopLogprobRow{engineTopLogprobs(idx+10, -0.25)}},
+			}}})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			w.(http.Flusher).Flush()
+			if idx == 0 {
+				// Wait until persistLoop has processed frame 0's ENOSPC error
+				// before streaming frames 1..5 from the engine.
+				<-persistFailed
+			}
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	h, _, _ := generationBoundHarness(t, 16, modelID)
+	enableEvidenceSchema(&h)
+	event := finalizedTask()
+	event.ModelID = modelID
+	h.snapshotReader.seedFrom(event)
+	service := modelservice.NewLocalService(server.URL, "persist-halt", 1, 5*time.Second, time.Second)
+	if err := service.BindModel(modelID, modelservice.LocalModelProvider, servedModel); err != nil {
+		t.Fatal(err)
+	}
+	service.SetStreamInference(true)
+	h.worker.cfg.Model, h.worker.cfg.ModelServiceID = service, "persist-halt"
+
+	frame0Sent := make(chan struct{})
+	var frame0SentOnce sync.Once
+	errDiskFull := errors.New("write frame: no space left on device")
+	h.persistence.evidenceWriteError = func(record EvidenceRecord) error {
+		if strings.HasPrefix(record.Kind, OutputStreamFramePrefix) {
+			<-frame0Sent
+			defer persistFailOnce.Do(func() {
+				// Give persistLoop a brief scheduling turn to assign r.persistErr
+				// right after WriteEvidence returns.
+				time.AfterFunc(2*time.Millisecond, func() { close(persistFailed) })
+			})
+			return errDiskFull
+		}
+		return nil
+	}
+
+	data := &observedTaskData{recordingTaskData: h.taskData}
+	h.worker.cfg.TaskData = data
+	var sentFrames atomic.Int32
+	var finCalled atomic.Bool
+	data.onSend = func(builderclient.OutputChunk) error {
+		sentFrames.Add(1)
+		frame0SentOnce.Do(func() { close(frame0Sent) })
+		return nil
+	}
+	data.onFinish = func() error {
+		finCalled.Store(true)
+		return nil
+	}
+
+	_, err := h.worker.HandleAssignmentFinalized(context.Background(), event)
+	if err == nil || !strings.Contains(err.Error(), "no space left on device") {
+		t.Fatalf("HandleAssignmentFinalized err = %v, want disk full error", err)
+	}
+	// Only frame 0 was sent before persistLoop hit ENOSPC; frames 1..5 MUST NOT
+	// be streamed out once persistErr is set.
+	if got := sentFrames.Load(); got != 1 {
+		t.Fatalf("sentFrames = %d, want 1 (must stop streaming subsequent frames immediately after persistErr)", got)
+	}
+	if finCalled.Load() || len(h.taskData.relays) != 0 {
+		t.Fatalf("finCalled=%v relays=%d, want neither Fin nor InferReceipt on persistence failure",
+			finCalled.Load(), len(h.taskData.relays))
+	}
+}
+
+// TestAsyncFramePersistenceToggleFalseRestoresSynchronousPreSendJournal
+// verifies Audit Requirement #6: setting AsyncFramePersistence to false reverts
+// completely to the baseline synchronous path where every frame is durable in
+// Persistence BEFORE SendChunk sends it over the wire.
+func TestAsyncFramePersistenceToggleFalseRestoresSynchronousPreSendJournal(t *testing.T) {
+	const servedModel = "test/sync-fallback-toggle"
+	modelID := codec.HashBytes([]byte("huggingface:" + servedModel)).String()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": servedModel}}})
+			return
+		}
+		if request.URL.Path != "/v1/completions" {
+			http.NotFound(w, request)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for idx, part := range []string{"sync-frame-zero!", "sync-frame-one-that-is-32-bytes!"} {
+			var finish any
+			if idx == 1 {
+				finish = "stop"
+			}
+			payload, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+				"text": part, "finish_reason": finish, "prompt_token_ids": []int{42}, "token_ids": []int{idx + 7},
+				"logprobs": map[string]any{"token_logprobs": []float64{-0.25}, "top_logprobs": []modelservice.TopLogprobRow{engineTopLogprobs(idx+7, -0.25)}},
+			}}})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			w.(http.Flusher).Flush()
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	h, _, _ := generationBoundHarness(t, 8, modelID)
+	enableEvidenceSchema(&h)
+	syncOnly := false
+	h.worker.cfg.AsyncFramePersistence = &syncOnly
+
+	event := finalizedTask()
+	event.ModelID = modelID
+	h.snapshotReader.seedFrom(event)
+	service := modelservice.NewLocalService(server.URL, "sync-toggle", 1, 5*time.Second, time.Second)
+	if err := service.BindModel(modelID, modelservice.LocalModelProvider, servedModel); err != nil {
+		t.Fatal(err)
+	}
+	service.SetStreamInference(true)
+	h.worker.cfg.Model, h.worker.cfg.ModelServiceID = service, "sync-toggle"
+
+	data := &observedTaskData{recordingTaskData: h.taskData}
+	h.worker.cfg.TaskData = data
+	var checkedFrames int
+	data.onSend = func(chunk builderclient.OutputChunk) error {
+		stored, rErr := h.persistence.ReadArtifact(context.Background(), event.TaskID, OutputStreamFrameKind(chunk.Seq))
+		if rErr != nil {
+			return fmt.Errorf("frame %d sent before synchronous persistence completed: %w", chunk.Seq, rErr)
+		}
+		var durable builderclient.OutputChunk
+		if uErr := json.Unmarshal(stored, &durable); uErr != nil {
+			return uErr
+		}
+		if !reflect.DeepEqual(durable, chunk) {
+			return errors.New("sent frame differs from pre-send durable bytes")
+		}
+		checkedFrames++
+		return nil
+	}
+
+	if _, err := h.worker.HandleAssignmentFinalized(context.Background(), event); err != nil {
+		t.Fatalf("HandleAssignmentFinalized(AsyncFramePersistence=false) = %v", err)
+	}
+	if checkedFrames != 2 || len(h.taskData.relays) != 1 {
+		t.Fatalf("checkedFrames=%d relays=%d, want 2 synchronously journaled frames and 1 relayed receipt",
+			checkedFrames, len(h.taskData.relays))
 	}
 }

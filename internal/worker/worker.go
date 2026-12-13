@@ -99,6 +99,18 @@ type Config struct {
 	Trace          *tasktrace.Trace
 	StreamLimits   *chainclient.OutputStreamLimitsSnapshot
 	MaxOutputBytes uint64
+	// AsyncFramePersistence controls whether signed output stream frames are
+	// persisted asynchronously in batches off the streaming hot path (nil or
+	// *true: enabled by default; *false: synchronous per-frame persistence
+	// before each network send).
+	AsyncFramePersistence *bool
+}
+
+func (w *Worker) asyncFramePersistenceEnabled() bool {
+	if w.cfg.AsyncFramePersistence == nil {
+		return true
+	}
+	return *w.cfg.AsyncFramePersistence
 }
 
 // SnapshotReader reads the current canonical task state from the chain.

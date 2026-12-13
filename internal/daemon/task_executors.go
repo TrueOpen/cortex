@@ -245,6 +245,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 		wcfg.GenerationReader = e.cfg.GenerationReader
 	}
 	wcfg.MaxOutputBytes = e.cfg.MaxOutputBytes
+	wcfg.AsyncFramePersistence = e.cfg.AsyncFramePersistence
 	from, until := dispatched.localHeights(task)
 	// OrderDigest is sha256 of the SignedOrderV2 bytes (S5 Q14): it only
 	// feeds the local legacy envelope, as do the two heights.
@@ -891,7 +892,8 @@ func (p *evidenceWorkerPersistence) WriteEvidence(ctx context.Context, r worker.
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.trackArtifact(r.Kind, r.Data) {
+	p.trackArtifact(r.Kind, r.Data)
+	if strings.HasPrefix(r.Kind, worker.OutputStreamFramePrefix) {
 		return nil
 	}
 	return p.commitManifest(ctx)
@@ -919,13 +921,14 @@ func (p *evidenceWorkerPersistence) WriteEvidenceBatch(ctx context.Context, reco
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	tracked := false
+	onlyOutputFrames := true
 	for _, r := range records {
-		if p.trackArtifact(r.Kind, r.Data) {
-			tracked = true
+		p.trackArtifact(r.Kind, r.Data)
+		if !strings.HasPrefix(r.Kind, worker.OutputStreamFramePrefix) {
+			onlyOutputFrames = false
 		}
 	}
-	if !tracked {
+	if onlyOutputFrames {
 		return nil
 	}
 	return p.commitManifest(ctx)

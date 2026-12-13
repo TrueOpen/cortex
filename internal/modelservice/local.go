@@ -11,10 +11,13 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -43,16 +46,22 @@ const (
 
 	localEngineMinIdleConns        = 256
 	localEngineMinIdleConnsPerHost = 128
-	localEngineIdleConnTimeout     = 90 * time.Second
-	localEngineDialTimeout         = 10 * time.Second
-	localEngineKeepAlive           = 30 * time.Second
+	// DefaultEngineIdleConnTimeout stays strictly below uvicorn/vLLM's default
+	// 5 s keep-alive timeout (--timeout-keep-alive 5) so pooled connections are
+	// evicted locally before the engine closes them under an outgoing POST.
+	DefaultEngineIdleConnTimeout = 4 * time.Second
+	localEngineDialTimeout       = 10 * time.Second
+	localEngineKeepAlive         = 30 * time.Second
 )
 
 // newLocalEngineHTTPClient builds a pooled HTTP client for loopback engine
 // requests. A zero-config http.Client inherits http.DefaultTransport's
 // MaxIdleConnsPerHost=2, causing concurrent generation, health, metrics, and
 // detokenize requests to churn TCP connections under load.
-func newLocalEngineHTTPClient(maxConcurrency uint32) *http.Client {
+func newLocalEngineHTTPClient(maxConcurrency uint32, idleConnTimeout time.Duration) *http.Client {
+	if idleConnTimeout <= 0 {
+		idleConnTimeout = DefaultEngineIdleConnTimeout
+	}
 	var transport *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		transport = base.Clone()
@@ -68,7 +77,7 @@ func newLocalEngineHTTPClient(maxConcurrency uint32) *http.Client {
 	transport.MaxIdleConnsPerHost = idlePerHost
 	transport.MaxIdleConns = max(localEngineMinIdleConns, idlePerHost)
 	transport.MaxConnsPerHost = 0
-	transport.IdleConnTimeout = localEngineIdleConnTimeout
+	transport.IdleConnTimeout = idleConnTimeout
 	return &http.Client{Transport: transport}
 }
 
@@ -218,7 +227,7 @@ func NewLocalService(baseURL, serviceID string, maxConcurrency uint32, inferTime
 		apiKey:          defaultVLLMAPIKey,
 		serviceID:       serviceID,
 		maxConcurrency:  maxConcurrency,
-		http:            newLocalEngineHTTPClient(maxConcurrency),
+		http:            newLocalEngineHTTPClient(maxConcurrency, DefaultEngineIdleConnTimeout),
 		artifacts:       make(map[string][]byte),
 		artifactAt:      make(map[string]time.Time),
 		models:          make(map[string]string),
@@ -226,6 +235,20 @@ func NewLocalService(baseURL, serviceID string, maxConcurrency uint32, inferTime
 		inferTimeout:    inferTimeout,
 		probeTimeout:    probeTimeout,
 		streamInference: true,
+	}
+}
+
+// SetIdleConnTimeout overrides the pooled HTTP transport's IdleConnTimeout.
+// Values <= 0 restore DefaultEngineIdleConnTimeout (4 s).
+func (s *LocalService) SetIdleConnTimeout(d time.Duration) {
+	if s == nil || s.http == nil {
+		return
+	}
+	if d <= 0 {
+		d = DefaultEngineIdleConnTimeout
+	}
+	if tr, ok := s.http.Transport.(*http.Transport); ok && tr != nil {
+		tr.IdleConnTimeout = d
 	}
 }
 
@@ -1728,25 +1751,79 @@ func (s *LocalService) getJSON(ctx context.Context, path string, out any) error 
 	return nil
 }
 
+// isStaleReusedConnPostError reports whether a failed POST attempt died on a
+// pooled keep-alive connection that the peer closed before emitting a single
+// response byte (the keep-alive race between Go's transport pool and uvicorn's
+// idle connection reaper). Only requests on a reused connection with zero
+// response bytes received qualify, guaranteeing the engine has not started
+// responding and making a single fresh-connection retry safe.
+func isStaleReusedConnPostError(err error, reused, gotFirstRespByte bool) bool {
+	if err == nil || gotFirstRespByte {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "server closed idle connection") {
+		return true
+	}
+	if !reused {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
 // doPost issues the JSON POST and returns the response on a 2xx. The caller owns
-// resp.Body and must close it. Transport failures and non-2xx statuses are mapped
-// to errors with the body drained and closed before returning: 429 and 5xx are
-// retryable, a request the service refused as invalid (400, 413, 422) is a
-// deterministic fault, anything else stays unclassified.
+// resp.Body and must close it. If a pooled idle connection was closed by the
+// engine before any response byte arrived, doPost evicts stale idle connections
+// and retries once on a freshly dialed connection. Transport failures and
+// non-2xx statuses are mapped to errors with the body drained and closed before
+// returning: 429 and 5xx are retryable, a request the service refused as invalid
+// (400, 413, 422) is a deterministic fault, anything else stays unclassified.
 func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("modelservice local: marshal request %s: %w", path, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("modelservice local: create request %s: %w", path, err)
+	newPostReq := func(reqCtx context.Context) (*http.Request, error) {
+		req, createErr := http.NewRequestWithContext(reqCtx, http.MethodPost, s.baseURL+path, bytes.NewReader(payload))
+		if createErr != nil {
+			return nil, fmt.Errorf("modelservice local: create request %s: %w", path, createErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if s.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+s.apiKey)
+		}
+		return req, nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+s.apiKey)
+
+	var reusedConn, gotFirstRespByte atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:              func(info httptrace.GotConnInfo) { reusedConn.Store(info.Reused) },
+		GotFirstResponseByte: func() { gotFirstRespByte.Store(true) },
+	})
+	req, err := newPostReq(traceCtx)
+	if err != nil {
+		return nil, err
 	}
 	resp, err := s.http.Do(req)
+	if err != nil && ctx.Err() == nil && isStaleReusedConnPostError(err, reusedConn.Load(), gotFirstRespByte.Load()) {
+		s.http.CloseIdleConnections()
+		retryReq, retryCreateErr := newPostReq(ctx)
+		if retryCreateErr != nil {
+			return nil, retryCreateErr
+		}
+		resp, err = s.http.Do(retryReq)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err

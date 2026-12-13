@@ -26,9 +26,20 @@ func TestLocalServiceHTTPClientUsesConnectionPool(t *testing.T) {
 	if !ok || transport == nil {
 		t.Fatalf("LocalService.http.Transport = %T, want *http.Transport", svc.http.Transport)
 	}
-	if transport.MaxIdleConnsPerHost < 128 || transport.MaxIdleConns < 256 || transport.IdleConnTimeout != 90*time.Second {
-		t.Fatalf("pool config = MaxIdleConns:%d MaxIdleConnsPerHost:%d IdleConnTimeout:%s, want >=256 / >=128 / 90s",
-			transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout)
+	if transport.MaxIdleConnsPerHost < 128 || transport.MaxIdleConns < 256 || transport.IdleConnTimeout != DefaultEngineIdleConnTimeout {
+		t.Fatalf("pool config = MaxIdleConns:%d MaxIdleConnsPerHost:%d IdleConnTimeout:%s, want >=256 / >=128 / %s",
+			transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout, DefaultEngineIdleConnTimeout)
+	}
+	if DefaultEngineIdleConnTimeout != 4*time.Second {
+		t.Fatalf("DefaultEngineIdleConnTimeout = %s, want 4s (< uvicorn 5s keep-alive)", DefaultEngineIdleConnTimeout)
+	}
+	svc.SetIdleConnTimeout(3500 * time.Millisecond)
+	if transport.IdleConnTimeout != 3500*time.Millisecond {
+		t.Fatalf("SetIdleConnTimeout(3.5s) = %s, want 3.5s", transport.IdleConnTimeout)
+	}
+	svc.SetIdleConnTimeout(0)
+	if transport.IdleConnTimeout != DefaultEngineIdleConnTimeout {
+		t.Fatalf("SetIdleConnTimeout(0) = %s, want reset to %s", transport.IdleConnTimeout, DefaultEngineIdleConnTimeout)
 	}
 
 	high := NewLocalService("http://127.0.0.1:8000", "pool-high", 128, 5*time.Second, time.Second)
@@ -406,4 +417,145 @@ func BenchmarkChatStreamLogprobParseAndStrip_Top5(b *testing.B) {
 
 func BenchmarkChatStreamLogprobParseAndStrip_Top20(b *testing.B) {
 	benchmarkChatStreamLogprobParseAndStrip(b, 20)
+}
+
+// TestLocalServiceRetriesOnceOnServerClosedIdleConnection reproduces the exact
+// keep-alive race between Go's HTTP connection pool and uvicorn/vLLM closing an
+// idle keep-alive socket right as the next inference POST reuses it:
+//  1. When a reused connection is closed/reset by the server before a single
+//     response byte is sent, LocalService.Infer transparently retries once on a
+//     freshly dialed connection and succeeds with zero errors.
+//  2. When a brand-new (non-reused) connection drops before responding, doPost
+//     does NOT automatically replay the POST (preventing double execution of a
+//     request the engine may already be running).
+func TestLocalServiceRetriesOnceOnServerClosedIdleConnection(t *testing.T) {
+	modelID := testQwenModelID()
+	ssePayload, wantText := buildChatSSEPayload(4, 5)
+
+	var postAttemptsOnConn1 atomic.Int32
+	var totalInferPosts atomic.Int32
+	var newConns atomic.Int32
+	var connIDByRemote sync.Map
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"Qwen/Qwen3-8B"}]}`))
+		case "/v1/chat/completions":
+			totalInferPosts.Add(1)
+			cid, _ := connIDByRemote.Load(r.RemoteAddr)
+			if cid == int32(1) && postAttemptsOnConn1.Add(1) == 1 {
+				// Simulate uvicorn closing the pooled keep-alive socket right as
+				// the reused POST arrives, before sending any HTTP response byte.
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("ResponseWriter does not support Hijacker")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write(ssePayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			id := newConns.Add(1)
+			connIDByRemote.Store(c.RemoteAddr().String(), id)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	svc := newBoundLocalService(srv.URL, "idle-retry-svc", 4, 5*time.Second, time.Second)
+	svc.SetProfileResolver(fixedTopKProfileResolver{snapshot: topKProfileSnapshot(modelID, 5)})
+	svc.SetOutputDecodingSource(fixedOutputDecodingSource{eos: []uint32{248046}})
+
+	// Seed connection #1 into the idle keep-alive pool via /health.
+	if svcErr, err := svc.checkVLLMHealth(context.Background()); err != nil || svcErr != nil {
+		t.Fatalf("checkVLLMHealth() = (%v, %v), want nil", svcErr, err)
+	}
+	if newConns.Load() != 1 {
+		t.Fatalf("newConns after /health = %d, want 1", newConns.Load())
+	}
+
+	gen := &nodewire.GenerationContext{
+		ModelID:            modelID,
+		ProfileVersion:     1,
+		TaskType:           2,
+		OutputBudgetBucket: 1,
+		Params: nodewire.GenerationParamsV1{
+			SchemaVersion:     1,
+			MaxOutputTokens:   16,
+			MaxOutputDuration: 5000,
+			DecodingParams: nodewire.DecodingParamsV1{
+				SamplingEnabled:      true,
+				TemperatureMilli:     700,
+				TopPPPM:              950000,
+				Seed:                 7,
+				RepetitionPenaltyPPM: 1000000,
+			},
+		},
+	}
+	genDigest, err := gen.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Next Infer reuses connection #1, hits the simulated server idle close
+	// before response headers, retries once on fresh connection #2, and succeeds.
+	resp, err := svc.Infer(context.Background(), InferRequest{
+		RequestID:              "idle-retry-req",
+		JobID:                  "idle-retry-job",
+		TaskID:                 "idle-retry-task",
+		ModelID:                modelID,
+		ProfileVersion:         "1",
+		Capability:             CapabilityLLMTextV1,
+		Input:                  []byte(`{"messages":[{"role":"user","content":"ping"}]}`),
+		Generation:             gen,
+		GenerationParamsDigest: genDigest[:],
+	})
+	if err != nil {
+		t.Fatalf("Infer() after server closed idle connection failed: %v (want automatic 1x fresh-conn retry)", err)
+	}
+	if postAttemptsOnConn1.Load() != 1 || totalInferPosts.Load() != 2 || newConns.Load() != 2 {
+		t.Fatalf("conn1Drops=%d totalPosts=%d newConns=%d, want 1 / 2 / 2",
+			postAttemptsOnConn1.Load(), totalInferPosts.Load(), newConns.Load())
+	}
+	outArt, err := svc.FetchArtifact(context.Background(), FetchArtifactRequest{Ref: resp.OutputRef})
+	if err != nil || string(outArt.Data) != wantText {
+		t.Fatalf("recovered Infer output = %q (err=%v), want %q", outArt.Data, err, wantText)
+	}
+
+	// Safety guard: a brand-new connection (reused == false) closing before
+	// response headers must NOT be replayed automatically by doPost.
+	var freshDrops atomic.Int32
+	freshDropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		freshDrops.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, hErr := hj.Hijack(); hErr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer freshDropSrv.Close()
+
+	freshSvc := NewLocalService(freshDropSrv.URL, "fresh-no-retry", 4, 5*time.Second, time.Second)
+	var dummy map[string]any
+	if err := freshSvc.post(context.Background(), "/v1/completions", map[string]any{"prompt": "hi"}, &dummy); err == nil {
+		t.Fatal("fresh-connection pre-response close unexpectedly succeeded")
+	}
+	if freshDrops.Load() != 1 {
+		t.Fatalf("fresh-connection POST attempts = %d, want 1 (must not retry non-reused connection)", freshDrops.Load())
+	}
 }

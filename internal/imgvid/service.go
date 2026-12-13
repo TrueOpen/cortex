@@ -12,8 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -71,7 +74,7 @@ const (
 
 	localIVCMaxIdleConns        = 128
 	localIVCMaxIdleConnsPerHost = 64
-	localIVCIdleConnTimeout     = 90 * time.Second
+	localIVCIdleConnTimeout     = 4 * time.Second
 	localIVCDialTimeout         = 10 * time.Second
 	localIVCKeepAlive           = 30 * time.Second
 )
@@ -358,12 +361,42 @@ func (s *Service) get(ctx context.Context, path string, limit int64) ([]byte, er
 	return s.do(ctx, http.MethodGet, path, nil, limit)
 }
 
+func isStaleReusedIVCConnError(err error, reused, gotFirstRespByte bool) bool {
+	if err == nil || gotFirstRespByte {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "server closed idle connection") {
+		return true
+	}
+	if !reused {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
 func (s *Service) do(ctx context.Context, method, path string, body io.Reader, limit int64) ([]byte, error) {
 	base, err := url.Parse(strings.TrimRight(s.BaseURL, "/"))
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
 		return nil, fmt.Errorf("ivc service base URL %q is not an http or https address", s.BaseURL)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, base.String()+path, body)
+	var reusedConn, gotFirstRespByte atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:              func(info httptrace.GotConnInfo) { reusedConn.Store(info.Reused) },
+		GotFirstResponseByte: func() { gotFirstRespByte.Store(true) },
+	})
+	request, err := http.NewRequestWithContext(traceCtx, method, base.String()+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +408,26 @@ func (s *Service) do(ctx context.Context, method, path string, body io.Reader, l
 		client = defaultServiceHTTPClient
 	}
 	response, err := client.Do(request)
+	if err != nil && ctx.Err() == nil && method == http.MethodPost &&
+		(body == nil || request.GetBody != nil) &&
+		isStaleReusedIVCConnError(err, reusedConn.Load(), gotFirstRespByte.Load()) {
+		client.CloseIdleConnections()
+		var retryBody io.Reader
+		if request.GetBody != nil {
+			rc, bodyErr := request.GetBody()
+			if bodyErr == nil {
+				retryBody = rc
+			}
+		}
+		if body == nil || retryBody != nil {
+			if retryReq, reqErr := http.NewRequestWithContext(ctx, method, base.String()+path, retryBody); reqErr == nil {
+				if retryBody != nil {
+					retryReq.Header.Set("Content-Type", "application/json")
+				}
+				response, err = client.Do(retryReq)
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ivc service %s: %w", path, err)
 	}

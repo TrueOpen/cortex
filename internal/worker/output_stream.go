@@ -23,6 +23,18 @@ import (
 
 const OutputStreamFramePrefix = "worker-output-frame:"
 const OutputStreamFinKind = "worker-output-fin"
+const OutputStreamStartedKind = "worker-output-stream-started"
+
+// outputStreamStartedMarker is persisted and fsynced synchronously before the
+// model generation request is dispatched to the engine (off the post-first-token
+// streaming hot path). Its presence proves this Worker may already have signed
+// and emitted output frames under (TaskHash, DispatchTicketHash) even if the
+// process crashed before the first asynchronous batch flush completed, so
+// newOutputRecorder refuses to regenerate and sign a conflicting prefix.
+type outputStreamStartedMarker struct {
+	TaskHash           codec.Hash `json:"task_hash"`
+	DispatchTicketHash codec.Hash `json:"dispatch_ticket_hash"`
+}
 
 func OutputStreamFrameKind(seq uint64) string {
 	return fmt.Sprintf("%s%020d", OutputStreamFramePrefix, seq)
@@ -98,8 +110,9 @@ type outputStreamRecorder struct {
 	// signed, so every frame reaches the stream exactly once, in seq order.
 	streamMu sync.Mutex
 	// openPending is true while the concurrent open has not landed. Frames
-	// signed meanwhile are journaled and kept in frames; the opener sends
-	// them when the stream is up.
+	// signed meanwhile are kept in frames (queued for background batch
+	// persistence when asyncPersistence is true, or persisted synchronously
+	// before append when false); the opener sends them when the stream is up.
 	openPending bool
 	// openDone is closed when the concurrent open has landed; nil when the
 	// stream was opened before generation.
@@ -110,11 +123,14 @@ type outputStreamRecorder struct {
 	// stream was handed over).
 	cancelOpen context.CancelFunc
 
-	// Background batch persistence state. Signed frames are sent on the output
-	// stream immediately and queued here for asynchronous batched disk writes;
-	// finish() and receipt barriers block on stopPersistence/flushPersistence so
-	// no Fin or InferReceipt ever leaves the Worker with unpersisted frames.
-	persistMu       sync.Mutex
+	// Background batch persistence state (active when asyncPersistence is true).
+	// Signed frames are sent on the output stream immediately and queued here for
+	// asynchronous batched disk writes; any persistence error immediately halts
+	// subsequent outbound frame emission, and finish() / receipt barriers block
+	// on stopPersistence/flushPersistence so no Fin or InferReceipt ever leaves
+	// the Worker with unpersisted frames.
+	asyncPersistence bool
+	persistMu        sync.Mutex
 	persistCond     *sync.Cond
 	persistQueue    []builderclient.OutputChunk
 	persistEnqueued uint64
@@ -265,7 +281,7 @@ func (w *Worker) resumeOutputRecorder(ctx context.Context, event chainclient.Ass
 	// A resumed task already streamed its first frame in an earlier run; there is
 	// no first-frame latency left to measure, only frames to re-send.
 	r := &outputStreamRecorder{w: w, ctx: ctx, event: event, taskHash: saved.TaskHash, mmr: mmr, frames: frames, pending: pending, total: total,
-		tokens: lastFrameTokens(frames), firstFrameTraced: len(frames) > 0}
+		tokens: lastFrameTokens(frames), firstFrameTraced: len(frames) > 0, asyncPersistence: w.asyncFramePersistenceEnabled()}
 	r.startPersistence(len(frames))
 	if w.deliveryPaused(ctx) {
 		// Opening replays every journaled frame: a paused ticket sends none
@@ -304,6 +320,19 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 			modelservice.FaultInt("signed_frames", len(frames)),
 			modelservice.FaultStr("task", event.TaskID))
 	}
+	if _, startedErr := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, OutputStreamStartedKind); startedErr == nil {
+		// A previous attempt entered generation for this ticket and may already
+		// have signed and streamed frame 0 before crashing ahead of the first
+		// asynchronous disk batch flush. Refuse regeneration to prevent signing
+		// a conflicting prefix (OutputChunkEquivocation / ObjectiveForgery).
+		return nil, modelservice.RegenerationForbidden(
+			modelservice.FaultCodeOutputFramesAlreadySigned,
+			fmt.Errorf("inference interrupted after signing output frames started; cannot regenerate a different prefix for this task"),
+			modelservice.FaultInt("signed_frames", 0),
+			modelservice.FaultStr("task", event.TaskID))
+	} else if !errors.Is(startedErr, ErrCheckpointNotFound) {
+		return nil, startedErr
+	}
 	facts, err := w.taskFacts(ctx, event.TaskID)
 	if err != nil {
 		return nil, err
@@ -312,7 +341,29 @@ func (w *Worker) newOutputRecorder(ctx context.Context, event chainclient.Assign
 	if err != nil {
 		return nil, err
 	}
-	r := &outputStreamRecorder{w: w, ctx: ctx, event: event, taskHash: codec.Hash(facts.AcceptedTaskHash), mmr: mmr}
+	taskHash := codec.Hash(facts.AcceptedTaskHash)
+	startedBytes, err := json.Marshal(outputStreamStartedMarker{
+		TaskHash:           taskHash,
+		DispatchTicketHash: w.cfg.DispatchTicketHash,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID,
+		Kind:   OutputStreamStartedKind,
+		Data:   startedBytes,
+	}); err != nil {
+		return nil, err
+	}
+	r := &outputStreamRecorder{
+		w:                w,
+		ctx:              ctx,
+		event:            event,
+		taskHash:         taskHash,
+		mmr:              mmr,
+		asyncPersistence: w.asyncFramePersistenceEnabled(),
+	}
 	r.startPersistence(0)
 	r.openStreamConcurrently(ctx)
 	return r, nil
@@ -390,10 +441,23 @@ func (w *Worker) flushActiveRecorder(taskID string) {
 
 func (r *outputStreamRecorder) startPersistence(initialDurable int) {
 	r.durableFrames = initialDurable
+	if !r.asyncPersistence {
+		return
+	}
 	r.persistCond = sync.NewCond(&r.persistMu)
 	r.persistDone = make(chan struct{})
 	r.w.registerActiveRecorder(r.event.TaskID, r)
 	go r.persistLoop()
+}
+
+func (r *outputStreamRecorder) persistenceError() error {
+	if r.persistDone == nil {
+		return nil
+	}
+	r.persistMu.Lock()
+	err := r.persistErr
+	r.persistMu.Unlock()
+	return err
 }
 
 func (r *outputStreamRecorder) persistLoop() {
@@ -539,17 +603,20 @@ func (r *outputStreamRecorder) snapshotCompletedInference(requestDigest codec.Ha
 // handshakes with each of them no longer delay the generation request.
 //
 // Nothing about the frames depends on the stream. A frame's seq, MMR root and
-// signature depend only on the task hash, which is already known, and every
-// frame is journaled before it is sent; the stream only carries them. A frame
-// signed before the stream is up waits in frames, and the opener sends the
-// waiting frames, in order, the moment the stream is up -- the same replay
-// that already carries signed frames over a reopened stream.
+// signature depend only on the task hash, which is already known; anti-resign
+// crash protection is anchored before calling the engine by synchronously
+// syncing OutputStreamStartedKind, while per-frame disk writes run in batches
+// in persistLoop (or synchronously before send when AsyncFramePersistence is
+// disabled) and synchronize at finish() before any Fin or InferReceipt is
+// emitted. A frame signed before the stream is up waits in frames, and the
+// opener sends the waiting frames, in order, the moment the stream is up --
+// stopping immediately if background persistence has recorded an error.
 //
 // A failed open is what it was before: the transport error is kept, the model
-// keeps generating, every frame is signed and journaled, and the stream is
-// reopened with those frames as replay when the output is stored. Failing the
-// attempt instead would forbid it from ever completing, because signed frames
-// may not be regenerated.
+// keeps generating, every frame is signed and persisted before finish()
+// completes, and the stream is reopened with those durable frames as replay
+// when the output is stored. Failing the attempt instead would forbid it from
+// ever completing, because signed frames may not be regenerated.
 func (r *outputStreamRecorder) openStreamConcurrently(ctx context.Context) {
 	openCtx, cancel := context.WithCancel(ctx)
 	r.cancelOpen = cancel
@@ -575,7 +642,7 @@ func (r *outputStreamRecorder) openStreamConcurrently(ctx context.Context) {
 		}
 		queued := len(r.frames)
 		for _, frame := range r.frames {
-			if r.stream == nil {
+			if r.stream == nil || r.persistenceError() != nil {
 				break
 			}
 			r.sendLocked(frame)
@@ -640,7 +707,8 @@ func (r *outputStreamRecorder) release() {
 }
 
 // sendLocked sends one signed frame, dropping the stream on a transport
-// failure; the frame stays journaled and is replayed on the next open.
+// failure; the frame stays retained in frames (flushed to the durable journal
+// before Fin/replay) and is replayed on the next open.
 // Callers hold streamMu or are the only user of the stream.
 func (r *outputStreamRecorder) sendLocked(chunk builderclient.OutputChunk) {
 	if err := r.stream.SendChunk(chunk); err != nil {
@@ -816,6 +884,9 @@ func (r *outputStreamRecorder) ObserveInferFrame(ctx context.Context, frame mode
 }
 
 func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
+	if perr := r.persistenceError(); perr != nil {
+		return deferredFrameError{err: perr}
+	}
 	if r.mmr.LeafCount() >= r.w.cfg.StreamLimits.MaxOutputMMRLeaves {
 		return fmt.Errorf("output MMR leaf limit exceeded")
 	}
@@ -837,12 +908,25 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		return err
 	}
 	chunk := builderclient.OutputChunk{Seq: seq, Text: append([]byte(nil), text...), MMRRoot: root, WorkerSignature: signature, CumulativeGeneratedTokens: r.tokens}
-	// Send first, persist asynchronously in batches: the append and the send are
-	// one step under streamMu, so a stream that lands from a concurrent open in
-	// between either replays this frame from memory or lets it be sent here,
-	// never both and never neither. Disk persistence (JSON encoding, file fsync,
-	// and metadata index update) runs off the hot path in persistLoop and is
-	// synchronized at finish() before any Fin or InferReceipt is produced.
+	if !r.asyncPersistence {
+		encoded, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if err := r.w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{TaskID: r.event.TaskID, Kind: OutputStreamFrameKind(seq), Data: encoded}); err != nil {
+			return deferredFrameError{err: err}
+		}
+	} else if perr := r.persistenceError(); perr != nil {
+		return deferredFrameError{err: perr}
+	}
+	// When asyncPersistence is enabled (default), send immediately and enqueue
+	// batched disk persistence off the hot path (halting further sends as soon
+	// as persistErr is observed, and blocking on stopPersistence in finish()
+	// before any Fin or InferReceipt); when disabled, the frame is already
+	// durable on disk above before entering streamMu. The append and the send
+	// are one step under streamMu, so a stream landing from a concurrent open
+	// either replays this frame from memory or lets it be sent here, never both
+	// and never neither.
 	r.streamMu.Lock()
 	r.mmr = candidate
 	r.frames = append(r.frames, chunk)
@@ -862,7 +946,9 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		}
 	}
 	r.streamMu.Unlock()
-	r.enqueuePersistence(chunk)
+	if r.asyncPersistence {
+		r.enqueuePersistence(chunk)
+	}
 	if !r.firstFrameTraced && !r.inferStartedAt.IsZero() {
 		r.firstFrameTraced = true
 		now := sentAt
@@ -874,11 +960,11 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 		if !r.firstDeltaAt.IsZero() {
 			sinceDelta = tasktrace.Millis("since_first_delta_ms", now.Sub(r.firstDeltaAt))
 		}
-		// The latency is measured at sentAt, taken after the frame was signed
-		// and journaled and before any send, so it is the commit instant: a
-		// transport that is gone or still opening only means the frame is sent
-		// later, never regenerated. The line itself is emitted after streamMu
-		// is released, so the send (if any) has already happened.
+		// The latency is measured at sentAt, taken right after the frame was
+		// signed and committed to frames (persisted synchronously before send
+		// when asyncPersistence is disabled, or queued to persistLoop right
+		// after streamMu when enabled). A transport that is gone or still
+		// opening only means the frame is sent later, never regenerated.
 		r.w.cfg.Trace.Event("output_first_frame",
 			tasktrace.Str("task", r.event.TaskID), tasktrace.Uint("seq", seq),
 			tasktrace.Int("frame_bytes", len(text)),
@@ -889,11 +975,11 @@ func (r *outputStreamRecorder) emit(ctx context.Context, text []byte) error {
 			// transport_attached and stream_pending describe the stream at
 			// the moment the frame was committed. attached: the frame was
 			// sent now. Not attached and pending: the concurrent open had not
-			// landed; the frame is journaled and was sent the moment it did
+			// landed; the frame waits in frames and was sent the moment it did
 			// (output_stream_opened reports when, and frames_queued). Not
 			// attached and not pending: the open failed or the transport
-			// dropped; the journaled frames are replayed when the stream is
-			// reopened to store the output.
+			// dropped; the durable frames are replayed when the stream is
+			// reopened to store the output after finish()'s flush barrier.
 			tasktrace.Bool("transport_attached", attached),
 			tasktrace.Bool("stream_pending", pending))
 	}

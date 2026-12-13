@@ -97,8 +97,9 @@ type daemonFlags struct {
 	chainID                      string
 	adminSocket                  string
 	modelEndpoint                string
-	modelTransport               string
-	modelMaxConcurrency          string
+	modelTransport                      string
+	modelMaxConcurrency                 string
+	modelIdleConnTimeoutMS              string
 	nodeRPC                      string
 	nodeREST                     string
 	keeperAPI                    string
@@ -115,8 +116,9 @@ type daemonFlags struct {
 	taskRetryDelay               string
 	taskMaxRetryAttempts         string
 	taskInputResolver            string
-	taskFixtureRoot              string
-	taskMaxOutputBytes           string
+	taskFixtureRoot                     string
+	taskMaxOutputBytes                  string
+	taskAsyncOutputFramePersistence     string
 	nexusIngress                 string
 	nexusAuthTokenFile           string
 	evidenceRoot                 string
@@ -159,7 +161,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 			for flagName, key := range map[string]string{
 				"mode": "mode", "chain-id": "chain_id", "admin-socket": "admin_socket",
 				"model-endpoint": "model_endpoint", "model-transport": "model_transport",
-				"model-max-concurrency": "model_max_concurrency",
+				"model-max-concurrency":         "model_max_concurrency",
+				"model-idle-conn-timeout-ms":    "model_idle_conn_timeout_ms",
 				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
 				"keeper-read-behind-blocks":        "keeper_read_behind_blocks",
@@ -169,7 +172,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"task-max-retry-attempts": "task_max_retry_attempts",
 				"task-input-resolver":     "task_input_resolver",
 				"task-fixture-root":       "task_fixture_root",
-				"task-max-output-bytes":   "task_max_output_bytes",
+				"task-max-output-bytes":                   "task_max_output_bytes",
+				"task-async-output-frame-persistence":     "task_async_output_frame_persistence",
 				"nexus-ingress":           "nexus_ingress",
 				"nexus-auth-token-file":   "nexus_auth_token_file",
 				"evidence-root":           "evidence_root",
@@ -216,6 +220,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.modelEndpoint, "model-endpoint", "", "model service endpoint")
 	flags.StringVar(&values.modelTransport, "model-transport", "", "model transport: fake, local, or grpc")
 	flags.StringVar(&values.modelMaxConcurrency, "model-max-concurrency", "", "concurrent inference requests the model service can hold (required for transport local)")
+	flags.StringVar(&values.modelIdleConnTimeoutMS, "model-idle-conn-timeout-ms", "", "pooled HTTP idle keep-alive timeout to the local model engine in milliseconds (0 uses default 4000ms)")
 	flags.StringVar(&values.nodeRPC, "node-rpc", "", "CometBFT RPC endpoint")
 	flags.StringVar(&values.nodeREST, "node-rest", "", "Cosmos REST endpoint")
 	flags.StringVar(&values.keeperAPI, "keeper-api", "", "deprecated Keeper REST endpoint (ignored for reads)")
@@ -234,6 +239,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.taskInputResolver, "task-input-resolver", "", "task input resolver: fixture or nexus")
 	flags.StringVar(&values.taskFixtureRoot, "task-fixture-root", "", "fixture root for the fixture input resolver")
 	flags.StringVar(&values.taskMaxOutputBytes, "task-max-output-bytes", "", "bound on the Verifier output artifact fetch in bytes; 0 takes the built-in default")
+	flags.StringVar(&values.taskAsyncOutputFramePersistence, "task-async-output-frame-persistence", "", "enable asynchronous batched output frame persistence (default true; false reverts to synchronous per-frame persistence)")
 	flags.StringVar(&values.nexusIngress, "nexus-ingress", "", "Nexus ingress endpoint")
 	flags.StringVar(&values.nexusAuthTokenFile, "nexus-auth-token-file", "", "Nexus token file path")
 	flags.StringVar(&values.evidenceRoot, "evidence-root", "", "deprecated; use --artifacts-root")
@@ -961,8 +967,9 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		RetryDelay:           intervalFromMillis(cfg.TaskExecution.RetryDelayMS),
 		MaxRetryDelay:        intervalFromMillis(cfg.TaskExecution.MaxRetryDelayMS),
 		ChainStatus:          rt,
-		MaxRetryAttempts:     cfg.TaskExecution.MaxRetryAttempts,
-		MaxOutputBytes:       cfg.TaskExecution.MaxOutputBytes,
+		MaxRetryAttempts:      cfg.TaskExecution.MaxRetryAttempts,
+		MaxOutputBytes:        cfg.TaskExecution.MaxOutputBytes,
+		AsyncFramePersistence: cfg.TaskExecution.AsyncOutputFramePersistence,
 		InputResolver:        rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
 		TaskDataAuth:         rt.TaskDataAuth,
