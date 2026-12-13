@@ -28,6 +28,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
+			// Off-loop inline input commits (dispatch.async_inline_input_commit) finish before
+			// the dispatcher reports itself stopped, so they never run into a closed store.
+			d.waitInputCommitsFor(inlineInputCommitTimeout)
 			return ctx.Err()
 		case <-tick.C:
 		case <-d.wake:

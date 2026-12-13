@@ -545,3 +545,36 @@ func TestAsyncInlineInputCommitIgnoresARedeliveryInFlight(t *testing.T) {
 		t.Fatalf("enqueued %d messages, want the accept only", len(msgs))
 	}
 }
+
+// D8 audit item 6: stopping the dispatcher waits for an off-loop inline input
+// commit still in flight, so it never runs into a closed store.
+func TestDispatcherRunWaitsForInFlightInputCommitsOnStop(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 2, inlineOnAsync)
+	release := make(chan struct{})
+	x.d.beforeInputCommitLock = func() { <-release }
+	if err := x.d.HandleOffer(ctx, hrBuilderA, inlineOffer(x)); err != nil {
+		t.Fatalf("HandleOffer inline: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		_ = x.d.Run(runCtx)
+		close(stopped)
+	}()
+	cancel()
+	select {
+	case <-stopped:
+		t.Fatal("Run returned while an inline input commit was still in flight")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the commit finished")
+	}
+	if rec := x.record(t); !rec.InputCommitted {
+		t.Fatalf("record = %+v, want the in-flight commit completed", rec)
+	}
+}

@@ -239,5 +239,23 @@ func (d *Dispatcher) commitInlineInputAsync(enq DispatchEnqueuer, rec layout.Dis
 }
 
 // waitInputCommits waits for every off-loop inline input commit started so far
-// (tests, shutdown).
+// (tests).
 func (d *Dispatcher) waitInputCommits() { d.inputCommitWG.Wait() }
+
+// waitInputCommitsFor is waitInputCommits bounded by limit; Run calls it on
+// shutdown. It reports whether every commit finished. Each commit is itself
+// bounded by inlineInputCommitTimeout.
+func (d *Dispatcher) waitInputCommitsFor(limit time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		d.inputCommitWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		d.cfg.Logger.Warn("dispatch stopped with inline input commits still running")
+		return false
+	}
+}
