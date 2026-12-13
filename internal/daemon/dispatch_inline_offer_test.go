@@ -453,3 +453,95 @@ func TestOfferAnswerWritesAreDurableBeforeTheAcceptIsSent(t *testing.T) {
 		t.Fatalf("record = %+v, want an accepted, enqueued answer", rec)
 	}
 }
+
+func inlineOnAsync(c *DispatcherConfig) {
+	inlineOn(c)
+	c.AsyncInlineInputCommit = true
+}
+
+// D8: with the input commit off the stream loop, HandleOffer returns once the
+// accept is on the stream; the input is committed and the inference started
+// right after, exactly once, and the sweep asks for no input meanwhile or
+// after.
+func TestAsyncInlineInputCommitStartsTheInferenceOnceAfterTheAccept(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 2, inlineOnAsync)
+	release := make(chan struct{})
+	x.d.beforeInputCommitLock = func() { <-release }
+	if err := x.d.HandleOffer(ctx, hrBuilderA, inlineOffer(x)); err != nil {
+		t.Fatalf("HandleOffer inline: %v", err)
+	}
+	if rec := x.record(t); rec.State != layout.DispatchAccepted || rec.AcceptSeq == 0 || rec.InputCommitted {
+		t.Fatalf("record when HandleOffer returned = %+v, want accepted and on the stream, input not yet committed", rec)
+	}
+	if len(x.infer.starts()) != 0 {
+		t.Fatal("the inference started before the off-loop commit ran")
+	}
+	// The sweep, while the commit is in flight, asks for nothing.
+	x.now = x.now.Add(10 * time.Second)
+	if err := x.d.Sweep(ctx); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	close(release)
+	x.d.waitInputCommits()
+	rec := x.record(t)
+	if !rec.InputCommitted || rec.InputRequestSeq != 0 {
+		t.Fatalf("record = %+v, want input committed without an input request", rec)
+	}
+	if starts := x.infer.starts(); len(starts) != 1 || starts[0].TicketHash != layout.StoredHash(x.fx.ticketHash()) {
+		t.Fatalf("infer starts = %+v, want one start for the ticket", starts)
+	}
+	if err := x.d.Sweep(ctx); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if msgs := x.a.messages(); len(msgs) != 1 {
+		t.Fatalf("enqueued %d messages, want the accept only", len(msgs))
+	}
+}
+
+// A revoke that lands while the input is still being committed off the loop
+// wins: nothing starts.
+func TestAsyncInlineInputCommitDoesNotStartARevokedTicket(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 2, inlineOnAsync)
+	release := make(chan struct{})
+	x.d.beforeInputCommitLock = func() { <-release }
+	if err := x.d.HandleOffer(ctx, hrBuilderA, inlineOffer(x)); err != nil {
+		t.Fatalf("HandleOffer inline: %v", err)
+	}
+	if err := x.d.HandleRevoke(ctx, hrBuilderA, dpRevoke(t, x, nexusv1.DispatchRevokeReasonV1_DISPATCH_REVOKE_REASON_V1_RBF)); err != nil {
+		t.Fatalf("HandleRevoke: %v", err)
+	}
+	close(release)
+	x.d.waitInputCommits()
+	if n := len(x.infer.starts()); n != 0 {
+		t.Fatalf("a revoked ticket started %d inference(s)", n)
+	}
+	if rec := x.record(t); rec.State != layout.DispatchRevoked || rec.InputCommitted {
+		t.Fatalf("record = %+v, want revoked, input not committed", rec)
+	}
+}
+
+// A redelivery of the offer while its input is being committed off the loop
+// answers from the record and commits nothing a second time.
+func TestAsyncInlineInputCommitIgnoresARedeliveryInFlight(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 2, inlineOnAsync)
+	release := make(chan struct{})
+	x.d.beforeInputCommitLock = func() { <-release }
+	offer := inlineOffer(x)
+	if err := x.d.HandleOffer(ctx, hrBuilderA, offer); err != nil {
+		t.Fatalf("HandleOffer inline: %v", err)
+	}
+	if err := x.d.HandleOffer(ctx, hrBuilderA, offer); err != nil {
+		t.Fatalf("redelivered HandleOffer: %v", err)
+	}
+	close(release)
+	x.d.waitInputCommits()
+	if n := len(x.infer.starts()); n != 1 {
+		t.Fatalf("infer starts = %d, want 1", n)
+	}
+	if msgs := x.a.messages(); len(msgs) != 1 {
+		t.Fatalf("enqueued %d messages, want the accept only", len(msgs))
+	}
+}

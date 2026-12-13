@@ -214,6 +214,11 @@ type DispatcherConfig struct {
 	// an order that is not a text order, or above the bound, is not used: the
 	// input is then read after the accept, as before.
 	InlineInputMaxBytes uint64
+	// AsyncInlineInputCommit commits an inline offer's input on its own
+	// goroutine after the accept is on the stream (commitInlineInputAsync)
+	// instead of on the stream loop. The zero value keeps the input commit on
+	// the loop; production sets it unless dispatch.sync_inline_input_commit.
+	AsyncInlineInputCommit bool
 	// OfferInputAnswerMargin is how much of the accept window, besides
 	// AcceptSignMargin, is kept for answering after the offer-stage input
 	// check: the check is given up (and the offer accepted as before) when
@@ -269,7 +274,15 @@ type Dispatcher struct {
 	offerMu      sync.Mutex
 	offerChecks  map[layout.StoredHash]*offerInputCheck
 	inlineInputs map[layout.StoredHash][]byte
-	afterFunc    func(time.Duration, func()) func() bool
+	// inputCommits are the tickets whose inline input is being committed off
+	// the stream loop (commitInlineInputAsync), guarded by offerMu; the sweep
+	// and a redelivered offer leave them alone. inputCommitWG counts them.
+	inputCommits  map[layout.StoredHash]struct{}
+	inputCommitWG sync.WaitGroup
+	// beforeInputCommitLock, when set (tests), runs in commitInlineInputAsync
+	// after the input is published and before the work lock is taken.
+	beforeInputCommitLock func()
+	afterFunc             func(time.Duration, func()) func() bool
 }
 
 // NewDispatcher validates cfg and fills local defaults.
@@ -351,6 +364,7 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
 		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
 		inlineInputs: map[layout.StoredHash][]byte{},
+		inputCommits: map[layout.StoredHash]struct{}{},
 		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
 	}
 	if err := d.recoverLeases(ctx); err != nil {

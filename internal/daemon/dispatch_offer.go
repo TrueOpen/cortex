@@ -772,6 +772,9 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 		}
 	}
 	if rec.InputRequestSeq == 0 {
+		if d.inputCommitInFlight(rec.TicketHash) {
+			return nil // its inline input is being committed (commitInlineInputAsync)
+		}
 		if input, inline := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
 			// The offer-stage read, or the offer itself, already brought the
 			// input, checked against input_hash: no second transfer. Input
@@ -779,7 +782,11 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			// the stream and its deadline has not passed (acceptOnTheWire):
 			// otherwise this node would compute an order whose Builder never
 			// took the accept.
-			if !inline || d.acceptOnTheWire(ctx, enq, rec, deadline) {
+			if inline && d.cfg.AsyncInlineInputCommit && d.acceptOnTheWire(ctx, enq, rec, deadline) {
+				d.commitInlineInputAsync(enq, rec, input)
+				return nil
+			}
+			if !inline || (!d.cfg.AsyncInlineInputCommit && d.acceptOnTheWire(ctx, enq, rec, deadline)) {
 				// The input commit's Pebble writes (the input's evidence index,
 				// the assignment, InputCommitted) are deferred too; the input's
 				// files keep their own fsyncs. StartDispatchedInfer syncs the WAL

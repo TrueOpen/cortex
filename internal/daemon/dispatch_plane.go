@@ -124,6 +124,7 @@ func NewDispatchPlane(ctx context.Context, cfg DispatchPlaneConfig) (*DispatchPl
 		ChainID: cfg.ChainID, Operator: cfg.Operator, FeeDenom: cfg.FeeDenom, Profiles: cfg.Profiles, MinPriceBid: d.MinPriceBid, MaxOutputTokens: d.MaxOutputTokens, MaxInputBytes: d.MaxInputBytes,
 		OfferInputCheckOff:      d.OfferInputCheckOff,
 		InlineInputMaxBytes:     d.InlineInputMaxBytes,
+		AsyncInlineInputCommit:  !d.SyncInlineInputCommit,
 		AnchorMaxSequenceTokens: d.AnchorMaxSequenceTokens, AnchorInputBytesPerToken: d.AnchorInputBytesPerToken, AnchorRequireSequenceLimit: true,
 		SweepEvery: cfg.SweepEvery, Chain: cfg.DispatchChain, Local: cfg.Local, Anchor: cfg.Anchor, AnchorAdmission: cfg.AnchorAdmission, ChainPause: cfg.ChainPause, AuditOnly: cfg.AuditOnly, Diffusion: cfg.Diffusion, Handraise: hr, Leases: leases,
 		Infer: cfg.Runner, Inputs: cfg.Evidence, Evidence: cfg.Evidence, Sign: cfg.Sign, Store: cfg.Store, Builders: dEnq,

@@ -484,6 +484,13 @@ type DispatchConfig struct {
 	// frame bound of the stream (1 MiB). Inline input that is above this
 	// bound, or that comes with another kind of order, is not used.
 	InlineInputMaxBytes uint64 `yaml:"inline_input_max_bytes"`
+	// SyncInlineInputCommit commits an inline offer's input on the dispatch
+	// stream's loop, before the next frame is handled, as before D8. Off (the
+	// default) commits it on its own goroutine once the accept is on the
+	// stream, so a burst of offers to this node is answered one accept after
+	// another instead of one accept plus one input commit (file and WAL syncs)
+	// after another. Turn it on only to compare or to roll back.
+	SyncInlineInputCommit bool `yaml:"sync_inline_input_commit"`
 	// AnchorMaxSequenceTokens is, for a Profile that requires the anchor
 	// commitment, the longest sequence (prompt plus generated tokens) of an
 	// order this node takes; 0 sets no limit. An audit opening grows with the

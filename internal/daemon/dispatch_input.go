@@ -16,6 +16,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/store/layout"
 	nexusv1 "github.com/TrueOpen/cortex/proto/nexus/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+	"time"
 )
 
 // maxInputChunks bounds chunk_count independently of input_size_bytes.
@@ -111,10 +112,16 @@ func (d *Dispatcher) commitInput(ctx context.Context, rec layout.DispatchRecord)
 // commitVerifiedInput publishes input, already checked against input_hash and
 // input_size_bytes, under the task hash and starts the inference.
 func (d *Dispatcher) commitVerifiedInput(ctx context.Context, rec layout.DispatchRecord, input []byte) error {
-	so := &taskv1.SignedOrderV2{}
-	if err := proto.Unmarshal(rec.SignedOrder, so); err != nil {
-		return fmt.Errorf("stored order: %w", err)
+	if err := d.publishInput(ctx, rec, input); err != nil {
+		return err
 	}
+	return d.startCommittedInput(ctx, rec)
+}
+
+// publishInput writes the verified input to the evidence store under the
+// task hash. It is idempotent (the same bytes under the same task hash) and
+// needs no work lock.
+func (d *Dispatcher) publishInput(ctx context.Context, rec layout.DispatchRecord, input []byte) error {
 	sessionID, taskID := hex.EncodeToString(rec.SessionID[:]), hex.EncodeToString(rec.TaskID[:])
 	if _, err := d.cfg.Inputs.Write(ctx, evidence.WriteRequest{
 		TaskHash: codec.Hash(rec.TaskHash), SessionID: sessionID, TaskID: taskID,
@@ -122,6 +129,17 @@ func (d *Dispatcher) commitVerifiedInput(ctx context.Context, rec layout.Dispatc
 	}); err != nil {
 		return builderclient.Retryable(fmt.Errorf("publish input: %w", err))
 	}
+	return nil
+}
+
+// startCommittedInput admits the inference of rec, whose input is published,
+// and records InputCommitted. The caller holds the work lock.
+func (d *Dispatcher) startCommittedInput(ctx context.Context, rec layout.DispatchRecord) error {
+	so := &taskv1.SignedOrderV2{}
+	if err := proto.Unmarshal(rec.SignedOrder, so); err != nil {
+		return fmt.Errorf("stored order: %w", err)
+	}
+	sessionID, taskID := hex.EncodeToString(rec.SessionID[:]), hex.EncodeToString(rec.TaskID[:])
 	o := so.GetOrder()
 	if err := d.cfg.Infer.StartDispatchedInfer(ctx, DispatchInferEntry{
 		TicketHash: rec.TicketHash, TaskHash: rec.TaskHash, TaskID: taskID, SessionID: sessionID,
@@ -147,3 +165,79 @@ func (d *Dispatcher) commitVerifiedInput(ctx context.Context, rec layout.Dispatc
 	d.cfg.Logger.Info("dispatch input committed; inference started", "ticket", rec.TicketHash.String(), "task_hash", rec.TaskHash.String())
 	return nil
 }
+
+// inlineInputCommitTimeout bounds one off-loop inline input commit.
+const inlineInputCommitTimeout = 30 * time.Second
+
+// inputCommitInFlight reports whether ticket's inline input is being
+// committed by commitInlineInputAsync.
+func (d *Dispatcher) inputCommitInFlight(ticket layout.StoredHash) bool {
+	d.offerMu.Lock()
+	defer d.offerMu.Unlock()
+	_, ok := d.inputCommits[ticket]
+	return ok
+}
+
+// commitInlineInputAsync commits the inline input of rec, whose accept is on
+// the stream (acceptOnTheWire), on its own goroutine, so the stream loop goes
+// on to the next frame. The input's files are written without the work lock
+// (idempotent); then, under the work lock, the record is read again and the
+// inference is started only if the ticket is still answered by this accept and
+// the input not yet committed or requested -- a revoke, supersede or release
+// that came in between wins. A failure falls back to asking the Builder for
+// the input, as the synchronous path does. While it runs, the sweep and a
+// redelivered offer leave the ticket alone (inputCommitInFlight).
+func (d *Dispatcher) commitInlineInputAsync(enq DispatchEnqueuer, rec layout.DispatchRecord, input []byte) {
+	ticket := rec.TicketHash
+	d.offerMu.Lock()
+	d.inputCommits[ticket] = struct{}{}
+	d.offerMu.Unlock()
+	d.inputCommitWG.Add(1)
+	go func() {
+		defer d.inputCommitWG.Done()
+		defer func() {
+			d.offerMu.Lock()
+			delete(d.inputCommits, ticket)
+			d.offerMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), inlineInputCommitTimeout)
+		defer cancel()
+		pubErr := d.publishInput(ctx, rec, input)
+		if d.beforeInputCommitLock != nil {
+			d.beforeInputCommitLock()
+		}
+		if err := d.lock(ctx); err != nil {
+			d.cfg.Logger.Warn("inline input not committed: no work lock", "ticket", ticket.String(), "err", err)
+			return
+		}
+		defer d.unlock()
+		cur, err := layout.GetDispatchRecord(ctx, d.cfg.Store, ticket)
+		if err != nil {
+			d.cfg.Logger.Warn("inline input not committed: dispatch record unreadable; the sweep asks for the input", "ticket", ticket.String(), "err", err)
+			return
+		}
+		if cur.InputCommitted || cur.InputRequestSeq != 0 {
+			return
+		}
+		switch cur.State {
+		case layout.DispatchAccepted, layout.DispatchPendingClaim, layout.DispatchRecorded:
+		default:
+			return // revoked, superseded or released meanwhile: nothing starts
+		}
+		err = pubErr
+		if err == nil {
+			err = d.startCommittedInput(ctx, cur)
+		}
+		if err == nil {
+			return
+		}
+		d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", ticket.String(), "err", err)
+		if rerr := d.requestInput(ctx, enq, cur, d.cfg.Now().Add(d.cfg.InputRequestTTL)); rerr != nil {
+			d.cfg.Logger.Warn("input request after a failed inline commit not sent; the sweep asks again", "ticket", ticket.String(), "err", rerr)
+		}
+	}()
+}
+
+// waitInputCommits waits for every off-loop inline input commit started so far
+// (tests, shutdown).
+func (d *Dispatcher) waitInputCommits() { d.inputCommitWG.Wait() }
