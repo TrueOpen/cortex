@@ -109,6 +109,9 @@ type Config struct {
 	// to the dispatching Builder immediately after generation without waiting for
 	// on-chain dispatch or receipt blocks. Off (0) by default.
 	InlineOutputMaxBytes uint64
+	// SegmentParserSpec carries the profile's reasoning and tool-call parser configuration
+	// for canonical 3-segment (visible, reasoning, tool_calls) extraction.
+	SegmentParserSpec dispatch.SegmentParserSpecV1
 }
 
 // SnapshotReader reads the current canonical task state from the chain.
@@ -444,7 +447,7 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 		return InferResult{}, err
 	}
 	if w.cfg.AttachBillingTokenMetadata {
-		if metaErr := w.deliverPreChainWorkerBillingMeta(ctx, event, tokenIDs); metaErr != nil {
+		if metaErr := w.deliverPreChainWorkerBillingMeta(ctx, event, output, tokenIDs); metaErr != nil {
 			w.cfg.Trace.Event("worker_billing_meta_deferred",
 				tasktrace.Str("task", event.TaskID), tasktrace.Str("error", metaErr.Error()))
 		}
@@ -1177,6 +1180,34 @@ func (w *Worker) relayReceiptAndUpload(ctx context.Context, event chainclient.As
 	return nil
 }
 
+func (w *Worker) extractCanonicalSegments(rawOutput []byte) *dispatch.CanonicalTextSegmentsV1 {
+	spec := dispatch.BillingTemplateSpecV1{
+		ReasoningParser:        w.cfg.SegmentParserSpec.ReasoningParser,
+		StartsInReasoningBlock: w.cfg.SegmentParserSpec.StartsInReasoningBlock,
+		ReasoningOpenTag:       []byte(w.cfg.SegmentParserSpec.ReasoningOpenTag),
+		ReasoningCloseTag:      []byte(w.cfg.SegmentParserSpec.ReasoningCloseTag),
+		ToolCallParser:         w.cfg.SegmentParserSpec.ToolCallParser,
+	}
+	if spec.ReasoningParser == "" && !spec.StartsInReasoningBlock && len(spec.ReasoningOpenTag) == 0 && bytes.Contains(rawOutput, []byte("<think>")) && bytes.Contains(rawOutput, []byte("</think>")) {
+		spec.ReasoningOpenTag = []byte("<think>")
+		spec.ReasoningCloseTag = []byte("</think>")
+	}
+	if spec.ToolCallParser == "" && bytes.Contains(rawOutput, []byte("<tool_call>")) && bytes.Contains(rawOutput, []byte("</tool_call>")) {
+		if bytes.Contains(rawOutput, []byte("<function=")) {
+			spec.ToolCallParser = "qwen3_coder@1"
+		} else {
+			spec.ToolCallParser = "hermes@1"
+		}
+	}
+	seg, uncovered := dispatch.SplitCanonicalTextSegments(rawOutput, &spec)
+	if uncovered != "" {
+		// Uncovered template variation: fall back to raw visible bytes so Nexus
+		// classifies uncovered templates cleanly via its own BillingTemplateSpecV1.
+		seg = dispatch.CanonicalTextSegmentsV1{VisibleUTF8: append([]byte(nil), rawOutput...)}
+	}
+	return &seg
+}
+
 // submitInferReceipt relays the signed receipt through the one Builder that
 // carries it to the chain, retrying once past the descriptor cache when that
 // Builder has rotated its certificate (ADR-0015).
@@ -1189,6 +1220,9 @@ func (w *Worker) submitInferReceipt(ctx context.Context, ref ReceivingBuilderRef
 				req.PromptTokens = &promptCount
 				req.GeneratedTokenIDs = ids.Generated
 			}
+		}
+		if rawOutput, err := w.cfg.Persistence.ReadArtifact(ctx, receipt.TaskID, "worker-output"); err == nil && len(rawOutput) > 0 {
+			req.Segments = w.extractCanonicalSegments(rawOutput)
 		}
 	}
 	submit := func(endpoint BuilderEndpoint) error {
@@ -1206,7 +1240,7 @@ func (w *Worker) submitInferReceipt(ctx context.Context, ref ReceivingBuilderRef
 	return submit(fresh)
 }
 
-func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event chainclient.AssignmentFinalized, tokenIDs []byte) error {
+func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event chainclient.AssignmentFinalized, output, tokenIDs []byte) error {
 	if !w.cfg.AttachBillingTokenMetadata || len(tokenIDs) == 0 || w.cfg.Persistence == nil || w.cfg.TaskDataAuth == nil {
 		return nil
 	}
@@ -1235,15 +1269,15 @@ func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event cha
 	}
 	proof := dispatch.WorkerBillingMetadataProofV1{
 		ChainID:                   w.cfg.ChainID,
-		SessionID:                 event.SessionID,
-		TaskID:                    builderclient.ToIngressHash32(event.TaskID),
-		TaskHash:                  builderclient.ToIngressHash32(facts.AcceptedTaskHash.Hex()),
-		DispatchTicketHash:        builderclient.ToIngressHash32(w.cfg.DispatchTicketHash.String()),
+		SessionID:                 canonicalHash32Hex(event.SessionID),
+		TaskID:                    canonicalHash32Hex(event.TaskID),
+		TaskHash:                  canonicalHash32Hex(facts.AcceptedTaskHash.Hex()),
+		DispatchTicketHash:        canonicalHash32Hex(w.cfg.DispatchTicketHash.String()),
 		WorkerOperatorAddress:     w.cfg.WorkerAddress,
 		ServiceAuthorizationNonce: nonce,
 		PromptTokens:              uint64(len(ids.Input)),
 		GeneratedTokenCount:       uint64(len(ids.Generated)),
-		GeneratedTokenIDsHash:     builderclient.ToIngressHash32(genHash.String()),
+		GeneratedTokenIDsHash:     canonicalHash32Hex(genHash.String()),
 	}
 	digest, err := proof.SigningDigest()
 	if err != nil {
@@ -1255,6 +1289,7 @@ func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event cha
 	}
 	proof.ServiceSignature = hex.EncodeToString(sig)
 
+	segments := w.extractCanonicalSegments(output)
 	ref := receivingBuilderRef(event)
 	relay, err := w.receivingBuilder(ctx, ref)
 	if err != nil {
@@ -1266,6 +1301,7 @@ func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event cha
 			endpoint.Endpoint,
 			proof,
 			ids.Generated,
+			segments,
 		)
 	}
 	if err := send(relay); err != nil {
@@ -1275,6 +1311,13 @@ func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event cha
 			}
 		}
 		if err != nil {
+			if !builderclient.IsRetryable(err) {
+				_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+					TaskID: event.TaskID,
+					Kind:   "worker-billing-meta-sent",
+					Data:   []byte("fallback"),
+				})
+			}
 			return err
 		}
 	}

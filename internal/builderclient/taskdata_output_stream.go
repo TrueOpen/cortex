@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
+	"github.com/TrueOpen/wire/dispatch"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/hfields"
 	"github.com/TrueOpen/cortex/internal/nodewire"
@@ -48,6 +49,9 @@ type OutputStreamRequest struct {
 	// DispatchTicketHash is the accepted ticket: the header, every chunk and
 	// the Fin carry it, and every Worker signature on the stream binds it.
 	DispatchTicketHash codec.Hash
+	// SegmentParserSpec carries optional model profile reasoning/tool-call parser
+	// metadata so Nexus can split streamed OutputChunkV1.text into canonical segments.
+	SegmentParserSpec dispatch.SegmentParserSpecV1
 }
 
 // OutputStreamHeaderDigest is the digest a Worker signs to open its plaintext
@@ -232,6 +236,11 @@ func (c *ConnectTaskDataClient) OpenTaskOutputStream(ctx context.Context, endpoi
 	streamCtx, cancel := context.WithCancelCause(ctx)
 	stream := client.UploadTaskOutputStream(streamCtx)
 	c.authorize(stream.RequestHeader())
+	if request.SegmentParserSpec != (dispatch.SegmentParserSpecV1{}) {
+		if encodedSpec, specErr := dispatch.EncodeSegmentParserSpecHeader(request.SegmentParserSpec); specErr == nil {
+			stream.RequestHeader().Set(dispatch.BillingSegmentSpecHeader, encodedSpec)
+		}
+	}
 	s := &connectOutputStream{outputStreamState: state, stream: stream, ctx: streamCtx, cancel: cancel, timeout: c.outputIOTimeout, chainID: request.Auth.ChainID, taskHash: request.TaskHash, ticket: request.DispatchTicketHash, endpoint: endpoint}
 	fail := func(err error) (TaskOutputStream, error) { _ = s.Close(); return nil, err }
 	// Send(nil) starts Connect's HTTP request without writing a message. It

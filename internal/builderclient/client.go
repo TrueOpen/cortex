@@ -346,17 +346,24 @@ type FinalizeVerifierEvidenceResponse struct {
 
 type SubmitInferReceiptRequest struct {
 	Receipt SignedInferReceipt
-	// PromptTokens and GeneratedTokenIDs carry optional off-chain billing verification
+	// PromptTokens, GeneratedTokenIDs, and Segments carry optional off-chain billing verification
 	// metadata when task_execution.attach_billing_token_metadata is enabled.
 	PromptTokens      *uint64
 	GeneratedTokenIDs []uint32
+	Segments          *dispatch.CanonicalTextSegmentsV1
 }
 
 // WorkerBillingMetaDeliverer is an optional extension implemented by ConnectTaskDataClient
-// to push Worker-signed off-chain billing metadata (prompt_tokens, generated_token_ids)
-// immediately at stream Fin with zero chain-block wait.
+// to push Worker-signed off-chain billing metadata (prompt_tokens, generated_token_ids,
+// and optional 3-segment canonical text breakdown) immediately at stream Fin with zero chain-block wait.
 type WorkerBillingMetaDeliverer interface {
-	SubmitWorkerBillingMetadata(ctx context.Context, endpoint string, proof dispatch.WorkerBillingMetadataProofV1, generatedTokenIDs []uint32) error
+	SubmitWorkerBillingMetadata(
+		ctx context.Context,
+		endpoint string,
+		proof dispatch.WorkerBillingMetadataProofV1,
+		generatedTokenIDs []uint32,
+		segments *dispatch.CanonicalTextSegmentsV1,
+	) error
 }
 
 // InlineMediaDeliverer is an optional extension implemented by ConnectTaskDataClient

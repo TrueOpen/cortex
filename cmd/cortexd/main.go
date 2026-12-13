@@ -974,6 +974,7 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		MaxOutputBytes:             cfg.TaskExecution.MaxOutputBytes,
 		AttachBillingTokenMetadata: cfg.TaskExecution.AttachBillingTokenMetadata,
 		InlineOutputMaxBytes:       cfg.Diffusion.InlineOutputMaxBytes,
+		SegmentParsers:             rt.Dependencies.Manifests,
 		InputResolver:              rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
 		TaskDataAuth:         rt.TaskDataAuth,

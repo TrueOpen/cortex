@@ -93,6 +93,24 @@ func (f *Fetcher) OutputDecoding(ctx context.Context, profile chainclient.Curren
 	return decoding, nil
 }
 
+// SegmentParsers returns the reasoning_parsing and tool_calling blocks of a registered
+// profile's manifest after verifying its bytes hash to the chain's manifest_hash.
+func (f *Fetcher) SegmentParsers(ctx context.Context, profile chainclient.CurrentProfileSnapshot) (ReasoningParsing, ToolCalling, error) {
+	var (
+		rp ReasoningParsing
+		tc ToolCalling
+	)
+	_, err := f.fetch(ctx, profile, func(body []byte) (*Manifest, error) {
+		var err error
+		rp, tc, err = VerifySegmentParsers(body, profile.ManifestHash)
+		return nil, err
+	})
+	if err != nil {
+		return ReasoningParsing{}, ToolCalling{}, err
+	}
+	return rp, tc, nil
+}
+
 // DecodeVectors returns the DECODE_VECTORS conformance cases of a registered
 // profile's manifest, or nil when the manifest declares none
 // (decode_vectors_path ""). The manifest is obtained like OutputDecoding --

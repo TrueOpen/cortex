@@ -3,6 +3,7 @@ package builderclient
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -512,6 +513,12 @@ func (c *ConnectTaskDataClient) SubmitInferReceipt(ctx context.Context, endpoint
 			req.Header().Set(dispatch.BillingTokenIDsHeader, encoded)
 		}
 	}
+	if request.Segments != nil {
+		encodedSeg := base64.RawURLEncoding.EncodeToString(dispatch.EncodeCanonicalSegmentsV1(*request.Segments))
+		if len(encodedSeg) <= 16*1024 {
+			req.Header().Set(dispatch.BillingSegmentsHeader, encodedSeg)
+		}
+	}
 	response, err := client.SubmitInferReceipt(ctx, req)
 	if err != nil {
 		return classifyConnectError(nexusv1connect.IngressAPISubmitInferReceiptProcedure, err)
@@ -522,14 +529,27 @@ func (c *ConnectTaskDataClient) SubmitInferReceipt(ctx context.Context, endpoint
 	return nil
 }
 
-// SubmitWorkerBillingMetadata sends Worker-signed off-chain billing metadata (prompt_tokens
-// and raw EncodeTokenIDs(generatedTokenIDs)) to Nexus right after stream Fin or for large
-// token sequences (> MaxInlineHeaderTokenIDs) with zero chain-block wait.
+func canonicalIngressHash32(v string) string {
+	if norm, err := dispatch.CanonicalHexHash32(v); err == nil {
+		return norm
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(v))
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(trimmed, "0x")
+	return "0x" + trimmed
+}
+
+// SubmitWorkerBillingMetadata sends Worker-signed off-chain billing metadata (prompt_tokens,
+// generatedTokenIDs, optional 3-segment canonical text breakdown, and optional measured_audio_duration_ms)
+// to Nexus right after stream Fin or generation completion with zero chain-block wait.
 func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
 	ctx context.Context,
 	endpoint string,
 	proof dispatch.WorkerBillingMetadataProofV1,
 	generatedTokenIDs []uint32,
+	segments *dispatch.CanonicalTextSegmentsV1,
 ) error {
 	baseURL, err := c.dialOrigin(endpoint)
 	if err != nil {
@@ -539,13 +559,13 @@ func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
 	if err != nil {
 		return err
 	}
-	rawIDs, err := dispatch.EncodeTokenIDs(generatedTokenIDs)
+	rawBody, err := dispatch.EncodeWorkerBillingMetaBody(generatedTokenIDs, segments)
 	if err != nil {
 		return err
 	}
 	target := strings.TrimRight(baseURL, "/") + "/v1/billing/worker-meta/" +
-		url.PathEscape(proof.SessionID) + "/" + url.PathEscape(ToIngressHash32(proof.TaskID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawIDs))
+		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawBody))
 	if err != nil {
 		return err
 	}
@@ -557,16 +577,12 @@ func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
 		return Retryable(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
-		// Rolling-upgrade compatibility: Builder has D5 billing check disabled.
-		return nil
-	}
-	if resp.StatusCode >= 500 {
-		return Retryable(fmt.Errorf("submit worker billing metadata answered HTTP %d", resp.StatusCode))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented {
+		return Retryable(fmt.Errorf("submit worker billing metadata answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("submit worker billing metadata refused HTTP %d", resp.StatusCode)
+		return fmt.Errorf("submit worker billing metadata refused HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
@@ -592,7 +608,7 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(
 		return err
 	}
 	target := strings.TrimRight(baseURL, "/") + "/v1/media/inline/" +
-		url.PathEscape(proof.SessionID) + "/" + url.PathEscape(ToIngressHash32(proof.TaskID))
+		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -601,7 +617,7 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(
 	c.authorize(req.Header)
 	req.Header.Set("Content-Type", proof.MediaType)
 	req.Header.Set(dispatch.InlineMediaProofHeader, hdr)
-	req.Header.Set(dispatch.InlineMediaOutputHashHeader, ToIngressHash32(proof.OutputHash))
+	req.Header.Set(dispatch.InlineMediaOutputHashHeader, canonicalIngressHash32(proof.OutputHash))
 	req.Header.Set(dispatch.InlineMediaOutputSizeHeader, strconv.FormatUint(proof.OutputSizeBytes, 10))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -609,11 +625,7 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusRequestEntityTooLarge {
-		// Builder has inline media disabled or configured with a smaller limit; fall back cleanly to TaskData upload.
-		return nil
-	}
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented {
 		return Retryable(fmt.Errorf("deliver inline media answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

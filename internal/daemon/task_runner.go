@@ -14,6 +14,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/modelmanifest"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store"
@@ -95,6 +96,7 @@ type TaskRunnerConfig struct {
 	MaxOutputBytes             uint64
 	AttachBillingTokenMetadata bool
 	InlineOutputMaxBytes       uint64
+	SegmentParsers             SegmentParserReader
 	BatchSize                int
 	MaxConcurrency           uint32
 	PollInterval, RetryDelay time.Duration
@@ -162,6 +164,12 @@ type TaskRunnerConfig struct {
 }
 type KeeperProfileReader interface {
 	CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error)
+}
+
+// SegmentParserReader reads the hash-verified reasoning_parsing and tool_calling blocks
+// from a registered model profile's manifest for canonical 3-segment billing metadata.
+type SegmentParserReader interface {
+	SegmentParsers(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.ReasoningParsing, modelmanifest.ToolCalling, error)
 }
 
 type TaskRunnerDiagnostic struct {

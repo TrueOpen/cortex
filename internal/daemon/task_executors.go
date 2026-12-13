@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/metric"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -174,6 +176,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	// checker and delivered as one file (worker.HandleDiffusionAssignment).
 	var diffusion bool
 	var diffusionRegistration string
+	var segmentParserSpec dispatch.SegmentParserSpecV1
 	var err error
 	dispatched, err := loadDispatchedInfer(ctx, e.cfg.Store, task)
 	if err != nil {
@@ -221,6 +224,21 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 		evidenceSchemaHash = profile.Profile.VerificationProfile.EvidenceSchemaHash.Hex()
 		requiredTopK = profile.Profile.RequiredTopK
 		diffusion, diffusionRegistration = profile.Profile.IsDiffusion(), profile.Profile.DiffusionRegistrationHash()
+		if !diffusion && e.cfg.SegmentParsers != nil {
+			if rp, tc, spErr := e.cfg.SegmentParsers.SegmentParsers(ctx, profile.Profile); spErr == nil {
+				if rp.Parser != nil && rp.Parser.Name != "" {
+					pName := fmt.Sprintf("%s@%d", rp.Parser.Name, rp.Parser.Version)
+					segmentParserSpec.ReasoningParser = pName
+					lower := strings.ToLower(strings.TrimSpace(rp.Parser.Name))
+					if lower == "qwen3" || lower == "glm47" {
+						segmentParserSpec.StartsInReasoningBlock = true
+					}
+				}
+				if tc.Parser != nil && tc.Parser.Name != "" {
+					segmentParserSpec.ToolCallParser = fmt.Sprintf("%s@%d", tc.Parser.Name, tc.Parser.Version)
+				}
+			}
+		}
 		requirements = make([]builderclient.InferEvidenceRequirement, len(profile.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence))
 		for index, requirement := range profile.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence {
 			requirements[index] = builderclient.InferEvidenceRequirement{
@@ -247,6 +265,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	wcfg.MaxOutputBytes = e.cfg.MaxOutputBytes
 	wcfg.AttachBillingTokenMetadata = e.cfg.AttachBillingTokenMetadata
 	wcfg.InlineOutputMaxBytes = e.cfg.InlineOutputMaxBytes
+	wcfg.SegmentParserSpec = segmentParserSpec
 	from, until := dispatched.localHeights(task)
 	// OrderDigest is sha256 of the SignedOrderV2 bytes (S5 Q14): it only
 	// feeds the local legacy envelope, as do the two heights.
