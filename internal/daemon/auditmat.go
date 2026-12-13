@@ -1,0 +1,422 @@
+package daemon
+
+// The daemon side of the V1 audit material plane (C4): adapters that give
+// internal/auditmat the chain, the Worker's kept material, the Task Builders
+// and the transaction client, and the loop that offers it this Worker's
+// executed tasks. None of it is built unless audit_material.enabled is set.
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/TrueOpen/wire/auditmaterial"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/TrueOpen/cortex/internal/auditmat"
+	"github.com/TrueOpen/cortex/internal/builderclient"
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/evidencebundle"
+	"github.com/TrueOpen/cortex/internal/store"
+	"github.com/TrueOpen/cortex/internal/store/layout"
+	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/proto/cortex/v1/cortexv1connect"
+	"github.com/TrueOpen/cortex/proto/nexus/v1/nexusv1connect"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+)
+
+// AuditMaterialKeeper is the Keeper surface the plane reads.
+type AuditMaterialKeeper interface {
+	CommittedHeight(ctx context.Context) (uint64, error)
+	V1AuditMaterial(ctx context.Context, taskID []byte) (*taskv1.V1AuditMaterialViewV1, error)
+	CommittedCurrentServiceKey(ctx context.Context, participantType, operatorAddress string) (chainclient.ServiceKeySnapshot, uint64, error)
+	SelectedTaskBuilders(ctx context.Context, taskID string) ([]string, error)
+}
+
+// auditMaterialChain adapts the Keeper client to auditmat.Chain.
+type auditMaterialChain struct{ keeper AuditMaterialKeeper }
+
+func (c auditMaterialChain) Height(ctx context.Context) (uint64, error) {
+	return c.keeper.CommittedHeight(ctx)
+}
+
+func (c auditMaterialChain) AuditMaterial(ctx context.Context, taskID [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
+	view, err := c.keeper.V1AuditMaterial(ctx, taskID[:])
+	if errors.Is(err, chainclient.ErrNotFound) {
+		return nil, auditmat.ErrNotFound
+	}
+	return view, err
+}
+
+func (c auditMaterialChain) ServiceKey(ctx context.Context, role, operator string) (auditmat.ServiceKey, error) {
+	participant := chainclient.ParticipantTypeBuilder
+	if role == "CORTEX" {
+		participant = chainclient.ParticipantTypeCortexNode
+	}
+	snap, _, err := c.keeper.CommittedCurrentServiceKey(ctx, participant, operator)
+	if err != nil {
+		return auditmat.ServiceKey{}, err
+	}
+	if snap.OperatorAddress != operator {
+		return auditmat.ServiceKey{}, fmt.Errorf("service key answered for %s, asked %s", snap.OperatorAddress, operator)
+	}
+	cur, err := hex.DecodeString(snap.ServicePubkey)
+	if err != nil || len(cur) != 33 {
+		return auditmat.ServiceKey{}, fmt.Errorf("service pubkey of %s is not a compressed secp256k1 key", operator)
+	}
+	key := auditmat.ServiceKey{Current: cur, CurrentNonce: snap.AuthorizationNonce.Uint64(), CurrentActive: snap.Status == "ACTIVE"}
+	if snap.HasPrevious {
+		prev, err := hex.DecodeString(snap.Previous.ServicePubkey)
+		if err == nil && len(prev) == 33 {
+			key.Previous, key.PreviousNonce, key.PreviousRetiredHeight = prev, snap.Previous.AuthorizationNonce, snap.Previous.RetiredHeight
+		}
+	}
+	return key, nil
+}
+
+func (c auditMaterialChain) TaskBuilders(ctx context.Context, taskID [32]byte) ([]string, error) {
+	return c.keeper.SelectedTaskBuilders(ctx, hex.EncodeToString(taskID[:]))
+}
+
+// auditMaterialSource builds the bundle of a text/ASR task from what the
+// Worker kept: the order input (task-input), the delivered output
+// (worker-output) and the published Worker evidence bundles. A profile that
+// requires WORKER_ANCHOR_OPENING (diffusion, MM7 step samples) is refused:
+// its output and step-sample layout are not sourced here yet.
+type auditMaterialSource struct {
+	evidence *evidence.Store
+	store    *store.Store
+}
+
+// Evidence file names inside the bundle: per Worker bundle kind (token,
+// value), "evidence-<kind>.manifest" holds the canonical manifest bytes and
+// "evidence-<kind>-<artifact_id>" each artifact, in manifest order. The
+// Builder's item-4 check and the Verifiers read the same names.
+func evidenceFileName(kind, artifactID string) string { return "evidence-" + kind + "-" + artifactID }
+
+func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) (auditmaterial.Bundle, error) {
+	taskHash, rec, ok, err := findInferRecord(ctx, s.store, task.TaskID)
+	if err != nil {
+		return auditmaterial.Bundle{}, err
+	}
+	if !ok {
+		return auditmaterial.Bundle{}, fmt.Errorf("no local infer record for task %x", task.TaskID)
+	}
+	tr, err := layout.GetTaskRecord(ctx, s.store, taskHash)
+	if err != nil {
+		return auditmaterial.Bundle{}, err
+	}
+	scope := codec.Hash(layout.DispatchEvidenceScope(taskHash, rec.DispatchTicketHash))
+	if rec.DispatchTicketHash.IsZero() {
+		scope = codec.Hash(taskHash)
+	}
+	if _, _, err := s.evidence.ReadBundleManifest(evidence.WorkerAnchorBundle(scope)); err == nil {
+		return auditmaterial.Bundle{}, auditmat.ErrUnsupportedProfile
+	}
+	input, err := s.evidence.ReadTaskKind(ctx, codec.Hash(taskHash), string(layout.ArtifactTaskInput))
+	if err != nil {
+		return auditmaterial.Bundle{}, fmt.Errorf("task input: %w", err)
+	}
+	if codec.HashBytes(input) != codec.Hash(tr.AcceptedInputHash) {
+		return auditmaterial.Bundle{}, fmt.Errorf("kept task input does not hash to the accepted input hash")
+	}
+	output, err := s.evidence.ReadTaskKind(ctx, scope, "worker-output")
+	if err != nil {
+		return auditmaterial.Bundle{}, fmt.Errorf("worker output: %w", err)
+	}
+	if !rec.OutputDigest.IsZero() && codec.HashBytes(output) != codec.Hash(rec.OutputDigest) {
+		return auditmaterial.Bundle{}, fmt.Errorf("kept output does not hash to the recorded output digest")
+	}
+	files := []auditmaterial.File{
+		{Name: auditmaterial.InputName, Data: input},
+		{Name: auditmaterial.OutputName, Data: output},
+	}
+	for _, b := range []struct {
+		name string
+		id   evidence.BundleID
+	}{{"token", evidence.WorkerTokenBundle(scope)}, {"value", evidence.WorkerValueBundle(scope)}} {
+		manifestBytes, _, err := s.evidence.ReadBundleManifest(b.id)
+		if err != nil {
+			return auditmaterial.Bundle{}, fmt.Errorf("%s evidence bundle: %w", b.name, err)
+		}
+		manifest, err := decodeWorkerManifest(manifestBytes)
+		if err != nil {
+			return auditmaterial.Bundle{}, err
+		}
+		files = append(files, auditmaterial.File{Name: "evidence-" + b.name + ".manifest", Data: manifestBytes})
+		for _, a := range manifest {
+			data, err := s.evidence.ReadBundleArtifact(b.id, a.digest, a.size)
+			if err != nil {
+				return auditmaterial.Bundle{}, err
+			}
+			files = append(files, auditmaterial.File{Name: evidenceFileName(b.name, a.id), Data: data})
+		}
+	}
+	return auditmaterial.Bundle{Files: files}, nil
+}
+
+type manifestArtifact struct {
+	id     string
+	digest codec.Hash
+	size   int64
+}
+
+func findInferRecord(ctx context.Context, st *store.Store, taskID [32]byte) (layout.StoredHash, layout.InferRecord, bool, error) {
+	hashes, records, err := layout.ListInferRecords(ctx, st)
+	if err != nil {
+		return layout.StoredHash{}, layout.InferRecord{}, false, err
+	}
+	want := hex.EncodeToString(taskID[:])
+	for i, rec := range records {
+		if strings.EqualFold(rec.TaskID, want) && !hashes[i].IsZero() {
+			return hashes[i], rec, true, nil
+		}
+	}
+	return layout.StoredHash{}, layout.InferRecord{}, false, nil
+}
+
+// auditMaterialBuilders dials a Task Builder's AuditMaterialService at its
+// published Nexus endpoint, over the same pinned TLS as task data.
+type auditMaterialBuilders struct {
+	endpoints BuilderEndpointResolver
+	transport builderclient.TaskDataTransport
+	http      *http.Client
+}
+
+func (b auditMaterialBuilders) AuditMaterialClient(ctx context.Context, builder string) (nexusv1connect.AuditMaterialServiceClient, error) {
+	endpoint, err := b.endpoints.ResolveBuilderEndpoint(ctx, builder)
+	if err != nil {
+		return nil, err
+	}
+	origin, err := builderclient.TaskDataDialOrigin(endpoint.Endpoint, b.transport)
+	if err != nil {
+		return nil, err
+	}
+	pin := endpoint.TLSPubkeyHash
+	return nexusv1connect.NewAuditMaterialServiceClient(b.http, origin, connect.WithInterceptors(pinInterceptor(pin))), nil
+}
+
+// pinInterceptor carries the Builder's tls_pubkey_hash into every call, as the
+// task-data client does.
+func pinInterceptor(pin string) connect.UnaryInterceptorFunc {
+	return func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			return next(builderclient.WithTLSPubkeyHash(ctx, pin), req)
+		}
+	}
+}
+
+// auditMaterialRescuer submits MsgSubmitSignedMaterialReceipt under this
+// Worker's current service address.
+type auditMaterialRescuer struct {
+	submitter func() (txclient.Client, string)
+}
+
+func (r auditMaterialRescuer) SubmitSignedMaterialReceipt(ctx context.Context, taskID [32]byte, msg *taskv1.MsgSubmitSignedMaterialReceipt) error {
+	tx, addr := r.submitter()
+	if tx == nil || addr == "" {
+		return builderclient.Retryable(errors.New("workload is not active: no service address to submit the self-rescue"))
+	}
+	m := proto.Clone(msg).(*taskv1.MsgSubmitSignedMaterialReceipt)
+	m.SubmitterAddress = addr
+	payload, err := txclient.MarshalDispatchMessage(txclient.MsgSubmitSignedMaterialReceipt, m)
+	if err != nil {
+		return err
+	}
+	digest := codec.HashWithDomain("TRUEOPEN_C4_MATERIAL_SELF_RESCUE_V1", append(append([]byte(nil), taskID[:]...), m.GetReceipt().GetAuditKeyFingerprint()...))
+	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgSubmitSignedMaterialReceipt, Payload: payload, MaterialDigest: digest})
+	if err != nil {
+		return err
+	}
+	if obs.Rejected {
+		return fmt.Errorf("self-rescue rejected: %s", obs.RejectReason)
+	}
+	return nil
+}
+
+// AuditMaterialPlaneConfig assembles the plane.
+type AuditMaterialPlaneConfig struct {
+	ChainID      string
+	Operator     string
+	KeyDir       string
+	AllowNoRAMFS bool
+	PollEvery    time.Duration
+	RescueMargin uint64
+	LifecycleCap uint64
+	KeyListen    string
+	Keeper       AuditMaterialKeeper
+	Store        *store.Store
+	Evidence     *evidence.Store
+	Endpoints    BuilderEndpointResolver
+	Transport    builderclient.TaskDataTransport
+	BuilderHTTP  *http.Client
+	UploadHTTP   *http.Client
+	Runtime      *Runtime
+	Logger       *slog.Logger
+}
+
+// AuditMaterialPlane runs the Worker side of C4.
+type AuditMaterialPlane struct {
+	cfg  AuditMaterialPlaneConfig
+	svc  *auditmat.Service
+	keys *auditmat.KeyStore
+	log  *slog.Logger
+}
+
+// NewAuditMaterialPlane opens the key store (refusing a non-ramfs directory)
+// and builds the service. It starts nothing.
+func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, error) {
+	if cfg.Keeper == nil || cfg.Store == nil || cfg.Evidence == nil || cfg.Endpoints == nil || cfg.Runtime == nil {
+		return nil, fmt.Errorf("audit material plane needs the Keeper, store, evidence store, Builder endpoints and runtime")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	keys, err := auditmat.OpenKeyStore(cfg.KeyDir, cfg.AllowNoRAMFS)
+	if err != nil {
+		return nil, err
+	}
+	serviceAddress, _ := cfg.Runtime.WorkloadIdentity()
+	svc, err := auditmat.New(auditmat.Config{
+		ChainID: cfg.ChainID, WorkerOperator: cfg.Operator, WorkerServiceAddress: nonEmpty(serviceAddress, cfg.Operator),
+		Sign: cfg.Runtime.DispatchSigner(), Keys: keys, HTTP: cfg.UploadHTTP,
+		RescueMarginBlocks: cfg.RescueMargin, LifecycleCapBlocks: cfg.LifecycleCap, Log: cfg.Logger,
+	}, auditMaterialChain{keeper: cfg.Keeper}, auditMaterialSource{evidence: cfg.Evidence, store: cfg.Store},
+		auditMaterialBuilders{endpoints: cfg.Endpoints, transport: cfg.Transport, http: cfg.BuilderHTTP},
+		auditMaterialRescuer{submitter: cfg.Runtime.WorkloadSubmitter})
+	if err != nil {
+		return nil, err
+	}
+	return &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, log: cfg.Logger}, nil
+}
+
+func nonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// Run offers every executed infer task to the service each poll, and sweeps
+// retained keys of tasks no longer in the local records (they still conclude
+// on chain and are destroyed then).
+func (p *AuditMaterialPlane) Run(ctx context.Context) error {
+	every := p.cfg.PollEvery
+	if every <= 0 {
+		every = 2 * time.Second
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		p.pass(ctx)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *AuditMaterialPlane) pass(ctx context.Context) {
+	hashes, records, err := layout.ListInferRecords(ctx, p.cfg.Store)
+	if err != nil {
+		p.log.Warn("audit material: list infer records", "error", err)
+		return
+	}
+	seen := map[[32]byte]bool{}
+	for i, rec := range records {
+		if hashes[i].IsZero() || rec.Stage != layout.StageSucceeded {
+			continue
+		}
+		raw, err := hex.DecodeString(rec.TaskID)
+		if err != nil || len(raw) != 32 {
+			continue
+		}
+		var id [32]byte
+		copy(id[:], raw)
+		seen[id] = true
+		if p.svc.Done(id) {
+			continue
+		}
+		tr, err := layout.GetTaskRecord(ctx, p.cfg.Store, hashes[i])
+		if err != nil {
+			continue
+		}
+		if err := p.svc.Step(ctx, auditmat.TaskRef{TaskID: id, Builder: tr.BuilderOperatorAddress}); err != nil {
+			p.log.Warn("audit material step", "task", rec.TaskID, "error", err)
+		}
+	}
+	// Keys of tasks whose local record is gone are still driven by the chain.
+	tasks, err := p.keys.Tasks()
+	if err != nil {
+		return
+	}
+	for _, id := range tasks {
+		if seen[id] || p.svc.Done(id) {
+			continue
+		}
+		if err := p.svc.Step(ctx, auditmat.TaskRef{TaskID: id}); err != nil {
+			p.log.Warn("audit material step", "task", hex.EncodeToString(id[:]), "error", err)
+		}
+	}
+}
+
+// ServeKeys serves cortex.v1.AuditKeyService on cfg.KeyListen until ctx ends.
+// Nothing is served when KeyListen is empty.
+func (p *AuditMaterialPlane) ServeKeys(ctx context.Context) error {
+	if strings.TrimSpace(p.cfg.KeyListen) == "" {
+		<-ctx.Done()
+		return nil
+	}
+	server := &auditmat.KeyServer{ChainID: p.cfg.ChainID, WorkerOperator: p.cfg.Operator, Keys: p.keys, Chain: auditMaterialChain{keeper: p.cfg.Keeper}}
+	mux := http.NewServeMux()
+	path, handler := cortexv1connect.NewAuditKeyServiceHandler(server)
+	mux.Handle(path, handler)
+	listener, err := net.Listen("tcp", p.cfg.KeyListen)
+	if err != nil {
+		return fmt.Errorf("audit key service: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(listener) }()
+	p.log.Info("audit key service listening", "listen", listener.Addr().String())
+	select {
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+		<-done
+		return nil
+	case err := <-done:
+		return fmt.Errorf("audit key service stopped: %w", err)
+	}
+}
+
+func decodeWorkerManifest(raw []byte) ([]manifestArtifact, error) {
+	manifest, err := evidencebundle.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]manifestArtifact, 0, len(manifest.Artifacts))
+	for _, a := range manifest.Artifacts {
+		digest, err := decodeCanonicalHash(a.ContentHash, "content_hash")
+		if err != nil {
+			return nil, err
+		}
+		size, err := a.SizeBytes()
+		if err != nil || size > 1<<40 {
+			return nil, fmt.Errorf("Worker artifact %s size is invalid", a.ID)
+		}
+		out = append(out, manifestArtifact{id: a.ID, digest: digest, size: int64(size)})
+	}
+	return out, nil
+}

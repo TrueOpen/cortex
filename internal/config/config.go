@@ -66,6 +66,7 @@ type Config struct {
 	Inventory         InventoryConfig         `yaml:"inventory"`
 	Diffusion         DiffusionConfig         `yaml:"diffusion"`
 	ADR0047           ADR0047Config           `yaml:"adr0047"`
+	AuditMaterial     AuditMaterialConfig     `yaml:"audit_material"`
 }
 
 // ADR0047Config groups the ADR-0047 v4.0 streaming evidence ring, dual host KV mirror,
@@ -1815,6 +1816,9 @@ func (c *Config) Validate() error {
 		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")
 	}
 	if err := c.Diffusion.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.AuditMaterial.Validate(c.Tx.Enabled); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {
