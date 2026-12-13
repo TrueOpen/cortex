@@ -395,6 +395,23 @@ func TestSelfRescueTriggersAtTheMarginOnlyAndOnce(t *testing.T) {
 	}
 }
 
+func TestSelfRescueInTheLateWindowIsImmediate(t *testing.T) {
+	f := newFixture(t)
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	f.chain.material(f.task.TaskID, func(m *taskv1.MaterialLockState) {
+		m.Phase, m.DueHeight, m.LateRecoveryUsed = taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_LATE, 200_000, true
+	})
+	f.chain.head = 320
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	if f.rescuer.count() != 1 {
+		t.Fatalf("late-window rescues = %d, want 1", f.rescuer.count())
+	}
+}
+
 func TestNoRescueOnceTheChainLocked(t *testing.T) {
 	f := newFixture(t)
 	if err := f.step(); err != nil {
@@ -411,15 +428,21 @@ func TestNoRescueOnceTheChainLocked(t *testing.T) {
 
 func TestReceiptsThatDoNotNameTheUploadAreRefused(t *testing.T) {
 	cases := map[string]func(*fakeBuilder){
-		"fingerprint":  func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.AuditKeyFingerprint[0] ^= 1 } },
-		"bundle hash":  func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.MaterialBundleHash[0] ^= 1 } },
-		"size":         func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.MaterialSizeBytes++ } },
-		"is_reupload":  func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.IsReupload = true } },
-		"chain":        func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.ChainId = "other" } },
-		"version id":   func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.LockedVersionId = "" } },
-		"signature":    func(b *fakeBuilder) { b.badSig = true },
-		"stale nonce":  func(b *fakeBuilder) { b.nonce = 8 },
-		"other signer": func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.BuilderOperatorAddress = addr(b.t, 0x23) } },
+		"fingerprint": func(b *fakeBuilder) {
+			b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.AuditKeyFingerprint[0] ^= 1 }
+		},
+		"bundle hash": func(b *fakeBuilder) {
+			b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.MaterialBundleHash[0] ^= 1 }
+		},
+		"size":        func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.MaterialSizeBytes++ } },
+		"is_reupload": func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.IsReupload = true } },
+		"chain":       func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.ChainId = "other" } },
+		"version id":  func(b *fakeBuilder) { b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.LockedVersionId = "" } },
+		"signature":   func(b *fakeBuilder) { b.badSig = true },
+		"stale nonce": func(b *fakeBuilder) { b.nonce = 8 },
+		"other signer": func(b *fakeBuilder) {
+			b.mutate = func(r *taskv1.SignedMaterialReceiptV1) { r.BuilderOperatorAddress = addr(b.t, 0x23) }
+		},
 	}
 	for name, tamper := range cases {
 		t.Run(name, func(t *testing.T) {

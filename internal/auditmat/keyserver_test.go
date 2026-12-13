@@ -84,10 +84,16 @@ func TestFetchAuditKeyReturnsOnlyTheLockedKeyToATaskBuilder(t *testing.T) {
 	}
 	other, _ := secp256k1.GeneratePrivateKey()
 	refusals := map[string]func() error{
-		"stale nonce":   func() error { _, err := k.request(8, k.priv, nil); return err },
-		"wrong key":     func() error { _, err := k.request(9, other, nil); return err },
-		"not a builder": func() error { _, err := k.request(9, k.priv, func(r *cortexv1.FetchAuditKeyRequestV1) { r.BuilderOperatorAddress = addr(t, 0x44) }); return err },
-		"other chain":   func() error { _, err := k.request(9, k.priv, func(r *cortexv1.FetchAuditKeyRequestV1) { r.ChainId = "x" }); return err },
+		"stale nonce": func() error { _, err := k.request(8, k.priv, nil); return err },
+		"wrong key":   func() error { _, err := k.request(9, other, nil); return err },
+		"not a builder": func() error {
+			_, err := k.request(9, k.priv, func(r *cortexv1.FetchAuditKeyRequestV1) { r.BuilderOperatorAddress = addr(t, 0x44) })
+			return err
+		},
+		"other chain": func() error {
+			_, err := k.request(9, k.priv, func(r *cortexv1.FetchAuditKeyRequestV1) { r.ChainId = "x" })
+			return err
+		},
 		"replayed": func() error {
 			_, err := k.request(9, k.priv, func(r *cortexv1.FetchAuditKeyRequestV1) { r.IssuedUnixMs -= uint64(time.Hour.Milliseconds()) })
 			return err

@@ -307,7 +307,11 @@ func (s *Service) heldReceipt(taskID [32]byte, m *taskv1.MaterialLockState, reup
 // has at most RescueMarginBlocks left and the chain shows no lock yet.
 func (s *Service) maybeRescue(ctx context.Context, st *taskState, task TaskRef, m *taskv1.MaterialLockState, head uint64, r *taskv1.SignedMaterialReceiptV1, fp [32]byte) error {
 	due := m.GetDueHeight()
-	if due == 0 || due > head+s.cfg.RescueMarginBlocks {
+	// In the late window the Worker is already paused: a receipt it holds is
+	// submitted at once rather than at the margin of the 24-hour window, so an
+	// honest Worker does not stay paused for a day behind a Task Builder fault.
+	late := m.GetPhase() == taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_LATE
+	if !late && (due == 0 || due > head+s.cfg.RescueMarginBlocks) {
 		return nil
 	}
 	if st.rescued[fp] {
@@ -522,4 +526,6 @@ func (s *Service) verifyBuilderSignature(ctx context.Context, r *taskv1.SignedMa
 }
 
 // ReceiptDigest exposes the receipt signing digest (tests and tools).
-func ReceiptDigest(r *taskv1.SignedMaterialReceiptV1) ([32]byte, error) { return dispatchwire.Digest(r) }
+func ReceiptDigest(r *taskv1.SignedMaterialReceiptV1) ([32]byte, error) {
+	return dispatchwire.Digest(r)
+}
