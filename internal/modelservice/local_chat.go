@@ -777,9 +777,9 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 
 		if observerActive {
 			// The text is read off the accumulated sequence, not this chunk
-			// alone: committedTextStream holds back the most recent token until
-			// it is known not to be a trailing EOS, and any bytes that do not
-			// yet end a UTF-8 character. Logprobs stay inside the local
+			// alone: committedTextStream holds back the most recent token only
+			// while it is an EOS that may be the trailing (dropped) one, and any
+			// bytes that do not yet end a UTF-8 character. Logprobs stay inside the local
 			// accumulator for verification material and are stripped from the
 			// downstream stream delta. This is transient delivery, so an
 			// alignment error only stops the text -- the authoritative check
@@ -828,9 +828,9 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 	}
 
 	if rest := text.finish(); observerActive && rest != "" {
-		// The generation has ended, so the held-back last token is released
-		// unless it is an EOS, together with any bytes still waiting for the
-		// end of a UTF-8 character. Ill-formed UTF-8 is delivered as-is so the
+		// The generation has ended, so a held-back last token (always an EOS)
+		// is dropped, and any bytes still waiting for the end of a UTF-8
+		// character are released. Ill-formed UTF-8 is delivered as-is so the
 		// downstream UTF-8 check fails closed and byte parity with the
 		// committed output is preserved.
 		if err := observer.ObserveInferFrame(ctx, InferStreamFrame{
@@ -863,16 +863,28 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 // committed output does not contain.
 //
 // Two things are held back:
-//   - the bytes of the most recent token, until the next token arrives or the
-//     stream ends. Only then is it known whether that token is the last one,
-//     and a last token in eos_token_ids is dropped rather than released;
+//   - the bytes of the most recent token IF it is in eos_token_ids, until the
+//     next token arrives or the stream ends. Only then is it known whether that
+//     EOS is the last token (dropped) or one in the middle (kept, released when
+//     the next token arrives). Any other token can never be the dropped one --
+//     the committed output leaves out at most one trailing token, and only an
+//     EOS (CommittedTokenCount) -- so its bytes are released as soon as it
+//     arrives. Holding every most recent token, as this did before, delayed the
+//     first streamed token (and every later one) by one inter-token interval
+//     with no effect on the bytes delivered;
 //   - released bytes that do not yet end on a UTF-8 character boundary (a
 //     multi-byte character split across tokens), so every delta stays valid
 //     UTF-8. See lastCompleteUTF8Boundary.
+//
+// concat(push..., finish) is byte-for-byte what it was with the hold-every-token
+// rule for every token sequence (committedTextStreamLegacy in the tests is the
+// old rule; they are compared over generated sequences). A stream that breaks (a
+// token id disagreeing with its logprobs entry) stops delivering at the broken
+// position; the inference itself is then failed by projectChatToCompletion.
 type committedTextStream struct {
 	decoding modelmanifest.OutputDecoding
 	next     int    // next position of the accumulated sequence to read
-	held     []byte // bytes of the most recent token
+	held     []byte // bytes of the most recent token while it is an EOS
 	heldID   int
 	holding  bool
 	pending  []byte // released bytes not yet delivered
@@ -892,12 +904,19 @@ func (c *committedTextStream) push(tokenIDs []int, lp *chatRespLogprobs) string 
 			c.broken = true
 			return ""
 		}
+		// A token follows: a held EOS was not the last token, so it is output.
 		c.release()
-		c.held = c.held[:0]
-		for _, v := range entry.Bytes {
-			c.held = append(c.held, byte(v))
+		if c.decoding.IsEOS(tokenIDs[c.next]) {
+			c.held = c.held[:0]
+			for _, v := range entry.Bytes {
+				c.held = append(c.held, byte(v))
+			}
+			c.heldID, c.holding = tokenIDs[c.next], true
+			continue
 		}
-		c.heldID, c.holding = tokenIDs[c.next], true
+		for _, v := range entry.Bytes {
+			c.pending = append(c.pending, byte(v))
+		}
 	}
 	cut := lastCompleteUTF8Boundary(c.pending)
 	delta := string(c.pending[:cut])
