@@ -28,7 +28,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
-	"github.com/TrueOpen/cortex/internal/taskfacts"
 )
 
 // optionalEvidenceStoreBatcher allows this single benchmark driver file to
@@ -312,7 +311,7 @@ func inferStreamFrameCarriesLogprobs() bool {
 }
 
 func buildD4CompletionSSELines(tokens int, topK int, tokenText string) ([][]byte, int) {
-	lines := make([][]byte, 0, tokens)
+	lines := make([][]byte, 0, tokens+1)
 	var totalBytes int
 	for i := 0; i < tokens; i++ {
 		tokID := 100 + i
@@ -321,16 +320,12 @@ func buildD4CompletionSSELines(tokens int, topK int, tokenText string) ([][]byte
 		for k := 1; k < topK; k++ {
 			row = append(row, modelservice.TopLogprob{Token: fmt.Sprintf("token_id:%d", 900000+k), Logprob: -0.5 - float64(k)*0.25})
 		}
-		var finish any
-		if i == tokens-1 {
-			finish = "stop"
-		}
 		payload, _ := json.Marshal(map[string]any{
 			"choices": []any{map[string]any{
-				"text":            tokenText,
-				"finish_reason":   finish,
+				"text":             tokenText,
+				"finish_reason":    nil,
 				"prompt_token_ids": []int{11, 22, 33},
-				"token_ids":       []int{tokID},
+				"token_ids":        []int{tokID},
 				"logprobs": map[string]any{
 					"token_logprobs": []float64{-0.125},
 					"top_logprobs":   []modelservice.TopLogprobRow{row},
@@ -342,6 +337,26 @@ func buildD4CompletionSSELines(tokens int, topK int, tokenText string) ([][]byte
 		totalBytes += len(frame)
 		lines = append(lines, frame)
 	}
+	eosRow := make(modelservice.TopLogprobRow, 0, topK)
+	eosRow = append(eosRow, modelservice.TopLogprob{Token: "token_id:2", Logprob: -0.05})
+	for k := 1; k < topK; k++ {
+		eosRow = append(eosRow, modelservice.TopLogprob{Token: fmt.Sprintf("token_id:%d", 900000+k), Logprob: -0.5 - float64(k)*0.25})
+	}
+	eosPayload, _ := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{
+			"text":          "",
+			"finish_reason": "stop",
+			"token_ids":     []int{2},
+			"logprobs": map[string]any{
+				"token_logprobs": []float64{-0.05},
+				"top_logprobs":   []modelservice.TopLogprobRow{eosRow},
+			},
+		}},
+	})
+	eosFrame := append([]byte("data: "), eosPayload...)
+	eosFrame = append(eosFrame, '\n', '\n')
+	totalBytes += len(eosFrame)
+	lines = append(lines, eosFrame)
 	return lines, totalBytes / tokens
 }
 
@@ -480,7 +495,7 @@ func TestD4LoopbackOverheadReport(t *testing.T) {
 			)
 
 			for run := 0; run < warmupRuns+measuredRuns; run++ {
-				h, gen, genDigest := generationBoundHarness(t, uint64(tokensPerRun+16), modelID)
+				h, _, _ := generationBoundHarness(t, uint64(tokensPerRun+16), modelID)
 				enableEvidenceSchema(&h)
 				h.worker.cfg.RequiredTopK = uint32(topK)
 				h.worker.cfg.StreamLimits = &chainclient.OutputStreamLimitsSnapshot{
@@ -490,36 +505,23 @@ func TestD4LoopbackOverheadReport(t *testing.T) {
 				h.worker.cfg.Model = svc
 				h.worker.cfg.ModelServiceID = "d4-bench-svc"
 
-				taskID := fmt.Sprintf("%064x", topK*1000+run+1)
-				taskHash := codec.HashWithDomain("D4_BENCH_TASK_HASH", []byte(taskID))
-				ticketHash := codec.HashWithDomain("D4_BENCH_TICKET_HASH", []byte(taskID))
-				h.worker.cfg.DispatchTicketHash = ticketHash
-
 				event := finalizedTask()
-				event.TaskID = taskID
 				event.ModelID = modelID
 				h.snapshotReader.seedFrom(event)
 
-				h.taskFacts.override = func(id string) (taskfacts.Facts, error) {
-					facts := workerTestServedTaskFacts(id)
-					facts.AcceptedTaskHash = chainclient.ProtoBytes32(taskHash[:])
-					facts.GenerationParamsDigest = chainclient.ProtoBytes32(genDigest[:])
-					return facts, nil
-				}
-				h.worker.cfg.GenerationReader = generationReaderFunc(func(_ context.Context, id string, hash codec.Hash) (nodewire.GenerationContext, error) {
-					if id != taskID || hash != taskHash {
-						return nodewire.GenerationContext{}, fmt.Errorf("unexpected generation lookup %s", id)
-					}
-					return gen.Clone(), nil
-				})
+				runTag := fmt.Sprintf("topk-%d-run-%d", topK, run)
+				ticketHash := codec.HashWithDomain("D4_BENCH_TICKET_HASH", []byte(runTag))
+				h.worker.cfg.DispatchTicketHash = ticketHash
+				dbTaskKey := codec.HashWithDomain("D4_BENCH_INFER_RECORD", []byte(runTag))
+				canonicalTaskHash := codec.Hash(workerTestServedTaskFacts(event.TaskID).AcceptedTaskHash)
 
 				if err := layout.InferAssignmentBatch(
 					context.Background(),
 					db,
-					layout.StoredHash(taskHash),
+					layout.StoredHash(dbTaskKey),
 					layout.TaskRecord{SessionID: event.SessionID},
 					layout.InferRecord{
-						TaskID:             taskID,
+						TaskID:             event.TaskID,
 						DispatchTicketHash: layout.StoredHash(ticketHash),
 						Stage:              layout.StageQueued,
 					},
@@ -528,17 +530,17 @@ func TestD4LoopbackOverheadReport(t *testing.T) {
 				}
 
 				scopeHash := codec.Hash(layout.DispatchEvidenceScope(
-					layout.StoredHash(taskHash),
+					layout.StoredHash(canonicalTaskHash),
 					layout.StoredHash(ticketHash),
 				))
 				diskP := &d4RealDiskPersistence{
 					recordingPersistence: h.persistence,
 					db:                   db,
 					evStore:              evStore,
-					taskHash:             taskHash,
+					taskHash:             dbTaskKey,
 					scopeHash:            scopeHash,
 					sessionID:            event.SessionID,
-					taskID:               taskID,
+					taskID:               event.TaskID,
 					batchSupported:       hasBatcher,
 				}
 				h.worker.cfg.Persistence = diskP
