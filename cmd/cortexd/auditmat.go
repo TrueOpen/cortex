@@ -37,6 +37,7 @@ func newAuditMaterialPlane(cfg config.Config, rt *daemon.Runtime, diffusion *dae
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress,
 		KeyDir: a.KeyDir, AllowNoRAMFS: a.AllowNonRAMFSForTests,
 		PollEvery: time.Duration(a.PollIntervalMS) * time.Millisecond, RescueMargin: a.RescueMarginBlocks,
+		ReconcileEvery: time.Duration(a.ReconcileIntervalMS) * time.Millisecond, WatchLimit: a.WatchLimit,
 		LifecycleCap: a.LifecycleCapBlocks, KeyListen: a.KeyServiceListen,
 		KeyEndpoint: a.KeyServiceEndpoint, TLSCertFile: a.KeyServiceTLSCertFile, TLSKeyFile: a.KeyServiceTLSKeyFile,
 		Limits: auditmat.Limits{MaxBytes: a.MaxKeyDirBytes, MaxTasks: a.MaxKeyDirTasks, BrakeBPS: a.AdmissionBrakeBPS},

@@ -50,6 +50,10 @@ type ReconcilerOptions struct {
 	// (`segment_vrf_resolved` or any event carrying `segment_digest`) so the runtime
 	// zeroizes non-sampled segments or distributes sampled KC_tag openings via OpeningDA.
 	OnSegmentVRFEvent func(context.Context, chainclient.KeeperEvent) error
+	// OnAuditMaterialEvent receives the V1 audit sampling, conclusion and
+	// material events (isAuditMaterialEvent) for the audit material plane
+	// (C4). The event is then handled as before.
+	OnAuditMaterialEvent func(context.Context, chainclient.KeeperEvent) error
 }
 
 type KeeperTaskReader interface {
@@ -170,6 +174,12 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 			}
 			if string(event.Type) == KeeperEventSegmentVRFResolved || event.RawType == KeeperEventSegmentVRFResolved {
 				continue
+			}
+		}
+
+		if r.opts.OnAuditMaterialEvent != nil && isAuditMaterialEvent(event.RawType) {
+			if err := r.opts.OnAuditMaterialEvent(ctx, event); err != nil {
+				return nil, fmt.Errorf("audit material event observer: %w", err)
 			}
 		}
 

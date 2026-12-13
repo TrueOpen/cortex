@@ -2,8 +2,9 @@ package daemon
 
 // The daemon side of the V1 audit material plane (C4): adapters that give
 // internal/auditmat the chain, the Worker's kept material, the Task Builders
-// and the transaction client, and the loop that offers it this Worker's
-// executed tasks. None of it is built unless audit_material.enabled is set.
+// and the transaction client, and the loop that drives the sampled tasks from
+// the chain's audit events (auditmat_events.go). None of it is built unless
+// audit_material.enabled is set.
 
 import (
 	"context"
@@ -285,9 +286,14 @@ type AuditMaterialPlaneConfig struct {
 	Operator     string
 	KeyDir       string
 	AllowNoRAMFS bool
-	PollEvery    time.Duration
-	RescueMargin uint64
-	LifecycleCap uint64
+	// PollEvery spaces the advances of the sampled tasks with work of their
+	// own; ReconcileEvery the pass over the whole key directory; WatchLimit
+	// bounds the in-memory set of sampled tasks.
+	PollEvery      time.Duration
+	ReconcileEvery time.Duration
+	WatchLimit     int
+	RescueMargin   uint64
+	LifecycleCap   uint64
 	// KeyListen serves the AuditKeyService over TLS; KeyEndpoint is its
 	// externally reachable https URL. TLSCertFile/TLSKeyFile name the
 	// operator's certificate; both empty keep a self-signed one in KeyDir.
@@ -318,6 +324,9 @@ type AuditMaterialPlane struct {
 	keys *auditmat.KeyStore
 	tls  auditmat.KeyServiceTLS
 	log  *slog.Logger
+
+	watch *auditWatch
+	wake  chan struct{}
 
 	keyAddrMu sync.Mutex
 	keyAddr   string
@@ -367,7 +376,15 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 	if err != nil {
 		return nil, err
 	}
-	return &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, tls: identity, log: cfg.Logger}, nil
+	limit := cfg.WatchLimit
+	if limit <= 0 {
+		limit = defaultAuditMaterialWatch
+	}
+	p := &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, tls: identity, log: cfg.Logger,
+		watch: &auditWatch{limit: limit, tasks: map[[32]byte]*watchedTask{}}, wake: make(chan struct{}, 1)}
+	// The sampling and material events of the Keeper poller drive the plane.
+	cfg.Runtime.SetAuditMaterialObserver(p.ObserveEvent)
+	return p, nil
 }
 
 // AdmissionBrake reports a key directory at its admission threshold; the
@@ -379,66 +396,6 @@ func nonEmpty(a, b string) string {
 		return a
 	}
 	return b
-}
-
-// Run offers every executed infer task to the service each poll, and sweeps
-// retained keys of tasks no longer in the local records (they still conclude
-// on chain and are destroyed then).
-func (p *AuditMaterialPlane) Run(ctx context.Context) error {
-	every := p.cfg.PollEvery
-	if every <= 0 {
-		every = 2 * time.Second
-	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	for {
-		p.pass(ctx)
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
-}
-
-func (p *AuditMaterialPlane) pass(ctx context.Context) {
-	hashes, records, err := layout.ListInferRecords(ctx, p.cfg.Store)
-	if err != nil {
-		p.log.Warn("audit material: list infer records", "error", err)
-		return
-	}
-	seen := map[[32]byte]bool{}
-	for i, rec := range records {
-		if hashes[i].IsZero() || rec.Stage != layout.StageSucceeded {
-			continue
-		}
-		raw, err := hex.DecodeString(rec.TaskID)
-		if err != nil || len(raw) != 32 {
-			continue
-		}
-		var id [32]byte
-		copy(id[:], raw)
-		seen[id] = true
-		if p.svc.Done(id) {
-			continue
-		}
-		tr, err := layout.GetTaskRecord(ctx, p.cfg.Store, hashes[i])
-		if err != nil {
-			continue
-		}
-		p.advance(ctx, auditmat.TaskRef{TaskID: id, Builder: tr.BuilderOperatorAddress})
-	}
-	// Keys of tasks whose local record is gone are still driven by the chain.
-	tasks, err := p.keys.Tasks()
-	if err != nil {
-		return
-	}
-	for _, id := range tasks {
-		if seen[id] || p.svc.Done(id) {
-			continue
-		}
-		p.advance(ctx, auditmat.TaskRef{TaskID: id})
-	}
 }
 
 func (p *AuditMaterialPlane) advance(ctx context.Context, task auditmat.TaskRef) auditmat.Status {
