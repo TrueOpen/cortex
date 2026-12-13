@@ -211,6 +211,14 @@ dispatch:
   # before the accept; an input that fails is refused INVALID_TICKET. true
   # accepts first and checks after, as before.
   # offer_input_check_off: false
+  # Largest text order input (bytes) this node takes inline in a dispatch
+  # offer, so the order starts without a separate input read. Absent or 0: off
+  # (the node declares nothing; Builders send offers as before). 262144
+  # (256 KiB) is the recommended value, 524288 the protocol ceiling. The node
+  # declares the value to each Builder when it opens the dispatch stream, so a
+  # Builder sends inline input only to nodes that set it. Frames stay within
+  # the stream's 1 MiB bound either way.
+  # inline_input_max_bytes: 262144
   # For Profiles that require the anchor commitment only: the longest
   # sequence (prompt plus generated tokens) of an order this node takes. An
   # audit opening grows with the sequence and is bounded by the chain and the

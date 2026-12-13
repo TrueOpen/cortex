@@ -13,6 +13,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/dispatchstream"
@@ -50,6 +52,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			return err
 		}
 		defer d.unlock()
+		if in := d.usableInlineInput(offer, so.GetOrder()); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resumeCurrent(ctx, enq, ticket)
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -80,6 +86,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	switch rec, err = layout.GetDispatchRecord(ctx, d.cfg.Store, ticket); {
 	case err == nil && rec.State != layout.DispatchOffered:
+		if in := d.usableInlineInput(offer, so.GetOrder()); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resume(ctx, enq, rec) // answered or revoked while we read
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -108,6 +118,21 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, ev.verdict)
+	}
+	inline := d.usableInlineInput(offer, so.GetOrder())
+	if ev.diffusion != "" {
+		inline = nil // an image, video or speech order: its input is read and checked as before
+	}
+	if len(inline) > 0 {
+		// Inline input is checked against the ticket's and the order's
+		// input_hash and input_size_bytes before an earlier round is replaced
+		// or a slot taken; a mismatch is refused INVALID_TICKET and never
+		// reaches the engine.
+		if err := dispatch.VerifyInlineOfferInput(inline, rec.InputSizeBytes, rec.InputHash[:]); err != nil {
+			v := refuse(reasonInvalid, classInlineInputMismatch, "%v", err)
+			v.builderSide = true
+			return d.reject(ctx, enq, rec, t, ev.nonce, v)
+		}
 	}
 	// W3: only a round that passed every check replaces an older one, and
 	// before capacity is judged (M2).
@@ -159,6 +184,11 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	if len(inline) > 0 {
+		d.putInlineInput(ticket, inline)
+		defer d.dropInlineInput(ticket)
+		return d.accept(ctx, enq, rec, t, ev.nonce)
+	}
 	if ev.diffusion != "" {
 		// The input is read and checked first; the answer follows the check
 		// (offerInputCheck), the lease held meanwhile.
@@ -167,6 +197,29 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 	}
 	return d.accept(ctx, enq, rec, t, ev.nonce)
+}
+
+// usableInlineInput is the offer's inline_input when this node uses it: inline
+// input is on (InlineInputMaxBytes > 0), the bytes are within that bound, and
+// the order is a text order (wire dispatch.InlineInputTaskType). Otherwise it
+// is nil and the offer is handled as one without inline input: the input is
+// read from the Builder after the accept. A Builder that sends inline input
+// this node did not declare, above what it declared or for another kind of
+// order breaks the contract; not using the bytes costs this node nothing
+// (the frame was within the one frame bound either way), where a reject
+// would count against it.
+func (d *Dispatcher) usableInlineInput(offer *nexusv1.DispatchOfferV1, o *taskv1.TaskOrderV3) []byte {
+	inline := offer.GetInlineInput()
+	if len(inline) == 0 {
+		return nil
+	}
+	limit := d.cfg.InlineInputMaxBytes
+	if limit == 0 || uint64(len(inline)) > limit || !dispatch.InlineInputTaskType(uint32(o.GetTaskType())) {
+		d.cfg.Logger.Warn("inline offer input not used: it is off here, above this node's bound, or not a text order; the input is read after the accept",
+			"inline_bytes", len(inline), "inline_input_max_bytes", limit, "task_type", uint32(o.GetTaskType()))
+		return nil
+	}
+	return inline
 }
 
 // closeHandraiseBeforeAdmissionReject is CD §5.1 "a capacity change re-signs
@@ -673,6 +726,12 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			}
 			return enqueueErr("accept", err)
 		}
+		if d.hasInlineInput(rec.TicketHash) {
+			// The accept of an inline offer goes onto the stream now, ahead of
+			// the writes below and of the input commit: the Builder's accept
+			// window is running, and nothing local is worth a late accept.
+			enq.Flush(ctx, seq)
+		}
 		if rec, err = layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 			r.AcceptSeq, r.AcceptEnqueuing = seq, false
 			return nil
@@ -681,20 +740,49 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 		}
 	}
 	if rec.InputRequestSeq == 0 {
-		if input := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
-			// The offer-stage read already brought the input, checked
-			// against input_hash: no second transfer.
-			err := d.commitVerifiedInput(ctx, rec, input)
-			if err == nil {
-				return nil
+		if input, inline := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
+			// The offer-stage read, or the offer itself, already brought the
+			// input, checked against input_hash: no second transfer. Input
+			// that came inline starts the inference only once the accept is on
+			// the stream and its deadline has not passed (acceptOnTheWire):
+			// otherwise this node would compute an order whose Builder never
+			// took the accept.
+			if !inline || d.acceptOnTheWire(ctx, enq, rec, deadline) {
+				err := d.commitVerifiedInput(ctx, rec, input)
+				if err == nil {
+					return nil
+				}
+				d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", rec.TicketHash.String(), "err", err)
 			}
-			d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", rec.TicketHash.String(), "err", err)
 		}
 		// W5: the first input request rides right behind the accept and
 		// expires with it, so it never goes out without the accept.
 		return d.requestInput(ctx, enq, rec, deadline)
 	}
 	return nil
+}
+
+// acceptOnTheWire reports whether the inference of an inline offer may start
+// from the input it carried: the stored accept was written to the Builder's
+// stream by this process (Flush) and the accept deadline has not passed. It
+// is false when there is no binding, the accept expired before it could be
+// written, or the write took the node past the deadline; the caller then
+// starts nothing and asks for the input like an offer without inline input,
+// which the Builder serves only if it took the accept. A Builder that
+// received the accept too late answers it with a revoke (HandleRevoke), which
+// stops an inference started here and returns the lease.
+func (d *Dispatcher) acceptOnTheWire(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, deadline time.Time) bool {
+	if !enq.Flush(ctx, rec.AcceptSeq) {
+		d.cfg.Logger.Info("inline input not used: the accept is not on the stream; the input is requested after it",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String())
+		return false
+	}
+	if !d.cfg.Now().Before(deadline) {
+		d.cfg.Logger.Info("inline input not used: the accept deadline passed while the accept was being sent",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String())
+		return false
+	}
+	return true
 }
 
 // requestInput signs and enqueues a DispatchInputRequestV1 bound to the

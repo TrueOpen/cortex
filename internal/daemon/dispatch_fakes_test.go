@@ -590,6 +590,11 @@ type fakeDispatchEnqueuer struct {
 	fail   error
 	// during runs after a successful enqueue, before Enqueue returns.
 	during func()
+	// noFlush makes every Flush report that nothing was written (no binding);
+	// onFlush runs inside Flush; flushes lists the sequences flushed.
+	noFlush bool
+	onFlush func()
+	flushes []uint64
 }
 
 func (q *fakeDispatchEnqueuer) Enqueue(_ context.Context, p dispatchstream.Outgoing) (uint64, error) {
@@ -624,6 +629,23 @@ func (q *fakeDispatchEnqueuer) WasSent(seq uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return !q.unsent[seq]
+}
+
+// Flush stands in for the stream write: a sequence is on the stream unless it
+// was marked unsent or noFlush is set. onFlush runs first, as the time the
+// write takes.
+func (q *fakeDispatchEnqueuer) Flush(_ context.Context, seq uint64) bool {
+	q.mu.Lock()
+	onFlush := q.onFlush
+	q.mu.Unlock()
+	if onFlush != nil {
+		onFlush()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.flushes = append(q.flushes, seq)
+	q.log.add("flush")
+	return !q.noFlush && !q.unsent[seq] && seq >= 1 && int(seq) <= len(q.sent)
 }
 
 func (q *fakeDispatchEnqueuer) markUnsent(seq uint64) {

@@ -15,8 +15,22 @@ The pin lets `github.com/TrueOpen/wire/dispatch` decode
 `TaskOrderV3.task_type` 8 (`TASK_TYPE_SPEECH_GENERATION`), which v0.6.3
 refuses.
 
-The generated bindings are **not** regenerated and still come from
-`proto/testdata/wire-v0.6.3.binpb`: Cortex carries task types as numbers on
+The generated bindings are **not** regenerated in bulk and still come from
+`proto/testdata/wire-v0.6.3.binpb`, with one targeted candidate regeneration:
+`proto/nexus/v1/dispatch.pb.go` carries the inline offer input of
+`nexus.v1.DispatchOfferV1` (`inline_input = 3`; field 4 and the name
+`inline_input_media_type` are reserved), generated from the pinned descriptor
+with exactly that change applied and verified by
+`applyCandidateDescriptorOverlay` in `internal/devex/chain_bindings_test.go`:
+every other message and file must still equal the released descriptor.
+
+**Development state, not mergeable as is.** The field lives in an untagged wire
+commit, so `go.mod` carries `replace github.com/TrueOpen/wire => ../wire` and the
+guard test accepts the overlay above. Before this is merged: tag the wire
+release, pin it in `go.mod`, delete the `replace` line, put that release's
+descriptor in `proto/testdata`, regenerate the bindings from it, and delete
+`applyCandidateDescriptorOverlay` so the guard again compares against a
+released descriptor only. Cortex carries task types as numbers on
 every path it signs or hashes, and `internal/chainclient/bond_multiple.go`
 reads `ServiceParamsV1.worker_bond_order_value_multiple` (field 29) from
 `ProtoReflect()` or `GetUnknown()` until the bindings are regenerated from the

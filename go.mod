@@ -57,3 +57,6 @@ require (
 	golang.org/x/text v0.38.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240318140521-94a12d6c2237 // indirect
 )
+
+// local sibling D3 wire checkout until the inline-dispatch wire release is tagged
+replace github.com/TrueOpen/wire => ../wire

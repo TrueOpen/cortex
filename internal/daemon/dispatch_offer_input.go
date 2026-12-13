@@ -93,6 +93,24 @@ type offerInputResult struct {
 	input   []byte // the verified input
 }
 
+// putInlineInput stages verified inline_input bytes for sendAccept, which
+// commits them once the accept is on the stream (acceptOnTheWire).
+func (d *Dispatcher) putInlineInput(ticket layout.StoredHash, input []byte) {
+	if len(input) == 0 {
+		return
+	}
+	d.offerMu.Lock()
+	d.inlineInputs[ticket] = bytes.Clone(input)
+	d.offerMu.Unlock()
+}
+
+// dropInlineInput clears any unconsumed inline_input staged for ticket.
+func (d *Dispatcher) dropInlineInput(ticket layout.StoredHash) {
+	d.offerMu.Lock()
+	delete(d.inlineInputs, ticket)
+	d.offerMu.Unlock()
+}
+
 // startOfferInputCheck asks the Builder for the input of the offer the caller
 // is about to accept (the caller holds the work lock and the lease). started
 // is false when there is no time left for a read: the caller accepts at once.
@@ -282,18 +300,32 @@ func (d *Dispatcher) answerOfferInputCheck(ctx context.Context, c *offerInputChe
 	return err
 }
 
-// takeOfferInput hands sendAccept the input an offer-stage check verified for
-// ticket, once.
-func (d *Dispatcher) takeOfferInput(ticket layout.StoredHash) []byte {
+// hasInlineInput reports whether verified inline_input is staged for ticket.
+func (d *Dispatcher) hasInlineInput(ticket layout.StoredHash) bool {
 	d.offerMu.Lock()
 	defer d.offerMu.Unlock()
+	return len(d.inlineInputs[ticket]) > 0
+}
+
+// takeOfferInput hands sendAccept the verified input staged for ticket, once:
+// the inline_input of its offer (inline is then true) or what an offer-stage
+// read brought.
+func (d *Dispatcher) takeOfferInput(ticket layout.StoredHash) (input []byte, inline bool) {
+	d.offerMu.Lock()
+	defer d.offerMu.Unlock()
+	if in, ok := d.inlineInputs[ticket]; ok {
+		delete(d.inlineInputs, ticket)
+		if len(in) > 0 {
+			return in, true
+		}
+	}
 	c := d.offerChecks[ticket]
 	if c == nil || c.input == nil {
-		return nil
+		return nil, false
 	}
-	input := c.input
+	in := c.input
 	c.input = nil
-	return input
+	return in, false
 }
 
 func (d *Dispatcher) forgetOfferInputCheck(ticket layout.StoredHash, c *offerInputCheck) {

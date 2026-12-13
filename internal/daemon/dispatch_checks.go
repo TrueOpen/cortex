@@ -71,6 +71,9 @@ const (
 	// classDiffusionNoRequest: an image or video order whose W names no open
 	// spec of the profile's registry entry for its task type.
 	classDiffusionNoRequest = "diffusion_no_request"
+	// classInlineInputMismatch: DispatchOfferV1 carries non-empty inline_input
+	// whose size or SHA-256 digest does not match the ticket and signed order.
+	classInlineInputMismatch = "inline_input_hash_mismatch"
 )
 
 // AuditOnlyReason is why an audit-only node offers nothing and takes no order.
