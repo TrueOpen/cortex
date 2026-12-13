@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/auditmat"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
@@ -32,11 +33,13 @@ func newAuditMaterialPlane(cfg config.Config, rt *daemon.Runtime) (*daemon.Audit
 	if err != nil {
 		return nil, fmt.Errorf("audit_material evidence store: %w", err)
 	}
-	return daemon.NewAuditMaterialPlane(daemon.AuditMaterialPlaneConfig{
+	plane, err := daemon.NewAuditMaterialPlane(daemon.AuditMaterialPlaneConfig{
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress,
 		KeyDir: a.KeyDir, AllowNoRAMFS: a.AllowNonRAMFSForTests,
 		PollEvery: time.Duration(a.PollIntervalMS) * time.Millisecond, RescueMargin: a.RescueMarginBlocks,
 		LifecycleCap: a.LifecycleCapBlocks, KeyListen: a.KeyServiceListen,
+		KeyEndpoint: a.KeyServiceEndpoint, TLSCertFile: a.KeyServiceTLSCertFile, TLSKeyFile: a.KeyServiceTLSKeyFile,
+		Limits: auditmat.Limits{MaxBytes: a.MaxKeyDirBytes, MaxTasks: a.MaxKeyDirTasks, BrakeBPS: a.AdmissionBrakeBPS},
 		Keeper: keeper, Store: rt.Store, Evidence: ev, Endpoints: rt.BuilderEndpoints,
 		Transport: builderclient.TaskDataTransport{
 			AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS},
@@ -44,6 +47,17 @@ func newAuditMaterialPlane(cfg config.Config, rt *daemon.Runtime) (*daemon.Audit
 		UploadHTTP:  &http.Client{Timeout: 5 * time.Minute},
 		Runtime:     rt, Logger: slog.Default(),
 	})
+	if err != nil {
+		return nil, err
+	}
+	// A key directory near its limit stops new orders through the handraise
+	// capability gate; the material already retained still fits.
+	if rt.CapabilityGate != nil {
+		rt.CapabilityGate.AddAdmissionBrake(plane.AdmissionBrake())
+	} else {
+		slog.Warn("audit_material: no handraise capability gate; a full key directory only refuses new material, it does not stop new orders")
+	}
+	return plane, nil
 }
 
 // auditMaterialRunners are the task pass and the AuditKeyService listener.

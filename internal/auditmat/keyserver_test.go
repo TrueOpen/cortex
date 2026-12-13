@@ -2,6 +2,10 @@ package auditmat
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -125,5 +129,58 @@ func TestFetchAuditKeyReturnsOnlyTheLockedKeyToATaskBuilder(t *testing.T) {
 	}
 	if _, err := k.request(9, k.priv, nil); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("destroyed key: %v", err)
+	}
+}
+
+// H5: the key service is reached over TLS, and a Task Builder that pins the
+// leaf hash the Worker signed into its confirmation gets the key; one that
+// pins another certificate does not connect.
+func TestFetchAuditKeyOverPinnedTLS(t *testing.T) {
+	k := newKeyServerFixture(t)
+	identity, err := LoadKeyServiceTLS(t.TempDir(), "https://127.0.0.1:1", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := &KeyServer{ChainID: testChain, WorkerOperator: k.chain.views[k.task].GetWorker(), Keys: k.keys, Chain: k.chain, Now: func() time.Time { return k.now }}
+	mux := http.NewServeMux()
+	path, h := cortexv1connect.NewAuditKeyServiceHandler(ks)
+	mux.Handle(path, h)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{identity.Certificate}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	pinned := func(pin [32]byte) *http.Client {
+		return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // the leaf is pinned below instead of checked against a CA
+			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if len(raw) == 0 || sha256.Sum256(raw[0]) != pin {
+					return errors.New("leaf certificate is not the pinned one")
+				}
+				return nil
+			},
+		}}}
+	}
+	request := func(client *http.Client) error {
+		req := &cortexv1.FetchAuditKeyRequestV1{SchemaVersion: 1, ChainId: testChain, TaskId: k.task[:], BuilderOperatorAddress: k.builder,
+			IssuedUnixMs: uint64(k.now.UnixMilli()), ServiceAuthorizationNonce: 9}
+		d, err := dispatchwire.Digest(req)
+		if err != nil {
+			return err
+		}
+		req.ServiceSignature = dispatch.SignDigest(k.priv, d)
+		resp, err := cortexv1connect.NewAuditKeyServiceClient(client, srv.URL).FetchAuditKey(context.Background(), connect.NewRequest(req))
+		if err != nil {
+			return err
+		}
+		if got, err := auditmaterial.KeyFromBytes(resp.Msg.GetAuditKey()); err != nil || got != k.key {
+			return errors.New("wrong key")
+		}
+		return nil
+	}
+	if err := request(pinned(identity.LeafSHA256)); err != nil {
+		t.Fatalf("pinned TLS fetch: %v", err)
+	}
+	if err := request(pinned(sha256.Sum256([]byte("another certificate")))); err == nil {
+		t.Fatal("a client pinning another certificate got the key")
 	}
 }

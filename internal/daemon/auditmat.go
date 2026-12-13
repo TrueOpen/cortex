@@ -7,6 +7,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -252,16 +254,24 @@ type AuditMaterialPlaneConfig struct {
 	PollEvery    time.Duration
 	RescueMargin uint64
 	LifecycleCap uint64
-	KeyListen    string
-	Keeper       AuditMaterialKeeper
-	Store        *store.Store
-	Evidence     *evidence.Store
-	Endpoints    BuilderEndpointResolver
-	Transport    builderclient.TaskDataTransport
-	BuilderHTTP  *http.Client
-	UploadHTTP   *http.Client
-	Runtime      *Runtime
-	Logger       *slog.Logger
+	// KeyListen serves the AuditKeyService over TLS; KeyEndpoint is its
+	// externally reachable https URL. TLSCertFile/TLSKeyFile name the
+	// operator's certificate; both empty keep a self-signed one in KeyDir.
+	KeyListen   string
+	KeyEndpoint string
+	TLSCertFile string
+	TLSKeyFile  string
+	// Limits bound the key directory (ramfs).
+	Limits      auditmat.Limits
+	Keeper      AuditMaterialKeeper
+	Store       *store.Store
+	Evidence    *evidence.Store
+	Endpoints   BuilderEndpointResolver
+	Transport   builderclient.TaskDataTransport
+	BuilderHTTP *http.Client
+	UploadHTTP  *http.Client
+	Runtime     *Runtime
+	Logger      *slog.Logger
 }
 
 // AuditMaterialPlane runs the Worker side of C4.
@@ -269,7 +279,11 @@ type AuditMaterialPlane struct {
 	cfg  AuditMaterialPlaneConfig
 	svc  *auditmat.Service
 	keys *auditmat.KeyStore
+	tls  auditmat.KeyServiceTLS
 	log  *slog.Logger
+
+	keyAddrMu sync.Mutex
+	keyAddr   string
 }
 
 // NewAuditMaterialPlane opens the key store (refusing a non-ramfs directory)
@@ -281,23 +295,47 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	keys, err := auditmat.OpenKeyStore(cfg.KeyDir, cfg.AllowNoRAMFS)
+	keys, err := auditmat.OpenKeyStoreWithLimits(cfg.KeyDir, cfg.AllowNoRAMFS, cfg.Limits)
 	if err != nil {
 		return nil, err
+	}
+	identity, err := auditmat.LoadKeyServiceTLS(cfg.KeyDir, cfg.KeyEndpoint, cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("audit key service TLS: %w", err)
+	}
+	log := cfg.Logger
+	keys.SetBrakeObserver(func(active bool, u auditmat.Usage) {
+		if active {
+			log.Error("audit material key directory is nearly full: this node takes no new orders until sampled audits conclude",
+				"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks)
+			return
+		}
+		log.Info("audit material key directory has room again: new orders are taken",
+			"bytes", u.Bytes, "tasks", u.Tasks)
+	})
+	if keys.AdmissionBrakeActive() {
+		u := keys.Usage()
+		log.Error("audit material key directory is nearly full at start: this node takes no new orders until sampled audits conclude",
+			"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks)
 	}
 	serviceAddress, _ := cfg.Runtime.WorkloadIdentity()
 	svc, err := auditmat.New(auditmat.Config{
 		ChainID: cfg.ChainID, WorkerOperator: cfg.Operator, WorkerServiceAddress: nonEmpty(serviceAddress, cfg.Operator),
 		Sign: cfg.Runtime.DispatchSigner(), Keys: keys, HTTP: cfg.UploadHTTP,
 		RescueMarginBlocks: cfg.RescueMargin, LifecycleCapBlocks: cfg.LifecycleCap, Log: cfg.Logger,
+		KeyServiceEndpoint: cfg.KeyEndpoint, KeyServiceCertSHA256: identity.LeafSHA256,
 	}, auditMaterialChain{keeper: cfg.Keeper}, auditMaterialSource{evidence: cfg.Evidence, store: cfg.Store},
 		auditMaterialBuilders{endpoints: cfg.Endpoints, transport: cfg.Transport, http: cfg.BuilderHTTP},
 		auditMaterialRescuer{submitter: cfg.Runtime.WorkloadSubmitter})
 	if err != nil {
 		return nil, err
 	}
-	return &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, log: cfg.Logger}, nil
+	return &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, tls: identity, log: cfg.Logger}, nil
 }
+
+// AdmissionBrake reports a key directory at its admission threshold; the
+// handraise capability gate reads it so the node takes no new orders.
+func (p *AuditMaterialPlane) AdmissionBrake() interface{ AdmissionBrakeActive() bool } { return p.keys }
 
 func nonEmpty(a, b string) string {
 	if a != "" {
@@ -351,9 +389,7 @@ func (p *AuditMaterialPlane) pass(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		if err := p.svc.Step(ctx, auditmat.TaskRef{TaskID: id, Builder: tr.BuilderOperatorAddress}); err != nil {
-			p.log.Warn("audit material step", "task", rec.TaskID, "error", err)
-		}
+		p.advance(ctx, auditmat.TaskRef{TaskID: id, Builder: tr.BuilderOperatorAddress})
 	}
 	// Keys of tasks whose local record is gone are still driven by the chain.
 	tasks, err := p.keys.Tasks()
@@ -364,14 +400,21 @@ func (p *AuditMaterialPlane) pass(ctx context.Context) {
 		if seen[id] || p.svc.Done(id) {
 			continue
 		}
-		if err := p.svc.Step(ctx, auditmat.TaskRef{TaskID: id}); err != nil {
-			p.log.Warn("audit material step", "task", hex.EncodeToString(id[:]), "error", err)
-		}
+		p.advance(ctx, auditmat.TaskRef{TaskID: id})
 	}
 }
 
-// ServeKeys serves cortex.v1.AuditKeyService on cfg.KeyListen until ctx ends.
-// Nothing is served when KeyListen is empty.
+func (p *AuditMaterialPlane) advance(ctx context.Context, task auditmat.TaskRef) auditmat.Status {
+	status, err := p.svc.Advance(ctx, task)
+	if err != nil {
+		p.log.Warn("audit material step", "task", hex.EncodeToString(task.TaskID[:]), "error", err)
+	}
+	return status
+}
+
+// ServeKeys serves cortex.v1.AuditKeyService over TLS on cfg.KeyListen until
+// ctx ends. The leaf certificate's SHA-256 is what every upload confirmation
+// signs, so a Task Builder pins exactly this certificate.
 func (p *AuditMaterialPlane) ServeKeys(ctx context.Context) error {
 	if strings.TrimSpace(p.cfg.KeyListen) == "" {
 		<-ctx.Done()
@@ -385,10 +428,15 @@ func (p *AuditMaterialPlane) ServeKeys(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("audit key service: %w", err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	p.keyAddrMu.Lock()
+	p.keyAddr = listener.Addr().String()
+	p.keyAddrMu.Unlock()
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{p.tls.Certificate}, MinVersion: tls.VersionTLS12}}
 	done := make(chan error, 1)
-	go func() { done <- srv.Serve(listener) }()
-	p.log.Info("audit key service listening", "listen", listener.Addr().String())
+	go func() { done <- srv.ServeTLS(listener, "", "") }()
+	p.log.Info("audit key service listening (TLS)", "listen", listener.Addr().String(), "endpoint", p.cfg.KeyEndpoint,
+		"tls_leaf_sha256", hex.EncodeToString(p.tls.LeafSHA256[:]))
 	select {
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -399,6 +447,13 @@ func (p *AuditMaterialPlane) ServeKeys(ctx context.Context) error {
 	case err := <-done:
 		return fmt.Errorf("audit key service stopped: %w", err)
 	}
+}
+
+// keyServiceAddr is the address the key service listens on (tests).
+func (p *AuditMaterialPlane) keyServiceAddr() string {
+	p.keyAddrMu.Lock()
+	defer p.keyAddrMu.Unlock()
+	return p.keyAddr
 }
 
 func decodeWorkerManifest(raw []byte) ([]manifestArtifact, error) {
