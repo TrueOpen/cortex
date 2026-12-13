@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 )
 
@@ -95,17 +96,15 @@ func (s *LocalService) calibrateDetokenize(ctx context.Context, servedModel stri
 	if calibrated {
 		return nil
 	}
-	ctx, cancel := s.withProbeTimeout(ctx)
-	defer cancel()
 	var tok tokenizeResponse
-	if err := s.post(ctx, "/tokenize", tokenizeRequest{Model: servedModel, Prompt: detokenizeProbe}, &tok); err != nil {
+	if err := s.postIdempotent(ctx, "/tokenize", tokenizeRequest{Model: servedModel, Prompt: detokenizeProbe}, &tok); err != nil {
 		return fmt.Errorf("modelservice local: tokenize the detokenize calibration probe: %w", err)
 	}
 	if len(tok.Tokens) == 0 {
 		return fmt.Errorf("modelservice local: /tokenize returned no tokens for the calibration probe")
 	}
 	var detok detokenizeResponse
-	if err := s.post(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: tok.Tokens}, &detok); err != nil {
+	if err := s.postIdempotent(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: tok.Tokens}, &detok); err != nil {
 		return fmt.Errorf("modelservice local: detokenize the calibration probe: %w", err)
 	}
 	if detok.Prompt != detokenizeProbe {
@@ -131,13 +130,49 @@ func (s *LocalService) detokenizeIDs(ctx context.Context, servedModel string, id
 	if err := s.calibrateDetokenize(ctx, servedModel); err != nil {
 		return nil, err
 	}
-	ctx, cancel := s.withProbeTimeout(ctx)
-	defer cancel()
 	var resp detokenizeResponse
-	if err := s.post(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: ids}, &resp); err != nil {
+	if err := s.postIdempotent(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: ids}, &resp); err != nil {
 		return nil, fmt.Errorf("modelservice local: detokenize %d committed token ids: %w", len(ids), err)
 	}
 	return []byte(resp.Prompt), nil
+}
+
+// detokenizeAttempts bounds the tries of one /tokenize or /detokenize call, and
+// detokenizeRetryBackoff is the pause before the second try (doubled before the
+// third). These calls run after the generation, when the output frames are
+// already signed and the order can no longer be regenerated: one engine hiccup
+// (a probe timeout under load) used to fail the whole order
+// (OUTPUT_FRAMES_ALREADY_SIGNED) although the call is a pure function of its
+// input. Three tries of probe_timeout each keep the worst case bounded
+// (3 x probe_timeout + 0.3 s) and far inside the inference deadline.
+const (
+	detokenizeAttempts     = 3
+	detokenizeRetryBackoff = 100 * time.Millisecond
+)
+
+// postIdempotent is post for a side-effect-free engine call (/tokenize,
+// /detokenize): each try gets its own probe timeout, and a failed try is
+// repeated up to detokenizeAttempts times unless the caller's context is done.
+// Only a failed call is retried; an answer, whatever it says, is returned as is.
+func (s *LocalService) postIdempotent(ctx context.Context, path string, body any, out any) error {
+	backoff := detokenizeRetryBackoff
+	for tries := 1; ; tries++ {
+		tryCtx, cancel := s.withProbeTimeout(ctx)
+		err := s.post(tryCtx, path, body, out)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if tries >= detokenizeAttempts || ctx.Err() != nil {
+			return fmt.Errorf("%w (try %d of %d)", err, tries, detokenizeAttempts)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (try %d of %d)", err, tries, detokenizeAttempts)
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
 }
 
 // DetokenizeCommitted implements OutputDetokenizer against the local vLLM.
