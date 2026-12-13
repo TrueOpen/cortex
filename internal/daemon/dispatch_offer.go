@@ -70,9 +70,15 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		defer d.unlock()
 		return d.drop(ctx, builder, ticket, fmt.Errorf("accept_deadline_ms %d leaves no time to answer (C4)", t.GetAcceptDeadlineMs()))
 	}
+	evalStart := d.cfg.Now()
 	ev, dropErr, err := d.evaluateOffer(ctx, builder, t, so)
 	if err != nil {
 		return err
+	}
+	if d.cfg.Logger.Enabled(ctx, slog.LevelDebug) {
+		d.cfg.Logger.Debug("dispatch offer evaluated", "ticket", ticket.String(), "task_hash", hex.EncodeToString(t.GetTaskHash()),
+			"eval_ms", d.cfg.Now().Sub(evalStart).Milliseconds(), "warm", d.warmHeight() != 0 && ev.height == d.warmHeight(),
+			"left_ms", deadline.Sub(d.cfg.Now()).Milliseconds())
 	}
 	if err := d.lock(ctx); err != nil {
 		return err
