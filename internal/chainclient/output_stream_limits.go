@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -86,17 +87,13 @@ type TaskV1ProtocolReader interface {
 	TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error)
 }
 
-// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. This node's
-// generated params predate the V1 fields, so the value is read from the message's unknown fields.
-//
-// REGENERATION HAZARD: when cortex's proto bindings are regenerated from a node proto that
-// declares field 44, protobuf decodes it into the generated field and it is no longer among the
-// unknown fields. v1ProtocolEnabledIn would then read "off" for every task, silently, and V1
-// speech receipts would be filled with the pre-V1 unit. Whoever regenerates the bindings must, in
-// the same change, replace v1ProtocolEnabledIn's unknown-field scan with the generated getter
-// (verification.GetV1ProtocolEnabled()) and keep the tests in v1_protocol_test.go passing
-// (TestV1ProtocolEnabledFromUnknownField44 must then build the message through the generated
-// field); this is also on the merge checklist.
+// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. It is read
+// through the message's descriptor when the generated bindings declare it (bindings regenerated
+// from the V1 wire protos), and otherwise from the unknown fields the decoder kept (this node's
+// bindings, which predate the V1 fields). Reading only the unknown fields would read every task
+// as pre-V1 once the bindings declare the field: protobuf then decodes it into the declared
+// field and GetUnknown() no longer has it. The merge checklist keeps a line on it so the
+// fallback is dropped only together with the old bindings.
 const verificationV1ProtocolEnabledField = 44
 
 // taskParamsSchemaVersionV3 is the first task params schema that carries the V1 fields.
@@ -128,10 +125,24 @@ func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
 	if verification == nil {
 		return false
 	}
-	// Field 44 is read as an UNKNOWN field. Regenerating cortex's proto bindings with field 44
-	// declared moves it out of GetUnknown(), and this then silently reads "off": switch to the
-	// generated getter in the same change (see verificationV1ProtocolEnabledField).
-	raw := verification.ProtoReflect().GetUnknown()
+	return v1ProtocolEnabledInMessage(verification.ProtoReflect())
+}
+
+// v1ProtocolEnabledInMessage reads v1_protocol_enabled from a VerificationParamsV1 decoded by any
+// generation of the bindings: the declared field when the descriptor has field 44, else field 44
+// among the unknown fields.
+func v1ProtocolEnabledInMessage(m protoreflect.Message) bool {
+	if m == nil || !m.IsValid() {
+		return false
+	}
+	if fd := m.Descriptor().Fields().ByNumber(verificationV1ProtocolEnabledField); fd != nil {
+		if fd.Kind() != protoreflect.BoolKind {
+			return false
+		}
+		return m.Get(fd).Bool()
+	}
+	// Bindings that predate the field: it is among the unknown fields.
+	raw := m.GetUnknown()
 	enabled := false
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
