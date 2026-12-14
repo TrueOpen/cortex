@@ -1,6 +1,7 @@
 package auditmat
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -949,5 +950,50 @@ func TestKeyServiceTLSIdentity(t *testing.T) {
 		if _, err := ParseKeyServiceEndpoint(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+type failingSource struct{}
+
+func (failingSource) Bundle(context.Context, TaskRef) (auditmaterial.Bundle, error) {
+	return auditmaterial.Bundle{}, errors.New("the sources are gone")
+}
+
+// R1: a re-upload re-seals the plaintext retained (as ciphertext) in the
+// RAM-only key directory under a new key; it does not need the sources, and
+// nothing is kept in plaintext anywhere.
+func TestReuploadIsResealedFromTheRetainedEnvelope(t *testing.T) {
+	f := newFixture(t)
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	_, key1, env1, ok, err := f.keys.PhaseMaterial(testChain, f.task.TaskID, PhaseKey(false, 0))
+	if err != nil || !ok {
+		t.Fatalf("first phase material: %v %v", ok, err)
+	}
+	f.svc.source = failingSource{}
+	f.chain.material(f.task.TaskID, func(m *taskv1.MaterialLockState) {
+		m.Phase, m.ReuploadUsed, m.AwaitingReuploadReceipt = taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_REUPLOAD, true, true
+		m.ReuploadRequestedHeight, m.DueHeight = 140, 290
+	})
+	f.chain.head = 150
+	f.advance(time.Minute)
+	if err := f.step(); err != nil {
+		t.Fatalf("re-upload without sources: %v", err)
+	}
+	_, key2, env2, ok, err := f.keys.PhaseMaterial(testChain, f.task.TaskID, PhaseKey(true, 140))
+	if err != nil || !ok {
+		t.Fatalf("re-upload phase material: %v %v", ok, err)
+	}
+	if bytes.Equal(key1.Bytes(), key2.Bytes()) || bytes.Equal(env1, env2) {
+		t.Fatal("the re-upload reuses the first key or envelope")
+	}
+	p1, err1 := auditmaterial.Open(testChain, f.task.TaskID, key1, env1)
+	p2, err2 := auditmaterial.Open(testChain, f.task.TaskID, key2, env2)
+	if err1 != nil || err2 != nil || !bytes.Equal(p1, p2) {
+		t.Fatalf("re-sealed plaintext differs: %v %v", err1, err2)
+	}
+	if f.heldReceipts() != 2 {
+		t.Fatalf("receipts = %d", f.heldReceipts())
 	}
 }

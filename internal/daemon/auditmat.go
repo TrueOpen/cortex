@@ -111,11 +111,6 @@ type auditMaterialSource struct {
 // Builder's item-4 check and the Verifiers read the same names.
 func evidenceFileName(kind, artifactID string) string { return "evidence-" + kind + "-" + artifactID }
 
-// Release drops the copy of a diffusion task's material kept for its audit.
-func (s auditMaterialSource) Release(taskID [32]byte) error {
-	return s.diffusion.releaseV1Material(hex.EncodeToString(taskID[:]))
-}
-
 func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) (auditmaterial.Bundle, error) {
 	taskHash, rec, haveRecord, err := findInferRecord(ctx, s.store, task.TaskID)
 	if err != nil {

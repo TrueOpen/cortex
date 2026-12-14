@@ -52,7 +52,9 @@ type AuditMaterialConfig struct {
 	// MaxKeyDirBytes and MaxKeyDirTasks bound the RAM the key directory may
 	// hold. At AdmissionBrakeBPS of either the node stops taking new orders;
 	// at the limit no new material is prepared. Retained material is never
-	// evicted. Defaults 2 GiB, 20000 tasks, 8000 (80%).
+	// evicted. Defaults 4 GiB, 20000 tasks, 8000 (80%): sixteen text orders
+	// of 131072 output tokens (about 126 MiB of room each at accept, C4 R2)
+	// fit under the brake with room for the material of sampled tasks.
 	MaxKeyDirBytes    int64  `yaml:"max_key_dir_bytes"`
 	MaxKeyDirTasks    int    `yaml:"max_key_dir_tasks"`
 	AdmissionBrakeBPS uint32 `yaml:"admission_brake_bps"`
@@ -65,7 +67,7 @@ type AuditMaterialConfig struct {
 
 const (
 	defaultAuditKeyDir           = "/mnt/trueopen-ramfs/audit-keys"
-	defaultAuditMaxKeyDirBytes   = 2 << 30
+	defaultAuditMaxKeyDirBytes   = 4 << 30
 	defaultAuditMaxKeyDirTasks   = 20_000
 	defaultAuditBrakeBPS         = 8_000
 	defaultAuditWatchLimit       = 4_096

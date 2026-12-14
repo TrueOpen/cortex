@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,8 +15,10 @@ import (
 	"github.com/TrueOpen/wire/auditmaterial"
 
 	"github.com/TrueOpen/cortex/internal/auditmat"
+	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/evidence"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
@@ -173,11 +176,11 @@ func TestAuditMaterialPackagingProblem(t *testing.T) {
 	}
 }
 
-// N3: the material of a sampled diffusion task is kept from its first build
-// until the task's keys are destroyed, so that neither the step checker
-// service's retention nor the diffusion record TTL can take it away before
-// the audit ends.
-func TestDiffusionAuditMaterialIsKeptUntilReleased(t *testing.T) {
+// R1: building a sampled diffusion task's material leaves no plaintext copy on
+// disk (a re-upload re-seals the ciphertext held in the RAM-only key
+// directory, see auditmat TestReuploadIsResealedFromTheRetainedEnvelope), and
+// the task record outlives its TTL while the key directory holds the task.
+func TestDiffusionAuditMaterialLeavesNoDiskCopy(t *testing.T) {
 	ctx := context.Background()
 	h := newDiffusionDaemonHarness(t)
 	h.generate(t)
@@ -194,67 +197,58 @@ func TestDiffusionAuditMaterialIsKeptUntilReleased(t *testing.T) {
 	var taskID [32]byte
 	raw, _ := hex.DecodeString(h.f.taskID)
 	copy(taskID[:], raw)
-	src := auditMaterialSource{evidence: ev, store: st, diffusion: h.worker}
-	first, err := src.Bundle(ctx, auditmat.TaskRef{TaskID: taskID})
+	before := listFiles(t, h.worker.cfg.StateDir)
+	if _, err := (auditMaterialSource{evidence: ev, store: st, diffusion: h.worker}).Bundle(ctx, auditmat.TaskRef{TaskID: taskID}); err != nil {
+		t.Fatal(err)
+	}
+	if after := listFiles(t, h.worker.cfg.StateDir); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Fatalf("building the material wrote to the state directory: %v -> %v", before, after)
+	}
+
+	keys, err := auditmat.OpenKeyStore(t.TempDir(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !h.worker.hasV1Snapshot(h.f.taskID) {
-		t.Fatal("the built material was not kept")
-	}
-
-	// The step checker service is gone and the record TTL has passed: the
-	// record stays, and the material is still built, from the kept copy.
-	original := h.worker.cfg.Service
-	h.worker.cfg.Service = &imgvid.Service{BaseURL: "http://127.0.0.1:1"}
+	room := &AuditMaterialRoom{}
+	room.Bind(keys)
+	h.worker.setMaterialRoom(room)
 	h.worker.cfg.RecordTTL = time.Nanosecond
 	record, err := h.worker.tasks.get(h.f.taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.RecordedAt = record.RecordedAt.Add(-time.Hour)
+	k, _ := auditmaterial.NewKey()
+	if _, err := keys.PreparePhase("c", taskID, "upload", k, []byte("envelope")); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.worker.stepTask(ctx, record); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.worker.tasks.get(h.f.taskID); err != nil {
-		t.Fatalf("record dropped while its V1 material is kept: %v", err)
+		t.Fatalf("record dropped while the key directory holds the task: %v", err)
 	}
-	if err := h.worker.tasks.remove(h.f.taskID); err != nil {
+	if err := keys.Destroy(taskID); err != nil {
 		t.Fatal(err)
 	}
-	again, err := src.Bundle(ctx, auditmat.TaskRef{TaskID: taskID})
-	if err != nil {
-		t.Fatalf("build from the kept copy: %v", err)
-	}
-	for i := range first.Files {
-		if first.Files[i].Name != again.Files[i].Name || string(first.Files[i].Data) != string(again.Files[i].Data) {
-			t.Fatalf("file %s differs", first.Files[i].Name)
-		}
-	}
-
-	// A damaged copy is not used.
-	snap, _ := h.worker.v1SnapshotDir(h.f.taskID)
-	if err := os.WriteFile(filepath.Join(snap, "file"), []byte("tampered"), 0o600); err != nil {
+	if err := h.worker.stepTask(ctx, record); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, ok := h.worker.v1Snapshot(h.f.taskID); ok {
-		t.Fatal("a damaged copy was used")
-	}
-	if h.worker.hasV1Snapshot(h.f.taskID) {
-		t.Fatal("a damaged copy was kept")
-	}
-
-	// Release drops it.
-	h.worker.cfg.Service = original
 	if _, err := h.worker.tasks.get(h.f.taskID); err == nil {
-		t.Fatal("record unexpectedly back")
+		t.Fatal("record kept past its TTL after the material was destroyed")
 	}
-	if err := src.Release(taskID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(snap); !os.IsNotExist(err) {
-		t.Fatalf("kept material not released: %v", err)
-	}
+}
+
+func listFiles(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			out = append(out, path)
+		}
+		return nil
+	})
+	return out
 }
 
 // N5: with the plane on, an accepted order holds room for its material in the
@@ -312,5 +306,62 @@ func TestAuditMaterialReservationBounds(t *testing.T) {
 	}
 	if got := auditMaterialEnvelopeBound(1 << 40); got != auditMaterialEnvelopeCap {
 		t.Fatalf("delivered cap: %d", got)
+	}
+}
+
+// R2: with the default audit_material limits, sixteen text orders of the
+// longest output the chain admits (131072 tokens) get their room at accept
+// without engaging the admission brake.
+func TestDefaultKeyDirFitsSixteenLongTextOrders(t *testing.T) {
+	d := config.AuditMaterialConfig{}.WithDefaults()
+	keys, err := auditmat.OpenKeyStoreWithLimits(t.TempDir(), true,
+		auditmat.Limits{MaxBytes: d.MaxKeyDirBytes, MaxTasks: d.MaxKeyDirTasks, BrakeBPS: d.AdmissionBrakeBPS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 16 {
+		if err := keys.Reserve([32]byte{byte(i + 1)}, auditMaterialReservation(64<<10, 131072, false), 1000); err != nil {
+			t.Fatalf("order %d: %v", i+1, err)
+		}
+	}
+	if keys.AdmissionBrakeActive() {
+		t.Fatalf("brake engaged at %+v", keys.Usage())
+	}
+}
+
+// R2: once a text task's receipt is signed its room is narrowed to its
+// generated token count; an order without max_tokens is held at the longest
+// output this node or the chain admits.
+func TestTextRoomIsNarrowedToTheGeneratedTokens(t *testing.T) {
+	ctx := context.Background()
+	keys, err := auditmat.OpenKeyStoreWithLimits(t.TempDir(), true, auditmat.Limits{MaxBytes: 1 << 40, MaxTasks: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := &AuditMaterialRoom{}
+	room.Bind(keys)
+	x := newDispatchHarness(t, 4, func(c *DispatcherConfig) {
+		c.AuditMaterial, c.MaterialRoom, c.MaterialReservationGraceBlocks = true, room, 100
+	})
+	if err := x.handle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := x.record(t)
+	if rec.RejectClass != "" || keys.Usage().Reservations != 1 {
+		t.Fatalf("accept: %q %+v", rec.RejectClass, keys.Usage())
+	}
+	receipt, _ := json.Marshal(builderclient.SignedInferReceipt{GeneratedTokenCount: 3})
+	if _, err := layout.UpdateDispatch(ctx, x.st, rec.TicketHash, func(r *layout.DispatchRecord) error {
+		r.State, r.RecordedHeight, r.InferDeadlineHeight, r.WinnerTicketHash = layout.DispatchRecorded, 120, 300, r.TicketHash
+		r.Receipt = receipt
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.d.ReleaseTaskLease(ctx, rec.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keys.Usage().Reserved, auditMaterialReservation(rec.InputSizeBytes, 3, false); got != want {
+		t.Fatalf("room after the receipt %d, want %d", got, want)
 	}
 }

@@ -1720,9 +1720,9 @@ func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskReco
 		// No audit yet (the receipt is not accepted, or the coin is not
 		// drawn), or none any more. A task whose receipt never landed keeps
 		// its record until the TTL. A V1 audit has no anchor audit: the
-		// record of a task whose V1 material is kept stays until that is
-		// released (C4 N3).
-		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL && !d.hasV1Snapshot(record.TaskID) {
+		// record of a task whose V1 audit material is held in the key
+		// directory stays until that is destroyed (C4 N3).
+		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL && !d.holdsV1Material(record.TaskID) {
 			return d.forget(record, "no audit within the record TTL")
 		}
 		return nil

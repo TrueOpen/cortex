@@ -20,7 +20,7 @@ func TestAuditMaterialIsOffByDefaultAndValidatedOnlyWhenOn(t *testing.T) {
 	d := on.WithDefaults()
 	if d.KeyDir != "/mnt/trueopen-ramfs/audit-keys" || d.RescueMarginBlocks != 60 || d.LifecycleCapBlocks != 195_000 ||
 		d.PollIntervalMS != 2000 || d.ReconcileIntervalMS != 300_000 || d.WatchLimit != 4096 ||
-		d.MaxKeyDirBytes != 2<<30 || d.MaxKeyDirTasks != 20_000 || d.AdmissionBrakeBPS != 8000 {
+		d.MaxKeyDirBytes != 4<<30 || d.MaxKeyDirTasks != 20_000 || d.AdmissionBrakeBPS != 8000 {
 		t.Fatalf("defaults %+v", d)
 	}
 	bad := map[string]AuditMaterialConfig{
