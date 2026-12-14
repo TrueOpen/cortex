@@ -447,6 +447,20 @@ type V1VerifyTx struct {
 	WorkloadSerial, ReferenceSerial *sync.Mutex
 }
 
+// referenceSerial is the lock of the reference verdicts' signer: the
+// workload's own when the reference operator signs as the current service
+// address too (one account, one sequence: two locks let a verdict and a seat
+// transaction race for the same sequence, I5 item 2), ReferenceSerial
+// otherwise.
+func (t V1VerifyTx) referenceSerial() *sync.Mutex {
+	if t.Runtime != nil {
+		if _, addr := t.Runtime.WorkloadSubmitter(); addr != "" && addr == t.ReferenceAddress && t.WorkloadSerial != nil {
+			return t.WorkloadSerial
+		}
+	}
+	return t.ReferenceSerial
+}
+
 func lockSerial(m *sync.Mutex) func() {
 	if m == nil {
 		return func() {}
@@ -594,7 +608,7 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.ReferenceSerial)
+	unlock := lockSerial(t.referenceSerial())
 	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
 		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
 	unlock()

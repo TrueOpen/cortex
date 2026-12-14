@@ -1354,7 +1354,7 @@ func (e *Engine) freshReferenceView(ctx context.Context, rec *Record, id [32]byt
 // the Verifier ahead to download and recompute.
 const (
 	DefaultReferenceStaggerBlocks = 3
-	DefaultReferenceTurnBlocks    = 8
+	DefaultReferenceTurnBlocks    = 15
 )
 
 func (e *Engine) referenceSubmitHeight(view *taskv1.V1AuditMaterialViewV1, id [32]byte, ready, deadline uint64) uint64 {

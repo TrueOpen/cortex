@@ -97,7 +97,7 @@ func TestI5ReferenceLaterTurnCoversAnAbsentFirst(t *testing.T) {
 	f := newFixture(t)
 	f.engine = f.newEngine(Config{Reference: true})
 	refs := i5RefsWhereMeIsSecond(t, f)
-	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 8, 10)
+	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 15, 10)
 	if at != 113 {
 		t.Fatalf("second turn at %d", at)
 	}
@@ -153,7 +153,7 @@ func i5RefsWhereMeIsSecond(t *testing.T, f *fixture) []string {
 	t.Helper()
 	for b := byte(0x70); b < 0xF0; b++ {
 		refs := []string{f.me, addr(t, b)}
-		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 8, 10) > 110 {
+		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 15, 10) > 110 {
 			return refs
 		}
 	}
