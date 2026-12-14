@@ -209,7 +209,9 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 			if !ok {
 				spec = handraise.ProfileSpec{ModelID: modelHex, ProfileVersion: res.profiles[i].Version}
 			}
-			if err := g.capGate.CanHandraiseOrAccept(height, spec); err != nil {
+			// The Worker form: a profile whose tokenizer is still on its first
+			// load is left out of the offer until the load ends.
+			if err := g.capGate.CanWorkerHandraiseOrAccept(height, spec); err != nil {
 				res.profiles[i].class, res.profiles[i].why = profileExcluded, "ADR-0047 gate: "+err.Error()
 			}
 		}

@@ -47,6 +47,10 @@ type WorkloadReadiness struct {
 	// is the support renewer and the admin support intent (round 3 R1).
 	// Unnamed, and not reported, when v1_verify is off.
 	V1Verify diagnostics.DependencyStatus
+	// Tokenizers are the profile tokenizer rows (ProfileTokenizerRows), one
+	// per configured text profile of a local model service. Reported, never
+	// gating Ready(): a profile without its vocabulary still serves.
+	Tokenizers []diagnostics.DependencyStatus
 }
 
 func (r WorkloadReadiness) Ready() bool {
@@ -76,7 +80,8 @@ func (r WorkloadReadiness) DependencyStatuses() []diagnostics.DependencyStatus {
 	if r.V1Verify.Name != "" {
 		statuses = append(statuses, r.V1Verify)
 	}
-	return append(statuses, r.Streams...)
+	statuses = append(statuses, r.Streams...)
+	return append(statuses, r.Tokenizers...)
 }
 
 type ReadinessControllerConfig struct {

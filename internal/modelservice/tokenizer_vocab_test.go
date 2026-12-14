@@ -11,7 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -196,11 +196,21 @@ func TestCommittedOutputMatchesDecode(t *testing.T) {
 	}
 }
 
-type tokenizerSourceFunc func(context.Context, chainclient.CurrentProfileSnapshot) ([]byte, error)
+type tokenizerSourceFunc func(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error)
 
-func (f tokenizerSourceFunc) TokenizerJSON(ctx context.Context, profile chainclient.CurrentProfileSnapshot) ([]byte, error) {
+func (f tokenizerSourceFunc) TokenizerFiles(ctx context.Context, profile chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error) {
 	return f(ctx, profile)
 }
+
+// tokenizerFiles is a source that always answers files.
+func tokenizerFiles(files modelmanifest.TokenizerFiles) TokenizerSource {
+	return tokenizerSourceFunc(func(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error) {
+		return files, nil
+	})
+}
+
+// testProfileRef is the profile chainBoundLocalService resolves.
+func testProfileRef() ProfileRef { return ProfileRef{ModelID: testQwenModelID(), ProfileVersion: "1"} }
 
 // vocabStub is a vLLM serving one chat generation -- unary or as SSE, one
 // token per frame -- whose logprob bytes are whatever the test gives (vLLM
@@ -277,19 +287,40 @@ func (s *vocabStub) start() *httptest.Server {
 }
 
 // inferWithVocabulary runs one corroborated chat Infer over stub, with the
-// trimmed Qwen3 tokenizer installed when withVocab, and returns the committed
-// output and the streamed text deltas.
+// trimmed Qwen3 tokenizer installed (and loaded before the request) when
+// withVocab, the self-check relaxed, and returns the committed output and the
+// streamed text deltas.
 func inferWithVocabulary(t *testing.T, stub *vocabStub, streamed, withVocab bool) ([]byte, []string, error) {
+	t.Helper()
+	var files *modelmanifest.TokenizerFiles
+	if withVocab {
+		files = &modelmanifest.TokenizerFiles{JSON: qwen3TrimmedTokenizer(t)}
+	}
+	return inferWith(t, stub, inferOptions{streamed: streamed, files: files, relaxed: true})
+}
+
+type inferOptions struct {
+	streamed bool
+	// files, when set, is the profile's tokenizer, loaded before the request.
+	files *modelmanifest.TokenizerFiles
+	// relaxed is model_management.relaxed_tail_selfcheck.
+	relaxed bool
+}
+
+func inferWith(t *testing.T, stub *vocabStub, opts inferOptions) ([]byte, []string, error) {
 	t.Helper()
 	srv := stub.start()
 	svc := chainBoundLocalService(srv.URL)
-	svc.SetStreamInference(streamed)
+	svc.SetStreamInference(opts.streamed)
 	svc.SetDetokenizeCorroboration(true)
-	if withVocab {
-		tokenizer := qwen3TrimmedTokenizer(t)
-		svc.SetTokenizerSource(tokenizerSourceFunc(func(context.Context, chainclient.CurrentProfileSnapshot) ([]byte, error) {
-			return tokenizer, nil
-		}))
+	svc.SetRelaxedTailSelfCheck(opts.relaxed)
+	if opts.files != nil {
+		svc.SetTokenizerSource(tokenizerFiles(*opts.files))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if status := svc.LoadProfileTokenizer(ctx, testProfileRef()); !status.OK() {
+			t.Fatalf("profile tokenizer did not load: %+v", status)
+		}
 	}
 	obs := &recordingObserver{}
 	ctx := WithInferStreamObserver(context.Background(), obs)
@@ -365,26 +396,42 @@ func TestChatOutputFromTheVocabularyPassesCorroboration(t *testing.T) {
 
 // Issue B: a generation cut at max_output_tokens inside a character. The
 // tokenizer decodes the partial character as U+FFFD. Built from the
-// vocabulary the committed output is that decode exactly; built from vLLM's
-// per-token bytes (no tokenizer) the partial token arrives as "" and the
-// output stops before it. Both now pass the corroboration, because both sides
-// are compared under the network's truncation-tail rule.
+// vocabulary the committed output is that decode exactly, and passes the
+// Worker's self-check under either rule. Built from vLLM's per-token bytes
+// (no tokenizer) the partial token arrives as "" and the output stops before
+// it: that passes only the relaxed (D5 truncation-tail) rule, so with
+// relaxed_tail_selfcheck off -- the default -- the Worker refuses it itself,
+// exactly as a Verifier still on the pre-D5 rule would fault it.
 func TestChatTruncatedMidCharacterPassesCorroboration(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		tokens    []genToken
 		withVocab bool
-		want      string
+		relaxed   bool
+		want      string // "" for a self-check refusal
 	}{
-		{"vocabulary, han cut after a space", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenSpaceHan, []byte("")}}, true, "SUMIFS �"},
-		{"vocabulary, emoji cut after three bytes", []genToken{{qwenSUM, []byte("SUM")}, {qwenEmojiHead, []byte("")}}, true, "SUM�"},
-		{"per-token bytes, han cut", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenHanHead, []byte("")}}, false, "SUMIFS"},
-		{"per-token bytes, emoji cut", []genToken{{qwenSUM, []byte("SUM")}, {qwenEmojiHead, []byte("")}}, false, "SUM"},
+		{"vocabulary, han cut after a space, strict", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenSpaceHan, []byte("")}}, true, false, "SUMIFS �"},
+		{"vocabulary, han cut after a space, relaxed", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenSpaceHan, []byte("")}}, true, true, "SUMIFS �"},
+		{"vocabulary, emoji cut after three bytes, strict", []genToken{{qwenSUM, []byte("SUM")}, {qwenEmojiHead, []byte("")}}, true, false, "SUM�"},
+		{"per-token bytes, han cut, relaxed", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenHanHead, []byte("")}}, false, true, "SUMIFS"},
+		{"per-token bytes, emoji cut, relaxed", []genToken{{qwenSUM, []byte("SUM")}, {qwenEmojiHead, []byte("")}}, false, true, "SUM"},
+		{"per-token bytes, han cut, strict", []genToken{{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")}, {qwenHanHead, []byte("")}}, false, false, ""},
+		{"per-token bytes, emoji cut, strict", []genToken{{qwenSUM, []byte("SUM")}, {qwenEmojiHead, []byte("")}}, false, false, ""},
 	} {
 		for _, streamed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/streamed=%v", test.name, streamed), func(t *testing.T) {
 				stub := &vocabStub{t: t, tokens: test.tokens, finish: "length", decode: hfDecode}
-				output, deltas, err := inferWithVocabulary(t, stub, streamed, test.withVocab)
+				opts := inferOptions{streamed: streamed, relaxed: test.relaxed}
+				if test.withVocab {
+					opts.files = &modelmanifest.TokenizerFiles{JSON: qwen3TrimmedTokenizer(t)}
+				}
+				output, deltas, err := inferWith(t, stub, opts)
+				if test.want == "" {
+					if err == nil || !strings.Contains(err.Error(), "does not decode") {
+						t.Fatalf("Infer() = %q, %v; want the strict self-check to refuse a withheld tail", output, err)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatalf("Infer() of an honest truncated generation: %v", err)
 				}
@@ -395,6 +442,60 @@ func TestChatTruncatedMidCharacterPassesCorroboration(t *testing.T) {
 					checkFramesAreTheOutput(t, deltas, output)
 				}
 			})
+		}
+	}
+}
+
+// relaxed_tail_selfcheck off makes the Worker's own check the rule every
+// Verifier ran before D5: bytes.Equal(decode, CanonicalUTF8(output)). The
+// verdicts below are that rule applied by hand, not computed: a Worker with
+// the switch off publishes exactly what an old Verifier accepts. On, it runs
+// the D5 rule, which the current Verifier (checkOutputDecodesFromTokens)
+// applies whatever any Worker's switch says.
+func TestRelaxedTailSelfCheckSwitch(t *testing.T) {
+	ids := []int{qwenSUM, qwenIFS, qwenHanHead}
+	for _, test := range []struct {
+		name, decoded, output string
+		preD5Verifier         bool // bytes.Equal(decoded, CanonicalUTF8(output)), by hand
+		d5Rule                bool // equal up to one truncation tail, by hand
+	}{
+		{"identical", "SUMIFS 函数", "SUMIFS 函数", true, true},
+		{"tail committed as U+FFFD", "SUMIFS�", "SUMIFS�", true, true},
+		{"tail committed as its raw bytes", "SUMIFS�", "SUMIFS\xE5\x87", true, true},
+		{"tail withheld", "SUMIFS�", "SUMIFS", false, true},
+		{"tail withheld after a space", "SUMIFS �", "SUMIFS ", false, true},
+		{"U+FFFD committed, decode withheld it", "SUMIFS", "SUMIFS�", false, true},
+		{"another last character", "SUMIFS �", "SUMIFS 函", false, false},
+		{"tampered middle", "SUMIFS 函数", "SUMIFs 函数", false, false},
+	} {
+		if got := CommittedOutputEqualsDecode([]byte(test.decoded), []byte(test.output)); got != test.preD5Verifier {
+			t.Errorf("%s: CommittedOutputEqualsDecode = %v, the pre-D5 Verifier rule says %v", test.name, got, test.preD5Verifier)
+		}
+		if got := CommittedOutputMatchesDecode([]byte(test.decoded), []byte(test.output)); got != test.d5Rule {
+			t.Errorf("%s: CommittedOutputMatchesDecode = %v, the D5 rule says %v", test.name, got, test.d5Rule)
+		}
+		for _, relaxed := range []bool{false, true} {
+			stub := &vocabStub{t: t, decode: func([]int) string { return test.decoded }}
+			srv := stub.start()
+			svc := chainBoundLocalService(srv.URL)
+			svc.SetDetokenizeCorroboration(true)
+			svc.SetRelaxedTailSelfCheck(relaxed)
+			ctx := context.Background()
+			profile, err := svc.resolveLocalProfile(ctx, testQwenModelID(), "1")
+			if err == nil {
+				profile, err = svc.outputDecodingFor(ctx, profile)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := test.preD5Verifier
+			if relaxed {
+				want = test.d5Rule
+			}
+			err = svc.corroborateOutputDecodes(ctx, profile, ids, []byte(test.output))
+			if (err == nil) != want {
+				t.Errorf("%s: relaxed=%v: self-check error = %v, want accepted=%v", test.name, relaxed, err, want)
+			}
 		}
 	}
 }
@@ -470,75 +571,218 @@ func TestCommittedTextStreamMatchesTheVocabularyDecode(t *testing.T) {
 	}
 }
 
-// vocabularyFor loads once per manifest, falls back to nil on every failure
-// without failing the task, and retries a failure only after vocabularyRetry.
-func TestVocabularyForCachesAndFallsBack(t *testing.T) {
+// The request path never waits for a vocabulary: the first request on a
+// profile starts its load in the background and is served from per-token
+// bytes; later requests use the vocabulary once it is in. A load runs once
+// per manifest however many callers ask, and a failure is kept for its
+// retry window.
+func TestVocabularyForNeverWaitsAndLoadsOnce(t *testing.T) {
 	profile := localModelProfile{ModelID: testQwenModelID(), ProfileVersion: "1"}
 	snapshot := liveLikeProfileSnapshotWithTopK(defaultTopK)(testQwenModelID(), "1")
 	profile.chain = &snapshot
-
-	var mu sync.Mutex
-	calls := 0
-	answer := func(body []byte, err error) TokenizerSource {
-		return tokenizerSourceFunc(func(context.Context, chainclient.CurrentProfileSnapshot) ([]byte, error) {
-			mu.Lock()
-			calls++
-			mu.Unlock()
-			return body, err
-		})
-	}
 	ctx := context.Background()
 
-	t.Run("loaded once", func(t *testing.T) {
-		calls = 0
-		svc := &LocalService{}
-		svc.SetTokenizerSource(answer(qwen3TrimmedTokenizer(t), nil))
-		for range 3 {
-			if vocab := svc.vocabularyFor(ctx, profile); vocab == nil || string(vocab.Bytes(qwenSUM)) != "SUM" {
-				t.Fatal("vocabulary not loaded")
-			}
+	var calls atomic.Int32
+	release := make(chan struct{})
+	tokenizer := qwen3TrimmedTokenizer(t)
+	svc := &LocalService{}
+	svc.SetTokenizerSource(tokenizerSourceFunc(func(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error) {
+		calls.Add(1)
+		<-release
+		return modelmanifest.TokenizerFiles{JSON: tokenizer}, nil
+	}))
+	started := time.Now()
+	for range 5 {
+		if vocab := svc.vocabularyFor(ctx, profile); vocab != nil {
+			t.Fatal("a vocabulary before its load ended")
 		}
-		if calls != 1 {
-			t.Fatalf("tokenizer read %d times, want once", calls)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("vocabularyFor blocked for %v while the load was held", elapsed)
+	}
+	if status := svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0]; status.State != TokenizerLoading {
+		t.Fatalf("status while loading = %+v", status)
+	}
+	_, done := svc.startVocabularyLoad(ctx, profile)
+	close(release)
+	<-done
+	if vocab := svc.vocabularyFor(ctx, profile); vocab == nil || string(vocab.Bytes(qwenSUM)) != "SUM" {
+		t.Fatal("vocabulary not served after its load")
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("tokenizer read %d times, want once", n)
+	}
+	if status := svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0]; !status.OK() || status.Tokens == 0 {
+		t.Fatalf("status after the load = %+v", status)
+	}
+}
+
+// Different profiles load in parallel: a load held for one manifest does not
+// hold another's.
+func TestVocabularyLoadsAreNotSerializedAcrossProfiles(t *testing.T) {
+	ctx := context.Background()
+	slow := liveLikeProfileSnapshotWithTopK(defaultTopK)(testQwenModelID(), "1")
+	fast := slow
+	fast.ManifestHash = append(chainclient.ProtoBytes32(nil), slow.ManifestHash...)
+	fast.ManifestHash[0] ^= 0xFF
+	release, entered := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	tokenizer := qwen3TrimmedTokenizer(t)
+	svc := &LocalService{}
+	svc.SetTokenizerSource(tokenizerSourceFunc(func(_ context.Context, p chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error) {
+		if bytes.Equal(p.ManifestHash, slow.ManifestHash) {
+			close(entered)
+			<-release
 		}
-	})
-	for name, source := range map[string]TokenizerSource{
-		"not obtained":  answer(nil, modelmanifest.ErrTokenizerNotObtained),
-		"none pinned":   answer(nil, nil),
-		"unparseable":   answer([]byte(`{"decoder":{"type":"Metaspace"}}`), nil),
-		"other failure": answer(nil, errors.New("manifest fetch failed")),
+		return modelmanifest.TokenizerFiles{JSON: tokenizer}, nil
+	}))
+	svc.vocabularyFor(ctx, localModelProfile{ModelID: "slow", ProfileVersion: "1", chain: &slow})
+	// The first load is inside its read before the second starts.
+	<-entered
+	_, done := svc.startVocabularyLoad(ctx, localModelProfile{ModelID: "fast", ProfileVersion: "1", chain: &fast})
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a second profile's load waited behind the first")
+	}
+	if svc.vocabularyFor(ctx, localModelProfile{ModelID: "fast", ProfileVersion: "1", chain: &fast}) == nil {
+		t.Fatal("the second profile has no vocabulary")
+	}
+}
+
+// Every failure falls back to nil without failing the task and is reported
+// with its state. A transient one is retried after vocabularyRetry; a
+// deterministic one backs off from vocabularyBackoffInitial, doubling to
+// vocabularyBackoffMax.
+func TestVocabularyFailuresAreReportedAndBackedOff(t *testing.T) {
+	profile := localModelProfile{ModelID: testQwenModelID(), ProfileVersion: "1"}
+	snapshot := liveLikeProfileSnapshotWithTopK(defaultTopK)(testQwenModelID(), "1")
+	profile.chain = &snapshot
+	ctx := context.Background()
+	notObtained := fmt.Errorf("%w: sha256:00: hf hub cache /hub: no snapshot", modelmanifest.ErrTokenizerNotObtained)
+	mismatch := fmt.Errorf("%w: %w: sha256:00: hf hub cache /hub: tokenizer.json hashes to sha256:11", modelmanifest.ErrTokenizerNotObtained, modelmanifest.ErrHashMismatch)
+	for _, test := range []struct {
+		name          string
+		files         modelmanifest.TokenizerFiles
+		err           error
+		state         TokenizerState
+		deterministic bool
+	}{
+		{"not obtained", modelmanifest.TokenizerFiles{}, notObtained, TokenizerMissing, false},
+		{"hash mismatch", modelmanifest.TokenizerFiles{}, mismatch, TokenizerHashMismatch, true},
+		{"none pinned", modelmanifest.TokenizerFiles{}, nil, TokenizerNotPinned, true},
+		{"unsupported decoder", modelmanifest.TokenizerFiles{JSON: []byte(`{"decoder":{"type":"Metaspace"},"model":{"type":"BPE","vocab":{"a":0}}}`)}, nil, TokenizerUnsupported, true},
+		{"not json", modelmanifest.TokenizerFiles{JSON: []byte(`{`)}, nil, TokenizerInvalid, true},
+		{"manifest fetch failed", modelmanifest.TokenizerFiles{}, errors.New("manifest fetch failed"), TokenizerError, false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			calls = 0
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
 			svc := &LocalService{}
-			svc.SetTokenizerSource(source)
+			svc.SetTokenizerSource(tokenizerSourceFunc(func(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.TokenizerFiles, error) {
+				calls.Add(1)
+				return test.files, test.err
+			}))
+			wait := func() {
+				_, done := svc.startVocabularyLoad(ctx, profile)
+				<-done
+			}
+			wait()
 			for range 3 {
 				if vocab := svc.vocabularyFor(ctx, profile); vocab != nil {
 					t.Fatal("a failed load yielded a vocabulary")
 				}
+				wait()
 			}
-			if calls != 1 {
-				t.Fatalf("tokenizer read %d times within the retry window, want once", calls)
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("tokenizer read %d times within the retry window, want once", n)
 			}
-			svc.vocabMu.Lock()
-			entry := svc.vocabularies[snapshot.ManifestHash.Hex()]
-			entry.retryAt = time.Now().Add(-time.Second)
-			svc.vocabularies[snapshot.ManifestHash.Hex()] = entry
-			svc.vocabMu.Unlock()
-			svc.vocabularyFor(ctx, profile)
-			if calls != 2 {
-				t.Fatalf("tokenizer read %d times after the retry window, want twice", calls)
+			status := svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0]
+			if status.State != test.state || status.OK() || (test.state != TokenizerNotPinned && status.Reason == "") {
+				t.Fatalf("status = %+v, want state %s with a reason", status, test.state)
+			}
+			// The first wait is one minute whichever kind of failure it was.
+			if wait := time.Until(status.RetryAt); wait < 50*time.Second || wait > time.Minute {
+				t.Fatalf("first retry in %v, want one minute", wait)
+			}
+			// Expire the window repeatedly: a deterministic failure doubles its
+			// wait, 1, 2, 4 ... minutes, capped at an hour; a transient one
+			// keeps the one-minute cadence.
+			wantWaits := []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
+			for i, want := range wantWaits {
+				svc.vocabMu.Lock()
+				svc.vocabularies[snapshot.ManifestHash.Hex()].retryAt = time.Now().Add(-time.Second)
+				svc.vocabMu.Unlock()
+				wait()
+				if n := calls.Load(); n != int32(i+2) {
+					t.Fatalf("tokenizer read %d times after the window, want %d", n, i+2)
+				}
+				if !test.deterministic {
+					want = time.Minute
+				}
+				got := time.Until(svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0].RetryAt)
+				if got < want-10*time.Second || got > want {
+					t.Fatalf("retry %d in %v, want %v", i+2, got, want)
+				}
 			}
 		})
 	}
-	t.Run("no source or no chain profile", func(t *testing.T) {
-		svc := &LocalService{}
-		if svc.vocabularyFor(ctx, profile) != nil {
-			t.Fatal("vocabulary without a source")
+	if got := vocabularyBackoff(20); got != time.Hour {
+		t.Fatalf("backoff after 20 failures = %v, want the one-hour cap", got)
+	}
+}
+
+// Without a source or a chain profile there is nothing to load, and a
+// profile nothing has resolved is reported pending.
+func TestVocabularyWithoutSourceOrChainProfile(t *testing.T) {
+	ctx := context.Background()
+	svc := &LocalService{}
+	snapshot := liveLikeProfileSnapshotWithTopK(defaultTopK)(testQwenModelID(), "1")
+	profile := localModelProfile{ModelID: testQwenModelID(), ProfileVersion: "1", chain: &snapshot}
+	if svc.vocabularyFor(ctx, profile) != nil {
+		t.Fatal("vocabulary without a source")
+	}
+	if status := svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0]; status.State != TokenizerDisabled {
+		t.Fatalf("status without a source = %+v", status)
+	}
+	svc.SetTokenizerSource(tokenizerFiles(modelmanifest.TokenizerFiles{JSON: qwen3TrimmedTokenizer(t)}))
+	if status := svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0]; status.State != TokenizerPending {
+		t.Fatalf("status of an unresolved profile = %+v", status)
+	}
+	if svc.vocabularyFor(ctx, localModelProfile{ModelID: testQwenModelID()}) != nil {
+		t.Fatal("vocabulary on the dev path")
+	}
+}
+
+// PreloadProfileTokenizers resolves each configured profile and loads its
+// vocabulary without waiting, so the first request already has it.
+func TestPreloadProfileTokenizersBeforeTheFirstRequest(t *testing.T) {
+	tokens := []genToken{
+		{qwenSUM, []byte("SUM")}, {qwenIFS, []byte("IFS")},
+		{qwenSpaceHan, []byte("")}, {qwenHanTail, []byte("�数")},
+		{qwenImEnd, []byte("<|im_end|>")},
+	}
+	stub := &vocabStub{t: t, tokens: tokens, finish: "stop", decode: hfDecode}
+	srv := stub.start()
+	svc := chainBoundLocalService(srv.URL)
+	svc.SetDetokenizeCorroboration(true)
+	svc.SetTokenizerSource(tokenizerFiles(modelmanifest.TokenizerFiles{JSON: qwen3TrimmedTokenizer(t)}))
+	svc.PreloadProfileTokenizers(context.Background(), []ProfileRef{testProfileRef()})
+	deadline := time.Now().Add(10 * time.Second)
+	for !svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0].OK() {
+		if time.Now().After(deadline) {
+			t.Fatalf("preload did not finish: %+v", svc.ProfileTokenizerStatuses([]ProfileRef{testProfileRef()})[0])
 		}
-		svc.SetTokenizerSource(answer(qwen3TrimmedTokenizer(t), nil))
-		if svc.vocabularyFor(ctx, localModelProfile{ModelID: testQwenModelID()}) != nil {
-			t.Fatal("vocabulary on the dev path")
-		}
-	})
+		time.Sleep(5 * time.Millisecond)
+	}
+	resp, err := svc.Infer(context.Background(), chatBoundWithLimit(t, InferRequest{
+		RequestID: "preloaded", ModelID: testQwenModelID(), Capability: CapabilityLLMTextV1,
+		Input: []byte(`{"messages":[{"role":"user","content":"SUMIFS 函数怎么用"}]}`),
+	}, uint64(len(tokens))))
+	if err != nil {
+		t.Fatalf("first request after the preload: %v", err)
+	}
+	output, err := svc.FetchArtifact(context.Background(), FetchArtifactRequest{Ref: resp.OutputRef, AllowEmpty: true})
+	if err != nil || string(output.Data) != "SUMIFS 函数" {
+		t.Fatalf("first request output = %q, %v; want the vocabulary-built %q", output.Data, err, "SUMIFS 函数")
+	}
 }

@@ -78,3 +78,29 @@ func TestCheckOutputDecodesFromTokens(t *testing.T) {
 		})
 	}
 }
+
+// The Verifier has no strict mode: it accepts the D5 truncation-tail rule
+// whichever comparison the Worker's relaxed_tail_selfcheck selected, so an
+// output a strict Worker publishes and one a relaxed Worker publishes both
+// score. Verdicts are the D5 rule applied by hand.
+func TestVerifierAcceptsTheTruncationTailWhateverTheWorkerSwitch(t *testing.T) {
+	state := TaskState{ModelID: "model-under-test", ProfileVersion: 7}
+	for _, test := range []struct {
+		name, decoded, output string
+		accepted              bool
+	}{
+		{"strict Worker: tail committed as U+FFFD", "SUMIFS�", "SUMIFS�", true},
+		{"strict Worker: tail committed as raw bytes", "SUMIFS�", "SUMIFS\xE5\x87", true},
+		{"relaxed Worker: tail withheld", "SUMIFS�", "SUMIFS", true},
+		{"relaxed Worker: tail withheld after a space", "SUMIFS �", "SUMIFS ", true},
+		{"relaxed Worker: U+FFFD the decode withheld", "SUMIFS", "SUMIFS�", true},
+		{"another last character", "SUMIFS �", "SUMIFS 函", false},
+		{"tampered middle", "SUMIFS 函数", "SUMIFs 函数", false},
+	} {
+		v := &Verifier{cfg: Config{Model: &detokenizingModel{decoded: []byte(test.decoded)}}}
+		err := v.checkOutputDecodesFromTokens(context.Background(), state, []uint32{1, 2, 3}, []byte(test.output))
+		if (err == nil) != test.accepted {
+			t.Errorf("%s: checkOutputDecodesFromTokens() = %v, want accepted=%v", test.name, err, test.accepted)
+		}
+	}
+}

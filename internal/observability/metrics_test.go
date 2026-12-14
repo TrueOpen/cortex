@@ -138,3 +138,36 @@ func TestMetricsReportAnchorAdmissionSlotsOnlyUnderASlotSignal(t *testing.T) {
 		}
 	}
 }
+
+// Each configured text profile's tokenizer state is one series per state,
+// 1 on the current one, with the load time and the unknown-id fallback count.
+func TestMetricsReportProfileTokenizers(t *testing.T) {
+	states := []string{"pending", "loading", "ok", "missing", "hash_mismatch"}
+	fallbacks := uint64(3)
+	state := NodeState{
+		ProfileTokenizers: []ProfileTokenizerRow{
+			{ModelID: "aa", ProfileVersion: "1", State: "ok", States: states, LoadSeconds: 0.25},
+			{ModelID: "bb", ProfileVersion: "2", State: "missing", States: states},
+		},
+		VocabularyUnknownIDFallbacks: &fallbacks,
+	}
+	code, body := scrape(t, func(context.Context) (NodeState, error) { return state, nil })
+	if code != http.StatusOK {
+		t.Fatalf("/metrics code = %d; body:\n%s", code, body)
+	}
+	for _, want := range []string{
+		`cortex_profile_tokenizer_state{model_id="aa",profile_version="1",state="ok"} 1`,
+		`cortex_profile_tokenizer_state{model_id="aa",profile_version="1",state="missing"} 0`,
+		`cortex_profile_tokenizer_state{model_id="bb",profile_version="2",state="missing"} 1`,
+		`cortex_profile_tokenizer_state{model_id="bb",profile_version="2",state="ok"} 0`,
+		`cortex_profile_tokenizer_load_seconds{model_id="aa",profile_version="1"} 0.25`,
+		"cortex_vocabulary_unknown_id_fallbacks_total 3",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing %q; body:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `cortex_profile_tokenizer_load_seconds{model_id="bb"`) {
+		t.Errorf("a profile with no finished load reported a load time; body:\n%s", body)
+	}
+}

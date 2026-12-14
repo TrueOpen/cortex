@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -68,8 +69,7 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 	}
 	params := response.GetParams()
 	evidence := params.GetEvidence()
-	// The evidence group is framed alike in every Task params schema (1-3).
-	if params.GetSchemaVersion() < 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
+	if params.GetSchemaVersion() != 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
 		return OutputStreamLimitsSnapshot{}, fmt.Errorf("Keeper output stream limits require current Task params and positive leaf/frame limits")
 	}
 	return OutputStreamLimitsSnapshot{
@@ -88,9 +88,12 @@ type TaskV1ProtocolReader interface {
 }
 
 // verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. It is read
-// through the descriptor when the generated params declare it (bindings from the unified V1 wire
-// do), else from the message's unknown fields (bindings that predate the V1 fields), so the
-// answer does not depend on which generation decoded the params.
+// through the message's descriptor when the generated bindings declare it (bindings regenerated
+// from the V1 wire protos), and otherwise from the unknown fields the decoder kept (this node's
+// bindings, which predate the V1 fields). Reading only the unknown fields would read every task
+// as pre-V1 once the bindings declare the field: protobuf then decodes it into the declared
+// field and GetUnknown() no longer has it. The merge checklist keeps a line on it so the
+// fallback is dropped only together with the old bindings.
 const verificationV1ProtocolEnabledField = 44
 
 // taskParamsSchemaVersionV3 is the first task params schema that carries the V1 fields.
@@ -122,10 +125,23 @@ func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
 	if verification == nil {
 		return false
 	}
-	m := verification.ProtoReflect()
+	return v1ProtocolEnabledInMessage(verification.ProtoReflect())
+}
+
+// v1ProtocolEnabledInMessage reads v1_protocol_enabled from a VerificationParamsV1 decoded by any
+// generation of the bindings: the declared field when the descriptor has field 44, else field 44
+// among the unknown fields.
+func v1ProtocolEnabledInMessage(m protoreflect.Message) bool {
+	if m == nil || !m.IsValid() {
+		return false
+	}
 	if fd := m.Descriptor().Fields().ByNumber(verificationV1ProtocolEnabledField); fd != nil {
+		if fd.Kind() != protoreflect.BoolKind {
+			return false
+		}
 		return m.Get(fd).Bool()
 	}
+	// Bindings that predate the field: it is among the unknown fields.
 	raw := m.GetUnknown()
 	enabled := false
 	for len(raw) > 0 {

@@ -30,6 +30,28 @@ type NodeState struct {
 	AnchorAdmission *AnchorAdmissionState
 	// PanelDuties is nil unless the audit capability is on.
 	PanelDuties *PanelDutiesState
+	// ProfileTokenizers is one row per configured text profile of a local
+	// model service: whether its committed outputs are built from its
+	// tokenizer vocabulary, and if not, why.
+	ProfileTokenizers []ProfileTokenizerRow
+	// VocabularyUnknownIDFallbacks counts outputs built from the engine's
+	// per-token bytes because a committed id was not in the loaded
+	// vocabulary; nil without a local model service.
+	VocabularyUnknownIDFallbacks *uint64
+	// TokenizerWarmupRefusals counts Worker handraises and acceptances held
+	// back while a profile's first tokenizer load ran; nil without a local
+	// model service.
+	TokenizerWarmupRefusals *uint64
+}
+
+// ProfileTokenizerRow is one profile's tokenizer vocabulary state: State is
+// one of States (modelservice.TokenizerState values), ok when committed
+// outputs are built from the vocabulary.
+type ProfileTokenizerRow struct {
+	ModelID, ProfileVersion string
+	State                   string
+	States                  []string
+	LoadSeconds             float64
 }
 
 // PanelDutiesState is the audit capability's open panel duties against
@@ -93,6 +115,10 @@ var (
 	panelOpenDesc       = prometheus.NewDesc("cortex_panel_open_duties", "Open panel duties: assigned rounds not committed yet plus hand-raised rounds not drawn yet; absent when the audit capability is off.", nil, nil)
 	panelMaxDesc        = prometheus.NewDesc("cortex_panel_max_open_duties", "verifier.audit.max_open_panel_duties in effect.", nil, nil)
 	panelSkippedDesc    = prometheus.NewDesc("cortex_panel_handraises_held_back_total", "Panel rounds whose hand-raise was held back because the open panel duties were at capacity, since process start.", nil, nil)
+	tokenizerStateDesc  = prometheus.NewDesc("cortex_profile_tokenizer_state", "1 for the current tokenizer vocabulary state of each configured text profile, 0 for the others; any state but ok means its committed outputs are built from the engine's per-token bytes.", []string{"model_id", "profile_version", "state"}, nil)
+	tokenizerLoadDesc   = prometheus.NewDesc("cortex_profile_tokenizer_load_seconds", "Duration of the latest tokenizer vocabulary load of each configured text profile (fetch, hash, parse); absent before the first load ends.", []string{"model_id", "profile_version"}, nil)
+	warmupRefusalsDesc  = prometheus.NewDesc("cortex_profile_tokenizer_warmup_refusals_total", "Worker handraises and order acceptances refused because the profile's tokenizer vocabulary was on its first load, since process start.", nil, nil)
+	unknownIDDesc       = prometheus.NewDesc("cortex_vocabulary_unknown_id_fallbacks_total", "Chat outputs built from the engine's per-token bytes because a committed token id was not in the profile's loaded vocabulary, since process start.", nil, nil)
 )
 
 // NewMetricsHandler serves the node state together with the standard Go runtime
@@ -114,7 +140,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -173,6 +199,20 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 		gauge(panelOpenDesc, float64(p.Open))
 		gauge(panelMaxDesc, float64(p.Max))
 		ch <- prometheus.MustNewConstMetric(panelSkippedDesc, prometheus.CounterValue, float64(p.SkippedHandraises))
+	}
+	for _, row := range state.ProfileTokenizers {
+		for _, s := range row.States {
+			gauge(tokenizerStateDesc, boolGauge(s == row.State), row.ModelID, row.ProfileVersion, s)
+		}
+		if row.LoadSeconds > 0 {
+			gauge(tokenizerLoadDesc, row.LoadSeconds, row.ModelID, row.ProfileVersion)
+		}
+	}
+	if n := state.VocabularyUnknownIDFallbacks; n != nil {
+		ch <- prometheus.MustNewConstMetric(unknownIDDesc, prometheus.CounterValue, float64(*n))
+	}
+	if n := state.TokenizerWarmupRefusals; n != nil {
+		ch <- prometheus.MustNewConstMetric(warmupRefusalsDesc, prometheus.CounterValue, float64(*n))
 	}
 }
 

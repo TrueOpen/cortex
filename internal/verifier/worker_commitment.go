@@ -125,7 +125,10 @@ func (v *Verifier) acceptedWorkerReceipt(ctx context.Context, state TaskState, l
 // normalizing the truncation tail by the network's canonical rule
 // (modelservice.CommittedOutputMatchesDecode): a generation cut inside a
 // character matches whether the Worker committed that tail as U+FFFD or
-// withheld it.
+// withheld it. The Verifier always accepts this rule; Workers keep the
+// stricter pre-D5 equality for their own check until
+// relaxed_tail_selfcheck is turned on, which is safe only once every
+// Verifier runs this.
 //
 // The decode comes from the local model service's calibrated /detokenize
 // (modelservice.OutputDetokenizer). A model service without that capability --
