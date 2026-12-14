@@ -60,4 +60,4 @@ require (
 
 // local sibling unified off-chain wire checkout (integ/v1-offchain: C5 + C4 + C6/D5).
 // Pin a tagged wire release before merge and delete this line.
-replace github.com/TrueOpen/wire => ../v1-OFF-wire
+replace github.com/TrueOpen/wire => ../v1-PC-wire

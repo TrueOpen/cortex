@@ -1,0 +1,446 @@
+package daemon
+
+// The daemon side of the V1 Verifier path (off-chain wiring package C): the
+// adapters that give internal/v1verify the chain, the holding Task Builder's
+// download, this node's service key and its own transactions. Nothing here is
+// built unless v1_verify.enabled is set and the chain locks this operator to
+// the Verifier role (or the node is a configured reference Verifier).
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/TrueOpen/wire/auditmaterial"
+	"github.com/TrueOpen/wire/dispatch"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/TrueOpen/cortex/internal/builderclient"
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/TrueOpen/cortex/internal/dispatchwire"
+	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/v1verify"
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
+	nexusv1 "github.com/TrueOpen/cortex/proto/nexus/v1"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+)
+
+// V1VerifyKeeper is the Keeper surface the V1 Verifier path reads.
+type V1VerifyKeeper interface {
+	CommittedHeight(ctx context.Context) (uint64, error)
+	V1AuditMaterial(ctx context.Context, taskID []byte) (*taskv1.V1AuditMaterialViewV1, error)
+	V1TaskFacts(ctx context.Context, taskID []byte) (*taskv1.TaskCoreState, *taskv1.InferReceiptState, error)
+	TaskBillingAttestation(ctx context.Context, taskID []byte) (*taskv1.QueryTaskBillingAttestationResponse, error)
+	V1DrawHeightSeed(ctx context.Context, anchorHeight uint64) (*taskv1.DrawHeightSeedState, error)
+	CommittedCurrentServiceKey(ctx context.Context, participantType, operatorAddress string) (chainclient.ServiceKeySnapshot, uint64, error)
+	CurrentModelProfile(ctx context.Context, modelID, profileVersion string) (chainclient.CurrentModelProfileSnapshot, error)
+	ServiceRoleLock(ctx context.Context, operatorAddress string) (hubv1.ServiceRoleLockV1, error)
+}
+
+// V1VerifyChain adapts the Keeper to v1verify.Chain.
+type V1VerifyChain struct{ Keeper V1VerifyKeeper }
+
+func (c V1VerifyChain) Height(ctx context.Context) (uint64, error) {
+	return c.Keeper.CommittedHeight(ctx)
+}
+
+func (c V1VerifyChain) View(ctx context.Context, taskID [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
+	view, err := c.Keeper.V1AuditMaterial(ctx, taskID[:])
+	if errors.Is(err, chainclient.ErrNotFound) {
+		return nil, v1verify.ErrTaskNotFound
+	}
+	return view, err
+}
+
+func (c V1VerifyChain) Facts(ctx context.Context, taskID [32]byte) (v1verify.Facts, error) {
+	core, receipt, err := c.Keeper.V1TaskFacts(ctx, taskID[:])
+	if err != nil {
+		return v1verify.Facts{}, err
+	}
+	f := v1verify.Facts{TaskType: core.GetTaskType(), AcceptedTaskHash: core.GetAcceptedTaskHash(),
+		AcceptedInputHash: core.GetAcceptedInputHash(), ModelID: core.GetModelId(), ProfileVersion: core.GetProfileVersion(), Receipt: receipt}
+	billing, err := c.Keeper.TaskBillingAttestation(ctx, taskID[:])
+	switch {
+	case err == nil:
+		f.Billing = billing
+	case errors.Is(err, chainclient.ErrNotFound):
+	default:
+		return v1verify.Facts{}, fmt.Errorf("billing attestation: %w", err)
+	}
+	return f, nil
+}
+
+// DrawHeightSeed implements v1verify.SeedReader.
+func (c V1VerifyChain) DrawHeightSeed(ctx context.Context, anchorHeight uint64) ([]byte, error) {
+	seed, err := c.Keeper.V1DrawHeightSeed(ctx, anchorHeight)
+	if err != nil {
+		return nil, err
+	}
+	return seed.GetHeightSeed(), nil
+}
+
+// CurrentModelProfile implements v1verify.ProfileReader.
+func (c V1VerifyChain) CurrentModelProfile(ctx context.Context, modelID, version string) (chainclient.CurrentModelProfileSnapshot, error) {
+	return c.Keeper.CurrentModelProfile(ctx, modelID, version)
+}
+
+// serviceNonce is the current CORTEX service key's authorization nonce.
+func serviceNonce(ctx context.Context, keeper V1VerifyKeeper, operator string) (uint64, error) {
+	snap, _, err := keeper.CommittedCurrentServiceKey(ctx, chainclient.ParticipantTypeCortexNode, operator)
+	if err != nil {
+		return 0, err
+	}
+	if snap.OperatorAddress != operator || snap.Status != "ACTIVE" || snap.AuthorizationNonce.Uint64() == 0 {
+		return 0, fmt.Errorf("this node's Cortex service key is not active on chain")
+	}
+	return snap.AuthorizationNonce.Uint64(), nil
+}
+
+// V1VerifyIdentity signs with this node's current service key.
+type V1VerifyIdentity struct {
+	Keeper   V1VerifyKeeper
+	Operator string
+	Sign     dispatchwire.DigestSigner
+}
+
+func (i V1VerifyIdentity) ServiceNonce(ctx context.Context) (uint64, error) {
+	return serviceNonce(ctx, i.Keeper, i.Operator)
+}
+
+func (i V1VerifyIdentity) SignDigest(ctx context.Context, digest codec.Hash) ([]byte, error) {
+	sig, err := i.Sign(ctx, [32]byte(digest))
+	if err != nil {
+		return nil, err
+	}
+	if len(sig) != 64 {
+		return nil, fmt.Errorf("service signature is %d bytes", len(sig))
+	}
+	return sig, nil
+}
+
+// AuditMaterialDialer dials a Task Builder's AuditMaterialService.
+type AuditMaterialDialer interface {
+	AuditMaterialClient(ctx context.Context, builder string) (AuditMaterialDownloadClient, error)
+}
+
+// AuditMaterialDownloadClient is the download RPC of the service.
+type AuditMaterialDownloadClient interface {
+	GetAuditDownloadURL(ctx context.Context, req *connect.Request[nexusv1.AuditDownloadRequestV1]) (*connect.Response[nexusv1.AuditDownloadResponseV1], error)
+}
+
+type auditMaterialDownloadDialer struct{ b auditMaterialBuilders }
+
+func (d auditMaterialDownloadDialer) AuditMaterialClient(ctx context.Context, builder string) (AuditMaterialDownloadClient, error) {
+	return d.b.AuditMaterialClient(ctx, builder)
+}
+
+// V1VerifyFetcher asks a Task Builder for the version-pinned download address
+// with a request signed by this node's service key, and downloads the
+// envelope. It never re-routes on its own: a NOT_HOLDER answer comes back as
+// v1verify.NotHolderError for the engine to re-read the chain's holder.
+type V1VerifyFetcher struct {
+	ChainID  string
+	Operator string
+	Keeper   V1VerifyKeeper
+	Sign     dispatchwire.DigestSigner
+	Builders AuditMaterialDialer
+	// HTTP downloads the presigned object.
+	HTTP     *http.Client
+	MaxBytes uint64
+	Now      func() time.Time
+}
+
+var (
+	notHolderPattern = regexp.MustCompile(`NOT_HOLDER: the locked material is held by Task Builder (\S+)`)
+	notHolderCode    = regexp.MustCompile(`NOT_HOLDER`)
+)
+
+// Fetch implements v1verify.Fetcher.
+func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]byte) (v1verify.Download, error) {
+	nonce, err := serviceNonce(ctx, f.Keeper, f.Operator)
+	if err != nil {
+		return v1verify.Download{}, err
+	}
+	now := time.Now
+	if f.Now != nil {
+		now = f.Now
+	}
+	req := &nexusv1.AuditDownloadRequestV1{SchemaVersion: 1, ChainId: f.ChainID, TaskId: append([]byte(nil), taskID[:]...),
+		VerifierOperatorAddress: f.Operator, VerifyRound: nodewire.V1PanelVerifyRound, IssuedUnixMs: uint64(now().UnixMilli()),
+		ServiceAuthorizationNonce: nonce}
+	digest, err := dispatchwire.Digest(req)
+	if err != nil {
+		return v1verify.Download{}, err
+	}
+	sig, err := f.Sign(ctx, digest)
+	if err != nil {
+		return v1verify.Download{}, err
+	}
+	if len(sig) != dispatch.SignatureSize {
+		return v1verify.Download{}, fmt.Errorf("download request signature is %d bytes", len(sig))
+	}
+	req.ServiceSignature = sig
+	client, err := f.Builders.AuditMaterialClient(ctx, holder)
+	if err != nil {
+		return v1verify.Download{}, fmt.Errorf("dial holder %s: %w", holder, err)
+	}
+	resp, err := client.GetAuditDownloadURL(ctx, connect.NewRequest(req))
+	if err != nil {
+		if m := notHolderPattern.FindStringSubmatch(err.Error()); m != nil || connect.CodeOf(err) == connect.CodeFailedPrecondition && notHolderCode.MatchString(err.Error()) {
+			named := ""
+			if m != nil {
+				named = m[1]
+			}
+			return v1verify.Download{}, &v1verify.NotHolderError{Asked: holder, Holder: named}
+		}
+		return v1verify.Download{}, fmt.Errorf("GetAuditDownloadURL from %s: %w", holder, err)
+	}
+	m := resp.Msg
+	if m.GetLockedVersionId() == "" || m.GetGetUrl() == "" {
+		return v1verify.Download{}, fmt.Errorf("holder %s answered without a version-pinned address", holder)
+	}
+	key, err := auditmaterial.KeyFromBytes(m.GetAuditKey())
+	if err != nil {
+		return v1verify.Download{}, fmt.Errorf("holder %s audit key: %w", holder, err)
+	}
+	limit := f.MaxBytes
+	if limit == 0 {
+		limit = auditmaterial.MaxEnvelopeBytes
+	}
+	if m.GetBundleSizeBytes() > limit {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("holder %s announces a %d-byte envelope, above %d", holder, m.GetBundleSizeBytes(), limit)
+	}
+	httpClient := f.HTTP
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Minute}
+	}
+	get, err := http.NewRequestWithContext(ctx, http.MethodGet, m.GetGetUrl(), nil)
+	if err != nil {
+		key.Zero()
+		return v1verify.Download{}, err
+	}
+	res, err := httpClient.Do(get)
+	if err != nil {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("download from %s: %w", m.GetDcId(), err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("download from %s: HTTP %d", m.GetDcId(), res.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
+	if err != nil {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("download from %s: %w", m.GetDcId(), err)
+	}
+	if uint64(len(body)) > limit {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("download from %s exceeds %d bytes", m.GetDcId(), limit)
+	}
+	return v1verify.Download{Envelope: body, Key: key}, nil
+}
+
+// V1VerifyTx submits this node's own V1 transactions: commit, reveal and
+// report under the current service address (never relayed by a Task
+// Builder), the reference verdict under the reference operator key.
+type V1VerifyTx struct {
+	Runtime *Runtime
+	// Reference / ReferenceAddress sign MsgSubmitReferenceVerdict; nil when
+	// this node is not a reference Verifier.
+	Reference        txclient.Client
+	ReferenceAddress string
+}
+
+func (t V1VerifyTx) workload() (txclient.Client, string, error) {
+	tx, addr := t.Runtime.WorkloadSubmitter()
+	if tx == nil || addr == "" {
+		return nil, "", builderclient.Retryable(errors.New("workload is not active: no service address to submit as"))
+	}
+	return tx, addr, nil
+}
+
+func outcome(obs txclient.Observation) v1verify.TxOutcome {
+	return v1verify.TxOutcome{Accepted: obs.Accepted && !obs.Rejected, Reason: obs.RejectReason}
+}
+
+func hex32(b []byte) txclient.ProtoBytes32 { return txclient.ProtoBytes32(hex.EncodeToString(b)) }
+
+// SubmitCommit implements v1verify.Tx.
+func (t V1VerifyTx) SubmitCommit(ctx context.Context, c nodewire.VerifyCommitV1, deadline uint64) (v1verify.TxOutcome, error) {
+	tx, addr, err := t.workload()
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	payload, err := txclient.MarshalMessage(txclient.MsgSubmitVerifyCommit, txclient.SubmitVerifyCommitMessage{
+		Commit: txclient.VerifyCommitMessage{SchemaVersion: txclient.ProtoUint32(c.SchemaVersion), ChainID: c.ChainID, TaskID: hex32(c.TaskID),
+			VerifyRound: txclient.ProtoUint32(c.VerifyRound), VerifierOperatorAddress: c.VerifierOperatorAddress,
+			ServiceAuthorizationNonce: txclient.ProtoUint64(c.ServiceAuthorizationNonce), CommitHash: hex32(c.CommitHash),
+			ExpiryHeight: txclient.ProtoUint64(c.ExpiryHeight), ServiceSignature: txclient.ProtoBytes(hex.EncodeToString(c.ServiceSignature))},
+		SubmitterAddress: addr,
+	})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(c.TaskID), Kind: txclient.MsgSubmitVerifyCommit, Payload: payload,
+		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash)})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	return outcome(obs), nil
+}
+
+func summaryMessage(m nodewire.MetricSummaryV1) txclient.MetricSummaryMessage {
+	out := txclient.MetricSummaryMessage{FiniteCount: txclient.ProtoUint32(m.FiniteCount), MissingComparedCount: txclient.ProtoUint32(m.MissingComparedCount),
+		MeanAbsLogprobDiffFP1e6: txclient.ProtoUint32(m.MeanAbsLogprobDiffFP1e6), AbsLogprobDiffP95FP1e6: txclient.ProtoUint32(m.AbsLogprobDiffP95FP1e6),
+		AbsLogprobDiffP99FP1e6: txclient.ProtoUint32(m.AbsLogprobDiffP99FP1e6), RankDeltaNonzeroRateFP1e6: txclient.ProtoUint32(m.RankDeltaNonzeroRateFP1e6),
+		ComparedTopkCount: txclient.ProtoUint32(m.ComparedTopkCount), ComparedRankCount: txclient.ProtoUint32(m.ComparedRankCount)}
+	if m.TopkJaccardMeanFP1e6.Present {
+		v := txclient.ProtoUint32(m.TopkJaccardMeanFP1e6.Value)
+		out.TopkJaccardMeanFP1e6 = &v
+	}
+	if m.UnionJSP99FP1e6.Present {
+		v := txclient.ProtoUint32(m.UnionJSP99FP1e6.Value)
+		out.UnionJSP99FP1e6 = &v
+	}
+	return out
+}
+
+// BillingVerdictName is the ProtoJSON name of a billing verdict.
+func BillingVerdictName(v uint32) string {
+	return taskv1.BillingCheckVerdictV1(v).String()
+}
+
+// SubmitResult implements v1verify.Tx.
+func (t V1VerifyTx) SubmitResult(ctx context.Context, r nodewire.ResultReceiptV3, deadline uint64) (v1verify.TxOutcome, error) {
+	tx, addr, err := t.workload()
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	msg := txclient.ResultReceiptMessage{SchemaVersion: txclient.ProtoUint32(r.SchemaVersion), ChainID: r.ChainID, TaskID: hex32(r.TaskID),
+		VerifyRound: txclient.ProtoUint32(r.VerifyRound), VerifierOperatorAddress: r.VerifierOperatorAddress,
+		ServiceAuthorizationNonce: txclient.ProtoUint64(r.ServiceAuthorizationNonce), GenerationParamsDigest: hex32(r.GenerationParamsDigest),
+		MetricRoot: hex32(r.MetricRoot), MetricSummary: summaryMessage(r.MetricSummary), AggregateProofHash: hex32(r.AggregateProofHash),
+		VerifierEvidenceBundleHash: hex32(r.VerifierEvidenceBundleHash), VerifierEvidenceManifestSizeBytes: txclient.ProtoUint64(r.VerifierEvidenceManifestSizeBytes),
+		Salt: hex32(r.Salt), ExpiryHeight: txclient.ProtoUint64(r.ExpiryHeight), ServiceSignature: txclient.ProtoBytes(hex.EncodeToString(r.ServiceSignature)),
+		VerifierValueRoot: hex32(r.VerifierValueRoot), MetricLeafCount: txclient.ProtoUint32(r.MetricLeafCount),
+		VerifierEvidenceKeyCommitment: hex32(r.VerifierEvidenceKeyCommitment),
+		BillingCheckVerdict:           BillingVerdictName(r.BillingCheckVerdict), VerifiedBillingUnits: txclient.ProtoUint64(r.VerifiedBillingUnits)}
+	if len(r.V1PrimaryMetrics) > 0 || r.V1IsolatedPositionBreach {
+		pv := &txclient.ProofVerdictResultMessage{IsolatedPositionBreach: r.V1IsolatedPositionBreach}
+		for _, v := range r.V1PrimaryMetrics {
+			pv.PrimaryMetricsFP1e6 = append(pv.PrimaryMetricsFP1e6, txclient.ProtoUint32(v))
+		}
+		msg.ProofVerdict = pv
+	}
+	payload, err := txclient.MarshalMessage(txclient.MsgSubmitVerifyResult, txclient.SubmitVerifyResultMessage{Receipt: msg, SubmitterAddress: addr})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(r.TaskID), Kind: txclient.MsgSubmitVerifyResult, Payload: payload,
+		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	return outcome(obs), nil
+}
+
+// SubmitReport implements v1verify.Tx: a V1 MsgReportDataUnavailable (round 1,
+// no bitmap, evidence_kind UNSPECIFIED, a reason) under the service address.
+func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason uint32, deadline uint64) (v1verify.TxOutcome, error) {
+	tx, addr, err := t.workload()
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	name := txclient.DataUnavailableReasonBuilderUnavailable
+	if reason == v1verify.ReasonWorkerEvidenceInvalid {
+		name = txclient.DataUnavailableReasonWorkerEvidenceInvalid
+	}
+	payload, err := txclient.MarshalMessage(txclient.MsgReportDataUnavailable, txclient.ReportDataUnavailableMessage{
+		TaskID: hex32(taskID[:]), VerifyRound: 1, SubmitterAddress: addr, EvidenceKind: txclient.EvidenceKindUnspecified, Reason: name})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgReportDataUnavailable, Payload: payload,
+		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	return outcome(obs), nil
+}
+
+// SubmitReferenceVerdict implements v1verify.Tx.
+func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64) (v1verify.TxOutcome, error) {
+	if t.Reference == nil || t.ReferenceAddress == "" {
+		return v1verify.TxOutcome{}, fmt.Errorf("this node has no reference operator key: it cannot submit a reference verdict")
+	}
+	m := proto.Clone(msg).(*taskv1.MsgSubmitReferenceVerdict)
+	m.ReferenceOperator = t.ReferenceAddress
+	payload, err := txclient.MarshalDispatchMessage(txclient.MsgSubmitReferenceVerdict, m)
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
+		Payload: payload, DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
+	if err != nil {
+		return v1verify.TxOutcome{}, err
+	}
+	return outcome(obs), nil
+}
+
+// OperatorTxClient builds a transaction client that signs with keyRef of
+// signingClient as address (the reference Verifier's operator key).
+func (r *Runtime) OperatorTxClient(signingClient txclient.CosmosSigningClient, keyRef, address string) (txclient.Client, error) {
+	if r == nil || r.operatorBroadcaster == nil {
+		return nil, fmt.Errorf("this node cannot broadcast transactions (tx.enabled and a Keeper client are required)")
+	}
+	s := txclient.NewCosmosSigner(txclient.CosmosSignerConfig{Client: signingClient, KeyRef: keyRef, SignerAddress: address})
+	return r.operatorBroadcaster(s, address), nil
+}
+
+// SetV1VerifyObserver registers the V1 Verifier path's event handler.
+func (r *Runtime) SetV1VerifyObserver(fn func(context.Context, chainclient.KeeperEvent) error) {
+	if r == nil || r.v1VerifyObserver == nil || fn == nil {
+		return
+	}
+	r.v1VerifyObserver.fn.Store(&fn)
+}
+
+// V1VerifyRoleAllowed decides whether this node may run the V1 Verifier
+// path: the chain locks the operator to the Verifier role, or the node is a
+// configured reference Verifier. A Worker-locked or unlocked node never
+// starts it (plan 包 C: no V1 verifier goroutine on a Worker node).
+func V1VerifyRoleAllowed(ctx context.Context, keeper V1VerifyKeeper, operator string, reference bool) (bool, string, error) {
+	role, err := keeper.ServiceRoleLock(ctx, operator)
+	if err != nil {
+		return false, "", err
+	}
+	switch {
+	case role == hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_VERIFIER:
+		return true, role.String(), nil
+	case reference && role != hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_WORKER:
+		return true, "reference:" + role.String(), nil
+	}
+	return false, role.String(), nil
+}
+
+// NewV1VerifyFetcher builds the fetcher over this runtime's Builder
+// endpoints and pinned TLS.
+func NewV1VerifyFetcher(rt *Runtime, keeper V1VerifyKeeper, chainID, operator string, transport builderclient.TaskDataTransport, maxBytes uint64) (V1VerifyFetcher, error) {
+	if rt == nil || rt.BuilderEndpoints == nil {
+		return V1VerifyFetcher{}, fmt.Errorf("the V1 Verifier path needs the Builder endpoint resolver")
+	}
+	return V1VerifyFetcher{ChainID: chainID, Operator: operator, Keeper: keeper, Sign: rt.DispatchSigner(),
+		Builders: auditMaterialDownloadDialer{b: auditMaterialBuilders{endpoints: rt.BuilderEndpoints, transport: transport,
+			http: builderclient.NewLoraStoreHTTPClient()}},
+		HTTP: &http.Client{Timeout: 5 * time.Minute}, MaxBytes: maxBytes}, nil
+}

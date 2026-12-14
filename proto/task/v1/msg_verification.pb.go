@@ -876,11 +876,15 @@ func (x *MsgSetInfraOutage) GetSubmitterAddress() string {
 }
 
 // MsgSetInfraOutageResponse reports the clock after the change.
+// manual_outage_expires_height is the aggregate: the latest expiry of every
+// declaration row in force. declarer_expires_height is the signer's own row
+// (zero after a lift): a Task Builder renews its declaration by that one.
 type MsgSetInfraOutageResponse struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
 	ManualOutageExpiresHeight uint64                 `protobuf:"varint,1,opt,name=manual_outage_expires_height,json=manualOutageExpiresHeight,proto3" json:"manual_outage_expires_height,omitempty"`
 	CumulativePausedBlocks    uint64                 `protobuf:"varint,2,opt,name=cumulative_paused_blocks,json=cumulativePausedBlocks,proto3" json:"cumulative_paused_blocks,omitempty"`
 	RetroactiveBlocksAdded    uint64                 `protobuf:"varint,3,opt,name=retroactive_blocks_added,json=retroactiveBlocksAdded,proto3" json:"retroactive_blocks_added,omitempty"`
+	DeclarerExpiresHeight     uint64                 `protobuf:"varint,4,opt,name=declarer_expires_height,json=declarerExpiresHeight,proto3" json:"declarer_expires_height,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -932,6 +936,13 @@ func (x *MsgSetInfraOutageResponse) GetCumulativePausedBlocks() uint64 {
 func (x *MsgSetInfraOutageResponse) GetRetroactiveBlocksAdded() uint64 {
 	if x != nil {
 		return x.RetroactiveBlocksAdded
+	}
+	return 0
+}
+
+func (x *MsgSetInfraOutageResponse) GetDeclarerExpiresHeight() uint64 {
+	if x != nil {
+		return x.DeclarerExpiresHeight
 	}
 	return 0
 }
@@ -1488,6 +1499,22 @@ func (x *MsgSubmitVerifierHandraisesResponse) GetUnionCount() uint32 {
 }
 
 // MsgReportDataUnavailable records one selected Verifier availability report.
+//
+// V1 task (its frozen parameters enable the V1 protocol): the report is about
+// the locked audit material (MaterialLockState). verify_round must be 1, the
+// bitmap empty, evidence_kind UNSPECIFIED and reason BUILDER_UNAVAILABLE or
+// WORKER_EVIDENCE_INVALID. In the panel stage the signer is the current
+// service address of a seat occupant that has not committed, before its
+// commit deadline; in the reference stage the signer is a reference Verifier
+// covering the task's model and environment class (its operator address or
+// its current service address), before the reference deadline. One report
+// per (task, reporter, stage, locked material): repeating an open report (or
+// a WORKER_EVIDENCE_INVALID one) is a NOOP, another reason while one is open
+// is refused, and once a report was ruled on a new one replaces it.
+// BUILDER_UNAVAILABLE waits for
+// MsgResolveMaterialDispute from MaterialLockState.holder_builder;
+// WORKER_EVIDENCE_INVALID in the panel stage hands the task to the reference
+// group at once. The V1 response carries no report_digest.
 type MsgReportDataUnavailable struct {
 	state                        protoimpl.MessageState `protogen:"open.v1"`
 	TaskId                       []byte                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
@@ -2537,7 +2564,10 @@ func (x *MsgSubmitSignedMaterialReceiptResponse) GetStatus() v1.MutationStatusV1
 
 // MsgResolveMaterialDispute is the Task Builder's ruling on a Verifier's
 // report that the locked material is unusable. The chain checks the ruling
-// against the facts it carries and refuses an inconsistent one.
+// against the facts it carries and refuses an inconsistent one. Only
+// MaterialLockState.holder_builder rules, and only on an open
+// BUILDER_UNAVAILABLE report of reporter_verifier made in the task's current
+// stage on the current locked material.
 type MsgResolveMaterialDispute struct {
 	state            protoimpl.MessageState   `protogen:"open.v1"`
 	TaskId           []byte                   `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
@@ -4242,11 +4272,12 @@ const file_task_v1_msg_verification_proto_rawDesc = "" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x126\n" +
 	"\x17retroactive_from_height\x18\x03 \x01(\x04R\x15retroactiveFromHeight\x12.\n" +
 	"\x13max_duration_blocks\x18\x04 \x01(\x04R\x11maxDurationBlocks\x12E\n" +
-	"\x11submitter_address\x18\x05 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\x10submitterAddress:<\x82\xe7\xb0*\x11submitter_address\x8a\xe7\xb0*!trueopen/x/task/MsgSetInfraOutage\"\xd0\x01\n" +
+	"\x11submitter_address\x18\x05 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\x10submitterAddress:<\x82\xe7\xb0*\x11submitter_address\x8a\xe7\xb0*!trueopen/x/task/MsgSetInfraOutage\"\x88\x02\n" +
 	"\x19MsgSetInfraOutageResponse\x12?\n" +
 	"\x1cmanual_outage_expires_height\x18\x01 \x01(\x04R\x19manualOutageExpiresHeight\x128\n" +
 	"\x18cumulative_paused_blocks\x18\x02 \x01(\x04R\x16cumulativePausedBlocks\x128\n" +
-	"\x18retroactive_blocks_added\x18\x03 \x01(\x04R\x16retroactiveBlocksAdded\"\xf7\x01\n" +
+	"\x18retroactive_blocks_added\x18\x03 \x01(\x04R\x16retroactiveBlocksAdded\x126\n" +
+	"\x17declarer_expires_height\x18\x04 \x01(\x04R\x15declarerExpiresHeight\"\xf7\x01\n" +
 	"\x15MsgRetryV1Quarantined\x126\n" +
 	"\tauthority\x18\x01 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\tauthority\x12,\n" +
 	"\x05queue\x18\x02 \x01(\x0e2\x16.task.v1.V1QueueKindV1R\x05queue\x12\x1d\n" +

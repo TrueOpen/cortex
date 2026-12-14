@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -296,6 +297,15 @@ func (r *TaskRunner) verifyTaskBinding(ctx context.Context, message verifierHand
 func (r *TaskRunner) raiseVerifierHand(ctx context.Context, message verifierHandraiseTrigger) error {
 	if message.VerifyRound == 0 {
 		message.VerifyRound = supportedVerifyRound
+	}
+	// A V1 task has no Verifier handraise (the chain refuses it): its panel
+	// is drawn on chain and the V1 Verifier path finds its seats itself
+	// (package C, plan 第 0 节第 6 条). Raising a hand would only spend gas.
+	if v1, ok := r.cfg.TaskReader.(v1ProtocolReader); ok {
+		if enabled, err := v1.TaskV1ProtocolEnabled(ctx, message.TaskID); err == nil && enabled {
+			slog.Debug("V1 task: no Verifier handraise", slog.String("task", message.TaskID))
+			return nil
+		}
 	}
 	r.handraiseMu.Lock()
 	defer r.handraiseMu.Unlock()
@@ -621,4 +631,9 @@ func taskIDHex(taskID []byte) (string, error) {
 		return "", fmt.Errorf("task_id must be 32 bytes, got %d", len(taskID))
 	}
 	return hex.EncodeToString(taskID), nil
+}
+
+// v1ProtocolReader reads whether a task runs under the V1 protocol.
+type v1ProtocolReader interface {
+	TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error)
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/v1verify"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -54,6 +55,11 @@ type ReconcilerOptions struct {
 	// material events (isAuditMaterialEvent) for the audit material plane
 	// (C4). The event is then handled as before.
 	OnAuditMaterialEvent func(context.Context, chainclient.KeeperEvent) error
+	// OnV1VerifyEvent receives the V1 panel, reference and material events
+	// (v1verify.IsEvent) for the V1 Verifier path (package C): the Verifier
+	// learns its seats from the chain itself. The event is then handled as
+	// before.
+	OnV1VerifyEvent func(context.Context, chainclient.KeeperEvent) error
 }
 
 type KeeperTaskReader interface {
@@ -180,6 +186,12 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 		if r.opts.OnAuditMaterialEvent != nil && isAuditMaterialEvent(event.RawType) {
 			if err := r.opts.OnAuditMaterialEvent(ctx, event); err != nil {
 				return nil, fmt.Errorf("audit material event observer: %w", err)
+			}
+		}
+
+		if r.opts.OnV1VerifyEvent != nil && v1verify.IsEvent(event.RawType) {
+			if err := r.opts.OnV1VerifyEvent(ctx, event); err != nil {
+				return nil, fmt.Errorf("V1 verify event observer: %w", err)
 			}
 		}
 

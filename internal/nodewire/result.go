@@ -91,13 +91,30 @@ type ResultReceiptV3 struct {
 	// only there. It is not a preimage field: VerifierValueRoot is its digest
 	// (ProofVerdictResultDigest), and that is signed.
 	ProofVerdict *ProofVerdictResultV1 `json:",omitempty"`
+	// BillingCheckVerdict and VerifiedBillingUnits (wire fields 21, 22) are
+	// set on a V1 panel reveal (schema_version 4) only; the signing digest
+	// frames them after field 18.
+	BillingCheckVerdict  uint32 `json:",omitempty"`
+	VerifiedBillingUnits uint64 `json:",omitempty"`
+	// V1PrimaryMetrics and V1IsolatedPositionBreach travel in proof_verdict
+	// fields 6 and 7 of a V1 panel reveal of a step-sampled profile. They are
+	// not preimage fields: verifier_value_root binds them
+	// (V1PanelValueRoot), and the preimage refuses a receipt whose root does
+	// not.
+	V1PrimaryMetrics         []uint32 `json:",omitempty"`
+	V1IsolatedPositionBreach bool     `json:",omitempty"`
 }
 
 // ResultReceiptSigningPreimage frames the seventeen signed fields in schema
 // order. MetricSummary is one nested field, as in V2.
 func ResultReceiptSigningPreimage(receipt ResultReceiptV3) ([]byte, error) {
-	if receipt.SchemaVersion != ResultReceiptSchemaVersionV3 {
-		return nil, fmt.Errorf("result receipt schema_version must be %d", ResultReceiptSchemaVersionV3)
+	v1Panel := receipt.SchemaVersion == ResultReceiptSchemaVersionV1Panel
+	if receipt.SchemaVersion != ResultReceiptSchemaVersionV3 && !v1Panel {
+		return nil, fmt.Errorf("result receipt schema_version must be %d (or %d for a V1 panel reveal)",
+			ResultReceiptSchemaVersionV3, ResultReceiptSchemaVersionV1Panel)
+	}
+	if !v1Panel && (receipt.BillingCheckVerdict != 0 || receipt.VerifiedBillingUnits != 0 || len(receipt.V1PrimaryMetrics) != 0 || receipt.V1IsolatedPositionBreach) {
+		return nil, fmt.Errorf("the V1 panel fields (billing check, units, step metrics) belong to a schema_version %d receipt only", ResultReceiptSchemaVersionV1Panel)
 	}
 	chainID, err := canonicalUTF8Field("chain_id", receipt.ChainID)
 	if err != nil {
@@ -132,13 +149,28 @@ func ResultReceiptSigningPreimage(receipt ResultReceiptV3) ([]byte, error) {
 	// A proof verdict is signed through verifier_value_root, so a receipt whose
 	// verdict is not the one its root commits to is refused before it is
 	// signed: the signature would cover a verdict other than the one sent.
-	if receipt.ProofVerdict != nil {
+	if receipt.ProofVerdict != nil && !v1Panel {
 		root, err := ProofVerdictResultDigest(chainID, receipt.TaskID, receipt.VerifyRound, receipt.VerifierOperatorAddress, *receipt.ProofVerdict)
 		if err != nil {
 			return nil, err
 		}
 		if !bytes.Equal(root[:], receipt.VerifierValueRoot) {
 			return nil, fmt.Errorf("verifier_value_root is not the digest of the proof verdict the receipt carries")
+		}
+	}
+	if v1Panel {
+		if receipt.ProofVerdict != nil {
+			return nil, fmt.Errorf("a V1 panel reveal carries its step metrics in V1PrimaryMetrics, not an anchor proof verdict")
+		}
+		root, err := V1PanelValueRoot(V1PanelResult{ChainID: chainID, TaskID: receipt.TaskID, VerifyRound: receipt.VerifyRound,
+			VerifierOperatorAddress: receipt.VerifierOperatorAddress, MetricSummary: receipt.MetricSummary,
+			PrimaryMetrics: receipt.V1PrimaryMetrics, IsolatedPositionBreach: receipt.V1IsolatedPositionBreach,
+			BillingCheckVerdict: receipt.BillingCheckVerdict, VerifiedBillingUnits: receipt.VerifiedBillingUnits})
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(root[:], receipt.VerifierValueRoot) {
+			return nil, fmt.Errorf("verifier_value_root is not the V1 panel value root of the result the receipt carries")
 		}
 	}
 	// The count is fixed by the summary, so a receipt that disagrees with its
@@ -148,8 +180,7 @@ func ResultReceiptSigningPreimage(receipt ResultReceiptV3) ([]byte, error) {
 		return nil, fmt.Errorf("metric_leaf_count %d does not equal finite_count + missing_compared_count = %d",
 			receipt.MetricLeafCount, leaves)
 	}
-	return hfields.Preimage(
-		DomainResultV3,
+	fields := []hfields.Field{
 		hfields.Uint32(receipt.SchemaVersion),
 		hfields.String(chainID),
 		hfields.Bytes(receipt.TaskID),
@@ -167,7 +198,13 @@ func ResultReceiptSigningPreimage(receipt ResultReceiptV3) ([]byte, error) {
 		hfields.Bytes(receipt.VerifierValueRoot),
 		hfields.Uint32(receipt.MetricLeafCount),
 		hfields.Bytes(receipt.VerifierEvidenceKeyCommitment),
-	)
+	}
+	// A V1 panel reveal (schema_version 4, C3) frames fields 21 and 22 after
+	// field 18; schema_version 3 frames neither.
+	if v1Panel {
+		fields = append(fields, hfields.Uint32(receipt.BillingCheckVerdict), hfields.Uint64(receipt.VerifiedBillingUnits))
+	}
+	return hfields.Preimage(DomainResultV3, fields...)
 }
 
 // ResultReceiptSigningDigest is the V3 result credential digest.

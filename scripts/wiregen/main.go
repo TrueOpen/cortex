@@ -20,10 +20,14 @@ import (
 // descriptorSHA256 pins the exact bytes the bindings were generated from.
 //
 // It is `buf build` (buf v1.71.0, the version wire's contract workflow pins)
-// of the unified off-chain integration wire, TrueOpen/wire integ/v1-offchain
-// at 27fd59b: feat/v1-C5-probes 0da49fa (C1-C3, C5, D3) merged with the C4
-// materials wire f65cd67 and the C6 wire fab780e (which carries D5). It is not
-// a release; see proto/CHAIN_BINDINGS.md "Off-chain integration descriptor".
+// of TrueOpen/wire feat/v1-PC-verifier at d1216e4: the unified off-chain
+// integration wire integ/v1-offchain 27fd59b (feat/v1-C5-probes 0da49fa with
+// C1-C3, C5, D3, merged with the C4 materials wire f65cd67 and the C6 wire
+// fab780e, which carries D5) merged with the package B chain wire 47f69f8
+// (task/v1/v1_wiring.proto). It is not a release; see proto/CHAIN_BINDINGS.md
+// "Off-chain integration descriptor". The predecessor of this branch,
+// integ/v1-offchain 27fd59b, built to
+// 0743d6f87841ae4e495a4a6c5fc012ee41f1c053dffdad7be794ed3e85d37539.
 //
 // Predecessors built with the same toolchain, which is how a digest change can
 // be told from a builder change: the v0.6.3 release 603bb7e86042 built to
@@ -32,7 +36,7 @@ import (
 // bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398, and the
 // head of TrueOpen/wire#69, be633fcdb038, to
 // 12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18.
-const descriptorSHA256 = "0743d6f87841ae4e495a4a6c5fc012ee41f1c053dffdad7be794ed3e85d37539"
+const descriptorSHA256 = "6b566ddd80a02379d7c1f4cc1e0f2a78ef43f0b01fe696ed629f6cf1c59e6e5b"
 
 // nexusFiles are the nexus/v1 contracts Cortex is a client of: the ingress
 // (connect-go) and the audit material plane (C4, connect-go). Their imports

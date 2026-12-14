@@ -413,7 +413,12 @@ func (r *Runtime) checkModelServiceReadiness(ctx context.Context) diagnostics.De
 		return status
 	}
 	if local, ok := r.Dependencies.Model.(*modelservice.LocalService); ok {
-		if err := bindLocalModels(ctx, r.Dependencies.Keeper, local, configuredModelIDs(r.cfg)); err != nil {
+		ids, err := textModelIDs(ctx, r.Dependencies.Keeper, r.cfg)
+		if err != nil {
+			status.Error = err.Error()
+			return status
+		}
+		if err := bindLocalModels(ctx, r.Dependencies.Keeper, local, ids); err != nil {
 			status.Error = err.Error()
 			return status
 		}

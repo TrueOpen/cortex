@@ -1,0 +1,78 @@
+package chainclient
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+)
+
+// Reads of the V1 Verifier path (off-chain wiring package C). Each is a
+// committed-height ABCI query of the generated type; nothing is cached, since
+// the Verifier decides on what the chain says now.
+
+// V1TaskFacts reads a sampled task's core (accepted input and task hashes,
+// task type, model and profile) and its accepted InferReceipt. ErrNotFound
+// when either is gone.
+func (c *KeeperABCIClient) V1TaskFacts(ctx context.Context, taskID []byte) (*taskv1.TaskCoreState, *taskv1.InferReceiptState, error) {
+	if len(taskID) != 32 {
+		return nil, nil, fmt.Errorf("V1TaskFacts task_id must be 32 bytes")
+	}
+	var task taskv1.QueryTaskResponse
+	if err := c.query(ctx, taskQuery+"Task", 0, &taskv1.QueryTaskRequest{TaskId: bytes.Clone(taskID)}, &task); err != nil {
+		return nil, nil, err
+	}
+	core := task.GetTask().GetActive().GetCore()
+	if core == nil || !bytes.Equal(core.GetTaskId(), taskID) {
+		return nil, nil, fmt.Errorf("%w: the task is compacted or absent", ErrNotFound)
+	}
+	var receipt taskv1.QueryInferReceiptResponse
+	if err := c.query(ctx, taskQuery+"InferReceipt", 0, &taskv1.QueryInferReceiptRequest{TaskId: bytes.Clone(taskID)}, &receipt); err != nil {
+		return nil, nil, err
+	}
+	r := receipt.GetReceipt()
+	if r == nil || !bytes.Equal(r.GetTaskId(), taskID) {
+		return nil, nil, fmt.Errorf("%w: no accepted receipt", ErrNotFound)
+	}
+	return core, r, nil
+}
+
+// TaskBillingAttestation reads the task's public V1 billing check
+// attestation (C6). ErrNotFound when the task has none.
+func (c *KeeperABCIClient) TaskBillingAttestation(ctx context.Context, taskID []byte) (*taskv1.QueryTaskBillingAttestationResponse, error) {
+	if len(taskID) != 32 {
+		return nil, fmt.Errorf("TaskBillingAttestation task_id must be 32 bytes")
+	}
+	var out taskv1.QueryTaskBillingAttestationResponse
+	if err := c.query(ctx, taskQuery+"TaskBillingAttestation", 0, &taskv1.QueryTaskBillingAttestationRequest{TaskId: bytes.Clone(taskID)}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// V1DrawHeightSeed reads the draw seed row of an anchor height.
+func (c *KeeperABCIClient) V1DrawHeightSeed(ctx context.Context, anchorHeight uint64) (*taskv1.DrawHeightSeedState, error) {
+	var out taskv1.QueryV1DrawHeightSeedResponse
+	if err := c.query(ctx, taskQuery+"V1DrawHeightSeed", 0, &taskv1.QueryV1DrawHeightSeedRequest{AnchorHeight: anchorHeight}, &out); err != nil {
+		return nil, err
+	}
+	if out.GetSeed() == nil {
+		return nil, fmt.Errorf("%w: no draw seed at anchor height %d", ErrNotFound, anchorHeight)
+	}
+	return out.GetSeed(), nil
+}
+
+// ServiceRoleLock reads the operator's V1 one-way role (UNSPECIFIED when it
+// never locked one).
+func (c *KeeperABCIClient) ServiceRoleLock(ctx context.Context, operatorAddress string) (hubv1.ServiceRoleLockV1, error) {
+	var out hubv1.QueryServiceBondResponse
+	if err := c.query(ctx, hubQuery+"ServiceBond", 0, &hubv1.QueryServiceBondRequest{OperatorAddress: operatorAddress}, &out); err != nil {
+		return hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_UNSPECIFIED, err
+	}
+	if out.GetBond() == nil {
+		return hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_UNSPECIFIED, fmt.Errorf("%w: no service bond of %s", ErrNotFound, operatorAddress)
+	}
+	return out.GetBond().GetRoleLock(), nil
+}

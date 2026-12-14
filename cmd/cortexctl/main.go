@@ -97,6 +97,8 @@ func newRootCommand(stdout io.Writer) *cobra.Command {
 		newTaskCommand(client, stdout),
 		// onboard runs before cortexd exists, so it takes no admin client.
 		newOnboardCommand(stdout),
+		// operator signs with the operator key itself (V1 Verifier operations).
+		newOperatorCommand(stdout),
 	)
 	return root
 }

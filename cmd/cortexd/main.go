@@ -423,6 +423,16 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	runners = append(runners, auditMaterialRunners(auditMaterial)...)
+	v1Verify, err := newV1Verify(cfg, runtime)
+	if err != nil {
+		cleanupRuntime()
+		stopRuntime()
+		close(runtimeDone)
+		_ = adminServer.Close()
+		_ = server.Shutdown(context.Background())
+		return err
+	}
+	runners = append(runners, v1VerifyRunners(v1Verify)...)
 	runners = append(runners, diffusionRunners(cfg, diffusion)...)
 	if len(runners) > 0 {
 		go func() {

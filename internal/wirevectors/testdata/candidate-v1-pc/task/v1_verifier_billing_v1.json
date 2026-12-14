@@ -1,0 +1,199 @@
+{
+  "audio_duration": [
+    {
+      "miner_duration_ms": 1000,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 100,
+      "within": true,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 1500,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 100,
+      "within": true,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 1501,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 100,
+      "within": false,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 100000,
+      "scanned_duration_ms": 90000,
+      "tolerance_bps": 2000,
+      "within": true,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 108001,
+      "scanned_duration_ms": 90000,
+      "tolerance_bps": 2000,
+      "within": false,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 108000,
+      "scanned_duration_ms": 90000,
+      "tolerance_bps": 2000,
+      "within": true,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 900,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 100,
+      "within": true,
+      "error": false
+    },
+    {
+      "miner_duration_ms": 1000,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 9,
+      "within": false,
+      "error": true
+    },
+    {
+      "miner_duration_ms": 1000,
+      "scanned_duration_ms": 1000,
+      "tolerance_bps": 2001,
+      "within": false,
+      "error": true
+    },
+    {
+      "miner_duration_ms": 18446744073709551615,
+      "scanned_duration_ms": 4611686018427387904,
+      "tolerance_bps": 2000,
+      "within": false,
+      "error": false
+    }
+  ],
+  "billing_check": [
+    {
+      "name": "inconsistent_material_is_mismatch",
+      "billing_anomaly_class": 0,
+      "on_chain_attested_digest_hex": "",
+      "material_self_consistent": false,
+      "recomputed_attested_digest_hex": "",
+      "verdict": 2,
+      "error": false
+    },
+    {
+      "name": "inconsistent_material_beats_rule_uncovered",
+      "billing_anomaly_class": 2,
+      "on_chain_attested_digest_hex": "",
+      "material_self_consistent": false,
+      "recomputed_attested_digest_hex": "",
+      "verdict": 2,
+      "error": false
+    },
+    {
+      "name": "verified_passes",
+      "billing_anomaly_class": 0,
+      "on_chain_attested_digest_hex": "",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "",
+      "verdict": 1,
+      "error": false
+    },
+    {
+      "name": "rule_uncovered_skips_digest",
+      "billing_anomaly_class": 2,
+      "on_chain_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "d921855e42ae1f28d6a612394ac4cf6902fde039bb6714ff3ea34e09a5ee84ce",
+      "verdict": 1,
+      "error": false
+    },
+    {
+      "name": "suspected_equal_passes",
+      "billing_anomaly_class": 1,
+      "on_chain_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "verdict": 1,
+      "error": false
+    },
+    {
+      "name": "suspected_differs_is_clue",
+      "billing_anomaly_class": 1,
+      "on_chain_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "d921855e42ae1f28d6a612394ac4cf6902fde039bb6714ff3ea34e09a5ee84ce",
+      "verdict": 3,
+      "error": false
+    },
+    {
+      "name": "suspected_without_chain_digest_errors",
+      "billing_anomaly_class": 1,
+      "on_chain_attested_digest_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "verdict": 0,
+      "error": true
+    },
+    {
+      "name": "suspected_without_recomputed_errors",
+      "billing_anomaly_class": 1,
+      "on_chain_attested_digest_hex": "0649f282d35bcb0d7688e39055d04af4c9ee54ea8ec0c7758ec63f04844a39a8",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "",
+      "verdict": 0,
+      "error": true
+    },
+    {
+      "name": "unknown_class_errors",
+      "billing_anomaly_class": 9,
+      "on_chain_attested_digest_hex": "",
+      "material_self_consistent": true,
+      "recomputed_attested_digest_hex": "",
+      "verdict": 0,
+      "error": true
+    }
+  ],
+  "input_tokens": [
+    {
+      "miner_reported_input_tokens": 10,
+      "verifier_input_tokens": 10,
+      "within": true
+    },
+    {
+      "miner_reported_input_tokens": 12,
+      "verifier_input_tokens": 10,
+      "within": true
+    },
+    {
+      "miner_reported_input_tokens": 13,
+      "verifier_input_tokens": 10,
+      "within": false
+    },
+    {
+      "miner_reported_input_tokens": 0,
+      "verifier_input_tokens": 5,
+      "within": true
+    },
+    {
+      "miner_reported_input_tokens": 5,
+      "verifier_input_tokens": 0,
+      "within": false
+    },
+    {
+      "miner_reported_input_tokens": 2,
+      "verifier_input_tokens": 0,
+      "within": true
+    },
+    {
+      "miner_reported_input_tokens": 18446744073709551615,
+      "verifier_input_tokens": 18446744073709551613,
+      "within": true
+    }
+  ],
+  "notes": [
+    "verdict: 0 UNSPECIFIED, 1 PASSED, 2 MISMATCH, 3 DIGEST_CLUE_REFER_ARB; anomaly class: 0 none, 1 SUSPECTED_MISMATCH, 2 RULE_UNCOVERED. u64 values above 2^53 are bare JSON numbers: decode exactly."
+  ],
+  "schema": "trueopen-v1-verifier-billing-vectors-v1",
+  "source": "node x/task/types EvaluateV1VerifierBillingCheck, InputTokensWithinV1AuditTolerance, AudioDurationWithinHeaderTolerance (C6)"
+}

@@ -1,0 +1,118 @@
+{
+  "schema": "trueopen.task.v1_panel_result.v1",
+  "notes": [
+    "The value root of a V1 audit panel reveal (C3): verifier_value_root of a schema_version 4 ResultReceiptV3, opened by TRUEOPEN_RESULT_COMMITMENT_V3. metric_summary_hash is the TRUEOPEN_METRIC_SUMMARY_V1 digest of the revealed summary (here an opaque Hash32). primary_metrics is uint32_be(count) followed by uint32_be(value) per step slot; a logprob reveal has count 0. isolated_position_breach is 0 or 1."
+  ],
+  "vectors": [
+    {
+      "name": "logprob_reveal_passed",
+      "domain": "TRUEOPEN_V1_PANEL_RESULT_V1",
+      "framing": "H_FIELDS_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-test-1"
+        },
+        {
+          "name": "task_id",
+          "type": "bytes",
+          "hex": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "verify_round",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "name": "verifier_operator_address",
+          "type": "address",
+          "hex": "2222222222222222222222222222222222222222"
+        },
+        {
+          "name": "metric_summary_hash",
+          "type": "bytes",
+          "hex": "3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        {
+          "name": "primary_metrics",
+          "type": "bytes",
+          "hex": "00000000"
+        },
+        {
+          "name": "isolated_position_breach",
+          "type": "uint32",
+          "value": 0
+        },
+        {
+          "name": "billing_check_verdict",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "name": "verified_billing_units",
+          "type": "uint64",
+          "value": 10
+        }
+      ],
+      "digest_hex": "92842d3902fe726636cb5d33a8f351492a2df46edb6bb15d2390a700a661b68b",
+      "preimage_hex": "000000000000001b545255454f50454e5f56315f50414e454c5f524553554c545f5631000000000000000f747275656f70656e2d746573742d310000000000000020111111111111111111111111111111111111111111111111111111111111111100000000000000040000000100000000000000142222222222222222222222222222222222222222000000000000002033333333333333333333333333333333333333333333333333333333333333330000000000000004000000000000000000000004000000000000000000000004000000010000000000000008000000000000000a",
+      "preimage_size_bytes": 230
+    },
+    {
+      "name": "step_reveal_mismatch_breach",
+      "domain": "TRUEOPEN_V1_PANEL_RESULT_V1",
+      "framing": "H_FIELDS_V1",
+      "fields": [
+        {
+          "name": "chain_id",
+          "type": "string",
+          "utf8": "trueopen-test-1"
+        },
+        {
+          "name": "task_id",
+          "type": "bytes",
+          "hex": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "name": "verify_round",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "name": "verifier_operator_address",
+          "type": "address",
+          "hex": "2222222222222222222222222222222222222222"
+        },
+        {
+          "name": "metric_summary_hash",
+          "type": "bytes",
+          "hex": "3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        {
+          "name": "primary_metrics",
+          "type": "bytes",
+          "hex": "000000020000007800001194"
+        },
+        {
+          "name": "isolated_position_breach",
+          "type": "uint32",
+          "value": 1
+        },
+        {
+          "name": "billing_check_verdict",
+          "type": "uint32",
+          "value": 2
+        },
+        {
+          "name": "verified_billing_units",
+          "type": "uint64",
+          "value": 7
+        }
+      ],
+      "digest_hex": "ec1e41a126b9070c09d9f7bf209b9dd150e96a1b7aa2dc3d5473e20cb2ff3b1e",
+      "preimage_hex": "000000000000001b545255454f50454e5f56315f50414e454c5f524553554c545f5631000000000000000f747275656f70656e2d746573742d31000000000000002011111111111111111111111111111111111111111111111111111111111111110000000000000004000000010000000000000014222222222222222222222222222222222222222200000000000000203333333333333333333333333333333333333333333333333333333333333333000000000000000c00000002000000780000119400000000000000040000000100000000000000040000000200000000000000080000000000000007",
+      "preimage_size_bytes": 238
+    }
+  ]
+}

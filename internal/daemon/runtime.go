@@ -102,6 +102,10 @@ type Runtime struct {
 	signerProofValidUntil time.Time
 	signerProofValid      bool
 	workloadTxFactory     func(string) txclient.Client
+	// operatorBroadcaster builds a transaction client for another signer of
+	// this node's chain (the reference Verifier's operator key, V1 package C);
+	// nil when this node cannot broadcast.
+	operatorBroadcaster func(txclient.Signer, string) txclient.Client
 	txProbe               ReadinessProbe
 	builderDirectory      *builderdirectory.Resolver
 	builderMembers        *builderdirectory.Membership
@@ -160,6 +164,8 @@ type Runtime struct {
 	// to the audit material plane (C4) once it is built; empty, they are
 	// ignored.
 	auditMaterialObserver *auditMaterialObserverSlot
+	// v1VerifyObserver hands the V1 panel events to the V1 Verifier path.
+	v1VerifyObserver *auditMaterialObserverSlot
 }
 
 // ObserveChainProgress records what the last Keeper poll saw. The poller calls
@@ -411,6 +417,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		chainStatus, _ = keeperEvents.(ChainStatusReader)
 	}
 	var workloadTxFactory func(string) txclient.Client
+	var operatorBroadcaster func(txclient.Signer, string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
 		if confirmationReader, ok := keeperClient.(txclient.KeeperConfirmationReader); ok {
 			// The broadcaster reads the chain height before it signs a
@@ -426,6 +433,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 					Confirmer: txclient.NewKeeperConfirmer(confirmationReader),
 				})
 			}
+			operatorBroadcaster = newBroadcaster
 			if signingClient != nil && signingClient.CanSignCosmosTx() {
 				workloadTxFactory = func(serviceAddress string) txclient.Client {
 					serviceSigner := txclient.NewCosmosSigner(txclient.CosmosSignerConfig{Client: signingClient, KeyRef: cfg.LocalIdentity.ServiceKeyRef, SignerAddress: serviceAddress})
@@ -455,6 +463,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	verifyRoundObserver := &verifyRoundObserverSlot{}
 	segmentVRFObserver := &segmentVRFObserverSlot{}
 	auditMaterialObserver := &auditMaterialObserverSlot{}
+	v1VerifyObserver := &auditMaterialObserverSlot{}
 	if cfg.UsesRealDependencies() && deps.Keeper != nil {
 		taskReader, _ := deps.Keeper.(KeeperTaskReader)
 		modelReader, _ := deps.Keeper.(KeeperModelRegistryReader)
@@ -466,6 +475,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// V1 audit sampling and material events (C4); a no-op until the
 			// audit material plane registers (audit_material.enabled).
 			OnAuditMaterialEvent: auditMaterialObserver.observe,
+			// V1 panel events (package C); a no-op until the V1 Verifier
+			// path registers (v1_verify.enabled on a Verifier node).
+			OnV1VerifyEvent: v1VerifyObserver.observe,
 			// Quarantined events are skipped so the cursor can advance past
 			// permanent chain history the node cannot parse. Skipping silently
 			// would hide a contract mismatch, so log every one.
@@ -653,6 +665,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		verifyRoundObserver:         verifyRoundObserver,
 		segmentVRFObserver:          segmentVRFObserver,
 		auditMaterialObserver:       auditMaterialObserver,
+		v1VerifyObserver:            v1VerifyObserver,
 		Store:                       db,
 		Dependencies:                deps,
 		KeeperEvents:                keeperEvents,
@@ -670,6 +683,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		signingClient:               signingClient,
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
+		operatorBroadcaster:         operatorBroadcaster,
 		txProbe:                     firstReadinessProbe(opts.TxReadinessProbe, cosmosTxCapableProbe(signingClient, readinessProbeFrom(deps.Tx))),
 		diffusionProbe:              opts.DiffusionProbe,
 		closers:                     runtimeClosers(constructed...),

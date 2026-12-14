@@ -375,6 +375,43 @@ func bindLocalModels(ctx context.Context, keeper KeeperClient, local *modelservi
 	return nil
 }
 
+// textModelIDs is configuredModelIDs without the diffusion (image, video,
+// speech) profiles: those are served by the diffusion service, and the local
+// text engine never serves their repository, so binding them would keep a node
+// that runs both a text engine and a diffusion profile unready forever. The
+// chain's profile decides which is which; without a profile reader every id is
+// kept, as before.
+func textModelIDs(ctx context.Context, keeper any, cfg config.Config) ([]string, error) {
+	profiles, err := cfg.LocalIdentity.ModelProfiles()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := keeper.(diffusionProfileReader)
+	if !ok {
+		return configuredModelIDs(cfg), nil
+	}
+	seen := make(map[string]bool, len(profiles))
+	diffusion := make(map[string]bool, len(profiles))
+	for _, profile := range profiles {
+		current, err := reader.CurrentModelProfile(ctx, profile.ModelID, fmt.Sprintf("%d", profile.ProfileVersion))
+		if err != nil {
+			return nil, fmt.Errorf("query Keeper model profile %s@%d: %w", profile.ModelID, profile.ProfileVersion, err)
+		}
+		if current.Profile.IsDiffusion() {
+			diffusion[profile.ModelID] = true
+		}
+	}
+	ids := make([]string, 0, len(profiles))
+	for _, profile := range profiles {
+		if seen[profile.ModelID] || diffusion[profile.ModelID] {
+			continue
+		}
+		seen[profile.ModelID] = true
+		ids = append(ids, profile.ModelID)
+	}
+	return ids, nil
+}
+
 func configuredModelIDs(cfg config.Config) []string {
 	profiles, err := cfg.LocalIdentity.ModelProfiles()
 	if err != nil {

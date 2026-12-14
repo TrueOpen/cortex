@@ -67,6 +67,7 @@ type Config struct {
 	Diffusion         DiffusionConfig         `yaml:"diffusion"`
 	ADR0047           ADR0047Config           `yaml:"adr0047"`
 	AuditMaterial     AuditMaterialConfig     `yaml:"audit_material"`
+	V1Verify          V1VerifyConfig          `yaml:"v1_verify"`
 }
 
 // ADR0047Config groups the ADR-0047 v4.0 streaming evidence ring, dual host KV mirror,
@@ -1866,6 +1867,9 @@ func (c *Config) Validate() error {
 		problems = append(problems, err.Error())
 	}
 	if err := c.AuditMaterial.Validate(c.Tx.Enabled); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.V1Verify.Validate(c.Tx.Enabled); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {

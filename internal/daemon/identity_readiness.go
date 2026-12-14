@@ -196,7 +196,7 @@ func checkKeeperModelReadinessForRole(ctx context.Context, identity config.Local
 		if role != roleAuditOnly && !capability.InferenceCapability {
 			return fmt.Errorf("Keeper model capability does not enable WORKER inference for %s@%s", profile.ModelID, profileVersion)
 		}
-		if role == roleWorkerVerifier && !capability.VerificationCapability {
+		if role == roleWorkerVerifier && !capability.VerificationCapability && !isDiffusionProfile(ctx, reader, profile.ModelID, profileVersion) {
 			return fmt.Errorf("Keeper model capability does not enable VERIFIER verification for %s@%s", profile.ModelID, profileVersion)
 		}
 		support, err := reader.ModelSupport(ctx, operator, profile.ModelID)
@@ -214,4 +214,17 @@ func checkKeeperModelReadinessForRole(ctx context.Context, identity config.Local
 		}
 	}
 	return nil
+}
+
+// isDiffusionProfile reports whether the chain names the profile a diffusion
+// profile: on a node that also runs a text engine, such a profile is served
+// for inference only (the step checker of the audit is its Verifier side), so
+// the Verifier capability is not asked of it. false when it cannot be read.
+func isDiffusionProfile(ctx context.Context, reader KeeperIdentityReader, modelID, profileVersion string) bool {
+	profiles, ok := reader.(diffusionProfileReader)
+	if !ok {
+		return false
+	}
+	current, err := profiles.CurrentModelProfile(ctx, modelID, profileVersion)
+	return err == nil && current.Profile.IsDiffusion()
 }
