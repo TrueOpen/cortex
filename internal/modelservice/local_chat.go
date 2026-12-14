@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -305,6 +306,17 @@ func (s *LocalService) inferGenerate(ctx context.Context, req InferRequest) (Inf
 	if err := budgetCtxErr(ctx); err != nil && !chatBudgetStopped(&chatResp) {
 		return InferResponse{}, err
 	}
+	if vocab != nil && len(chatResp.Choices) > 0 {
+		ids := chatResp.Choices[0].TokenIDs
+		if !vocab.Covers(ids[:profile.OutputDecoding.CommittedTokenCount(ids)]) {
+			// decodeTokensFromLogprobs builds this whole output from the
+			// engine's per-token bytes; counted and said here, where the
+			// profile is known.
+			s.vocabUnknownIDFallbacks.Add(1)
+			slog.Default().Warn("a committed token id is not in the profile tokenizer's vocabulary; this output is built from the engine's per-token bytes",
+				"model_id", profile.ModelID, "profile_version", profile.ProfileVersion, "task_id", req.TaskID)
+		}
+	}
 	projected, err := projectChatToCompletion(chatResp, profile.OutputDecoding, vocab)
 	if err != nil {
 		return InferResponse{}, err
@@ -537,7 +549,11 @@ func projectChatToCompletion(chatResp chatCompletionResponse, decoding modelmani
 // inside a character. Without one they are the engine's
 // logprobs.content[i].bytes, which vLLM renders per token and which therefore
 // lose or mangle a character split across tokens; that fallback is kept only
-// for profiles whose tokenizer this node does not have.
+// for profiles whose tokenizer this node does not have, and for an output
+// with a committed id the vocabulary does not define: such an output is
+// built from the per-token bytes whole (never the vocabulary for some ids and
+// the engine for others, and never an unknown id as nothing), since the
+// engine evidently decodes a token the vocabulary does not know.
 //
 // It also verifies that content[i]'s token id equals tokenIDs[i] (under
 // return_tokens_as_token_ids=true content[i].Token is the "token_id:X" form),
@@ -568,6 +584,9 @@ func decodeTokensFromLogprobs(tokenIDs []int, lp *chatRespLogprobs, decoding mod
 	// the middle -- it must not go unnoticed merely because its bytes are about
 	// to be dropped.
 	committed := decoding.CommittedTokenCount(tokenIDs)
+	if vocab != nil && !vocab.Covers(tokenIDs[:committed]) {
+		vocab = nil
+	}
 	var buf []byte
 	for i, e := range lp.Content {
 		if id, err := tokenIDFromKey(e.Token); err != nil || int64(id) != int64(tokenIDs[i]) {
@@ -902,6 +921,17 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 // character is still incomplete, or after a complete or already-broken
 // sequence), and finish folds what is left, an incomplete last character
 // included, into the U+FFFD the decode ends with.
+//
+// A committed id the vocabulary does not define makes the whole output the
+// engine's per-token bytes (decodeTokensFromLogprobs). The stream follows:
+// when such an id is released, what has been delivered so far must be a
+// prefix of the per-token bytes of everything released, and the stream goes
+// on from there with per-token bytes (fallback). Where the two renderings
+// already differ in delivered text -- a character split across tokens before
+// the unknown id, which per-token bytes mangle -- no delivered byte can be
+// taken back: the stream stops delivering, the output does not reassemble
+// from its frames and the task fails, as the per-token output's own decode
+// corroboration would have failed it.
 type committedTextStream struct {
 	decoding modelmanifest.OutputDecoding
 	vocab    *TokenVocabulary
@@ -910,14 +940,27 @@ type committedTextStream struct {
 	heldID   int
 	holding  bool
 	pending  []byte // released bytes not yet delivered
-	broken   bool   // a token id disagreed with its logprobs entry
+	// broken stops delivery: a token id disagreed with its logprobs entry,
+	// or an unknown id came after delivered text the per-token bytes do not
+	// continue.
+	broken bool
+	// With a vocabulary and until fallback: heldEngine is the held token's
+	// per-token bytes, engine the per-token bytes of every released token,
+	// delivered every delivered byte.
+	heldEngine []byte
+	engine     []byte
+	delivered  []byte
+	fallback   bool
 }
+
+// byVocabulary reports whether bytes are taken from the vocabulary.
+func (c *committedTextStream) byVocabulary() bool { return c.vocab != nil && !c.fallback }
 
 // render is how released bytes are delivered: folded like the vocabulary
 // decode when there is a vocabulary, as-is otherwise (the engine's per-token
 // bytes are already UTF-8 text).
 func (c *committedTextStream) render(b []byte) string {
-	if c.vocab != nil {
+	if c.byVocabulary() {
 		return string(CanonicalUTF8(b))
 	}
 	return string(b)
@@ -937,19 +980,27 @@ func (c *committedTextStream) push(tokenIDs []int, lp *chatRespLogprobs) string 
 			return ""
 		}
 		c.release()
+		if c.broken {
+			return ""
+		}
 		c.held = c.held[:0]
-		if c.vocab != nil {
+		c.heldEngine = c.heldEngine[:0]
+		for _, v := range entry.Bytes {
+			c.heldEngine = append(c.heldEngine, byte(v))
+		}
+		if c.byVocabulary() {
 			c.held = append(c.held, c.vocab.Bytes(tokenIDs[c.next])...)
 		} else {
-			for _, v := range entry.Bytes {
-				c.held = append(c.held, byte(v))
-			}
+			c.held = append(c.held, c.heldEngine...)
 		}
 		c.heldID, c.holding = tokenIDs[c.next], true
 	}
 	cut := lastCompleteUTF8Boundary(c.pending)
 	delta := c.render(c.pending[:cut])
 	c.pending = c.pending[:copy(c.pending, c.pending[cut:])]
+	if c.byVocabulary() {
+		c.delivered = append(c.delivered, delta...)
+	}
 	return delta
 }
 
@@ -962,6 +1013,9 @@ func (c *committedTextStream) finish() string {
 	}
 	if c.holding && !c.decoding.IsEOS(c.heldID) {
 		c.release()
+		if c.broken {
+			return ""
+		}
 	}
 	c.holding = false
 	rest := c.render(c.pending)
@@ -969,11 +1023,30 @@ func (c *committedTextStream) finish() string {
 	return rest
 }
 
+// release moves the held token, now known to be committed, to pending.
 func (c *committedTextStream) release() {
-	if c.holding {
-		c.pending = append(c.pending, c.held...)
-		c.holding = false
+	if !c.holding {
+		return
 	}
+	c.holding = false
+	if !c.byVocabulary() {
+		c.pending = append(c.pending, c.held...)
+		return
+	}
+	c.engine = append(c.engine, c.heldEngine...)
+	if c.vocab.Known(c.heldID) {
+		c.pending = append(c.pending, c.held...)
+		return
+	}
+	// The whole output is now the per-token bytes. Go on from what has been
+	// delivered if it is their prefix; otherwise stop (see the type).
+	if !bytes.HasPrefix(c.engine, c.delivered) {
+		c.broken = true
+		return
+	}
+	c.fallback = true
+	c.pending = append(c.pending[:0], c.engine[len(c.delivered):]...)
+	c.engine, c.delivered = nil, nil
 }
 
 // defaultChatRole returns the assistant role for a delta that omitted it (only the

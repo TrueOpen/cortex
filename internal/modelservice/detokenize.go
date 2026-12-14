@@ -183,9 +183,16 @@ func (s *LocalService) DetokenizeCommitted(ctx context.Context, modelID, profile
 // with cleanup off, and they are not guaranteed to agree in general. A Worker
 // whose two derivations disagree must not publish: the Verifier now runs this
 // same comparison (internal/verifier) and faults the Worker on a mismatch, so
-// refusing here is what keeps an honest Worker out of that fault. Both run
-// CommittedOutputMatchesDecode, which treats a generation cut inside a
-// character the same whether its tail was committed as U+FFFD or withheld.
+// refusing here is what keeps an honest Worker out of that fault.
+//
+// Which comparison it runs is a rollout switch (SetRelaxedTailSelfCheck,
+// model_management.relaxed_tail_selfcheck). Off -- the default -- it is
+// CommittedOutputEqualsDecode, the byte equality every Verifier ran before
+// D5: a Worker must not publish what a not-yet-upgraded Verifier on its
+// panel would fault. On, it is CommittedOutputMatchesDecode, which also
+// accepts a generation cut inside a character whether its tail was committed
+// as U+FFFD or withheld; every current Verifier accepts that rule, so it is
+// turned on once all Verifiers run it.
 //
 // It costs one extra round trip per generation (plus one calibration round
 // trip per served model per process). That is the price of not committing
@@ -214,7 +221,10 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 	if err != nil {
 		return err
 	}
-	if CommittedOutputMatchesDecode(decoded, canonical) {
+	s.mu.RLock()
+	relaxed := s.relaxedTailSelfCheck
+	s.mu.RUnlock()
+	if relaxed && CommittedOutputMatchesDecode(decoded, canonical) || !relaxed && CommittedOutputEqualsDecode(decoded, canonical) {
 		return nil
 	}
 	// Both renderings are quoted. The difference is usually whitespace, and an
@@ -225,8 +235,10 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 		canonical, len(canonical), decoded, len(decoded), len(committed))
 }
 
-// CommittedOutputMatchesDecode is the decode check both the Worker's
-// corroboration and the Verifier run: output is the decode of the committed
+// CommittedOutputMatchesDecode is the decode check the Verifier runs, and the
+// Worker's own corroboration when relaxed_tail_selfcheck is on (until then
+// the Worker runs the stricter CommittedOutputEqualsDecode, which every
+// output it accepts also passes here): output is the decode of the committed
 // token ids when the two are byte-equal after folding ill-formed UTF-8
 // (CanonicalUTF8) and normalizing the truncation tail by the network's
 // canonical rule (dispatch.NormalizeCanonicalUTF8Tail: a trailing U+FFFD or
@@ -241,6 +253,31 @@ func CommittedOutputMatchesDecode(decoded, output []byte) bool {
 	return bytes.Equal(
 		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(decoded)),
 		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(output)))
+}
+
+// CommittedOutputEqualsDecode is the decode check every Verifier ran before
+// D5, and the one this node's own corroboration runs while
+// relaxed_tail_selfcheck is off: the engine's decode of the committed ids
+// byte-equal to the output with ill-formed UTF-8 folded to U+FFFD
+// (CanonicalUTF8). A generation cut inside a character passes it only when
+// the output carries the same U+FFFD the decode ends with -- an output built
+// from the profile's vocabulary does; one built from the engine's per-token
+// bytes, or the completions path's text, withholds the partial character
+// and fails it.
+func CommittedOutputEqualsDecode(decoded, output []byte) bool {
+	return bytes.Equal(decoded, CanonicalUTF8(output))
+}
+
+// SetRelaxedTailSelfCheck selects the comparison corroborateOutputDecodes
+// runs: CommittedOutputMatchesDecode when on, CommittedOutputEqualsDecode
+// (the default) when off. Turn it on only once every Verifier runs
+// CommittedOutputMatchesDecode: a Verifier that still requires equality
+// faults the Worker (WORKER_EVIDENCE_FAULT) for an output this rule lets
+// through.
+func (s *LocalService) SetRelaxedTailSelfCheck(enabled bool) {
+	s.mu.Lock()
+	s.relaxedTailSelfCheck = enabled
+	s.mu.Unlock()
 }
 
 // SetDetokenizeCorroboration turns corroborateOutputDecodes on for every

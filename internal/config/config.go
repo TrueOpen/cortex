@@ -839,7 +839,11 @@ type ModelManifestConfig struct {
 	// bytes that hash to the manifest's digest, and builds committed outputs
 	// from its vocabulary. Empty means $HF_HUB_CACHE, else $HF_HOME/hub, else
 	// ~/.cache/huggingface/hub. A copy placed in cache_dir as
-	// <sha256 hex>.tokenizer.json is read first.
+	// <sha256 hex>.tokenizer.json is read first. Set it whenever cortexd and
+	// vLLM run as different users or in different containers: the defaults
+	// then point at cortexd's own home, the profile serves without its
+	// vocabulary, and the readiness snapshot reports its tokenizer as
+	// missing.
 	HFHubCache string `yaml:"hf_hub_cache"`
 }
 
@@ -928,6 +932,23 @@ type ModelManagementConfig struct {
 	// sampled order generated with any other. On, the engine must declare
 	// the rule or the Profile is not offered.
 	AnchorSeedRule string `yaml:"anchor_seed_rule"`
+	// RelaxedTailSelfCheck selects the comparison a Worker runs between its
+	// committed output and the engine's /detokenize of the committed ids
+	// before it publishes. Off (the default) it is the byte equality every
+	// Verifier required before D5, so no Verifier, upgraded or not, can
+	// fault what the Worker publishes. On it also accepts a generation cut
+	// inside a character whose partial last character was withheld rather
+	// than committed as U+FFFD -- the D5 truncation-tail rule Verifiers now
+	// apply. A Verifier still on the old rule faults such an output
+	// (WORKER_EVIDENCE_FAULT), so turn this on only after every Verifier has
+	// been upgraded. Off costs: such an honest generation is refused by the
+	// Worker itself (the task fails, nothing is published), which happens
+	// only when the output was not built from the profile's tokenizer
+	// vocabulary -- the raw-text path, or a chat output on a profile whose
+	// tokenizer is not loaded -- and the generation stopped at
+	// max_output_tokens or max_output_duration inside a multi-byte
+	// character.
+	RelaxedTailSelfCheck bool `yaml:"relaxed_tail_selfcheck"`
 	// Local operator configuration sanity-check & capability settings for the backing engine (C-S2):
 	// ModelName / BackendModelID / ServedModelWeights feed ValidateLocalModelAliasConfigSanityCheck
 	// (catching accidental local YAML mapping of *-FP8 / BF16 / 27B labels to 4-bit or smaller checkpoints),

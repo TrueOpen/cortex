@@ -25,6 +25,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/evidence"
 	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -359,6 +360,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	}
 	registerDispatchHealth(health, runtime)
 	registerDiffusionHealth(health, cfg)
+	registerProfileTokenizerHealth(health, cfg)
 	if err := health.Apply(dependencies.Diagnostics.Dependencies); err != nil {
 		return err
 	}
@@ -499,6 +501,7 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 			p := c.State()
 			state.PanelDuties = &observability.PanelDutiesState{Open: p.Open, Max: p.Max, SkippedHandraises: p.SkippedHandraises}
 		}
+		state.ProfileTokenizers, state.VocabularyUnknownIDFallbacks = profileTokenizerMetrics(rt)
 		if rt.Store != nil && rt.Dispatch != nil {
 			answers, err := layout.DispatchAnswerCounts(ctx, rt.Store)
 			if err != nil {
@@ -520,6 +523,29 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		}
 		return state, nil
 	}
+}
+
+// profileTokenizerMetrics reads the tokenizer vocabulary state of every
+// configured text profile of a local model service.
+func profileTokenizerMetrics(rt *daemon.Runtime) ([]observability.ProfileTokenizerRow, *uint64) {
+	if rt == nil {
+		return nil, nil
+	}
+	local, ok := rt.Dependencies.Model.(*modelservice.LocalService)
+	if !ok || local == nil {
+		return nil, nil
+	}
+	states := make([]string, len(modelservice.TokenizerStates))
+	for i, s := range modelservice.TokenizerStates {
+		states[i] = string(s)
+	}
+	var rows []observability.ProfileTokenizerRow
+	for _, status := range rt.ProfileTokenizerStatuses() {
+		rows = append(rows, observability.ProfileTokenizerRow{ModelID: status.ModelID, ProfileVersion: status.ProfileVersion,
+			State: string(status.State), States: states, LoadSeconds: status.LoadDuration.Seconds()})
+	}
+	fallbacks := local.VocabularyUnknownIDFallbacks()
+	return rows, &fallbacks
 }
 
 func newRuntimeHealth(cfg config.Config) *observability.Health {
@@ -801,6 +827,28 @@ func readinessObserver(health *observability.Health, readinessLog *observability
 		for _, status := range statuses {
 			_ = health.SetDependency(status.Name, status.Ready)
 		}
+		// A profile serving without its tokenizer vocabulary never holds the
+		// node down, so /readyz would not name it; the detail line does.
+		for _, status := range readiness.Tokenizers {
+			detail := ""
+			if !status.Ready {
+				detail = status.Error
+			}
+			_ = health.SetDetail(status.Name, detail)
+		}
+	}
+}
+
+// registerProfileTokenizerHealth adds one non-gating row per configured text
+// profile of a local model service (daemon.ProfileTokenizerDependencyName):
+// cortex_dependency_ready reports it, and /readyz prints why while it is not
+// ready.
+func registerProfileTokenizerHealth(health *observability.Health, cfg config.Config) {
+	if health == nil || !cfg.UsesRealDependencies() {
+		return
+	}
+	for _, ref := range daemon.ConfiguredTextProfiles(cfg) {
+		health.RegisterDependency(daemon.ProfileTokenizerDependencyName(ref.ModelID, ref.ProfileVersion), false)
 	}
 }
 

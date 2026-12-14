@@ -145,6 +145,7 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 	if r.Dispatch != nil {
 		readiness.Streams = r.Dispatch.Statuses()
 	}
+	readiness.Tokenizers = r.ProfileTokenizerRows()
 	identityReader, identityOK := r.Dependencies.Keeper.(KeeperIdentityReader)
 	if !identityOK {
 		readiness.Identity.Error = "Keeper identity query client is required"
@@ -376,6 +377,9 @@ func (r *Runtime) publishReadiness(readiness WorkloadReadiness) {
 	for _, s := range readiness.Streams {
 		setDiagnosticDependencyStatus(&report, s)
 	}
+	for _, s := range readiness.Tokenizers {
+		setDiagnosticDependencyStatus(&report, s)
+	}
 	r.diagnostics = report
 	r.diagnosticsMu.Unlock()
 }
@@ -417,6 +421,11 @@ func (r *Runtime) checkModelServiceReadiness(ctx context.Context) diagnostics.De
 			status.Error = err.Error()
 			return status
 		}
+		// The served models are bound, so each configured text profile can be
+		// resolved and its tokenizer vocabulary loaded -- in the background,
+		// so the first order on a profile does not pay for it, and without
+		// waiting here. Once loaded (or backing off a failure) this is free.
+		local.PreloadProfileTokenizers(ctx, ConfiguredTextProfiles(r.cfg))
 	}
 	if err := probeModelClientHealth(ctx, r.cfg, r.Dependencies.Model); err != nil {
 		status.Error = err.Error()
@@ -566,4 +575,47 @@ func sanitizeModelServiceHealthResponseError(err *modelservice.ServiceError) str
 		return code + " retryable"
 	}
 	return code
+}
+
+// ProfileTokenizerStatuses reports the tokenizer vocabulary of every
+// configured text profile of a local model service; nil otherwise.
+func (r *Runtime) ProfileTokenizerStatuses() []modelservice.ProfileTokenizerStatus {
+	if r == nil {
+		return nil
+	}
+	local, ok := r.Dependencies.Model.(*modelservice.LocalService)
+	if !ok || local == nil {
+		return nil
+	}
+	refs := ConfiguredTextProfiles(r.cfg)
+	if len(refs) == 0 {
+		return nil
+	}
+	return local.ProfileTokenizerStatuses(refs)
+}
+
+// ProfileTokenizerRows are ProfileTokenizerStatuses as readiness rows
+// (ProfileTokenizerDependencyName): Optional, since a profile without its
+// vocabulary still serves, ready only while its committed outputs are built
+// from the vocabulary, and otherwise carrying the state and the reason.
+func (r *Runtime) ProfileTokenizerRows() []diagnostics.DependencyStatus {
+	statuses := r.ProfileTokenizerStatuses()
+	rows := make([]diagnostics.DependencyStatus, 0, len(statuses))
+	for _, status := range statuses {
+		row := diagnostics.DependencyStatus{
+			Name:       ProfileTokenizerDependencyName(status.ModelID, status.ProfileVersion),
+			Configured: true,
+			Ready:      status.OK(),
+			Optional:   true,
+		}
+		if !row.Ready {
+			row.Error = string(status.State)
+			if status.Reason != "" {
+				row.Error += ": " + status.Reason
+			}
+			row.Error += "; committed outputs on this profile are built from the engine's per-token bytes"
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }

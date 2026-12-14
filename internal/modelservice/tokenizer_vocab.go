@@ -2,16 +2,11 @@ package modelservice
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
-	"time"
-
-	"github.com/TrueOpen/cortex/internal/chainclient"
 )
 
 // The committed output is decode(T minus one trailing EOS) under the profile's
@@ -29,12 +24,28 @@ import (
 // decode contributes.
 type TokenVocabulary struct {
 	// pieces[id] is nil for an id the tokenizer has no token for; HF decode
-	// skips such ids, so they contribute nothing.
+	// skips such ids, so they contribute nothing. A defined token with no
+	// bytes has a non-nil empty piece.
 	pieces [][]byte
+	// special holds the ids flagged special in tokenizer.json's added_tokens
+	// or in tokenizer_config.json's added_tokens_decoder (the union, as the
+	// network's billing spec loader keeps it). The committed output renders
+	// special tokens literally, so it only records the flag.
+	special map[int]bool
 }
 
 // maxVocabularyTokenID bounds the id space a tokenizer.json may declare.
 const maxVocabularyTokenID = 1 << 22
+
+// ErrUnsupportedTokenizer reports a tokenizer.json whose decode is not the
+// concatenation of its pieces (a decoder or model shape this file does not
+// read). It is a property of the pinned bytes, so it does not change on retry.
+var ErrUnsupportedTokenizer = errors.New("tokenizer is not supported")
+
+// ErrInvalidTokenizer reports a tokenizer.json or tokenizer_config.json that
+// does not parse. The bytes are pinned, so this does not change on retry
+// either.
+var ErrInvalidTokenizer = errors.New("tokenizer file is invalid")
 
 // Bytes returns the bytes id contributes to a decode.
 func (v *TokenVocabulary) Bytes(id int) []byte {
@@ -43,6 +54,28 @@ func (v *TokenVocabulary) Bytes(id int) []byte {
 	}
 	return v.pieces[id]
 }
+
+// Known reports whether the vocabulary defines id.
+func (v *TokenVocabulary) Known(id int) bool {
+	return id >= 0 && id < len(v.pieces) && v.pieces[id] != nil
+}
+
+// Covers reports whether the vocabulary defines every id in ids. An output
+// with an id it does not define is not built from it at all: the caller
+// falls back to the engine's per-token bytes for the whole output, since the
+// engine's own decode (which also reads sources this vocabulary may not, or
+// a newer tokenizer) is what the output is checked against.
+func (v *TokenVocabulary) Covers(ids []int) bool {
+	for _, id := range ids {
+		if !v.Known(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsSpecial reports whether id is flagged special in either tokenizer file.
+func (v *TokenVocabulary) IsSpecial(id int) bool { return v.special[id] }
 
 // Decode is the committed output of ids under this vocabulary: the ids' bytes
 // concatenated, with ill-formed UTF-8 -- a generation cut inside a character,
@@ -57,7 +90,15 @@ func (v *TokenVocabulary) Decode(ids []int) []byte {
 }
 
 // ParseTokenizerVocabulary reads the id -> bytes table of a Hugging Face
-// tokenizer.json. Two decoder shapes are understood:
+// tokenizer.json alone; see ParseTokenizerVocabularyWithConfig.
+func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
+	return ParseTokenizerVocabularyWithConfig(body, nil)
+}
+
+// ParseTokenizerVocabularyWithConfig reads the id -> bytes table of a Hugging
+// Face tokenizer.json, together with the added_tokens_decoder of its
+// tokenizer_config.json when config is non-nil. Two decoder shapes are
+// understood:
 //
 //   - ByteLevel (GPT-2, Qwen, Llama 3): every vocabulary piece is mapped back
 //     through the GPT-2 byte table. A piece with a character outside the
@@ -72,8 +113,19 @@ func (v *TokenVocabulary) Decode(ids []int) []byte {
 // token of a SentencePiece vocabulary also has U+2581 as a space, as its
 // decode does. Any other decoder -- a Strip or Metaspace that rewrites the
 // start of the text, a WordPiece, a model without a token -> id map -- is
-// refused, and the caller keeps its previous way of building the output.
-func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
+// refused (ErrUnsupportedTokenizer), and the caller keeps its previous way of
+// building the output.
+//
+// tokenizer_config.json's added_tokens_decoder is merged in as transformers
+// registers it, and as the network's billing spec loader (wire
+// dispatch.LoadHFTokenizerJSONWithConfig) does: an entry for an id
+// tokenizer.json does not define adds that token with its content; an id
+// tokenizer.json defines keeps tokenizer.json's bytes; an entry flagged
+// special marks its id special either way. Some repositories list added
+// tokens only there (RedHatAI/Qwen3.5-9B-FP8-dynamic's seven audio tokens
+// 248070-248076), and without it the engine decoded them while this
+// vocabulary did not.
+func ParseTokenizerVocabularyWithConfig(body, config []byte) (*TokenVocabulary, error) {
 	var doc struct {
 		Model struct {
 			Type  string          `json:"type"`
@@ -87,7 +139,27 @@ func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
 		} `json:"added_tokens"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("parse tokenizer.json: %w", err)
+		return nil, fmt.Errorf("%w: parse tokenizer.json: %v", ErrInvalidTokenizer, err)
+	}
+	type configToken struct {
+		Content string `json:"content"`
+		Special bool   `json:"special"`
+	}
+	configTokens := map[uint32]configToken{}
+	if config != nil {
+		var cfg struct {
+			AddedTokensDecoder map[string]configToken `json:"added_tokens_decoder"`
+		}
+		if err := json.Unmarshal(config, &cfg); err != nil {
+			return nil, fmt.Errorf("%w: parse tokenizer_config.json: %v", ErrInvalidTokenizer, err)
+		}
+		for key, token := range cfg.AddedTokensDecoder {
+			id, err := strconv.ParseUint(strings.TrimSpace(key), 10, 32)
+			if err != nil || id >= maxVocabularyTokenID {
+				return nil, fmt.Errorf("%w: tokenizer_config.json added_tokens_decoder id %q is not a token id below %d", ErrInvalidTokenizer, key, maxVocabularyTokenID)
+			}
+			configTokens[uint32(id)] = token
+		}
 	}
 	byteLevel, err := tokenizerDecoderKind(doc.Decoder)
 	if err != nil {
@@ -95,7 +167,7 @@ func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
 	}
 	var vocab map[string]uint32
 	if err := json.Unmarshal(doc.Model.Vocab, &vocab); err != nil || len(vocab) == 0 {
-		return nil, fmt.Errorf("tokenizer.json model %q has no token -> id vocab map", doc.Model.Type)
+		return nil, fmt.Errorf("%w: tokenizer.json model %q has no token -> id vocab map", ErrUnsupportedTokenizer, doc.Model.Type)
 	}
 	maxID := uint32(0)
 	for _, id := range vocab {
@@ -104,10 +176,13 @@ func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
 	for _, added := range doc.AddedTokens {
 		maxID = max(maxID, added.ID)
 	}
-	if maxID >= maxVocabularyTokenID {
-		return nil, fmt.Errorf("tokenizer.json declares token id %d, above %d", maxID, maxVocabularyTokenID)
+	for id := range configTokens {
+		maxID = max(maxID, id)
 	}
-	out := &TokenVocabulary{pieces: make([][]byte, int(maxID)+1)}
+	if maxID >= maxVocabularyTokenID {
+		return nil, fmt.Errorf("%w: tokenizer.json declares token id %d, above %d", ErrUnsupportedTokenizer, maxID, maxVocabularyTokenID)
+	}
+	out := &TokenVocabulary{pieces: make([][]byte, int(maxID)+1), special: map[int]bool{}}
 	for piece, id := range vocab {
 		if byteLevel {
 			out.pieces[id] = byteLevelPieceBytes(piece)
@@ -115,12 +190,25 @@ func ParseTokenizerVocabulary(body []byte) (*TokenVocabulary, error) {
 			out.pieces[id] = sentencePiecePieceBytes(piece)
 		}
 	}
-	for _, added := range doc.AddedTokens {
-		content := added.Content
-		if !byteLevel && !added.Special {
+	addedTokenBytes := func(content string, special bool) []byte {
+		if !byteLevel && !special {
 			content = strings.ReplaceAll(content, "▁", " ")
 		}
-		out.pieces[added.ID] = []byte(content)
+		return append([]byte{}, content...)
+	}
+	for _, added := range doc.AddedTokens {
+		out.pieces[added.ID] = addedTokenBytes(added.Content, added.Special)
+		if added.Special {
+			out.special[int(added.ID)] = true
+		}
+	}
+	for id, token := range configTokens {
+		if out.pieces[id] == nil {
+			out.pieces[id] = addedTokenBytes(token.Content, token.Special)
+		}
+		if token.Special {
+			out.special[int(id)] = true
+		}
 	}
 	return out, nil
 }
@@ -138,20 +226,20 @@ func tokenizerDecoderKind(raw json.RawMessage) (bool, error) {
 	}
 	var decoder step
 	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &decoder) != nil {
-		return false, errors.New("tokenizer.json has no decoder")
+		return false, fmt.Errorf("%w: tokenizer.json has no decoder", ErrUnsupportedTokenizer)
 	}
 	if decoder.Type == "ByteLevel" {
 		return true, nil
 	}
 	if decoder.Type != "Sequence" {
-		return false, fmt.Errorf("tokenizer.json decoder %q is not supported", decoder.Type)
+		return false, fmt.Errorf("%w: tokenizer.json decoder %q", ErrUnsupportedTokenizer, decoder.Type)
 	}
 	var steps []step
 	allByteLevel := len(decoder.Decoders) > 0
 	for _, rawStep := range decoder.Decoders {
 		var s step
 		if err := json.Unmarshal(rawStep, &s); err != nil {
-			return false, fmt.Errorf("tokenizer.json decoder sequence: %w", err)
+			return false, fmt.Errorf("%w: tokenizer.json decoder sequence: %v", ErrUnsupportedTokenizer, err)
 		}
 		steps = append(steps, s)
 		allByteLevel = allByteLevel && s.Type == "ByteLevel"
@@ -167,7 +255,7 @@ func tokenizerDecoderKind(raw json.RawMessage) (bool, error) {
 	for i, s := range steps {
 		types[i] = s.Type
 	}
-	return false, fmt.Errorf("tokenizer.json decoder Sequence%v is not supported", types)
+	return false, fmt.Errorf("%w: tokenizer.json decoder Sequence%v", ErrUnsupportedTokenizer, types)
 }
 
 // gpt2ByteDecoder inverts GPT-2's bytes_to_unicode: the printable bytes stand
@@ -206,105 +294,5 @@ func sentencePiecePieceBytes(piece string) []byte {
 			return []byte{byte(v)}
 		}
 	}
-	return []byte(strings.ReplaceAll(piece, "▁", " "))
-}
-
-// TokenizerSource returns the bytes of the tokenizer.json a registered
-// profile's manifest pins, verified against the manifest's digest, or
-// (nil, nil) when the manifest pins none. *modelmanifest.Fetcher implements
-// it.
-type TokenizerSource interface {
-	TokenizerJSON(context.Context, chainclient.CurrentProfileSnapshot) ([]byte, error)
-}
-
-// SetTokenizerSource installs where profile tokenizers come from. Without one
-// every chat output is built from the engine's per-token logprob bytes, the
-// behaviour before vocabularies were read.
-func (s *LocalService) SetTokenizerSource(source TokenizerSource) {
-	s.mu.Lock()
-	s.tokenizerSource = source
-	s.mu.Unlock()
-}
-
-// vocabularyRetry is how long a profile whose tokenizer could not be read or
-// parsed is served without one before the next attempt.
-const vocabularyRetry = time.Minute
-
-type vocabularyEntry struct {
-	vocab   *TokenVocabulary
-	retryAt time.Time
-}
-
-// vocabularyFor returns the vocabulary the committed output of profile is
-// built from, or nil to build it from the engine's per-token bytes as before:
-// on the dev path, without a tokenizer source, when the manifest pins no
-// tokenizer.json, or when it cannot be obtained or parsed. A missing
-// vocabulary never fails the task -- the decode corroboration still judges
-// whatever is built -- and a failure is retried after vocabularyRetry. One
-// load runs at a time (vocabLoadMu) and a lookup never waits for one; a
-// loaded vocabulary is kept for the life of the process, since a
-// manifest_hash never changes what it pins.
-func (s *LocalService) vocabularyFor(ctx context.Context, profile localModelProfile) *TokenVocabulary {
-	if profile.chain == nil {
-		return nil
-	}
-	s.mu.RLock()
-	source := s.tokenizerSource
-	s.mu.RUnlock()
-	if source == nil {
-		return nil
-	}
-	key := profile.chain.ManifestHash.Hex()
-	if vocab, settled := s.cachedVocabulary(key); settled {
-		return vocab
-	}
-	s.vocabLoadMu.Lock()
-	defer s.vocabLoadMu.Unlock()
-	if vocab, settled := s.cachedVocabulary(key); settled {
-		// Another task loaded it, or failed to, while this one waited.
-		return vocab
-	}
-	vocab, err := loadVocabulary(ctx, source, *profile.chain)
-	entry := vocabularyEntry{vocab: vocab}
-	switch {
-	case err != nil:
-		slog.Default().Warn("profile tokenizer unavailable; committed outputs are built from the engine's per-token bytes",
-			"model_id", profile.ModelID, "profile_version", profile.ProfileVersion, "manifest_hash", key, "error", err)
-		entry.retryAt = time.Now().Add(vocabularyRetry)
-	case vocab == nil:
-		// The manifest pins no tokenizer.json: that does not change, but a
-		// later attempt costs only a manifest cache read, so the same retry
-		// applies.
-		entry.retryAt = time.Now().Add(vocabularyRetry)
-	default:
-		slog.Default().Info("profile tokenizer loaded; committed outputs are built from its vocabulary",
-			"model_id", profile.ModelID, "profile_version", profile.ProfileVersion, "manifest_hash", key, "tokens", len(vocab.pieces))
-	}
-	s.vocabMu.Lock()
-	if s.vocabularies == nil {
-		s.vocabularies = make(map[string]vocabularyEntry)
-	}
-	s.vocabularies[key] = entry
-	s.vocabMu.Unlock()
-	return vocab
-}
-
-// cachedVocabulary returns the cached outcome for key and whether it is still
-// settled: a loaded vocabulary always is, a failure until its retryAt.
-func (s *LocalService) cachedVocabulary(key string) (*TokenVocabulary, bool) {
-	s.vocabMu.Lock()
-	defer s.vocabMu.Unlock()
-	entry, ok := s.vocabularies[key]
-	if !ok || entry.vocab == nil && !time.Now().Before(entry.retryAt) {
-		return nil, false
-	}
-	return entry.vocab, true
-}
-
-func loadVocabulary(ctx context.Context, source TokenizerSource, profile chainclient.CurrentProfileSnapshot) (*TokenVocabulary, error) {
-	body, err := source.TokenizerJSON(ctx, profile)
-	if err != nil || body == nil {
-		return nil, err
-	}
-	return ParseTokenizerVocabulary(body)
+	return append([]byte{}, strings.ReplaceAll(piece, "▁", " ")...)
 }

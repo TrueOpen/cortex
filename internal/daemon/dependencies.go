@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -240,6 +241,10 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// comparison would fault: corroborate every committed output against
 		// the engine's own decode of its token ids before publishing.
 		local.SetDetokenizeCorroboration(true)
+		// Which comparison that corroboration runs is a rollout switch: the
+		// pre-D5 byte equality until every Verifier accepts the D5
+		// truncation-tail rule (model_management.relaxed_tail_selfcheck).
+		local.SetRelaxedTailSelfCheck(cfg.ModelManagement.RelaxedTailSelfCheck)
 		deps.Model = local
 	case isFakeModelTransport(cfg):
 		fake, err := modelservice.NewSharedFakeService(cfg.LocalIdentity.ModelServiceID, cfg.TaskExecution.FixtureRoot, configuredModelIDs(cfg)...)
@@ -379,6 +384,40 @@ func bindLocalModels(ctx context.Context, keeper KeeperClient, local *modelservi
 		}
 	}
 	return nil
+}
+
+// DependencyProfileTokenizerPrefix names the readiness rows that report each
+// configured text profile's tokenizer vocabulary (ProfileTokenizerDependencyName).
+// They never gate readiness: a profile without its vocabulary still serves,
+// building outputs from the engine's per-token bytes, and these rows are how
+// that degraded state is seen.
+const DependencyProfileTokenizerPrefix = "profile_tokenizer:"
+
+// ProfileTokenizerDependencyName is the readiness row of one profile's
+// tokenizer vocabulary.
+func ProfileTokenizerDependencyName(modelID, profileVersion string) string {
+	return DependencyProfileTokenizerPrefix + modelID + "@" + profileVersion
+}
+
+// ConfiguredTextProfiles lists the supported_model_profiles a local model
+// service serves on the text path: those whose committed outputs a profile
+// tokenizer builds. It is empty unless model_management.transport is local.
+func ConfiguredTextProfiles(cfg config.Config) []modelservice.ProfileRef {
+	if !isLocalModelTransport(cfg) {
+		return nil
+	}
+	profiles, err := cfg.LocalIdentity.ModelProfiles()
+	if err != nil {
+		return nil
+	}
+	refs := make([]modelservice.ProfileRef, 0, len(profiles))
+	for _, profile := range profiles {
+		if profile.Capability != modelservice.CapabilityLLMTextV1 {
+			continue
+		}
+		refs = append(refs, modelservice.ProfileRef{ModelID: profile.ModelID, ProfileVersion: strconv.FormatUint(uint64(profile.ProfileVersion), 10)})
+	}
+	return refs
 }
 
 func configuredModelIDs(cfg config.Config) []string {

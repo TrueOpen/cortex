@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -72,11 +73,23 @@ type LocalService struct {
 	// for the generated ids instead of from the engine's per-token logprob
 	// bytes; see vocabularyFor.
 	tokenizerSource TokenizerSource
-	// vocabularies caches vocabulary loads by manifest_hash hex under
-	// vocabMu; vocabLoadMu serializes the loads themselves.
-	vocabMu      sync.Mutex
-	vocabLoadMu  sync.Mutex
-	vocabularies map[string]vocabularyEntry
+	// vocabularies holds each manifest_hash's vocabulary load state, and
+	// profileTokenizers what each model_id@profile_version resolved to, both
+	// under vocabMu, which is never held across a load
+	// (tokenizer_load.go).
+	vocabMu           sync.Mutex
+	vocabularies      map[string]*vocabularyEntry
+	profileTokenizers map[string]*profileTokenizer
+	// vocabUnknownIDFallbacks counts outputs built from per-token bytes
+	// because a committed id was missing from a loaded vocabulary.
+	vocabUnknownIDFallbacks atomic.Uint64
+
+	// relaxedTailSelfCheck lets this node's own decode corroboration accept
+	// a committed output that differs from the decode only in a truncation
+	// tail (CommittedOutputMatchesDecode). Off, it requires the byte
+	// equality every Verifier before D5 required; see
+	// SetRelaxedTailSelfCheck.
+	relaxedTailSelfCheck bool
 
 	// inferStreamObserver, when set, receives the per-frame delta of each SSE
 	// chunk during a streaming Infer. It is a best-effort delivery hook (nil by

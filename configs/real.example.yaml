@@ -32,6 +32,17 @@ model_management:
   # Profile is not offered. Unset, such a generation is sampled like any
   # other, with the order's seed.
   # anchor_seed_rule: seed-v2
+  # The check a Worker runs on its own output before publishing it: the
+  # engine's /detokenize of the committed ids against the committed bytes.
+  # false (default): byte equality, the rule every Verifier ran before D5.
+  # An honest generation cut at max_output_tokens / max_output_duration inside
+  # a multi-byte character is then refused by the Worker itself when its
+  # output was not built from the profile tokenizer (raw-text path, or a chat
+  # profile whose tokenizer is not loaded): the task fails, nothing is
+  # published. true: also accept such a withheld partial character, the D5
+  # truncation-tail rule. Turn on only after every Verifier is upgraded; a
+  # Verifier on the old rule faults these outputs (WORKER_EVIDENCE_FAULT).
+  relaxed_tail_selfcheck: false
 node:
   rpc_endpoint: https://rpc.trueopen.example.org
   rest_endpoint: https://api.trueopen.example.org
@@ -151,9 +162,13 @@ model_manifest:
   # https base URLs serving manifests at <mirror>/<manifest_hash hex>.
   mirrors: []
   # Hugging Face hub cache the local vLLM downloaded its models into; the
-  # profile's pinned tokenizer.json is read from it (hash-checked) to build
-  # committed outputs. Empty: $HF_HUB_CACHE, else $HF_HOME/hub, else
-  # ~/.cache/huggingface/hub of the user cortexd runs as.
+  # profile's pinned tokenizer.json (and tokenizer_config.json) is read from
+  # it (hash-checked) to build committed outputs. Empty: $HF_HUB_CACHE, else
+  # $HF_HOME/hub, else ~/.cache/huggingface/hub of the user cortexd runs as.
+  # REQUIRED when cortexd and vLLM run as different users or in different
+  # containers (mount vLLM's hub cache and point this at it); otherwise the
+  # profile tokenizer is reported missing in /readyz, cortexctl diagnostics
+  # and cortex_profile_tokenizer_state.
   hf_hub_cache: ""
 signer:
   uri: http://127.0.0.1:9080

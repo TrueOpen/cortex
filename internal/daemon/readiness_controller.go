@@ -40,6 +40,10 @@ type WorkloadReadiness struct {
 	// Streams are the DispatchStream rows (S9). Reported, never gating
 	// Ready(): the streams run inside the workload (S9 Q4).
 	Streams []diagnostics.DependencyStatus
+	// Tokenizers are the profile tokenizer rows (ProfileTokenizerRows), one
+	// per configured text profile of a local model service. Reported, never
+	// gating Ready(): a profile without its vocabulary still serves.
+	Tokenizers []diagnostics.DependencyStatus
 }
 
 func (r WorkloadReadiness) Ready() bool {
@@ -66,7 +70,8 @@ func (r WorkloadReadiness) DependencyStatuses() []diagnostics.DependencyStatus {
 	if r.DiffusionService.Name != "" {
 		statuses = append(statuses, r.DiffusionService)
 	}
-	return append(statuses, r.Streams...)
+	statuses = append(statuses, r.Streams...)
+	return append(statuses, r.Tokenizers...)
 }
 
 type ReadinessControllerConfig struct {
