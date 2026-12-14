@@ -43,8 +43,9 @@ type GasSimulator interface {
 }
 
 // Sizing the gas of a transaction from its simulation: gas used x 1.3 + 20000, plus the kind's
-// reserve for what the simulation cannot see (unsimulatedGasReserve), never below
-// BroadcasterConfig.GasLimit and never above maxSimulatedGas.
+// reserve for what the simulation cannot see (unsimulatedGasReserve), never above
+// maxSimulatedGas. BroadcasterConfig.GasLimit is the gas of a transaction that cannot be
+// simulated; it no longer floors a simulated one, whose fee is its gas × the chain's price (I3).
 const (
 	simulatedGasMarginNum = 13
 	simulatedGasMarginDen = 10
@@ -151,10 +152,10 @@ type BroadcasterConfig struct {
 	PollAttempts int
 	PollInterval time.Duration
 	GasLimit     uint64
-	// GasPrice, fee_denom per unit of gas (tx.gas_price), makes a transaction pay its gas limit ×
-	// GasPrice rounded up, within its fee cap, so a transaction whose gas was raised to its
-	// simulation still meets the chain's minimum-gas-prices (D9 round-01 #6). Nil or zero: the
-	// fee cap is paid as before.
+	// GasPrice, fee_denom per unit of gas (tx.gas_price), is the least price a transaction pays:
+	// it pays its gas limit × max(GasPrice, the chain's minimum gas price read from the node when
+	// the RPC is a ChainGasPricer) rounded up, within its fee cap (D9 round-01 #6, I3 item 2).
+	// The fee cap is a cap only: at a price of 0 the fee is 0.
 	GasPrice  *big.Rat
 	Signer    Signer
 	RPC       RPC
@@ -290,7 +291,8 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				useRequestedSequence = false
 			}
 		}
-		paid, err := b.feeFor(fee, gasLimit, feeFloor)
+		price := b.gasPrice(ctx, fee.Denom)
+		paid, err := b.feeFor(fee, gasLimit, feeFloor, price)
 		if err != nil {
 			return Observation{}, err
 		}
@@ -313,10 +315,10 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		signed, err := b.cfg.Signer.Sign(ctx, signReq)
 		if err == nil && !gasSized {
 			gasSized = true
-			if sized := b.sizeGas(ctx, req.Kind, signed, gasLimit); sized > gasLimit {
+			if sized := b.sizeGas(ctx, req.Kind, signed, gasLimit); sized != gasLimit {
 				gasLimit, signReq.GasLimit = sized, sized
-				// The fee follows the gas (GasPrice), within the fee cap.
-				if paid, err = b.feeFor(fee, gasLimit, feeFloor); err != nil {
+				// The fee follows the gas (gas × price), within the fee cap.
+				if paid, err = b.feeFor(fee, gasLimit, feeFloor, price); err != nil {
 					return Observation{}, err
 				}
 				signReq.Fee = paid
@@ -403,11 +405,28 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	return lastRejected, nil
 }
 
-// feeFor is the fee a transaction with gasLimit pays: gasLimit × GasPrice rounded up, or the cap
-// when no gas price is set; never below floor, never above the cap.
-func (b *Broadcaster) feeFor(capFee Coin, gasLimit, floor uint64) (Coin, error) {
-	paid := capFee
-	if price := b.cfg.GasPrice; price != nil && price.Sign() > 0 {
+// gasPrice is the price per gas a transaction pays: the larger of tx.gas_price and the chain's
+// minimum gas price (ChainGasPricer); nil when neither is above 0.
+func (b *Broadcaster) gasPrice(ctx context.Context, denom string) *big.Rat {
+	var price *big.Rat
+	if configured := b.cfg.GasPrice; configured != nil && configured.Sign() > 0 {
+		price = configured
+	}
+	if pricer, ok := b.cfg.RPC.(ChainGasPricer); ok {
+		if chain, known := pricer.ChainGasPrice(ctx, denom); known && chain != nil && chain.Sign() > 0 &&
+			(price == nil || chain.Cmp(price) > 0) {
+			price = chain
+		}
+	}
+	return price
+}
+
+// feeFor is the fee a transaction with gasLimit pays: gasLimit × price rounded up, 0 without a
+// price; never below floor (the fee a node asked for), never above the cap. The cap is only a
+// bound: I3 item 2 found every V1 transaction paying it on a chain whose price is 0.
+func (b *Broadcaster) feeFor(capFee Coin, gasLimit, floor uint64, price *big.Rat) (Coin, error) {
+	paid := Coin{Denom: capFee.Denom}
+	if price != nil && price.Sign() > 0 {
 		amount := new(big.Rat).Mul(new(big.Rat).SetUint64(gasLimit), price)
 		q, r := new(big.Int).QuoRem(amount.Num(), amount.Denom(), new(big.Int))
 		if r.Sign() != 0 {
@@ -454,8 +473,9 @@ func (b *Broadcaster) raiseFee(capFee, paid Coin, log string, floor *uint64) boo
 // sizeGas is the gas the signed transaction calls for when the RPC can simulate it: its simulated
 // gas with margin and the kind's reserve. A fixed tx.gas_limit ran Verifier results, panel
 // reveals and reference verdicts out of gas (D9 / PC: 250,000 against 251,394), and a chain
-// state the limit was not chosen for does the same to any kind. current is returned when the RPC
-// cannot simulate, the simulation fails, or it asks for less.
+// state the limit was not chosen for does the same to any kind. current (tx.gas_limit) is
+// returned only when the RPC cannot simulate or the simulation fails: a simulated transaction is
+// signed with its simulated gas even below tx.gas_limit, since its fee is that gas × the price.
 func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, signed []byte, current uint64) uint64 {
 	sim, ok := b.cfg.RPC.(GasSimulator)
 	if !ok {
@@ -468,7 +488,7 @@ func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, signed []byte, cur
 		return current
 	}
 	need := (used+unsimulatedGasReserve(kind))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
-	return max(current, min(need, uint64(maxSimulatedGas)))
+	return min(need, uint64(maxSimulatedGas))
 }
 
 func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (BroadcastResult, error) {

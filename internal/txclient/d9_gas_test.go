@@ -41,7 +41,8 @@ func submitWithSimulation(t *testing.T, kind Kind, used uint64) (*recordingSigne
 
 // D9 / PC: a fixed tx.gas_limit (250,000) ran a panel's last reveal and a Verifier's closing
 // result out of gas. A transaction is now signed with its simulated gas with margin (and, for a
-// kind whose last copy in a block closes a round, the reserve) when that is above the limit.
+// kind whose last copy in a block closes a round, the reserve); since I3 also when that is below
+// the limit, which only applies to a transaction that cannot be simulated.
 func TestBroadcasterSignsWithTheSimulatedGas(t *testing.T) {
 	signer, rpc := submitWithSimulation(t, MsgDeclareModelSupport, 300_000)
 	if rpc.simulated != 1 || len(rpc.broadcasts) != 1 {
@@ -53,8 +54,8 @@ func TestBroadcasterSignsWithTheSimulatedGas(t *testing.T) {
 	}
 
 	signer, _ = submitWithSimulation(t, MsgDeclareModelSupport, 100_000)
-	if got := signer.requests[len(signer.requests)-1].GasLimit; got != 250000 {
-		t.Fatalf("gas with a small simulation = %d, want the configured 250000", got)
+	if got, want := signer.requests[len(signer.requests)-1].GasLimit, uint64(100_000*13/10+20_000); got != want {
+		t.Fatalf("gas with a small simulation = %d, want the simulated %d (not the configured 250000)", got, want)
 	}
 }
 

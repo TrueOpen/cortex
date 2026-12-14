@@ -42,15 +42,16 @@ func TestFeeFollowsTheSimulatedGas(t *testing.T) {
 	}
 }
 
-// Without tx.gas_price the fee cap is paid as before.
-func TestFeeWithoutAGasPriceIsTheCap(t *testing.T) {
+// I3 item 2: without a price (no tx.gas_price, the chain's price unknown) the fee is 0, not the
+// cap; a node that wants more says so and is paid what it asked (next test).
+func TestFeeWithoutAGasPriceIsZeroNotTheCap(t *testing.T) {
 	signer := &recordingSigner{address: "cortex1operator", signedTx: []byte("signed-tx")}
 	rpc := &simulatingRPC{scriptedRPC: &scriptedRPC{account: Account{Address: "cortex1operator", Sequence: 7}}, used: 169_460}
 	if _, err := feeBroadcaster(rpc, signer, "").Submit(context.Background(), feeRequest(t, MsgSubmitVerifyResult, 4000)); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	if got := signer.requests[len(signer.requests)-1].Fee.Amount; got != 4000 {
-		t.Fatalf("fee = %d, want the cap 4000", got)
+	if got := signer.requests[len(signer.requests)-1].Fee.Amount; got != 0 {
+		t.Fatalf("fee = %d, want 0 (the cap 4000 is only a bound)", got)
 	}
 }
 

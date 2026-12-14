@@ -35,6 +35,8 @@ type CosmosHTTPConfig struct {
 type CosmosHTTPClient struct {
 	endpoint string
 	http     *http.Client
+	// gasPrice caches the node's minimum-gas-prices (ChainGasPrice).
+	gasPrice minGasPriceCache
 }
 
 func NewCosmosHTTPClient(cfg CosmosHTTPConfig) *CosmosHTTPClient {
@@ -121,6 +123,18 @@ func (c *CosmosHTTPClient) Simulate(ctx context.Context, txRaw []byte) (uint64, 
 		return 0, fmt.Errorf("Cosmos simulate gas_used: %w", err)
 	}
 	return used, nil
+}
+
+// MinGasPrices implements MinGasPriceReader: the node's minimum-gas-prices (GET
+// /cosmos/base/node/v1beta1/config), e.g. "0.005uusdc"; empty when the node sets none.
+func (c *CosmosHTTPClient) MinGasPrices(ctx context.Context) (string, error) {
+	var response struct {
+		MinimumGasPrice string `json:"minimum_gas_price"`
+	}
+	if err := c.get(ctx, "/cosmos/base/node/v1beta1/config", &response); err != nil {
+		return "", err
+	}
+	return response.MinimumGasPrice, nil
 }
 
 func (c *CosmosHTTPClient) Tx(ctx context.Context, txHash string) (InclusionResult, error) {

@@ -1052,10 +1052,11 @@ type TxConfig struct {
 	MaxAttempts  int    `yaml:"max_attempts"`
 	PollAttempts int    `yaml:"poll_attempts"`
 	GasLimit     uint64 `yaml:"gas_limit"`
-	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"). Set it to at least
-	// the chain's minimum-gas-prices wherever that is above zero: a transaction then pays its
-	// gas limit × gas_price rounded up (within max_fee_amount), so one whose gas was raised to
-	// its simulation is not refused for an insufficient fee. Empty or 0 pays max_fee_amount.
+	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"): the least price a
+	// transaction pays. Every transaction pays its gas limit (its simulated gas with margin) ×
+	// max(gas_price, the node's minimum-gas-prices read from /cosmos/base/node/v1beta1/config),
+	// rounded up; max_fee_amount is only a cap, and at a price of 0 the fee is 0 (I3 item 2).
+	// Empty or 0 follows the node's price alone.
 	GasPrice string `yaml:"gas_price"`
 }
 

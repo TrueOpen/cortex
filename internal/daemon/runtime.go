@@ -426,6 +426,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// transaction with a deadline, so one whose window closed is
 			// dropped instead of broadcast to be refused (txclient/deadline.go).
 			heights, _ := keeperClient.(txclient.HeightReader)
+			// One REST client for every broadcaster of this node: it caches the chain's minimum
+			// gas price, which every transaction's fee is its gas × (I3 item 2).
+			cosmosRPC := txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport})
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
 				// Every submission of this node carries a fee cap: a caller
 				// that sets none gets tx.max_fee_amount (round 1, 问题 14).
@@ -433,7 +436,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 					Heights: heights,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit, GasPrice: cfg.Tx.GasPriceRat(),
-					Signer: txSigner, RPC: txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport}),
+					Signer: txSigner, RPC: cosmosRPC,
 					Confirmer: txclient.NewKeeperConfirmer(confirmationReader),
 				}))
 			}

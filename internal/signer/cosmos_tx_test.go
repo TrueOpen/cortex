@@ -307,9 +307,13 @@ func cosmosTxTestCases(t *testing.T, address string) map[string]CosmosTxRequest 
 	// names and whitespace sign the same binary message.
 	jsonNames := base
 	jsonNames.Messages = []CosmosMessage{{TypeURL: "/hub.v1.MsgBatchConfirmModelSupport", Value: json.RawMessage(`{ "epochIndex": "42", "submitterAddress": "` + address + `" }`)}}
+	// I3 item 2: a chain whose minimum gas price is 0 is paid a fee of 0: no fee coin.
+	zeroFee := base
+	zeroFee.FeeAmount = 0
 	return map[string]CosmosTxRequest{
 		"anchor opening": base, "memo and timeout height": withMemo, "fee granter": granted,
 		"third-party fee payer": otherPayer, "new account": fresh, "two messages": multi, "json names": jsonNames,
+		"zero fee": zeroFee,
 	}
 }
 
