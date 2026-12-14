@@ -17,6 +17,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/dispatchwire"
 	"github.com/TrueOpen/cortex/internal/identity"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/modelservice"
@@ -120,10 +121,30 @@ func (d *Dispatcher) prechecksAt(ctx context.Context, t *taskv1.DispatchTicketV1
 	if err != nil && !errors.Is(err, chainclient.ErrNotFound) {
 		return nil, false, "", builderclient.Retryable(fmt.Errorf("support scope: %w", err))
 	}
-	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height)
+	var need big.Int
+	var available uint64
+	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height, &need, &available)
 	if v != nil || err != nil {
 		return v, false, "", err
 	}
+	defer func() {
+		// D9: an offer that passed every check reserves its liability, in one step with the check
+		// that it still fits next to what this node reserved for its other offers and its accepted,
+		// unrecorded tickets (acceptedLiabilities). It counts from here until its record is in the
+		// chain state, or goes back with a reject or a drop.
+		if v != nil || err != nil || need.Sign() <= 0 {
+			return
+		}
+		digest, derr := dispatchwire.Digest(t)
+		if derr != nil {
+			return
+		}
+		if pending, ok := d.liab.reserve(layout.StoredHash(digest), &need, available, height, d.cfg.Now()); !ok {
+			v = refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d less %s reserved for offers and accepted orders not yet recorded is below required_task_liability %s",
+				available, pending, &need)
+			anchor, diffusion = false, ""
+		}
+	}()
 	taskID, _ := hash32(t.GetTaskId())
 	if v, err := d.checkProfile(ctx, modelHex, version, scope, haveScope, bond, taskID); v != nil || err != nil {
 		return v, false, "", err
@@ -221,7 +242,7 @@ func (d *Dispatcher) checkOrder(ctx context.Context, t *taskv1.DispatchTicketV1,
 
 // checkNode is check 3: H1 at accept time plus KC §10.1.1 step 7 winner
 // eligibility, so a ticket this node could not win is refused, not accepted.
-func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope chainclient.CommittedModelSupportScope, haveScope bool, height uint64) (chainclient.ServiceBondSnapshot, *verdict, error) {
+func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope chainclient.CommittedModelSupportScope, haveScope bool, height uint64, needOut *big.Int, availableOut *uint64) (chainclient.ServiceBondSnapshot, *verdict, error) {
 	var bond chainclient.ServiceBondSnapshot
 	if !d.cfg.Local.WorkloadReady(ctx) {
 		return bond, refuse(reasonNoCapacity, classNodeIneligible, "workload not ready"), nil
@@ -276,6 +297,14 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 	}
 	if need.Cmp(new(big.Int).SetUint64(available)) > 0 {
 		return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d is below required_task_liability %s", available, need), nil
+	}
+	// What this node reserved for its other offers and accepted, unrecorded orders is checked
+	// with the reservation itself, once every other check passed (prechecksAt).
+	if needOut != nil {
+		needOut.Set(need)
+	}
+	if availableOut != nil {
+		*availableOut = available
 	}
 	if k := lp.WorkerBondOrderValueMultiple; k != 0 {
 		value, err := orderValue(o.GetGenerationParams().GetMaxOutputTokens(), o.GetPriceBid().GetAtomicUnits(), scope.Profile.Profile.PricingProfile.VerifyRatioBPS)

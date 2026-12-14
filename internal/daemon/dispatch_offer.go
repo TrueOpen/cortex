@@ -72,6 +72,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	evalStart := d.cfg.Now()
 	ev, dropErr, err := d.evaluateOffer(ctx, builder, t, so)
+	if err == nil && dropErr != nil {
+		ev, dropErr, err = d.evaluateAtEpochStart(ctx, builder, t, so, deadline, ev, dropErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -314,6 +317,40 @@ type offerEval struct {
 	// diffusion is the registration_hash of an image, video or speech
 	// order's profile: its input is read and checked before the accept.
 	diffusion string
+}
+
+// epochStartPoll is how often evaluateAtEpochStart reads the committed height again.
+const epochStartPoll = 50 * time.Millisecond
+
+// evaluateAtEpochStart gives an offer dropped for its VRF epoch one more evaluation when the
+// order's earliest_submit_height is above the height it was evaluated at: the first block of a new
+// epoch carries the epoch-start beacon, a Builder dispatches an order once its head is one block
+// below earliest_submit_height, and this node's committed height is cached, so an order whose
+// earliest_submit_height opens an epoch was dropped ("verified epoch-start beacon is unavailable")
+// although the block was on chain or about to be (D9 item 6; OFF P0 §5: the gateway resent the
+// order on another session, +650 ms first token). The committed height is read afresh until it
+// reaches earliest_submit_height, within what the accept window leaves (AcceptSignMargin kept for
+// signing); otherwise the first answer stands.
+func (d *Dispatcher) evaluateAtEpochStart(ctx context.Context, builder string, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2,
+	deadline time.Time, ev offerEval, dropErr error) (offerEval, error, error) {
+	esh := so.GetOrder().GetEarliestSubmitHeight()
+	if !errors.Is(dropErr, dispatchwire.ErrTicketEpoch) || esh <= ev.height || esh > ev.height+2 {
+		return ev, dropErr, nil
+	}
+	for {
+		height, err := d.chain.CommittedHeight(chainclient.WithMinCommittedHeight(ctx, esh))
+		if err == nil {
+			return d.evaluateOfferAt(ctx, builder, t, so, height)
+		}
+		if !chainclient.IsRetryable(err) || !d.cfg.Now().Add(d.cfg.AcceptSignMargin+epochStartPoll).Before(deadline) {
+			return ev, dropErr, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ev, dropErr, nil
+		case <-time.After(epochStartPoll):
+		}
+	}
 }
 
 // evaluateOffer runs check 1, the rotation stop (issue #83) and checks 2–7
@@ -629,6 +666,7 @@ func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layou
 }
 
 func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, t *taskv1.DispatchTicketV1, nonce uint64, v *verdict) error {
+	d.liab.unstage(rec.TicketHash) // a reservation for a refused offer goes back (D9)
 	if deadline := d.acceptDeadline(rec); !d.cfg.Now().Before(deadline) {
 		return d.drop(ctx, rec.Builder, rec.TicketHash, fmt.Errorf("%s, but the accept deadline passed; nothing is signed%s", v.detail, d.answerTiming(rec.TicketHash, deadline)))
 	}
@@ -714,10 +752,17 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 	if err != nil {
 		return err
 	}
+	need := d.liab.stagedNeed(rec.TicketHash)
 	stored, err := layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 		r.State, r.Accept, r.AcceptDigest = layout.DispatchAccepted, raw, layout.StoredHash(digest)
+		if need != nil {
+			r.LiabilityNeed = need.String()
+		}
 		return nil
 	})
+	if err == nil {
+		d.liab.accepted(rec.TicketHash, d.cfg.Now())
+	}
 	if errors.Is(err, layout.ErrConflict) {
 		if rerr := d.releaseLease(ctx, rec.TicketHash); rerr != nil {
 			return rerr

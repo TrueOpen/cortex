@@ -275,6 +275,8 @@ type Dispatcher struct {
 	claimTxWarned   bool
 	gcAt            uint64
 	gcCursor        layout.StoredHash
+	// liab holds the task liability of accepted tickets the chain has not recorded yet (D9).
+	liab *acceptedLiabilities
 
 	// offerMu guards offerChecks (the offer-stage input reads in flight by
 	// ticket) and inlineInputs (verified inline_input payloads staged between
@@ -376,6 +378,10 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		inlineInputs: map[layout.StoredHash][]byte{},
 		inputCommits: map[layout.StoredHash]struct{}{},
 		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
+		liab:         newAcceptedLiabilities(),
+	}
+	if err := d.recoverAcceptedLiabilities(ctx); err != nil {
+		return nil, fmt.Errorf("dispatcher: recover accepted liabilities: %w", err)
 	}
 	if err := d.recoverLeases(ctx); err != nil {
 		return nil, err
@@ -488,6 +494,7 @@ func (d *Dispatcher) forgetDeadline(ticket layout.StoredHash) {
 // holds the work lock: a lease a redelivery left behind goes back unless the
 // ticket is accepted (I1).
 func (d *Dispatcher) drop(ctx context.Context, builder string, ticket layout.StoredHash, err error) error {
+	d.liab.unstage(ticket) // a reservation for a dropped offer goes back (D9)
 	if !ticket.IsZero() {
 		if rerr := d.releaseIfNotAccepted(ctx, ticket); rerr != nil {
 			return rerr
@@ -554,6 +561,7 @@ func (d *Dispatcher) releaseWith(ctx context.Context, rec layout.DispatchRecord,
 }
 
 func (d *Dispatcher) releaseLease(ctx context.Context, ticket layout.StoredHash) error {
+	d.liab.release(ticket)
 	released, err := d.cfg.Leases.Release(ctx, ticket)
 	if err != nil {
 		return builderclient.Retryable(fmt.Errorf("release lease: %w", err))
