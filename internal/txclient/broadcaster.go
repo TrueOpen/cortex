@@ -30,6 +30,42 @@ type RPC interface {
 	Tx(context.Context, string) (InclusionResult, error)
 }
 
+// GasSimulator is an RPC that can simulate a signed transaction (CosmosHTTPClient): the gas
+// it would use on the chain's current state.
+type GasSimulator interface {
+	Simulate(ctx context.Context, txRaw []byte) (uint64, error)
+}
+
+// Sizing the gas of a transaction from its simulation: gas used x 1.3 + 20000, plus the kind's
+// reserve for what the simulation cannot see (unsimulatedGasReserve), never below
+// BroadcasterConfig.GasLimit and never above maxSimulatedGas.
+const (
+	simulatedGasMarginNum = 13
+	simulatedGasMarginDen = 10
+	simulatedGasHeadroom  = 20_000
+	maxSimulatedGas       = 20_000_000
+	simulateGasTimeout    = 2 * time.Second
+)
+
+// unsimulatedGasReserve is the gas a kind may need beyond its simulation because the path it takes
+// depends on transactions the simulation cannot see: the commit or result of a round that the
+// block executes last starts the reveal or closes the round (D9 measurement, three Verifiers:
+// commit 141,840 -> 201,832, result 169,460 -> 291,124; a panel reveal that completes the panel
+// also settles it, PC: 251,394 against a 250,000 limit). The reserves are about 1.6 times the
+// measured extra cost.
+func unsimulatedGasReserve(kind Kind) uint64 {
+	switch k := string(kind); {
+	case kind == MsgSubmitVerifyResult:
+		return 200_000
+	case kind == MsgSubmitVerifyCommit:
+		return 100_000
+	case strings.Contains(k, "Reveal"), strings.Contains(k, "Verdict"):
+		return 200_000
+	default:
+		return 0
+	}
+}
+
 type Account struct {
 	Address       string
 	AccountNumber uint64
@@ -210,6 +246,9 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	var accountNumber uint64
 	var lastRejected Observation
 	var timeout, seenHeight uint64
+	// gasLimit starts at the configured limit and is raised once to the transaction's simulation
+	// (sizeGas); later attempts keep it.
+	gasLimit, gasSized := b.cfg.GasLimit, false
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Observation{}, err
@@ -249,12 +288,19 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			Memo:            req.Memo,
 			AccountSequence: sequence,
 			AccountNumber:   accountNumber,
-			GasLimit:        b.cfg.GasLimit,
+			GasLimit:        gasLimit,
 			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
 			PayloadDigest:   payloadDigest,
 		}
 		signed, err := b.cfg.Signer.Sign(ctx, signReq)
+		if err == nil && !gasSized {
+			gasSized = true
+			if sized := b.sizeGas(ctx, req.Kind, signed, gasLimit); sized > gasLimit {
+				gasLimit, signReq.GasLimit = sized, sized
+				signed, err = b.cfg.Signer.Sign(ctx, signReq)
+			}
+		}
 		if err != nil {
 			if retryableDependencyError(err) && attempt+1 < b.cfg.MaxAttempts {
 				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
@@ -328,6 +374,26 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		return lastRejected, err
 	}
 	return lastRejected, nil
+}
+
+// sizeGas is the gas the signed transaction calls for when the RPC can simulate it: its simulated
+// gas with margin and the kind's reserve. A fixed tx.gas_limit ran Verifier results, panel
+// reveals and reference verdicts out of gas (D9 / PC: 250,000 against 251,394), and a chain
+// state the limit was not chosen for does the same to any kind. current is returned when the RPC
+// cannot simulate, the simulation fails, or it asks for less.
+func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, signed []byte, current uint64) uint64 {
+	sim, ok := b.cfg.RPC.(GasSimulator)
+	if !ok {
+		return current
+	}
+	simCtx, cancel := context.WithTimeout(ctx, simulateGasTimeout)
+	defer cancel()
+	used, err := sim.Simulate(simCtx, signed)
+	if err != nil || used == 0 {
+		return current
+	}
+	need := (used+unsimulatedGasReserve(kind))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
+	return max(current, min(need, uint64(maxSimulatedGas)))
 }
 
 func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (BroadcastResult, error) {
