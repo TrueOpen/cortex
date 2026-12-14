@@ -220,7 +220,9 @@ func newV1TextBilling(v config.V1VerifyConfig, rt *daemon.Runtime) (v1verify.Tex
 		}
 		b.Spec = func(modelID string, version uint32) (*dispatch.BillingTemplateSpecV1, bool) {
 			for _, p := range loaded.Profiles {
-				if strings.EqualFold(p.ModelID, modelID) && p.ProfileVersion == version {
+				// The shipped specs name the model 0x-prefixed (deploy/billing-specs); the
+				// callers pass the bare 64-hex id. Compare the ids, not their spellings.
+				if strings.EqualFold(strings.TrimPrefix(p.ModelID, "0x"), strings.TrimPrefix(modelID, "0x")) && p.ProfileVersion == version {
 					spec := p.Spec
 					return &spec, true
 				}
