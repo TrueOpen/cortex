@@ -234,7 +234,7 @@ func (c *KeeperABCIClient) WorkerLiabilityParamsAt(ctx context.Context, height u
 		return WorkerLiabilityParamsSnapshot{}, err
 	}
 	s := response.GetParams().GetService()
-	if response.GetParams().GetSchemaVersion() != 2 || s == nil {
+	if !HubParamsSchemaSupported(response.GetParams().GetSchemaVersion()) || s == nil {
 		return WorkerLiabilityParamsSnapshot{}, fmt.Errorf("Keeper Hub params carry no service block")
 	}
 	units := s.GetMinTaskLiability().GetAtomicUnits()

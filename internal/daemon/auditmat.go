@@ -258,6 +258,9 @@ func pinInterceptor(pin string) connect.UnaryInterceptorFunc {
 // Worker's current service address.
 type auditMaterialRescuer struct {
 	submitter func() (txclient.Client, string)
+	// feeCap is tx.max_fee_amount: the broadcaster refuses a request without
+	// a fee cap (the self-rescue never carried one before package C).
+	feeCap txclient.Coin
 }
 
 func (r auditMaterialRescuer) SubmitSignedMaterialReceipt(ctx context.Context, taskID [32]byte, msg *taskv1.MsgSubmitSignedMaterialReceipt) error {
@@ -272,7 +275,7 @@ func (r auditMaterialRescuer) SubmitSignedMaterialReceipt(ctx context.Context, t
 		return err
 	}
 	digest := codec.HashWithDomain("TRUEOPEN_C4_MATERIAL_SELF_RESCUE_V1", append(append([]byte(nil), taskID[:]...), m.GetReceipt().GetAuditKeyFingerprint()...))
-	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgSubmitSignedMaterialReceipt, Payload: payload, MaterialDigest: digest})
+	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgSubmitSignedMaterialReceipt, Payload: payload, FeeCap: r.feeCap, MaterialDigest: digest})
 	if err != nil {
 		return err
 	}
@@ -374,7 +377,7 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 		KeyServiceEndpoint: cfg.KeyEndpoint, KeyServiceCertSHA256: identity.LeafSHA256,
 	}, auditMaterialChain{keeper: cfg.Keeper}, auditMaterialSource{evidence: cfg.Evidence, store: cfg.Store, diffusion: cfg.Diffusion},
 		auditMaterialBuilders{endpoints: cfg.Endpoints, transport: cfg.Transport, http: cfg.BuilderHTTP},
-		auditMaterialRescuer{submitter: cfg.Runtime.WorkloadSubmitter})
+		auditMaterialRescuer{submitter: cfg.Runtime.WorkloadSubmitter, feeCap: cfg.Runtime.TxFeeCap()})
 	if err != nil {
 		return nil, err
 	}

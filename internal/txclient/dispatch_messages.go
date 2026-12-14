@@ -42,7 +42,7 @@ func MarshalDispatchMessage(kind Kind, msg proto.Message) ([]byte, error) {
 	if !isDispatchKind(kind) {
 		return nil, fmt.Errorf("%q is not a dispatch Msg kind", kind)
 	}
-	if want := strings.TrimPrefix(string(kind), "/"); dispatchwire.Name(msg) != want {
+	if want := strings.TrimPrefix(string(kind), "/"); string(proto.MessageName(msg)) != want {
 		return nil, fmt.Errorf("%s payload is a %s", kind, dispatchwire.Name(msg))
 	}
 	if err := validateDispatchMessage(kind, msg); err != nil {
@@ -93,6 +93,9 @@ func validateDispatchMessage(kind Kind, msg proto.Message) error {
 			return fmt.Errorf("material self-rescue needs submitter_address and a complete signed receipt")
 		}
 		return nil
+	}
+	if ok, err := validateV1Message(msg); ok {
+		return err
 	}
 	return fmt.Errorf("unsupported dispatch Msg %s", kind)
 }

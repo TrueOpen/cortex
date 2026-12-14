@@ -102,12 +102,18 @@ type Runtime struct {
 	signerProofValidUntil time.Time
 	signerProofValid      bool
 	workloadTxFactory     func(string) txclient.Client
-	txProbe               ReadinessProbe
-	builderDirectory      *builderdirectory.Resolver
-	builderMembers        *builderdirectory.Membership
-	closers               []interface{ Close() error }
-	diagnosticsMu         sync.RWMutex
-	diagnostics           diagnostics.Diagnostics
+	// operatorBroadcaster builds a transaction client for another signer of
+	// this node's chain (the reference Verifier's operator key, V1 package C);
+	// nil when this node cannot broadcast.
+	operatorBroadcaster func(txclient.Signer, string) txclient.Client
+	// v1Readiness is the V1 Verifier's judgeability check (round 2, N3).
+	v1Readiness      v1ReadinessHolder
+	txProbe          ReadinessProbe
+	builderDirectory *builderdirectory.Resolver
+	builderMembers   *builderdirectory.Membership
+	closers          []interface{ Close() error }
+	diagnosticsMu    sync.RWMutex
+	diagnostics      diagnostics.Diagnostics
 	// chainProgress is the last Keeper poll's view of the durable cursor and
 	// the chain tip. It starts unknown so a node that has not polled yet does
 	// not look caught up.
@@ -160,6 +166,8 @@ type Runtime struct {
 	// to the audit material plane (C4) once it is built; empty, they are
 	// ignored.
 	auditMaterialObserver *auditMaterialObserverSlot
+	// v1VerifyObserver hands the V1 panel events to the V1 Verifier path.
+	v1VerifyObserver *auditMaterialObserverSlot
 }
 
 // ObserveChainProgress records what the last Keeper poll saw. The poller calls
@@ -411,6 +419,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		chainStatus, _ = keeperEvents.(ChainStatusReader)
 	}
 	var workloadTxFactory func(string) txclient.Client
+	var operatorBroadcaster func(txclient.Signer, string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
 		if confirmationReader, ok := keeperClient.(txclient.KeeperConfirmationReader); ok {
 			// The broadcaster reads the chain height before it signs a
@@ -418,14 +427,17 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// dropped instead of broadcast to be refused (txclient/deadline.go).
 			heights, _ := keeperClient.(txclient.HeightReader)
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
-				return txclient.NewBroadcaster(txclient.BroadcasterConfig{
+				// Every submission of this node carries a fee cap: a caller
+				// that sets none gets tx.max_fee_amount (round 1, 问题 14).
+				return withConfiguredFeeCap(cfg, txclient.NewBroadcaster(txclient.BroadcasterConfig{
 					Heights: heights,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit,
 					Signer: txSigner, RPC: txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport}),
 					Confirmer: txclient.NewKeeperConfirmer(confirmationReader),
-				})
+				}))
 			}
+			operatorBroadcaster = newBroadcaster
 			if signingClient != nil && signingClient.CanSignCosmosTx() {
 				workloadTxFactory = func(serviceAddress string) txclient.Client {
 					serviceSigner := txclient.NewCosmosSigner(txclient.CosmosSignerConfig{Client: signingClient, KeyRef: cfg.LocalIdentity.ServiceKeyRef, SignerAddress: serviceAddress})
@@ -437,7 +449,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			}
 		}
 	} else if txClient != nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
-		workloadTxFactory = func(string) txclient.Client { return deps.Tx }
+		workloadTxFactory = func(string) txclient.Client { return withConfiguredFeeCap(cfg, deps.Tx) }
 	}
 	// Membership is the chain's own answer to which Builders may address this
 	// node on the bus. It is constructed before the reconciler so a BuilderSet
@@ -455,6 +467,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	verifyRoundObserver := &verifyRoundObserverSlot{}
 	segmentVRFObserver := &segmentVRFObserverSlot{}
 	auditMaterialObserver := &auditMaterialObserverSlot{}
+	v1VerifyObserver := &auditMaterialObserverSlot{}
 	if cfg.UsesRealDependencies() && deps.Keeper != nil {
 		taskReader, _ := deps.Keeper.(KeeperTaskReader)
 		modelReader, _ := deps.Keeper.(KeeperModelRegistryReader)
@@ -466,6 +479,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// V1 audit sampling and material events (C4); a no-op until the
 			// audit material plane registers (audit_material.enabled).
 			OnAuditMaterialEvent: auditMaterialObserver.observe,
+			// V1 panel events (package C); a no-op until the V1 Verifier
+			// path registers (v1_verify.enabled on a Verifier node).
+			OnV1VerifyEvent: v1VerifyObserver.observe,
 			// Quarantined events are skipped so the cursor can advance past
 			// permanent chain history the node cannot parse. Skipping silently
 			// would hide a contract mismatch, so log every one.
@@ -653,6 +669,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		verifyRoundObserver:         verifyRoundObserver,
 		segmentVRFObserver:          segmentVRFObserver,
 		auditMaterialObserver:       auditMaterialObserver,
+		v1VerifyObserver:            v1VerifyObserver,
 		Store:                       db,
 		Dependencies:                deps,
 		KeeperEvents:                keeperEvents,
@@ -670,6 +687,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		signingClient:               signingClient,
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
+		operatorBroadcaster:         operatorBroadcaster,
 		txProbe:                     firstReadinessProbe(opts.TxReadinessProbe, cosmosTxCapableProbe(signingClient, readinessProbeFrom(deps.Tx))),
 		diffusionProbe:              opts.DiffusionProbe,
 		closers:                     runtimeClosers(constructed...),
@@ -738,4 +756,10 @@ func (r *Runtime) SetVerifyRoundObserver(fn func(context.Context, chainclient.Ke
 		return
 	}
 	r.verifyRoundObserver.fn.Store(&fn)
+}
+
+// withConfiguredFeeCap fills a missing fee cap with tx.max_fee_amount in
+// tx.fee_denom.
+func withConfiguredFeeCap(cfg config.Config, c txclient.Client) txclient.Client {
+	return txclient.DefaultFeeCap(c, txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom})
 }

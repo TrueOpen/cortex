@@ -174,6 +174,9 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 	} else {
 		markReady(&readiness.ModelSupport)
 	}
+	// The V1 judgeability check is reported apart and never gates Ready()
+	// (round 3 R2): see WorkloadReadiness.V1Verify.
+	readiness.V1Verify = r.checkV1VerifyReadiness(ctx)
 	r.lastReady.Store(readiness.Ready())
 	r.publishReadiness(readiness)
 	return readiness
@@ -413,7 +416,12 @@ func (r *Runtime) checkModelServiceReadiness(ctx context.Context) diagnostics.De
 		return status
 	}
 	if local, ok := r.Dependencies.Model.(*modelservice.LocalService); ok {
-		if err := bindLocalModels(ctx, r.Dependencies.Keeper, local, configuredModelIDs(r.cfg)); err != nil {
+		ids, err := textModelIDs(ctx, r.Dependencies.Keeper, r.cfg)
+		if err != nil {
+			status.Error = err.Error()
+			return status
+		}
+		if err := bindLocalModels(ctx, r.Dependencies.Keeper, local, ids); err != nil {
 			status.Error = err.Error()
 			return status
 		}

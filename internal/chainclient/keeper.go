@@ -91,8 +91,8 @@ func (c *KeeperABCIClient) Params(ctx context.Context) (ParamsSnapshot, error) {
 		return ParamsSnapshot{}, err
 	}
 	params := response.Params
-	if params.GetSchemaVersion() != 2 {
-		return ParamsSnapshot{}, fmt.Errorf("Keeper Hub params schema version is required")
+	if !HubParamsSchemaSupported(params.GetSchemaVersion()) {
+		return ParamsSnapshot{}, fmt.Errorf("Keeper Hub params schema version %d is not supported (want >= %d)", params.GetSchemaVersion(), HubParamsSchemaVersionBase)
 	}
 	epochLength := params.GetEpoch().GetEpochLengthBlocks()
 	supportWindowEpochs := uint64(params.GetSupport().GetSupportWindowEpochs())

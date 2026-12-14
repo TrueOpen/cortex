@@ -40,6 +40,13 @@ type WorkloadReadiness struct {
 	// Streams are the DispatchStream rows (S9). Reported, never gating
 	// Ready(): the streams run inside the workload (S9 Q4).
 	Streams []diagnostics.DependencyStatus
+	// V1Verify reports whether every configured profile can be judged by the
+	// V1 Verifier path (package C round 2 N3). A warning only: it never gates
+	// Ready(), workload activation or any transaction path (round 3 R2) --
+	// one unjudgeable profile must not stop the node's other seats. The gate
+	// is the support renewer and the admin support intent (round 3 R1).
+	// Unnamed, and not reported, when v1_verify is off.
+	V1Verify diagnostics.DependencyStatus
 }
 
 func (r WorkloadReadiness) Ready() bool {
@@ -65,6 +72,9 @@ func (r WorkloadReadiness) DependencyStatuses() []diagnostics.DependencyStatus {
 	}
 	if r.DiffusionService.Name != "" {
 		statuses = append(statuses, r.DiffusionService)
+	}
+	if r.V1Verify.Name != "" {
+		statuses = append(statuses, r.V1Verify)
 	}
 	return append(statuses, r.Streams...)
 }

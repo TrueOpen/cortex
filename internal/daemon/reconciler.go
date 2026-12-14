@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
 	"github.com/TrueOpen/cortex/internal/store/layout"
+	"github.com/TrueOpen/cortex/internal/v1verify"
 )
 
 type ReconcilerOptions struct {
@@ -54,6 +56,11 @@ type ReconcilerOptions struct {
 	// material events (isAuditMaterialEvent) for the audit material plane
 	// (C4). The event is then handled as before.
 	OnAuditMaterialEvent func(context.Context, chainclient.KeeperEvent) error
+	// OnV1VerifyEvent receives the V1 panel, reference and material events
+	// (v1verify.IsEvent) for the V1 Verifier path (package C): the Verifier
+	// learns its seats from the chain itself. The event is then handled as
+	// before.
+	OnV1VerifyEvent func(context.Context, chainclient.KeeperEvent) error
 }
 
 type KeeperTaskReader interface {
@@ -183,6 +190,12 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 			}
 		}
 
+		if r.opts.OnV1VerifyEvent != nil && v1verify.IsEvent(event.RawType) {
+			if err := r.opts.OnV1VerifyEvent(ctx, event); err != nil {
+				return nil, fmt.Errorf("V1 verify event observer: %w", err)
+			}
+		}
+
 		if event.Known {
 			if _, ok := keeperEventDispositionFor(event.Type); !ok {
 				r.quarantine(&event, fmt.Sprintf("recognized Keeper event %s has no explicit disposition", event.Type))
@@ -235,6 +248,18 @@ func (r *Reconciler) Apply(ctx context.Context, events []chainclient.KeeperEvent
 			// already failed must not also strand that task's evidence
 			// forever. Everything else needs facts only the snapshot carries.
 			terminal, recovered := r.terminalEffectFromLocalState(ctx, event)
+			// A V1 task's verifier-assignment and settlement events have no
+			// legacy task plane to follow (its panel is the V1 Verifier
+			// path's), and the legacy Task read refuses a V1 task: skipped
+			// quietly instead of quarantined (LEAD_DECISIONS 第 5 条). A
+			// terminal event still releases what this node holds locally.
+			if r.skipV1LegacyEvent(ctx, event) {
+				slog.Debug("V1 task: legacy Keeper event skipped", slog.String("type", event.RawType), slog.String("task", event.TaskID))
+				if recovered {
+					out = append(out, terminal)
+				}
+				continue
+			}
 			if !r.quarantinePermanent(&event, err) {
 				return nil, err
 			}
@@ -862,4 +887,18 @@ func dispatchRecordedFact(e chainclient.KeeperEvent) (DispatchRecordedFact, erro
 		return f, fmt.Errorf("%s requires builder, winner_worker and an infer_deadline after the record height", e.Type)
 	}
 	return f, nil
+}
+
+// skipV1LegacyEvent reports whether event is a legacy verifier-assignment or
+// settlement event of a task whose frozen parameters run the V1 protocol.
+func (r *Reconciler) skipV1LegacyEvent(ctx context.Context, event chainclient.KeeperEvent) bool {
+	if event.Type != chainclient.KeeperEventOpenVerifyAccepted && event.Type != chainclient.KeeperEventSettleAccepted {
+		return false
+	}
+	reader, ok := r.opts.TaskReader.(v1ProtocolReader)
+	if !ok || event.TaskID == "" {
+		return false
+	}
+	enabled, err := reader.TaskV1ProtocolEnabled(ctx, event.TaskID)
+	return err == nil && enabled
 }

@@ -40,6 +40,9 @@ type ServiceConfig struct {
 	TaskQueueList              func(context.Context, TaskQueueListRequest) (TaskQueueListResponse, error)
 	TaskSettlement             func(context.Context, TaskSettlementRequest) (TaskSettlementResponse, error)
 	ModelAvailable             func(context.Context, ModelAvailableRequest) (ModelAvailableResponse, error)
+	// SupportGate refuses a model support intent this node must not declare
+	// (a V1 Verifier that cannot judge the model's profiles); nil allows all.
+	SupportGate func(ctx context.Context, modelID string) error
 }
 
 type Service struct {
@@ -55,6 +58,7 @@ type Service struct {
 	taskQueueList              func(context.Context, TaskQueueListRequest) (TaskQueueListResponse, error)
 	taskSettlement             func(context.Context, TaskSettlementRequest) (TaskSettlementResponse, error)
 	modelAvailable             func(context.Context, ModelAvailableRequest) (ModelAvailableResponse, error)
+	supportGate                func(context.Context, string) error
 }
 
 type TreasuryStatus struct {
@@ -192,6 +196,7 @@ func New(config ServiceConfig) *Service {
 		taskQueueList:              config.TaskQueueList,
 		taskSettlement:             config.TaskSettlement,
 		modelAvailable:             config.ModelAvailable,
+		supportGate:                config.SupportGate,
 	}
 }
 
@@ -419,6 +424,11 @@ func (s *Service) ModelSupport(ctx context.Context, req modelregistry.SupportReq
 	registry, err := s.requireRegistry()
 	if err != nil {
 		return modelregistry.OperatorSupportIntent{}, err
+	}
+	if s.supportGate != nil && req.Supported {
+		if err := s.supportGate(ctx, strings.TrimSpace(req.ModelID)); err != nil {
+			return modelregistry.OperatorSupportIntent{}, err
+		}
 	}
 	return registry.PrepareOperatorSupportIntent(ctx, req)
 }

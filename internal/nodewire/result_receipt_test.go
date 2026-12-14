@@ -64,7 +64,14 @@ func TestResultReceiptBindsEveryFieldAndRejectsLegacySchema(t *testing.T) {
 			case reflect.String:
 				field.SetString(field.String() + "-changed")
 			case reflect.Slice:
-				field.SetBytes(bytes.Repeat([]byte{0x42}, 32))
+				if field.Type().Elem().Kind() == reflect.Uint32 {
+					// A V1 panel field: refused on a schema 3 receipt.
+					field.Set(reflect.ValueOf([]uint32{1}))
+				} else {
+					field.SetBytes(bytes.Repeat([]byte{0x42}, 32))
+				}
+			case reflect.Bool:
+				field.SetBool(!field.Bool())
 			case reflect.Struct:
 				changed.MetricSummary.FiniteCount++
 			case reflect.Ptr:
