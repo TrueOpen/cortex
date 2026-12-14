@@ -16,12 +16,12 @@ import (
 )
 
 const (
-	CodeOK                uint32 = 0
-	CodeWrongSequence     uint32 = 32
-	CodeMempoolRejected   uint32 = 33
+	CodeOK              uint32 = 0
+	CodeWrongSequence   uint32 = 32
+	CodeMempoolRejected uint32 = 33
 	// CodeInsufficientFee is the SDK's ErrInsufficientFee: the fee is below gas × the node's
 	// minimum-gas-prices.
-	CodeInsufficientFee uint32 = 13
+	CodeInsufficientFee   uint32 = 13
 	CodeInsufficientFunds uint32 = 34
 )
 
@@ -155,11 +155,11 @@ type BroadcasterConfig struct {
 	// GasPrice rounded up, within its fee cap, so a transaction whose gas was raised to its
 	// simulation still meets the chain's minimum-gas-prices (D9 round-01 #6). Nil or zero: the
 	// fee cap is paid as before.
-	GasPrice *big.Rat
-	Signer   Signer
-	RPC          RPC
-	Confirmer    Confirmer
-	Lifecycle    LifecycleRecorder
+	GasPrice  *big.Rat
+	Signer    Signer
+	RPC       RPC
+	Confirmer Confirmer
+	Lifecycle LifecycleRecorder
 	// Heights reads the chain height before a transaction with a deadline is
 	// signed, so one whose window already closed is never broadcast (see
 	// deadline.go). Nil: only the chain's code 30 refusal is seen.
