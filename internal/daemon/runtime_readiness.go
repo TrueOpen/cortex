@@ -171,13 +171,12 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 	}
 	if err := checkKeeperModelReadinessForRole(ctx, r.cfg.LocalIdentity, identityReader, modelReadinessRoleOf(r.cfg)); err != nil {
 		readiness.ModelSupport.Error = err.Error()
-	} else if err := r.checkV1VerifyReadiness(ctx); err != nil {
-		// A V1 Verifier configured for a profile it cannot judge would be
-		// drawn and miss every such seat (round 2, N3).
-		readiness.ModelSupport.Error = err.Error()
 	} else {
 		markReady(&readiness.ModelSupport)
 	}
+	// The V1 judgeability check is reported apart and never gates Ready()
+	// (round 3 R2): see WorkloadReadiness.V1Verify.
+	readiness.V1Verify = r.checkV1VerifyReadiness(ctx)
 	r.lastReady.Store(readiness.Ready())
 	r.publishReadiness(readiness)
 	return readiness

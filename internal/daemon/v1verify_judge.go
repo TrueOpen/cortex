@@ -9,12 +9,15 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/diagnostics"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 )
 
 // V1Judge decides which configured model profiles this node can judge in
-// V1 (package C round 2, N3): readiness fails while one it cannot judge is
-// configured, and no model support intent is prepared for one.
+// V1 (package C round 2, N3). The gates are the support renewer, which
+// neither renews nor keeps support for a model it cannot judge, and the
+// admin support intent (round 3 R1); the readiness status it feeds is a
+// warning only (round 3 R2).
 type V1Judge struct {
 	Keeper V1VerifyKeeper
 	// Profiles are local_identity.supported_model_profiles.
@@ -94,7 +97,12 @@ type v1ReadinessHolder struct {
 	fn atomic.Pointer[func(context.Context) error]
 }
 
-// SetV1VerifyReadiness makes fn part of the model support readiness.
+// DependencyV1Verify names the V1 judgeability status.
+const DependencyV1Verify = "v1_verify_judgeable"
+
+// SetV1VerifyReadiness reports fn as the V1Verify status of every readiness
+// pass. It is a warning only: it never gates Ready(), workload activation or
+// any transaction path (round 3 R2).
 func (r *Runtime) SetV1VerifyReadiness(fn func(context.Context) error) {
 	if r == nil || fn == nil {
 		return
@@ -102,13 +110,34 @@ func (r *Runtime) SetV1VerifyReadiness(fn func(context.Context) error) {
 	r.v1Readiness.fn.Store(&fn)
 }
 
-func (r *Runtime) checkV1VerifyReadiness(ctx context.Context) error {
+// checkV1VerifyReadiness is the V1Verify status; unnamed when none is set.
+func (r *Runtime) checkV1VerifyReadiness(ctx context.Context) diagnostics.DependencyStatus {
 	if r == nil {
-		return nil
+		return diagnostics.DependencyStatus{}
 	}
 	fn := r.v1Readiness.fn.Load()
 	if fn == nil {
-		return nil
+		return diagnostics.DependencyStatus{}
 	}
-	return (*fn)(ctx)
+	status := diagnostics.DependencyStatus{Name: DependencyV1Verify, Configured: true}
+	if err := (*fn)(ctx); err != nil {
+		status.Error = "warning (does not gate the workload): " + err.Error()
+		return status
+	}
+	status.Ready = true
+	return status
+}
+
+// Model reports whether this node can judge every configured profile of
+// modelID (nil) -- the per-model question the support renewer asks.
+func (j V1Judge) Model(ctx context.Context, modelID string) error {
+	for _, p := range j.Profiles {
+		if p.ModelID != modelID {
+			continue
+		}
+		if err := j.Profile(ctx, p.ModelID, p.ProfileVersion); err != nil {
+			return err
+		}
+	}
+	return nil
 }

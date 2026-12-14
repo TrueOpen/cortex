@@ -322,17 +322,17 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	dependencies := runtime.Dependencies
 	warnSignerCannotSubmitTx(cfg, runtime)
 
-	registry := newModelRegistry(cfg, runtime)
+	v1Judge, err := newV1Judge(cfg, runtime)
+	if err != nil {
+		return err
+	}
+	registry := newModelRegistry(cfg, runtime, v1Judge)
 	modelRegistryEnabled := registry != nil
 	diffusion, err := newDiffusionWorker(cfg, runtime)
 	if err != nil {
 		return err
 	}
 	taskManager, err := newTaskRunnerWithDiffusion(cfg, runtime, diffusion)
-	if err != nil {
-		return err
-	}
-	v1Judge, err := newV1Judge(cfg, runtime)
 	if err != nil {
 		return err
 	}
@@ -403,7 +403,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	}
 	// Appended here rather than inside runtimeRunners because it is the only
 	// runner that needs the model registry, which is built in this function.
-	if renewer := newSupportRenewer(cfg, runtime, registry); renewer != nil {
+	if renewer := newSupportRenewer(cfg, runtime, registry, v1Judge); renewer != nil {
 		runners = append(runners, renewer.Run)
 	}
 	auditRunner, err := newAuditDuty(cfg, runtime, auditHost())
@@ -1148,7 +1148,7 @@ func fakeChainHeight() (uint64, error) {
 	return fakeChainHeightValue, nil
 }
 
-func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Registry {
+func newModelRegistry(cfg config.Config, rt *daemon.Runtime, v1Judge v1JudgeHolder) *modelregistry.Registry {
 	registryConfig := modelregistry.RegistryConfig{
 		NowHeight:        unavailableChainHeight,
 		Treasury:         "trueopen1treasury",
@@ -1234,6 +1234,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 			},
 			FeeCap:          modelregistryTxFeeCap(cfg),
 			SupportedModels: dailySupportModels(cfg),
+			Excluded:        v1Judge.excluded(dailySupportModels(cfg)),
 			Relay:           relay,
 			RelayServiceAddress: func() string {
 				address, _ := rt.WorkloadIdentity()
@@ -1300,7 +1301,7 @@ func (c registrySupportConfirmer) RenewDailySupport(ctx context.Context, modelID
 // Nil outside real mode, or without a registry or a Keeper that can read
 // identity: renewal submits a transaction against chain state, and there is
 // nothing meaningful to do with a fake one.
-func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelregistry.Registry) *daemon.SupportRenewer {
+func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelregistry.Registry, v1Judge v1JudgeHolder) *daemon.SupportRenewer {
 	if !cfg.UsesRealDependencies() || rt == nil || registry == nil {
 		return nil
 	}
@@ -1329,6 +1330,13 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 		OnFailure: func(modelID string, err error) {
 			slog.Error("daily model support renewal failed",
 				slog.String("model", modelID), slog.Any("error", err))
+		},
+		// A V1 Verifier neither renews nor keeps support for a model it
+		// cannot judge (package C round 3 R1).
+		Judge:    v1Judge.model(),
+		Withdraw: v1Judge.withdraw(registry),
+		OnWithdraw: func(modelID string, reason error) {
+			slog.Warn("withdrew model support: this V1 Verifier cannot judge the model", slog.String("model", modelID), slog.Any("reason", reason))
 		},
 	})
 }

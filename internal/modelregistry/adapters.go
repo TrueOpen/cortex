@@ -53,6 +53,11 @@ type TxSupportConfirmerOptions struct {
 	// confirmation carries this whole set rather than the one model it was
 	// requested for.
 	SupportedModels []string
+	// Excluded, when set, names the configured models a daily confirmation
+	// must leave out: a V1 Verifier does not keep support fresh for a model
+	// it cannot judge (package C round 3, R1). An error refuses the
+	// confirmation rather than confirming a set that may be wrong.
+	Excluded func(context.Context) (map[string]bool, error)
 	// Workload resolves the tx client and the Keeper-confirmed current service
 	// address at call time. cortexd builds the confirmer at boot, before the
 	// first Keeper poll activates the workload, so a client and address read
@@ -162,7 +167,7 @@ func (c txSupportConfirmer) ConfirmSupport(ctx context.Context, material Support
 		if c.options.ServiceIdentity == nil {
 			return "", fmt.Errorf("current service identity reader is required")
 		}
-		models, err := c.dailySupportModels(material.ModelID)
+		models, err := c.dailySupportModels(ctx, material.ModelID)
 		if err != nil {
 			return "", err
 		}
@@ -291,7 +296,7 @@ func (c txSupportConfirmer) sign(ctx context.Context, digest codec.Hash) (string
 // order, after checking that the requested model belongs to it. Confirming a
 // model outside the configured set would drop every configured one from the
 // epoch's single record.
-func (c txSupportConfirmer) dailySupportModels(requested string) ([]string, error) {
+func (c txSupportConfirmer) dailySupportModels(ctx context.Context, requested string) ([]string, error) {
 	if len(c.options.SupportedModels) == 0 {
 		return nil, fmt.Errorf("daily support requires the configured local_identity.supported_model_profiles")
 	}
@@ -301,6 +306,16 @@ func (c txSupportConfirmer) dailySupportModels(requested string) ([]string, erro
 	}
 	if !slices.Contains(models, requested) {
 		return nil, fmt.Errorf("model %s is not in local_identity.supported_model_profiles", requested)
+	}
+	if c.options.Excluded != nil {
+		excluded, err := c.options.Excluded(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("models excluded from daily support: %w", err)
+		}
+		if excluded[requested] {
+			return nil, fmt.Errorf("model %s is excluded from daily support", requested)
+		}
+		models = slices.DeleteFunc(models, func(m string) bool { return excluded[m] })
 	}
 	return models, nil
 }

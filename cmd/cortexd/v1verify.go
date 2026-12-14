@@ -16,6 +16,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/modelregistry"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/v1verify"
@@ -128,6 +129,57 @@ func newV1Judge(cfg config.Config, rt *daemon.Runtime) (v1JudgeHolder, error) {
 	}
 	rt.SetV1VerifyReadiness(j.Readiness)
 	return v1JudgeHolder{judge: j}, nil
+}
+
+// model is the per-model judgeability question of the support renewer.
+func (h v1JudgeHolder) model() func(context.Context, string) error {
+	if h.judge == nil {
+		return nil
+	}
+	return h.judge.Model
+}
+
+// excluded names the configured models a daily support confirmation leaves
+// out: those this node cannot judge. Any other error refuses the
+// confirmation for this tick.
+func (h v1JudgeHolder) excluded(models []string) func(context.Context) (map[string]bool, error) {
+	if h.judge == nil {
+		return nil
+	}
+	return func(ctx context.Context) (map[string]bool, error) {
+		out := map[string]bool{}
+		for _, m := range models {
+			err := h.judge.Model(ctx, m)
+			switch {
+			case err == nil:
+			case errors.Is(err, v1verify.ErrNotJudgeable):
+				out[m] = true
+			default:
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+}
+
+// errNoSupportWithdrawal: the chain defines no message a service key can
+// send to withdraw a model's support (requested from CHAINFIX1). Until it
+// does, support for a model left out of the daily confirmation lapses when
+// its freshness window ends.
+var errNoSupportWithdrawal = errors.New("the chain defines no support withdrawal message for the service key; support lapses at the end of its freshness window")
+
+// withdraw sends support=false for the model through the registry (the same
+// call as cortexctl daily-support --enabled=false).
+func (h v1JudgeHolder) withdraw(registry *modelregistry.Registry) func(context.Context, string) error {
+	if h.judge == nil || registry == nil {
+		return nil
+	}
+	return func(ctx context.Context, modelID string) error {
+		if _, err := registry.DailySupport(ctx, modelregistry.DailySupportRequest{ModelID: modelID, Enabled: false}); err != nil {
+			return fmt.Errorf("%w (%v)", errNoSupportWithdrawal, err)
+		}
+		return nil
+	}
 }
 
 func (h v1JudgeHolder) supportGate() func(context.Context, string) error {

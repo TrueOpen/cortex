@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/v1verify"
 )
 
 // SupportRenewer keeps this node's declared model support fresh.
@@ -27,6 +29,9 @@ type SupportRenewer struct {
 	// still reads stale; zero once the chain shows support fresh. Only Run's
 	// goroutine touches it.
 	submittedAt time.Time
+	// withdrawnAt spaces the withdrawals of support for models this node
+	// cannot judge, per model.
+	withdrawnAt map[string]time.Time
 }
 
 // SupportConfirmer renews the declared support for one model. It is the same
@@ -55,6 +60,16 @@ type SupportRenewerConfig struct {
 	// rather than returned: see Run.
 	OnRenewal func(modelID string, remaining uint64)
 	OnFailure func(modelID string, err error)
+	// Judge, when set, is asked before a model's support is renewed (a V1
+	// Verifier, package C round 3 R1): nil means this node can judge the
+	// model; an error wrapping v1verify.ErrNotJudgeable means it cannot, and
+	// the model is neither renewed nor kept -- Withdraw is sent while the
+	// chain still shows its support declared; any other error leaves the
+	// model alone for this tick.
+	Judge    func(ctx context.Context, modelID string) error
+	Withdraw func(ctx context.Context, modelID string) error
+	// OnWithdraw reports a withdrawal sent.
+	OnWithdraw func(modelID string, reason error)
 }
 
 // SupportResubmitInterval is how long a successful submission is given to show
@@ -136,12 +151,16 @@ func (r *SupportRenewer) RunOnce(ctx context.Context) {
 	if window == 0 {
 		return
 	}
+	skip := r.withdrawUnjudgeable(ctx, profiles)
 	// One confirmation renews every configured profile, because Node keeps one
 	// record per (epoch, operator) -- see dailySupportProfiles in cortexd. So
 	// the first profile that needs renewing triggers it, and the rest are
 	// covered by the same transaction; checking them all afterwards would only
 	// produce redundant transactions.
 	for _, profile := range profiles {
+		if skip[profile.ModelID] {
+			continue
+		}
 		remaining, needed, err := r.remainingFreshness(ctx, profile.ModelID, profile.ProfileVersion, height, window)
 		if err != nil {
 			r.report(profile.ModelID, err)
@@ -166,6 +185,56 @@ func (r *SupportRenewer) RunOnce(ctx context.Context) {
 		return
 	}
 	r.submittedAt = time.Time{}
+}
+
+// withdrawUnjudgeable asks Judge about every configured model and returns
+// the models not to renew this tick: those this node cannot judge (support
+// for them is withdrawn while the chain shows it declared) and those Judge
+// could not decide.
+func (r *SupportRenewer) withdrawUnjudgeable(ctx context.Context, profiles []config.ModelProfileRef) map[string]bool {
+	skip := map[string]bool{}
+	if r.cfg.Judge == nil {
+		return skip
+	}
+	for _, profile := range profiles {
+		model := profile.ModelID
+		if _, seen := skip[model]; seen {
+			continue
+		}
+		err := r.cfg.Judge(ctx, model)
+		if err == nil {
+			continue
+		}
+		skip[model] = true
+		if !errors.Is(err, v1verify.ErrNotJudgeable) {
+			r.report(model, fmt.Errorf("decide whether this node can judge the model: %w", err))
+			continue
+		}
+		support, serr := r.cfg.Keeper.ModelSupport(ctx, r.cfg.Identity.OperatorAddress, model)
+		if serr != nil {
+			r.report(model, serr)
+			continue
+		}
+		if !support.DeclaredSupport || r.cfg.Withdraw == nil {
+			continue
+		}
+		now := r.cfg.Now()
+		if at, ok := r.withdrawnAt[model]; ok && now.Sub(at) < r.cfg.ResubmitAfter {
+			continue
+		}
+		if r.withdrawnAt == nil {
+			r.withdrawnAt = map[string]time.Time{}
+		}
+		r.withdrawnAt[model] = now
+		if werr := r.cfg.Withdraw(ctx, model); werr != nil {
+			r.report(model, fmt.Errorf("withdraw support for a model this node cannot judge (%v): %w", err, werr))
+			continue
+		}
+		if r.cfg.OnWithdraw != nil {
+			r.cfg.OnWithdraw(model, err)
+		}
+	}
+	return skip
 }
 
 // remainingFreshness reports how much of the window is left and whether that is

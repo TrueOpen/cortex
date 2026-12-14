@@ -8,6 +8,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/adminapi"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/diagnostics"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -67,8 +68,25 @@ func TestV1JudgeReadinessAndSupportGate(t *testing.T) {
 
 	rt := &Runtime{}
 	rt.SetV1VerifyReadiness(withImage.Readiness)
-	if err := rt.checkV1VerifyReadiness(ctx); err == nil {
-		t.Fatal("the runtime readiness carries the V1 check")
+	st := rt.checkV1VerifyReadiness(ctx)
+	if st.Ready || st.Name != DependencyV1Verify || !strings.Contains(st.Error, "warning") {
+		t.Fatalf("the runtime reports the V1 check: %+v", st)
+	}
+	// Round 3 R2: the V1 status is a warning; it never gates Ready().
+	ready := diagnostics.DependencyStatus{Ready: true}
+	r := WorkloadReadiness{ServiceAddress: "trueopen1svc", DependenciesReady: true, Identity: ready, ModelSupport: ready, ChainSync: ready, V1Verify: st}
+	if !r.Ready() {
+		t.Fatal("an unjudgeable profile must not stop the workload")
+	}
+	found := false
+	for _, d := range r.DependencyStatuses() {
+		found = found || d.Name == DependencyV1Verify
+	}
+	if !found {
+		t.Fatal("the V1 status is reported")
+	}
+	if err := j.Model(ctx, text); err != nil || withImage.Model(ctx, image) == nil {
+		t.Fatal("Model answers per model")
 	}
 
 	svc := adminapi.New(adminapi.ServiceConfig{ModelRegistry: &modelregistry.Registry{}, SupportGate: withImage.SupportGate})
