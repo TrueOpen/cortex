@@ -755,6 +755,9 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 		r.State, r.Accept, r.AcceptDigest = layout.DispatchAccepted, raw, layout.StoredHash(digest)
 		return nil
 	})
+	if err == nil {
+		d.liab.accepted(rec.TicketHash, d.cfg.Now())
+	}
 	if errors.Is(err, layout.ErrConflict) {
 		if rerr := d.releaseLease(ctx, rec.TicketHash); rerr != nil {
 			return rerr

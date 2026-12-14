@@ -17,6 +17,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/dispatchwire"
 	"github.com/TrueOpen/cortex/internal/identity"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/modelservice"
@@ -120,10 +121,20 @@ func (d *Dispatcher) prechecksAt(ctx context.Context, t *taskv1.DispatchTicketV1
 	if err != nil && !errors.Is(err, chainclient.ErrNotFound) {
 		return nil, false, "", builderclient.Retryable(fmt.Errorf("support scope: %w", err))
 	}
-	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height)
+	var need big.Int
+	bond, v, err := d.checkNode(ctx, o, scope, haveScope, height, &need)
 	if v != nil || err != nil {
 		return v, false, "", err
 	}
+	defer func() {
+		// D9: the liability of an offer that passed every check counts against the bond from its
+		// accept until its record is in the chain state (acceptedLiabilities).
+		if v == nil && err == nil && need.Sign() > 0 {
+			if digest, derr := dispatchwire.Digest(t); derr == nil {
+				d.liab.stage(layout.StoredHash(digest), &need, d.cfg.Now())
+			}
+		}
+	}()
 	taskID, _ := hash32(t.GetTaskId())
 	if v, err := d.checkProfile(ctx, modelHex, version, scope, haveScope, bond, taskID); v != nil || err != nil {
 		return v, false, "", err
@@ -221,7 +232,7 @@ func (d *Dispatcher) checkOrder(ctx context.Context, t *taskv1.DispatchTicketV1,
 
 // checkNode is check 3: H1 at accept time plus KC §10.1.1 step 7 winner
 // eligibility, so a ticket this node could not win is refused, not accepted.
-func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope chainclient.CommittedModelSupportScope, haveScope bool, height uint64) (chainclient.ServiceBondSnapshot, *verdict, error) {
+func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope chainclient.CommittedModelSupportScope, haveScope bool, height uint64, needOut *big.Int) (chainclient.ServiceBondSnapshot, *verdict, error) {
 	var bond chainclient.ServiceBondSnapshot
 	if !d.cfg.Local.WorkloadReady(ctx) {
 		return bond, refuse(reasonNoCapacity, classNodeIneligible, "workload not ready"), nil
@@ -276,6 +287,17 @@ func (d *Dispatcher) checkNode(ctx context.Context, o *taskv1.TaskOrderV3, scope
 	}
 	if need.Cmp(new(big.Int).SetUint64(available)) > 0 {
 		return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d is below required_task_liability %s", available, need), nil
+	}
+	// The orders this node accepted and the chain has not recorded at height hold bond too: the
+	// chain records them before this one and judges this one against what is left.
+	if pending := d.liab.pending(height, d.cfg.Now()); pending.Sign() > 0 {
+		if total := new(big.Int).Add(need, pending); total.Cmp(new(big.Int).SetUint64(available)) > 0 {
+			return bond, refuse(reasonNoCapacity, classWinnerIneligible, "available bond %d less %s held by accepted orders not yet recorded is below required_task_liability %s",
+				available, pending, need), nil
+		}
+	}
+	if needOut != nil {
+		needOut.Set(need)
 	}
 	if k := lp.WorkerBondOrderValueMultiple; k != 0 {
 		value, err := orderValue(o.GetGenerationParams().GetMaxOutputTokens(), o.GetPriceBid().GetAtomicUnits(), scope.Profile.Profile.PricingProfile.VerifyRatioBPS)
