@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/TrueOpen/wire/dispatch"
 
@@ -73,5 +74,37 @@ func TestD5BillingMetadataIsSentBeforeTheFin(t *testing.T) {
 	}
 	if meta < 0 || fin < 0 || meta > fin {
 		t.Fatalf("delivery order %v: metadata must precede the Fin", td.events)
+	}
+}
+
+type stuckMetaTaskData struct{ *orderingTaskData }
+
+func (s stuckMetaTaskData) SubmitWorkerBillingMetadata(ctx context.Context, _ string, _ dispatch.WorkerBillingMetadataProofV1, _ []uint32, _ *dispatch.CanonicalTextSegmentsV1) error {
+	s.note("meta")
+	<-ctx.Done() // a Builder metadata endpoint that never answers
+	return ctx.Err()
+}
+
+// D5 round 3 (new 4): a stuck metadata endpoint holds the Fin no longer than the short send
+// timeout; the Fin is still delivered.
+func TestD5StuckBillingMetadataDoesNotHoldTheFin(t *testing.T) {
+	h := newHarness(t)
+	event := finalizedTask()
+	inner := &orderingTaskData{d5RecordingTaskData: &d5RecordingTaskData{diffusionTaskData: &diffusionTaskData{recordingTaskData: h.worker.cfg.TaskData.(*recordingTaskData)}}}
+	h.worker.cfg.TaskData = stuckMetaTaskData{inner}
+	h.worker.cfg.Dispatch = &toggleDispatchGate{state: DeliveryState{InferDeadlineHeight: 0}}
+	h.worker.cfg.AttachBillingTokenMetadata = true
+	h.seedPreparedOutput(t, event)
+	start := time.Now()
+	if _, err := h.worker.HandleAssignmentFinalized(context.Background(), event); !errors.Is(err, ErrAwaitingDispatchRecord) {
+		t.Fatalf("HandleAssignmentFinalized: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > BillingMetadataSendTimeout+2*time.Second {
+		t.Fatalf("a stuck metadata endpoint held the Fin %v", elapsed)
+	}
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	if len(inner.events) < 2 || inner.events[0] != "meta" || inner.events[len(inner.events)-1] != "fin" {
+		t.Fatalf("events %v: the Fin must still go after the timed-out metadata", inner.events)
 	}
 }
