@@ -97,24 +97,8 @@ type MaterialSource interface {
 	Bundle(ctx context.Context, task TaskRef) (auditmaterial.Bundle, error)
 }
 
-// MaterialReleaser is implemented by a MaterialSource that keeps its own copy
-// of a sampled task's plaintext material for the whole audit (C4 code audit
-// round 2 N3): Release drops it when the task's keys are destroyed.
-type MaterialReleaser interface {
-	Release(taskID [32]byte) error
-}
-
-// destroy drops every key of a task and the source's own copy of its
-// material.
-func (s *Service) destroy(taskID [32]byte) error {
-	if err := s.cfg.Keys.Destroy(taskID); err != nil {
-		return err
-	}
-	if r, ok := s.source.(MaterialReleaser); ok {
-		return r.Release(taskID)
-	}
-	return nil
-}
+// destroy drops every key, envelope and receipt of a task.
+func (s *Service) destroy(taskID [32]byte) error { return s.cfg.Keys.Destroy(taskID) }
 
 // Builders dials a Task Builder's AuditMaterialService.
 type Builders interface {
@@ -490,15 +474,7 @@ func (s *Service) material(ctx context.Context, task TaskRef, phaseKey string) (
 	} else if ok {
 		return fp, key, envelope, nil
 	}
-	bundle, err := s.source.Bundle(ctx, task)
-	if err != nil {
-		if errors.Is(err, ErrUnsupportedProfile) {
-			return [32]byte{}, auditmaterial.Key{}, nil, err
-		}
-		return [32]byte{}, auditmaterial.Key{}, nil, fmt.Errorf("auditmat: build bundle: %w", err)
-	}
-	packed, err := auditmaterial.Pack(bundle)
-	bundle.Zero()
+	packed, err := s.plaintext(ctx, task)
 	if err != nil {
 		return [32]byte{}, auditmaterial.Key{}, nil, err
 	}
@@ -528,6 +504,37 @@ func (s *Service) material(ctx context.Context, task TaskRef, phaseKey string) (
 		return fp, auditmaterial.Key{}, nil, err
 	}
 	return fp, key, envelope, nil
+}
+
+// plaintext is the packed bundle of a task's new phase. A task that already
+// has material retained (a re-upload, or a late phase after one) re-seals
+// that plaintext, opened from its envelope in the RAM-only key directory:
+// it is the bundle the Task Builder checked when it signed, and the sources
+// it was built from (the step checker service's files, the local records)
+// may be gone by then (C4 code audit round 3 R1). Otherwise the bundle is
+// built from the sources. The caller zeroes the result.
+func (s *Service) plaintext(ctx context.Context, task TaskRef) ([]byte, error) {
+	if _, key, envelope, ok, err := s.cfg.Keys.RetainedMaterial(s.cfg.ChainID, task.TaskID); err != nil {
+		return nil, err
+	} else if ok {
+		packed, err := auditmaterial.Open(s.cfg.ChainID, task.TaskID, key, envelope)
+		key.Zero()
+		if err == nil {
+			return packed, nil
+		}
+		s.cfg.Log.Warn("retained audit material does not open; building the bundle again",
+			"task", fmt.Sprintf("%x", task.TaskID), "error", err)
+	}
+	bundle, err := s.source.Bundle(ctx, task)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedProfile) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("auditmat: build bundle: %w", err)
+	}
+	packed, err := auditmaterial.Pack(bundle)
+	bundle.Zero()
+	return packed, err
 }
 
 // builderOrder is the deterministic order the task's Task Builders are tried

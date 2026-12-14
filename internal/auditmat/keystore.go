@@ -581,6 +581,19 @@ func syncDir(dir string) error {
 // any. phase names the chain phase the material answers (PhaseKey). The
 // caller zeroes the key.
 func (s *KeyStore) PhaseMaterial(chainID string, taskID [32]byte, phase string) ([32]byte, auditmaterial.Key, []byte, bool, error) {
+	return s.phaseMaterial(chainID, taskID, func(p string) bool { return p == phase })
+}
+
+// RetainedMaterial returns the key and envelope of any phase retained for a
+// task (C4 code audit round 3 R1): a new phase re-seals the same plaintext
+// under a new key instead of building it again from sources that may be gone,
+// so no plaintext copy is kept outside this RAM-only directory. The caller
+// zeroes the key.
+func (s *KeyStore) RetainedMaterial(chainID string, taskID [32]byte) ([32]byte, auditmaterial.Key, []byte, bool, error) {
+	return s.phaseMaterial(chainID, taskID, func(string) bool { return true })
+}
+
+func (s *KeyStore) phaseMaterial(chainID string, taskID [32]byte, match func(string) bool) ([32]byte, auditmaterial.Key, []byte, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir := s.taskDir(taskID)
@@ -597,7 +610,7 @@ func (s *KeyStore) PhaseMaterial(chainID string, taskID [32]byte, phase string) 
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil || string(raw) != phase {
+		if err != nil || !match(string(raw)) {
 			continue
 		}
 		fpRaw, err := hex.DecodeString(name)

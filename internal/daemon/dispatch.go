@@ -638,6 +638,9 @@ func (d *Dispatcher) ReleaseTaskLease(ctx context.Context, taskID layout.StoredH
 		}
 		released = released || dropped
 	}
+	if receipt {
+		d.narrowMaterialRoom(taskID, recs)
+	}
 	if !receipt {
 		// The task ended here without a signed receipt (the inference
 		// failed, an empty generation, the infer deadline passed): it leaves

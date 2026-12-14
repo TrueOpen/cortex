@@ -214,7 +214,13 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	// held in the key directory from the accept. Without room the order is
 	// refused NO_CAPACITY; it is never taken and then found without room.
 	if d.cfg.AuditMaterial && d.cfg.MaterialRoom != nil {
-		bytes := auditMaterialReservation(rec.InputSizeBytes, so.GetOrder().GetGenerationParams().GetMaxOutputTokens(), ev.diffusion != "")
+		tokens := so.GetOrder().GetGenerationParams().GetMaxOutputTokens()
+		if tokens == 0 {
+			// R2: an order without max_tokens may run to the longest output
+			// this node or the chain admits.
+			tokens = max(d.cfg.MaxOutputTokens, ev.params.MaxPrerecordOutputTokens)
+		}
+		bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, ev.diffusion != "")
 		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
 		if rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires); rerr != nil {
 			// The lease goes back, and the audit slot with it.
