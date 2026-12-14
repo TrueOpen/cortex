@@ -288,7 +288,8 @@ func (c chainWithSeats) InFlightSeats(context.Context, string) ([]SeatRef, error
 // event stream missed, alarms on a lagging poller and on a low balance.
 func TestReconcileFindsMissedSeatsAndAlarms(t *testing.T) {
 	f := newFixture(t)
-	chain := chainWithSeats{fakeChain: f.chain, seats: []SeatRef{{TaskID: f.taskHex}}}
+	standing := sha256.Sum256([]byte("standing substitute"))
+	chain := chainWithSeats{fakeChain: f.chain, seats: []SeatRef{{TaskID: f.taskHex}, {TaskID: hex.EncodeToString(standing[:]), Standing: true}}}
 	low := false
 	e, err := New(Config{ChainID: testChain, Operator: f.me, ReportMarginBlocks: 10,
 		PollerCursor:         func(context.Context) (uint64, error) { return 50, nil },
@@ -306,7 +307,7 @@ func TestReconcileFindsMissedSeatsAndAlarms(t *testing.T) {
 		t.Fatal("a known seat is not added twice")
 	}
 	s := e.Stats()
-	if s.ReconciledSeats != 1 || s.PollerLagAlarms != 2 || s.BalanceAlarms != 1 {
+	if s.ReconciledSeats != 1 || s.PollerLagAlarms != 2 || s.BalanceAlarms != 1 || !e.Known(context.Background(), hex.EncodeToString(standing[:])) {
 		t.Fatalf("stats %+v", s)
 	}
 }

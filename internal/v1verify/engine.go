@@ -42,6 +42,9 @@ var ErrLocalFault = errors.New("v1verify: this node's own fault")
 type SeatRef struct {
 	TaskID    string
 	Reference bool
+	// Standing: a substitute place not woken yet (no event names it until
+	// its activation, so finding it here is expected, not an alarm).
+	Standing bool
 }
 
 // SeatLister is the optional chain query of the V1 tasks a Verifier holds a
@@ -400,9 +403,13 @@ func (e *Engine) reconcile(ctx context.Context, height uint64) bool {
 				e.log.Error("reconcile: track a seat the event stream missed", "task", seat.TaskID, "error", err)
 				continue
 			}
+			added = true
+			if seat.Standing {
+				e.log.Info("reconcile: tracking a standing substitute place", "task", seat.TaskID)
+				continue
+			}
 			e.count(func(s *Stats) { s.ReconciledSeats++ })
 			e.log.Warn("ALARM: reconcile found a V1 seat the event stream did not deliver", "task", seat.TaskID, "reference", seat.Reference)
-			added = true
 		}
 	}
 	if e.cfg.PollerCursor != nil && height > 0 {

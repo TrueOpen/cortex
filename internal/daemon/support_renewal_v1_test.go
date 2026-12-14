@@ -66,3 +66,31 @@ func TestSupportRenewerDoesNotWithdrawUndeclaredSupport(t *testing.T) {
 		t.Fatalf("withdrawals=%d renewals=%v", withdrawals, confirmer.calls)
 	}
 }
+
+// A failed withdrawal is retried after SupportWithdrawRetry.
+func TestSupportRenewerRetriesAFailedWithdrawalSoon(t *testing.T) {
+	renewer, _ := renewalFixture(t, 1000, 800, nil)
+	now := time.Unix(2_000_000, 0)
+	renewer.cfg.Now = func() time.Time { return now }
+	tries, fail := 0, true
+	renewer.cfg.Judge = func(context.Context, string) error { return v1verify.ErrNotJudgeable }
+	renewer.cfg.Withdraw = func(context.Context, string) error {
+		tries++
+		if fail {
+			return errors.New("workload is not active")
+		}
+		return nil
+	}
+	renewer.RunOnce(context.Background())
+	now = now.Add(SupportWithdrawRetry - time.Second)
+	renewer.RunOnce(context.Background())
+	if tries != 1 {
+		t.Fatalf("retried before SupportWithdrawRetry: %d", tries)
+	}
+	fail = false
+	now = now.Add(2 * time.Second)
+	renewer.RunOnce(context.Background())
+	if tries != 2 {
+		t.Fatalf("not retried after SupportWithdrawRetry: %d", tries)
+	}
+}

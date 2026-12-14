@@ -83,6 +83,9 @@ type SupportRenewerConfig struct {
 // material while it is valid.
 const SupportResubmitInterval = 2 * time.Minute
 
+// SupportWithdrawRetry spaces the tries of a withdrawal that failed.
+const SupportWithdrawRetry = 15 * time.Second
+
 // SupportRenewalThreshold is the fraction of the freshness window that must
 // remain for support to be left alone. Below it, renewal is attempted.
 //
@@ -227,6 +230,10 @@ func (r *SupportRenewer) withdrawUnjudgeable(ctx context.Context, profiles []con
 		}
 		r.withdrawnAt[model] = now
 		if werr := r.cfg.Withdraw(ctx, model); werr != nil {
+			// A failed withdrawal (the workload not active yet, a refused
+			// transaction) is tried again after SupportWithdrawRetry, not a
+			// full ResubmitAfter: until it lands this node keeps being drawn.
+			r.withdrawnAt[model] = now.Add(SupportWithdrawRetry - r.cfg.ResubmitAfter)
 			r.report(model, fmt.Errorf("withdraw support for a model this node cannot judge (%v): %w", err, werr))
 			continue
 		}

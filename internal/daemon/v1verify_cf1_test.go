@@ -44,7 +44,7 @@ func TestV1VerifyChainServesTheCF1Queries(t *testing.T) {
 		inputs: &taskv1.QueryV1TaskBillingInputsResponse{InputTokenCountKnown: true, InputTokenCount: 41, WorkUnits: 7000}}
 	c := V1VerifyChain{Keeper: k}
 	seats, err := c.InFlightSeats(ctx, "v")
-	if err != nil || len(seats) != 2 || seats[0].TaskID != hex.EncodeToString(seat) || seats[0].Reference || !seats[1].Reference {
+	if err != nil || len(seats) != 2 || seats[0].TaskID != hex.EncodeToString(seat) || seats[0].Reference || seats[0].Standing || !seats[1].Reference {
 		t.Fatalf("in-flight seats %+v %v", seats, err)
 	}
 	got, found, err := c.SeatCommit(ctx, [32]byte{1}, "v")
