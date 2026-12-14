@@ -7,6 +7,7 @@ package daemon
 // the Verifier role (or the node is a configured reference Verifier).
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -287,31 +289,114 @@ func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]by
 		// seat's deadline less the report margin.
 		httpClient = &http.Client{}
 	}
-	get, err := http.NewRequestWithContext(ctx, http.MethodGet, m.GetGetUrl(), nil)
+	body, err := f.readEnvelope(ctx, httpClient, m.GetGetUrl(), m.GetDcId(), limit)
 	if err != nil {
 		key.Zero()
 		return v1verify.Download{}, err
 	}
-	res, err := httpClient.Do(get)
-	if err != nil {
-		key.Zero()
-		return v1verify.Download{}, fmt.Errorf("download from %s: %w", m.GetDcId(), err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		key.Zero()
-		return v1verify.Download{}, fmt.Errorf("download from %s: HTTP %d", m.GetDcId(), res.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
-	if err != nil {
-		key.Zero()
-		return v1verify.Download{}, fmt.Errorf("download from %s: %w", m.GetDcId(), err)
-	}
-	if uint64(len(body)) > limit {
-		key.Zero()
-		return v1verify.Download{}, fmt.Errorf("download from %s exceeds %d bytes", m.GetDcId(), limit)
-	}
 	return v1verify.Download{Envelope: body, Key: key}, nil
+}
+
+// Drain bounds of readEnvelope: once the attempt ends, a read that still
+// makes progress may run on for at most V1DownloadDrainMax, and stops after
+// V1DownloadDrainIdle without a byte.
+var (
+	V1DownloadDrainIdle = time.Second
+	V1DownloadDrainMax  = 10 * time.Second
+)
+
+// readEnvelope downloads the presigned object. The holder takes its TCP
+// stack's acknowledgement of every byte as proof of delivery (package B
+// nexus N6), so this node must never give up on bytes that already reached
+// its own socket: the request is not bound to the attempt's end. When the
+// attempt ends the read drains -- it keeps going while bytes still arrive --
+// and is cut only after V1DownloadDrainIdle without one (the holder
+// stopped sending: no proof of full delivery exists) or V1DownloadDrainMax.
+// A node shutdown (ctx's parent) is handled by the caller, which reports
+// nothing then.
+func (f V1VerifyFetcher) readEnvelope(ctx context.Context, client *http.Client, url, dc string, limit uint64) ([]byte, error) {
+	reqCtx, cancelReq := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelReq()
+	var progress atomic.Int64
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		get, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		res, err := client.Do(get)
+		if err != nil {
+			done <- result{err: fmt.Errorf("download from %s: %w", dc, err)}
+			return
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			done <- result{err: fmt.Errorf("download from %s: HTTP %d", dc, res.StatusCode)}
+			return
+		}
+		var buf bytes.Buffer
+		chunk := make([]byte, 256<<10)
+		r := io.LimitReader(res.Body, int64(limit)+1)
+		for {
+			n, rerr := r.Read(chunk)
+			if n > 0 {
+				buf.Write(chunk[:n])
+				progress.Add(int64(n))
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				done <- result{err: fmt.Errorf("download from %s: %w", dc, rerr)}
+				return
+			}
+		}
+		if uint64(buf.Len()) > limit {
+			done <- result{err: fmt.Errorf("download from %s exceeds %d bytes", dc, limit)}
+			return
+		}
+		done <- result{body: buf.Bytes()}
+	}()
+	select {
+	case r := <-done:
+		return r.body, r.err
+	case <-ctx.Done():
+	}
+	// The attempt ended: drain while bytes still arrive.
+	deadline := time.NewTimer(V1DownloadDrainMax)
+	defer deadline.Stop()
+	tick := time.NewTicker(V1DownloadDrainIdle)
+	defer tick.Stop()
+	last := progress.Load()
+	for {
+		select {
+		case r := <-done:
+			return r.body, r.err
+		case <-deadline.C:
+			cancelReq()
+			r := <-done
+			if r.err == nil {
+				return r.body, nil
+			}
+			return nil, fmt.Errorf("download from %s still running %s after the attempt ended: %w", dc, V1DownloadDrainMax, ctx.Err())
+		case <-tick.C:
+			now := progress.Load()
+			if now == last {
+				cancelReq()
+				r := <-done
+				if r.err == nil {
+					return r.body, nil
+				}
+				return nil, fmt.Errorf("download from %s stalled (%d bytes read) when the attempt ended: %w", dc, now, ctx.Err())
+			}
+			last = now
+		}
+	}
 }
 
 // checkDownloadHost refuses a presigned address outside the allowed hosts

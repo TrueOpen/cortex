@@ -639,10 +639,20 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	bundle, err := CheckMaterial(e.cfg.ChainID, id, lock, facts, download, e.cfg.MaxBundleBytes)
 	download.Key.Zero()
 	if err != nil {
+		// Every byte has arrived here, so the holder can prove delivery
+		// (package B nexus N6): only a content mismatch against the chain
+		// is reported at once. A wrong key is the holder's answer, retried
+		// like a transport failure; anything else is this node's own.
 		var check *CheckError
-		if errors.As(err, &check) {
+		var key *KeyMismatchError
+		switch {
+		case errors.As(err, &check):
 			return e.fetchFailed(ctx, rec, id, height, deadline, stage, FailureCorrupt, err)
+		case errors.As(err, &key):
+			return e.fetchFailed(ctx, rec, id, height, deadline, stage, FailureUnavailable, err)
 		}
+		e.count(func(s *Stats) { s.LocalFaults++ })
+		e.log.Error("ALARM: this node could not check a fully downloaded material (its own fault; not reported)", "task", rec.TaskID, "error", err)
 		return err
 	}
 	defer bundle.Zero()

@@ -53,6 +53,16 @@ func (e *CheckError) Error() string {
 
 func (e *CheckError) Unwrap() error { return e.Err }
 
+// KeyMismatchError: the audit key the holder handed out does not match the
+// locked key_fingerprint, while the envelope matches the lock. Not a corrupt
+// material: retried, and reported only as a transport failure near the
+// deadline.
+type KeyMismatchError struct{}
+
+func (*KeyMismatchError) Error() string {
+	return "the audit key the holder handed out differs from the locked key_fingerprint (the envelope itself matches the lock)"
+}
+
 func checkFail(item uint32, format string, args ...any) error {
 	return &CheckError{Item: item, Err: fmt.Errorf(format, args...)}
 }
@@ -108,16 +118,22 @@ func CheckMaterial(chainID string, taskID [32]byte, lock *taskv1.MaterialLockSta
 		return auditmaterial.Bundle{}, checkFail(auditmaterial.ItemOuter, "envelope SHA-256 %x differs from the locked bundle_hash", sum)
 	}
 	if fp := auditmaterial.Fingerprint(chainID, taskID, d.Key); !bytes.Equal(fp[:], lock.GetKeyFingerprint()) {
-		return auditmaterial.Bundle{}, checkFail(auditmaterial.ItemOuter, "the audit key's fingerprint differs from the locked key_fingerprint")
+		// The locked envelope arrived intact; only the key the holder handed
+		// out is wrong. The object is not corrupt (the holder's re-check
+		// would find it valid), so this is not reported at once: it is a
+		// failure of the holder's answer, retried (round 4, N6).
+		return auditmaterial.Bundle{}, &KeyMismatchError{}
 	}
 	plain, err := auditmaterial.Open(chainID, taskID, d.Key, d.Envelope)
 	if err != nil {
 		return auditmaterial.Bundle{}, checkFail(auditmaterial.ItemOuter, "open the envelope: %v", err)
 	}
-	if maxPlain == 0 {
-		maxPlain = auditmaterial.MaxEnvelopeBytes
-	}
-	bundle, err := auditmaterial.Unpack(plain, maxPlain)
+	// The container is judged against the protocol's limit, never this
+	// node's own (max_bundle_bytes bounds the download, before any byte is
+	// read): a local limit must not turn an intact material into a report
+	// (round 4, N6).
+	_ = maxPlain
+	bundle, err := auditmaterial.Unpack(plain, auditmaterial.MaxEnvelopeBytes)
 	auditmaterial.ZeroBytes(plain)
 	if err != nil {
 		return auditmaterial.Bundle{}, checkFail(auditmaterial.ItemInput, "unpack: %v", err)

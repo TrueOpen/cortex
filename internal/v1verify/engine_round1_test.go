@@ -443,3 +443,34 @@ func TestStalledHolderDoesNotStarveOtherSeats(t *testing.T) {
 		t.Fatalf("the stalled seats must still be reported: %v", tx.reports)
 	}
 }
+
+// Round 4 (package B nexus N6): after every byte arrived, only a content
+// mismatch against the chain is reported at once; a wrong key from the
+// holder is retried and reported only near the deadline; a check this node
+// cannot make (its own fault) is never reported.
+func TestFullyDownloadedMaterialReportsOnlyContentMismatch(t *testing.T) {
+	f := newFixture(t)
+	otherKey, _ := auditmaterial.NewKey()
+	f.fetch.serve[f.holder] = Download{Envelope: f.download.Envelope, Key: otherKey}
+	f.track()
+	f.step()
+	if len(f.tx.reports) != 0 || f.record().LastFailureKind != FailureUnavailable {
+		t.Fatalf("a wrong key must not be reported at once: %v %+v", f.tx.reports, f.record())
+	}
+	f.chain.set(func(c *fakeChain) { c.height = 190 })
+	f.step()
+	if len(f.tx.reports) != 1 || f.tx.reports[0] != ReasonBuilderUnavailable {
+		t.Fatalf("a wrong key is reported near the deadline: %v", f.tx.reports)
+	}
+
+	g := newFixture(t)
+	g.chain.set(func(c *fakeChain) { c.facts.AcceptedInputHash = nil }) // this node cannot check item 2
+	g.track()
+	for h := uint64(110); h <= 199; h += 10 {
+		g.chain.set(func(c *fakeChain) { c.height = h })
+		_ = g.engine.Step(context.Background(), g.taskHex)
+	}
+	if len(g.tx.reports) != 0 || g.engine.Stats().LocalFaults == 0 {
+		t.Fatalf("a check this node cannot make is its own fault: reports=%v", g.tx.reports)
+	}
+}

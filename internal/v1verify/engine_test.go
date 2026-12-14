@@ -757,8 +757,16 @@ func TestCheckMaterialItems(t *testing.T) {
 		return c.Item
 	}
 	otherKey, _ := auditmaterial.NewKey()
-	if _, err := CheckMaterial(testChain, f.taskID, lock, facts, Download{Envelope: f.download.Envelope, Key: otherKey}, 0); item(err) != auditmaterial.ItemOuter {
-		t.Fatal("wrong key must fail item 1 (fingerprint)")
+	var km *KeyMismatchError
+	if _, err := CheckMaterial(testChain, f.taskID, lock, facts, Download{Envelope: f.download.Envelope, Key: otherKey}, 0); !errors.As(err, &km) {
+		t.Fatalf("a wrong key on an intact envelope is the holder's answer, not a corrupt material: %v", err)
+	}
+	// Round 4 (package B nexus N6): this node's own max_bundle_bytes never
+	// turns an intact material into a check failure.
+	if b, err := CheckMaterial(testChain, f.taskID, lock, facts, f.download, 8); err != nil {
+		t.Fatalf("a small local limit failed an intact material: %v", err)
+	} else {
+		b.Zero()
 	}
 	short := proto.Clone(lock).(*taskv1.MaterialLockState)
 	short.SizeBytes--
