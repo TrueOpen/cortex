@@ -302,6 +302,26 @@ cache as `<manifest_hash hex>.json`. Streamed output frames follow the same
 rule: the last token is held back until the next one arrives or the stream
 ends, so a trailing EOS is never signed or sent.
 
+On the chat path a token's bytes are its bytes in the profile's own
+tokenizer: the `tokenizer.json` that the manifest's `artifacts.files` lists
+with role `TOKENIZER`, accepted only when it hashes to the listed digest.
+cortexd reads it from the manifest cache as `<sha256 hex>.tokenizer.json`, or
+from the Hugging Face hub cache vLLM downloaded the model into, at
+`models--<owner>--<name>/snapshots/<revision>/tokenizer.json` for the
+manifest's `source` (`model_manifest.hf_hub_cache`, default `$HF_HUB_CACHE`,
+else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`), and caches a copy. The
+committed output is then exactly the tokenizer's decode, ill-formed UTF-8 as
+U+FFFD, and the streamed frames carry the same text. vLLM's per-token
+logprob bytes are used only when no tokenizer can be obtained (logged as a
+warning); they lose or mangle a character split across tokens, which the
+decode check below then refuses, as before.
+
+Before it commits, a Worker compares the output with vLLM's `/detokenize` of
+the committed ids, and a Verifier runs the same comparison on the confirmed
+output: byte-equal after folding ill-formed UTF-8 to U+FFFD and normalizing
+the end by the network's truncation rule, under which a generation cut inside
+a character matches whether its tail was committed as U+FFFD or withheld.
+
 The raw-text path (`/v1/completions`) gets no per-token bytes from vLLM, so it
 commits the engine's text, requested with `skip_special_tokens` and
 `spaces_between_special_tokens` false, and only when the token the engine left

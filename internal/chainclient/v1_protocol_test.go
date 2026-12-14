@@ -14,8 +14,9 @@ import (
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
-// The chain's VerificationParamsV1 carries v1_protocol_enabled as field 44, which this node's
-// generated params do not declare: it must be read from the unknown fields.
+// The chain's VerificationParamsV1 carries v1_protocol_enabled as field 44. It is read through
+// the descriptor when the generated params declare it and from the unknown fields otherwise; the
+// wire bytes below decode into whichever the bindings have.
 func TestV1ProtocolEnabledFromUnknownField44(t *testing.T) {
 	for _, want := range []bool{false, true} {
 		var wireBytes []byte
@@ -117,5 +118,18 @@ func TestTaskV1ProtocolEnabledReadsFrozenParamsNotTheCurrentSwitch(t *testing.T)
 			}
 		}
 		server.Close()
+	}
+}
+
+// With bindings that declare the field (the unified V1 wire), the typed field is what is read.
+func TestV1ProtocolEnabledFromTheDeclaredField(t *testing.T) {
+	if !v1ProtocolEnabledIn(&taskv1.VerificationParamsV1{V1ProtocolEnabled: true}) {
+		t.Fatal("declared v1_protocol_enabled = true read as false")
+	}
+	if v1ProtocolEnabledIn(&taskv1.VerificationParamsV1{}) {
+		t.Fatal("declared v1_protocol_enabled = false read as true")
+	}
+	if !taskV1Enabled(&taskv1.TaskParamsV1{SchemaVersion: 3, Verification: &taskv1.VerificationParamsV1{V1ProtocolEnabled: true}}) {
+		t.Fatal("schema 3 with the declared flag on is not V1")
 	}
 }

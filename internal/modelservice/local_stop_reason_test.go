@@ -88,7 +88,7 @@ func TestNumericStopReasonOnAnEOSIdIsAnEOSFinish(t *testing.T) {
 func TestAStopTokenIsNotStripped(t *testing.T) {
 	stopToken := genToken{11, []byte("!")}
 	resp := chatGeneration([]genToken{hello, stopToken}, "stop")
-	text, err := decodeTokensFromLogprobs(resp.Choices[0].TokenIDs, resp.Choices[0].Logprobs, testnetDecoding())
+	text, err := decodeTokensFromLogprobs(resp.Choices[0].TokenIDs, resp.Choices[0].Logprobs, testnetDecoding(), nil)
 	if err != nil || text != "hello!" {
 		t.Fatalf("committed output = %q, %v; want the stop token kept", text, err)
 	}

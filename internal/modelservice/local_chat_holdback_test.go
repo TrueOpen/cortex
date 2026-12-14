@@ -133,7 +133,7 @@ func TestCommittedTextStreamReleasesNonEOSAtOnceAndMatchesTheOldRule(t *testing.
 				ids[i] = tok.id
 				lp.Content = append(lp.Content, chatLogprobEntry(tok))
 			}
-			want, err := decodeTokensFromLogprobs(ids, lp, holdbackDecoding())
+			want, err := decodeTokensFromLogprobs(ids, lp, holdbackDecoding(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +207,7 @@ func TestCommittedTextStreamMatchesTheOldRuleOnRandomSequences(t *testing.T) {
 			chunks = append(chunks, c)
 			left -= c
 		}
-		want, err := decodeTokensFromLogprobs(ids, lp, holdbackDecoding())
+		want, err := decodeTokensFromLogprobs(ids, lp, holdbackDecoding(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

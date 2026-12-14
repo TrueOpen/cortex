@@ -392,10 +392,10 @@ func benchmarkChatStreamLogprobParseAndStrip(b *testing.B, topK int) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		var chatResp chatCompletionResponse
-		if err := svc.reassembleChatStream(ctx, bytes.NewReader(ssePayload), &chatResp, ident, time.Time{}, decoding); err != nil {
+		if err := svc.reassembleChatStream(ctx, bytes.NewReader(ssePayload), &chatResp, ident, time.Time{}, decoding, nil); err != nil {
 			b.Fatal(err)
 		}
-		projected, err := projectChatToCompletion(chatResp, decoding)
+		projected, err := projectChatToCompletion(chatResp, decoding, nil)
 		if err != nil {
 			b.Fatal(err)
 		}

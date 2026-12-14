@@ -32,9 +32,11 @@ import (
 // Output is NOT the engine's detokenized message.content, nor a ChatCompletion
 // JSON envelope: the delivered output and the streamed chunk text are both the
 // committed output, built from the generated token_ids T -- each token's bytes
-// (logprobs.content[i].bytes) concatenated in order, with exactly one trailing
-// token left out if and only if it is one of the profile's
-// output_decoding.eos_token_ids (decodeTokensFromLogprobs). Special tokens are
+// concatenated in order, with exactly one trailing token left out if and only
+// if it is one of the profile's output_decoding.eos_token_ids
+// (decodeTokensFromLogprobs). A token's bytes are its bytes in the tokenizer
+// the profile manifest pins when this node has it (vocabularyFor), else the
+// engine's logprobs.content[i].bytes. Special tokens are
 // rendered like any other token and nothing is cleaned up, so every text
 // artifact corresponds byte-for-byte to the token_ids the Verifier scores,
 // rather than to the engine's own detokenization. T itself keeps the EOS: it is
@@ -186,10 +188,13 @@ type chatRespLogprobs struct {
 type chatRespLogprobContent struct {
 	Token   string  `json:"token"`
 	Logprob float64 `json:"logprob"`
-	// Bytes is the UTF-8 byte values of this generated token, used to decode the
-	// committed token_ids back into the delivered text (decodeTokensFromLogprobs).
-	// It is populated regardless of return_tokens_as_token_ids (which only changes
-	// the Token string to the "token_id:X" form).
+	// Bytes is the UTF-8 of vLLM's per-token rendering of this generated token,
+	// used to build the delivered text only when the profile's vocabulary is
+	// not available (decodeTokensFromLogprobs): vLLM renders each token on its
+	// own, so a token ending inside a multi-byte character arrives as "" or
+	// with a U+FFFD, not as its bytes. It is populated regardless of
+	// return_tokens_as_token_ids (which only changes the Token string to the
+	// "token_id:X" form).
 	Bytes       []int                `json:"bytes"`
 	TopLogprobs []chatRespTopLogprob `json:"top_logprobs"`
 }
@@ -254,6 +259,10 @@ func (s *LocalService) inferGenerate(ctx context.Context, req InferRequest) (Inf
 	if err != nil {
 		return InferResponse{}, err
 	}
+	// Chosen once, before the engine call: the streamed frames and the
+	// committed output must be built from the same bytes. nil keeps the
+	// engine's per-token logprob bytes (no tokenizer for this profile).
+	vocab := s.vocabularyFor(ctx, profile)
 	streaming := s.streamInferenceEnabled()
 	chatReq, duration, err := localChatGenerationRequest(req, profile, input, streaming)
 	if err != nil {
@@ -287,7 +296,7 @@ func (s *LocalService) inferGenerate(ctx context.Context, req InferRequest) (Inf
 			budgetStopNeedsToken: req.RequireAnchorCommit,
 			firstToken:           firstToken,
 		}
-		if err := s.postStreamingChat(ctx, "/v1/chat/completions", chatReq, &chatResp, ident, budgetAt, profile.OutputDecoding); err != nil {
+		if err := s.postStreamingChat(ctx, "/v1/chat/completions", chatReq, &chatResp, ident, budgetAt, profile.OutputDecoding, vocab); err != nil {
 			return InferResponse{}, err
 		}
 	} else if err := s.post(ctx, "/v1/chat/completions", chatReq, &chatResp); err != nil {
@@ -296,7 +305,7 @@ func (s *LocalService) inferGenerate(ctx context.Context, req InferRequest) (Inf
 	if err := budgetCtxErr(ctx); err != nil && !chatBudgetStopped(&chatResp) {
 		return InferResponse{}, err
 	}
-	projected, err := projectChatToCompletion(chatResp, profile.OutputDecoding)
+	projected, err := projectChatToCompletion(chatResp, profile.OutputDecoding, vocab)
 	if err != nil {
 		return InferResponse{}, err
 	}
@@ -462,13 +471,13 @@ func localChatGenerationRequest(req InferRequest, profile localModelProfile, in 
 // are carried unchanged. This is also the authoritative point where each token id
 // is checked against its logprobs entry (decodeTokensFromLogprobs fails closed on a
 // mismatch), for both the non-streaming body and the reassembled stream.
-func projectChatToCompletion(chatResp chatCompletionResponse, decoding modelmanifest.OutputDecoding) (completionResponse, error) {
+func projectChatToCompletion(chatResp chatCompletionResponse, decoding modelmanifest.OutputDecoding, vocab *TokenVocabulary) (completionResponse, error) {
 	if len(chatResp.Choices) == 0 {
 		return completionResponse{}, fmt.Errorf("modelservice local chat: empty choices")
 	}
 	c := chatResp.Choices[0]
 
-	text, err := decodeTokensFromLogprobs(c.TokenIDs, c.Logprobs, decoding)
+	text, err := decodeTokensFromLogprobs(c.TokenIDs, c.Logprobs, decoding, vocab)
 	if err != nil {
 		return completionResponse{}, err
 	}
@@ -519,16 +528,24 @@ func projectChatToCompletion(chatResp chatCompletionResponse, decoding modelmani
 }
 
 // decodeTokensFromLogprobs builds the committed output from the generated
-// token_ids: it concatenates, in order, the bytes of each generated token
-// (logprobs.content[i].bytes), leaving out one trailing token if and only if it
-// is in decoding.EOSTokenIDs. It also verifies that content[i]'s token id equals
-// tokenIDs[i] (under return_tokens_as_token_ids=true content[i].Token is the
-// "token_id:X" form), so the bytes being decoded provably belong to the token_ids
-// the Verifier scores. A length or per-position mismatch fails closed; no
-// token and no logprobs entry is not a mismatch. Special
-// tokens are decoded like any other; an EOS token anywhere but the last position
-// is kept.
-func decodeTokensFromLogprobs(tokenIDs []int, lp *chatRespLogprobs, decoding modelmanifest.OutputDecoding) (string, error) {
+// token_ids: it concatenates, in order, the bytes of each generated token,
+// leaving out one trailing token if and only if it is in
+// decoding.EOSTokenIDs. With the profile's vocabulary (vocab non-nil) a
+// token's bytes are its bytes in that vocabulary and the result is
+// vocab.Decode -- ill-formed UTF-8 folded to U+FFFD, as the tokenizer's decode
+// renders it, so the output is valid UTF-8 even when the generation was cut
+// inside a character. Without one they are the engine's
+// logprobs.content[i].bytes, which vLLM renders per token and which therefore
+// lose or mangle a character split across tokens; that fallback is kept only
+// for profiles whose tokenizer this node does not have.
+//
+// It also verifies that content[i]'s token id equals tokenIDs[i] (under
+// return_tokens_as_token_ids=true content[i].Token is the "token_id:X" form),
+// so the logprob entries provably belong to the token_ids the Verifier scores.
+// A length or per-position mismatch fails closed; no token and no logprobs
+// entry is not a mismatch. Special tokens are decoded like any other; an EOS
+// token anywhere but the last position is kept.
+func decodeTokensFromLogprobs(tokenIDs []int, lp *chatRespLogprobs, decoding modelmanifest.OutputDecoding, vocab *TokenVocabulary) (string, error) {
 	if len(tokenIDs) == 0 && (lp == nil || len(lp.Content) == 0) {
 		// No token was generated, so there is no logprobs entry either and
 		// the two agree: the committed output is empty. A stream cut at
@@ -556,12 +573,15 @@ func decodeTokensFromLogprobs(tokenIDs []int, lp *chatRespLogprobs, decoding mod
 		if id, err := tokenIDFromKey(e.Token); err != nil || int64(id) != int64(tokenIDs[i]) {
 			return "", fmt.Errorf("modelservice local chat: token id mismatch at position %d: token_ids=%d logprobs token=%q", i, tokenIDs[i], e.Token)
 		}
-		if i >= committed {
+		if i >= committed || vocab != nil {
 			continue
 		}
 		for _, v := range e.Bytes {
 			buf = append(buf, byte(v))
 		}
+	}
+	if vocab != nil {
+		return string(vocab.Decode(tokenIDs[:committed])), nil
 	}
 	return string(buf), nil
 }
@@ -645,9 +665,10 @@ type chatChunkDelta struct {
 // into out. If the server did not actually stream (Content-Type is not
 // text/event-stream -- a stub, or a vLLM that ignored stream:true), it falls back
 // to the plain JSON decode, mirroring postStreamingCompletion. decoding is the
-// profile's output_decoding, which the streamed text must follow exactly as the
+// profile's output_decoding and vocab its vocabulary (nil: the engine's
+// per-token bytes), which the streamed text must follow exactly as the
 // committed output does.
-func (s *LocalService) postStreamingChat(ctx context.Context, path string, body any, out *chatCompletionResponse, ident inferStreamIdentity, budget time.Time, decoding modelmanifest.OutputDecoding) error {
+func (s *LocalService) postStreamingChat(ctx context.Context, path string, body any, out *chatCompletionResponse, ident inferStreamIdentity, budget time.Time, decoding modelmanifest.OutputDecoding, vocab *TokenVocabulary) error {
 	resp, err := s.doPost(ctx, path, body, postRetryStaleIdleConn)
 	if err != nil {
 		return err
@@ -661,7 +682,7 @@ func (s *LocalService) postStreamingChat(ctx context.Context, path string, body 
 		}
 		return nil
 	}
-	return s.reassembleChatStream(ctx, resp.Body, out, ident, budget, decoding)
+	return s.reassembleChatStream(ctx, resp.Body, out, ident, budget, decoding, vocab)
 }
 
 // chatBudgetStopped reports whether this node, rather than the engine, ended the
@@ -684,7 +705,7 @@ func chatBudgetStopped(out *chatCompletionResponse) bool {
 // between whole frames so a truncation never lands inside a token, and it ends
 // the generation successfully rather than failing it; see the completions
 // counterpart for the full reasoning.
-func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, out *chatCompletionResponse, ident inferStreamIdentity, budget time.Time, decoding modelmanifest.OutputDecoding) error {
+func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, out *chatCompletionResponse, ident inferStreamIdentity, budget time.Time, decoding modelmanifest.OutputDecoding, vocab *TokenVocabulary) error {
 	overBudget := func() bool { return !budget.IsZero() && !time.Now().Before(budget) }
 	// observerForRequest, not inferObserver: the Worker installs its output-stream
 	// recorder per request with WithInferStreamObserver, and the process-wide sink
@@ -703,7 +724,7 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 
 	sawChoice := false
 	finishReason := ""
-	text := committedTextStream{decoding: decoding}
+	text := committedTextStream{decoding: decoding, vocab: vocab}
 
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
@@ -830,8 +851,10 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 	if rest := text.finish(); observerActive && rest != "" {
 		// The generation has ended, so a held-back last token (always an EOS)
 		// is dropped, and any bytes still waiting for the end of a UTF-8
-		// character are released. Ill-formed UTF-8 is delivered as-is so the
-		// downstream UTF-8 check fails closed and byte parity with the
+		// character are released. With a vocabulary they are folded exactly
+		// as the committed output is (an incomplete last character becomes
+		// U+FFFD); without one, ill-formed UTF-8 is delivered as-is so the
+		// downstream UTF-8 check fails closed. Either way byte parity with the
 		// committed output is preserved.
 		if err := observer.ObserveInferFrame(ctx, InferStreamFrame{
 			RequestID: ident.requestID,
@@ -881,14 +904,34 @@ func (s *LocalService) reassembleChatStream(ctx context.Context, r io.Reader, ou
 // old rule; they are compared over generated sequences). A stream that breaks (a
 // token id disagreeing with its logprobs entry) stops delivering at the broken
 // position; the inference itself is then failed by projectChatToCompletion.
+//
+// With the profile's vocabulary (vocab non-nil) a token's bytes are its
+// vocabulary bytes, as in decodeTokensFromLogprobs, and every delta is
+// rendered by CanonicalUTF8. That is the same text vocab.Decode gives for the
+// whole output: lastCompleteUTF8Boundary only cuts where no later byte can
+// change how the bytes before the cut fold (before a lead byte whose
+// character is still incomplete, or after a complete or already-broken
+// sequence), and finish folds what is left, an incomplete last character
+// included, into the U+FFFD the decode ends with.
 type committedTextStream struct {
 	decoding modelmanifest.OutputDecoding
+	vocab    *TokenVocabulary
 	next     int    // next position of the accumulated sequence to read
 	held     []byte // bytes of the most recent token while it is an EOS
 	heldID   int
 	holding  bool
 	pending  []byte // released bytes not yet delivered
 	broken   bool   // a token id disagreed with its logprobs entry
+}
+
+// render is how released bytes are delivered: folded like the vocabulary
+// decode when there is a vocabulary, as-is otherwise (the engine's per-token
+// bytes are already UTF-8 text).
+func (c *committedTextStream) render(b []byte) string {
+	if c.vocab != nil {
+		return string(CanonicalUTF8(b))
+	}
+	return string(b)
 }
 
 // push reads the positions of the accumulated sequence it has not seen yet and
@@ -906,20 +949,32 @@ func (c *committedTextStream) push(tokenIDs []int, lp *chatRespLogprobs) string 
 		}
 		// A token follows: a held EOS was not the last token, so it is output.
 		c.release()
+		var tokenBytes []byte
+		if c.vocab != nil {
+			tokenBytes = c.vocab.Bytes(tokenIDs[c.next])
+		}
 		if c.decoding.IsEOS(tokenIDs[c.next]) {
 			c.held = c.held[:0]
-			for _, v := range entry.Bytes {
-				c.held = append(c.held, byte(v))
+			if c.vocab != nil {
+				c.held = append(c.held, tokenBytes...)
+			} else {
+				for _, v := range entry.Bytes {
+					c.held = append(c.held, byte(v))
+				}
 			}
 			c.heldID, c.holding = tokenIDs[c.next], true
 			continue
 		}
-		for _, v := range entry.Bytes {
-			c.pending = append(c.pending, byte(v))
+		if c.vocab != nil {
+			c.pending = append(c.pending, tokenBytes...)
+		} else {
+			for _, v := range entry.Bytes {
+				c.pending = append(c.pending, byte(v))
+			}
 		}
 	}
 	cut := lastCompleteUTF8Boundary(c.pending)
-	delta := string(c.pending[:cut])
+	delta := c.render(c.pending[:cut])
 	c.pending = c.pending[:copy(c.pending, c.pending[cut:])]
 	return delta
 }
@@ -935,7 +990,7 @@ func (c *committedTextStream) finish() string {
 		c.release()
 	}
 	c.holding = false
-	rest := string(c.pending)
+	rest := c.render(c.pending)
 	c.pending = nil
 	return rest
 }

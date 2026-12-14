@@ -844,6 +844,34 @@ type ModelManifestConfig struct {
 	// Mirrors are https base URLs serving manifests at
 	// <mirror>/<manifest_hash hex>, tried after the profile's manifest_uri.
 	Mirrors []string `yaml:"mirrors"`
+	// HFHubCache is the Hugging Face hub cache the local engine downloaded its
+	// models into. A Worker reads each profile's pinned tokenizer.json from
+	// the snapshot of the manifest's source revision there, accepting only
+	// bytes that hash to the manifest's digest, and builds committed outputs
+	// from its vocabulary. Empty means $HF_HUB_CACHE, else $HF_HOME/hub, else
+	// ~/.cache/huggingface/hub. A copy placed in cache_dir as
+	// <sha256 hex>.tokenizer.json is read first.
+	HFHubCache string `yaml:"hf_hub_cache"`
+}
+
+// HFHubCacheDir is model_manifest.hf_hub_cache, or the directory
+// huggingface_hub itself defaults to when it is empty: $HF_HUB_CACHE, then
+// $HF_HOME/hub, then ~/.cache/huggingface/hub. It returns "" when none of
+// those can be resolved.
+func (c Config) HFHubCacheDir() string {
+	if dir := strings.TrimSpace(c.ModelManifest.HFHubCache); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("HF_HUB_CACHE")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("HF_HOME")); dir != "" {
+		return filepath.Join(dir, "hub")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".cache", "huggingface", "hub")
+	}
+	return ""
 }
 
 // ManifestCacheDir is model_manifest.cache_dir, or a "manifests" directory beside the store
