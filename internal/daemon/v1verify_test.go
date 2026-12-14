@@ -186,6 +186,14 @@ func TestV1TransactionsCarryTheFeeCap(t *testing.T) {
 	if len(work.reqs) != 1 || work.reqs[0].FeeCap.Amount != 1000 || work.reqs[0].Kind != txclient.MsgReportDataUnavailable {
 		t.Fatalf("report %+v", work.reqs)
 	}
+	// I5 item 3: a V1 seat's commit is marked V1Panel (its reserve is the V1 commit one).
+	if _, err := tx.SubmitCommit(context.Background(), nodewire.VerifyCommitV1{SchemaVersion: 1, ChainID: "c", TaskID: bytes.Repeat([]byte{2}, 32),
+		VerifyRound: 1, VerifierOperatorAddress: op, ServiceAuthorizationNonce: 3, CommitHash: bytes.Repeat([]byte{3}, 32), ExpiryHeight: 9, ServiceSignature: bytes.Repeat([]byte{4}, 64)}, 50); err != nil {
+		t.Fatal(err)
+	}
+	if last := work.reqs[len(work.reqs)-1]; last.Kind != txclient.MsgSubmitVerifyCommit || !last.V1Panel || last.FeeCap.Amount != 1000 {
+		t.Fatalf("V1 commit request %+v", last)
+	}
 	rescue := auditMaterialRescuer{submitter: rt.WorkloadSubmitter, feeCap: rt.TxFeeCap()}
 	if err := rescue.SubmitSignedMaterialReceipt(context.Background(), [32]byte{2}, &taskv1.MsgSubmitSignedMaterialReceipt{
 		Receipt: &taskv1.SignedMaterialReceiptV1{TaskId: make([]byte, 32), MaterialBundleHash: make([]byte, 32), AuditKeyFingerprint: make([]byte, 32),

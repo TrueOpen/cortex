@@ -87,6 +87,23 @@ func unsimulatedGasReserve(kind Kind, payload []byte) uint64 {
 	}
 }
 
+// requestGasReserve is the reserve of a request: a V1 panel seat's commit (Request.V1Panel) takes
+// v1PanelCommitGasReserve, everything else unsimulatedGasReserve.
+func requestGasReserve(req Request) uint64 {
+	if req.Kind == MsgSubmitVerifyCommit && req.V1Panel {
+		return v1PanelCommitGasReserve
+	}
+	return unsimulatedGasReserve(req.Kind, req.Payload)
+}
+
+// v1PanelCommitGasReserve is the reserve of a V1 panel seat's commit (I5 item 3). The D9 commit
+// reserve (100,000) was sized for the legacy rounds, whose last commit started the reveal of the
+// whole round. A V1 commit that completes its panel only opens the reveals (v1RefreshRevealOpen):
+// the I5 measurement run (0 uusdc/gas, 75 V1 commits by the independent and reference Verifiers)
+// saw at most 10,745 gas beyond the simulation (4,905 for the independent seats); the reserve is
+// that plus about 30%. Commits of anchor panels and legacy rounds keep 100,000.
+const v1PanelCommitGasReserve = 14_000
+
 // The reserves of a V1 panel reveal and a reference verdict (see unsimulatedGasReserve). I4
 // measured on the integration stack after the chain fix (0.005 uusdc/gas, three independent and
 // three reference Verifiers, 84 orders, 138 V1 reveals of which 34 closed a panel, 3 reference
@@ -351,7 +368,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		signed, err := b.cfg.Signer.Sign(ctx, signReq)
 		if err == nil && !gasSized {
 			gasSized = true
-			if sized := b.sizeGas(ctx, req.Kind, req.Payload, signed, gasLimit); sized != gasLimit {
+			if sized := b.sizeGas(ctx, req, signed, gasLimit); sized != gasLimit {
 				gasLimit, signReq.GasLimit = sized, sized
 				// The fee follows the gas (gas × price), within the fee cap.
 				if paid, err = b.feeFor(fee, gasLimit, feeFloor, price); err != nil {
@@ -512,7 +529,7 @@ func (b *Broadcaster) raiseFee(capFee, paid Coin, log string, floor *uint64) boo
 // state the limit was not chosen for does the same to any kind. current (tx.gas_limit) is
 // returned only when the RPC cannot simulate or the simulation fails: a simulated transaction is
 // signed with its simulated gas even below tx.gas_limit, since its fee is that gas × the price.
-func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, payload, signed []byte, current uint64) uint64 {
+func (b *Broadcaster) sizeGas(ctx context.Context, req Request, signed []byte, current uint64) uint64 {
 	sim, ok := b.cfg.RPC.(GasSimulator)
 	if !ok {
 		return current
@@ -523,7 +540,7 @@ func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, payload, signed []
 	if err != nil || used == 0 {
 		return current
 	}
-	need := (used+unsimulatedGasReserve(kind, payload))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
+	need := (used+requestGasReserve(req))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
 	return min(need, uint64(maxSimulatedGas))
 }
 

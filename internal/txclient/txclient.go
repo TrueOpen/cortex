@@ -79,6 +79,10 @@ type Request struct {
 	// DeadlineHeight is the window.
 	WindowCloseHeight uint64
 	MaterialDigest    codec.Hash
+	// V1Panel marks a commit of a V1 panel seat (v1verify): its reserve beyond the simulation is
+	// the one measured for V1 panel commits, not the D9 commit reserve (I5 item 3). It is never
+	// signed or sent.
+	V1Panel bool
 }
 
 type Observation struct {
