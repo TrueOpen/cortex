@@ -106,6 +106,18 @@ type LocalService struct {
 	// ensureDecodeVectorsPass.
 	decodeVectorsSource DecodeVectorsSource
 
+	// tokenizerSource supplies the tokenizer.json a chain-registered
+	// profile's manifest pins. When it yields one, the chat path builds the
+	// committed output and its streamed frames from that vocabulary's bytes
+	// for the generated ids instead of from the engine's per-token logprob
+	// bytes; see vocabularyFor.
+	tokenizerSource TokenizerSource
+	// vocabularies caches vocabulary loads by manifest_hash hex under
+	// vocabMu; vocabLoadMu serializes the loads themselves.
+	vocabMu      sync.Mutex
+	vocabLoadMu  sync.Mutex
+	vocabularies map[string]vocabularyEntry
+
 	// inferStreamObserver, when set, receives the per-frame delta of each SSE
 	// chunk during a streaming Infer. It is a best-effort delivery hook (nil by
 	// default) reserved for a future user-facing SubscribeOutput forwarder; it

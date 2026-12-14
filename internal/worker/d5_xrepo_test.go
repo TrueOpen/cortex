@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -162,5 +163,124 @@ func TestD5CrossRepoWorkerMetaAgainstRealNexus(t *testing.T) {
 	err = td.real.SubmitWorkerBillingMetadata(ctx, base, forged, ids.Generated, seg)
 	if err == nil || builderclient.IsRetryable(err) || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("forged metadata: %v", err)
+	}
+}
+
+// pcmWAV is a 16 kHz mono 16-bit PCM WAV of the given length in milliseconds.
+func pcmWAV(ms int) []byte {
+	samples := 16 * ms
+	data := make([]byte, 2*samples)
+	h := make([]byte, 44)
+	copy(h[0:], "RIFF")
+	binary.LittleEndian.PutUint32(h[4:], uint32(36+len(data)))
+	copy(h[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(h[16:], 16)
+	binary.LittleEndian.PutUint16(h[20:], 1)
+	binary.LittleEndian.PutUint16(h[22:], 1)
+	binary.LittleEndian.PutUint32(h[24:], 16000)
+	binary.LittleEndian.PutUint32(h[28:], 32000)
+	binary.LittleEndian.PutUint16(h[32:], 2)
+	binary.LittleEndian.PutUint16(h[34:], 16)
+	copy(h[36:], "data")
+	binary.LittleEndian.PutUint32(h[40:], uint32(len(data)))
+	return append(h, data...)
+}
+
+// D5 round 3 (new 2): a V1 TTS receipt counts the measured milliseconds, the Worker's real billing
+// metadata reports the same milliseconds to the real Nexus handler, the Builder scans the delivered
+// WAV and verifies them, and the units it verified are exactly the receipt's number, which is what
+// the Builder's receipt attestation requires before it may say VERIFIED.
+func TestD5CrossRepoSpeechReceiptMillisecondsAgainstRealNexus(t *testing.T) {
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv(envXRepoNexusURL)), "/")
+	if base == "" {
+		t.Skipf("set %s (nexus scripts/d5_xrepo_billing_check.sh) to run against a real Nexus handler", envXRepoNexusURL)
+	}
+	ctx := context.Background()
+	wav := pcmWAV(3_250)
+	scan := dispatch.ScanAudioDurationBytes(wav)
+	if !scan.Recognized || scan.DurationMS == 0 {
+		t.Fatalf("test WAV not recognized: %+v", scan)
+	}
+	speech := diffusionTestGeneration()
+	speech.TaskType = 8
+	dh := newDiffusionHarnessFor(t, speech, wav, "audio/wav")
+	dh.generator.delivery.MeasuredAudioDurationMS = scan.DurationMS
+	gate := &toggleDispatchGate{state: DeliveryState{InferDeadlineHeight: 0}}
+	td := &xrepoTaskData{
+		d5RecordingTaskData: &d5RecordingTaskData{diffusionTaskData: dh.taskData},
+		real:                builderclient.NewConnectTaskDataClient(&http.Client{Timeout: 10 * time.Second}, "", builderclient.TaskDataTransport{AllowInsecureEndpoint: true}),
+		baseURL:             base,
+	}
+	dh.worker.cfg.TaskData = td
+	dh.worker.cfg.Dispatch = gate
+	dh.worker.cfg.AttachBillingTokenMetadata = true
+	dh.worker.cfg.V1SpeechReceiptMilliseconds = func(context.Context, string) (bool, error) { return true, nil }
+	event := finalizedTask()
+	facts, err := dh.worker.taskFacts(ctx, event.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, _, err := dh.worker.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, _ := json.Marshal(map[string]any{
+		"session_id": event.SessionID, "task_id": event.TaskID, "task_hash": facts.AcceptedTaskHash.Hex(),
+		"ticket_hash": dh.worker.cfg.DispatchTicketHash.String(), "worker_operator": dh.worker.cfg.WorkerAddress,
+		"service_pubkey": dh.worker.cfg.SignerPubkey, "service_address": dh.worker.cfg.SignerAddress,
+		"service_authorization_nonce": nonce,
+	})
+	if resp, err := http.Post(base+"/xrepo/setup", "application/json", bytes.NewReader(setup)); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("harness setup: %v %v", resp, err)
+	}
+
+	// Pass 1, before the record: the audio billing metadata goes to the real Nexus.
+	if _, err := dh.worker.HandleDiffusionAssignment(ctx, event, dh.generator); !errors.Is(err, ErrAwaitingDispatchRecord) {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if td.sendErr != nil {
+		t.Fatalf("real Nexus refused the audio billing metadata: %v", td.sendErr)
+	}
+	sessionHex, taskHex := canonicalHash32Hex(event.SessionID), canonicalHash32Hex(event.TaskID)
+	if resp, err := http.Post(base+"/xrepo/audio/"+sessionHex+"/"+taskHex, "audio/wav", bytes.NewReader(wav)); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("deliver audio to harness: %v %v", resp, err)
+	}
+	// Pass 2, after the record: the V1 receipt.
+	gate.mu.Lock()
+	gate.state = DeliveryState{RecordedHeight: 200, InferDeadlineHeight: 240}
+	gate.mu.Unlock()
+	result, err := dh.worker.HandleDiffusionAssignment(ctx, event, dh.generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptUnits := result.TaskDataReceipt.GeneratedTokenCount
+	if receiptUnits != scan.DurationMS {
+		t.Fatalf("V1 speech receipt counts %d, want the measured %d ms", receiptUnits, scan.DurationMS)
+	}
+
+	var rec struct {
+		BillingStatus        uint32 `json:"billing_status"`
+		AttestedBillingUnits uint64 `json:"attested_billing_units"`
+		UnitKind             uint32 `json:"unit_kind"`
+		Reason               string `json:"reason"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r, err := http.Get(base + "/xrepo/outcome/" + sessionHex + "/" + taskHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok := r.StatusCode == http.StatusOK
+		if ok {
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+		}
+		_ = r.Body.Close()
+		if (ok && rec.UnitKind == dispatch.BillingUnitAudioDurationUnits) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rec.BillingStatus != dispatch.BillingCheckStatusVerified || rec.AttestedBillingUnits != receiptUnits {
+		t.Fatalf("Nexus verified %d ms (status %d, %q); the receipt counts %d ms", rec.AttestedBillingUnits, rec.BillingStatus, rec.Reason, receiptUnits)
 	}
 }

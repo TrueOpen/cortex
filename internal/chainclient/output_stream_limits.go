@@ -2,7 +2,11 @@ package chainclient
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"strings"
+
+	"google.golang.org/protobuf/encoding/protowire"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -73,4 +77,71 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 		MinOutputStreamFrameBytes: evidence.MinOutputStreamFrameBytes,
 		SnapshotHeight:            height,
 	}, nil
+}
+
+// TaskV1ProtocolReader reports whether one task runs under the V1 protocol. The chain decides
+// that from the parameters frozen when the task was accepted (TaskFrozenParams), not from the
+// current switch: a task accepted before V1 was switched on stays pre-V1 to its end (D5 round 3,
+// second revision).
+type TaskV1ProtocolReader interface {
+	TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error)
+}
+
+// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. This node's
+// generated params predate the V1 fields, so the value is read from the message's unknown fields.
+const verificationV1ProtocolEnabledField = 44
+
+// taskParamsSchemaVersionV3 is the first task params schema that carries the V1 fields.
+const taskParamsSchemaVersionV3 = 3
+
+// TaskV1ProtocolEnabled reads the task's frozen parameters at the committed height and applies the
+// chain's rule: schema_version >= 3 and verification.v1_protocol_enabled.
+func (c *KeeperABCIClient) TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error) {
+	id, err := hex.DecodeString(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(taskID)), "0x"))
+	if err != nil || len(id) != 32 {
+		return false, fmt.Errorf("task id %q is not 32 bytes of hex", taskID)
+	}
+	height, err := c.CommittedHeight(ctx)
+	if err != nil {
+		return false, err
+	}
+	var response taskv1.QueryTaskFrozenParamsResponse
+	if err := c.query(ctx, taskQuery+"TaskFrozenParams", height, &taskv1.QueryTaskFrozenParamsRequest{TaskId: id}, &response); err != nil {
+		return false, err
+	}
+	return taskV1Enabled(response.GetParams()), nil
+}
+
+func taskV1Enabled(params *taskv1.TaskParamsV1) bool {
+	return params.GetSchemaVersion() >= taskParamsSchemaVersionV3 && v1ProtocolEnabledIn(params.GetVerification())
+}
+
+func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
+	if verification == nil {
+		return false
+	}
+	raw := verification.ProtoReflect().GetUnknown()
+	enabled := false
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return false
+		}
+		raw = raw[n:]
+		if num == verificationV1ProtocolEnabledField && typ == protowire.VarintType {
+			v, vn := protowire.ConsumeVarint(raw)
+			if vn < 0 {
+				return false
+			}
+			enabled = v != 0
+			raw = raw[vn:]
+			continue
+		}
+		skip := protowire.ConsumeFieldValue(num, typ, raw)
+		if skip < 0 {
+			return false
+		}
+		raw = raw[skip:]
+	}
+	return enabled
 }

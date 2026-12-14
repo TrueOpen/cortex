@@ -762,6 +762,14 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		maxPaidDurationMS       uint64
 		measuredAudioDurationMS uint64
 	)
+	if !g.d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechTranscription && request.Transcribe != nil && strings.TrimSpace(casRoot) != "" {
+		// D5 round 3 (new 2): the duration is measured whatever the cap switch says; a V1 speech
+		// receipt bills it in milliseconds. No cap is enforced here (maxPaidDurationMS 0).
+		stagePath := filepath.Join(casRoot, "cas", "audio-in", request.Transcribe.AudioSHA256)
+		if measured, mErr := measureStagedASRAudio(stagePath); mErr == nil {
+			measuredAudioDurationMS = measured
+		}
+	}
 	if g.d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechTranscription && request.Transcribe != nil {
 		entry, eErr := g.d.cfg.Registry.Entry(request.Model)
 		if eErr != nil || entry.Transcribe == nil || entry.Transcribe.ChunkSeconds == 0 {
@@ -816,6 +824,16 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the step checker's commitment does not hold: %w", err)
 	}
+	if !g.d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechGeneration {
+		if scan := dispatch.ScanAudioDurationBytes(generated.File); scan.Recognized && !scan.HeaderSpoof {
+			measuredAudioDurationMS = scan.DurationMS
+		}
+	}
+	if !g.d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechTranscription && measuredAudioDurationMS == 0 {
+		if segEndMS := transcriptMaxSegmentEndMS(generated.File); segEndMS > 0 {
+			measuredAudioDurationMS = segEndMS
+		}
+	}
 	if g.d.cfg.EnforceASRPaidDurationCap {
 		switch kind {
 		case imgvid.SpeechTranscription:
@@ -862,6 +880,11 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
 		MeasuredAudioDurationMS: measuredAudioDurationMS,
 	}, nil
+}
+
+// measureStagedASRAudio is the staged ASR WAV input's duration in milliseconds, with no cap.
+func measureStagedASRAudio(stagePath string) (uint64, error) {
+	return enforceStagedASRAudioCap(stagePath, 0)
 }
 
 func enforceStagedASRAudioCap(stagePath string, maxPaidDurationMS uint64) (uint64, error) {

@@ -210,9 +210,10 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// operator placed in the cache as <manifest_hash hex>.json, which is
 		// hash-checked like any other source.
 		manifests, err := modelmanifest.NewFetcher(modelmanifest.FetcherConfig{
-			CacheDir:    cfg.ManifestCacheDir(),
-			IPFSGateway: cfg.ModelManifest.IPFSGateway,
-			Mirrors:     cfg.ModelManifest.Mirrors,
+			CacheDir:       cfg.ManifestCacheDir(),
+			IPFSGateway:    cfg.ModelManifest.IPFSGateway,
+			Mirrors:        cfg.ModelManifest.Mirrors,
+			HFHubCacheDirs: []string{cfg.HFHubCacheDir()},
 		}, nil)
 		if err != nil {
 			return Dependencies{}, fmt.Errorf("model_manifest: %w", err)
@@ -227,6 +228,14 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// <sha256 hex>.decode_vectors.json or from the mirrors, and only bytes
 		// hashing to the manifest's committed digest are accepted.
 		local.SetDecodeVectorsSource(manifests)
+		// The chat path builds each committed output, and the frames streamed
+		// to the Builder, from the vocabulary of the tokenizer.json the
+		// profile manifest pins, read from <sha256 hex>.tokenizer.json in the
+		// manifest cache or from the engine's Hugging Face hub cache and
+		// accepted only when it hashes to the manifest's digest. A profile
+		// whose tokenizer cannot be obtained keeps the engine's per-token
+		// bytes, as before.
+		local.SetTokenizerSource(manifests)
 		if resolver := newKeeperLocalProfileResolver(deps.Keeper); resolver != nil {
 			local.SetProfileResolver(resolver)
 		}

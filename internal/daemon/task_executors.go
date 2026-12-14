@@ -268,6 +268,9 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	wcfg.AttachBillingTokenMetadata = e.cfg.AttachBillingTokenMetadata
 	wcfg.InlineOutputMaxBytes = e.cfg.InlineOutputMaxBytes
 	wcfg.SegmentParserSpec = segmentParserSpec
+	if v1Reader, ok := e.cfg.TaskReader.(chainclient.TaskV1ProtocolReader); ok {
+		wcfg.V1SpeechReceiptMilliseconds = v1Reader.TaskV1ProtocolEnabled
+	}
 	from, until := dispatched.localHeights(task)
 	// OrderDigest is sha256 of the SignedOrderV2 bytes (S5 Q14): it only
 	// feeds the local legacy envelope, as do the two heights.
