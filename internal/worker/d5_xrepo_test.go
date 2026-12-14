@@ -214,7 +214,7 @@ func TestD5CrossRepoSpeechReceiptMillisecondsAgainstRealNexus(t *testing.T) {
 	dh.worker.cfg.TaskData = td
 	dh.worker.cfg.Dispatch = gate
 	dh.worker.cfg.AttachBillingTokenMetadata = true
-	dh.worker.cfg.V1SpeechReceiptMilliseconds = func(context.Context) (bool, error) { return true, nil }
+	dh.worker.cfg.V1SpeechReceiptMilliseconds = func(context.Context, string) (bool, error) { return true, nil }
 	event := finalizedTask()
 	facts, err := dh.worker.taskFacts(ctx, event.TaskID)
 	if err != nil {

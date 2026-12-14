@@ -112,10 +112,10 @@ type Config struct {
 	// SegmentParserSpec carries the profile's reasoning and tool-call parser configuration
 	// for canonical 3-segment (visible, reasoning, tool_calls) extraction.
 	SegmentParserSpec dispatch.SegmentParserSpecV1
-	// V1SpeechReceiptMilliseconds reports whether the chain runs the V1 protocol, under which a
-	// speech receipt's generated_token_count is the measured duration in milliseconds. Nil keeps
-	// the baseline (work units).
-	V1SpeechReceiptMilliseconds func(ctx context.Context) (bool, error)
+	// V1SpeechReceiptMilliseconds reports whether the task runs under the V1 protocol per its
+	// frozen parameters (the chain's rule), under which a speech receipt's generated_token_count is
+	// the measured duration in milliseconds. Nil keeps the baseline (work units).
+	V1SpeechReceiptMilliseconds func(ctx context.Context, taskID string) (bool, error)
 }
 
 // SnapshotReader reads the current canonical task state from the chain.
