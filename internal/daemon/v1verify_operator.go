@@ -23,6 +23,7 @@ import (
 type OperatorTx struct {
 	Client  txclient.Client
 	Address string
+	FeeCap  txclient.Coin
 }
 
 // NewOperatorTx opens keyRef from the configured signer and builds a
@@ -62,7 +63,7 @@ func NewOperatorTx(cfg config.Config, keyRef string, opts signer.OpenOptions) (O
 		RPC:       txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: transport}),
 		Confirmer: txclient.NewKeeperConfirmer(keeper),
 	})
-	return OperatorTx{Client: b, Address: address}, nil
+	return OperatorTx{Client: b, Address: address, FeeCap: txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom}}, nil
 }
 
 // Submit sends one generated Msg of a V1 operator kind and waits for its
@@ -73,5 +74,5 @@ func (o OperatorTx) Submit(ctx context.Context, kind txclient.Kind, msg proto.Me
 		return txclient.Observation{}, err
 	}
 	digest := codec.HashWithDomain("TRUEOPEN_V1_OPERATOR_MSG_V1", payload)
-	return o.Client.Submit(ctx, txclient.Request{TaskID: "operator-" + hex.EncodeToString(digest[:8]), Kind: kind, Payload: payload, MaterialDigest: digest})
+	return o.Client.Submit(ctx, txclient.Request{TaskID: "operator-" + hex.EncodeToString(digest[:8]), Kind: kind, Payload: payload, FeeCap: o.FeeCap, MaterialDigest: digest})
 }

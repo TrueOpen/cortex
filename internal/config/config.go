@@ -1897,7 +1897,7 @@ func (c *Config) Validate() error {
 	if err := c.AuditMaterial.Validate(c.Tx.Enabled); err != nil {
 		problems = append(problems, err.Error())
 	}
-	if err := c.V1Verify.Validate(c.Tx.Enabled); err != nil {
+	if err := c.V1Verify.ValidateWithGas(c.Tx.Enabled, c.Tx.GasLimit); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {

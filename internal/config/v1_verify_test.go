@@ -24,6 +24,15 @@ func TestV1VerifyValidate(t *testing.T) {
 	if err := (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyRef: "op.json"}).Validate(true); err != nil {
 		t.Fatal(err)
 	}
+	if err := (V1VerifyConfig{Enabled: true}).ValidateWithGas(true, 250_000); err == nil {
+		t.Fatal("a V1 Verifier with the default 250000 gas must be refused (its concluding reveal runs out)")
+	}
+	if err := (V1VerifyConfig{Enabled: true}).ValidateWithGas(true, MinV1VerifyGasLimit); err != nil {
+		t.Fatal(err)
+	}
+	if err := (V1VerifyConfig{}).ValidateWithGas(true, 1); err != nil {
+		t.Fatal("off: the gas limit is not V1's business")
+	}
 	d := (V1VerifyConfig{}).WithDefaults()
 	if d.FetchRetry < 2 || d.ReportMarginBlocks < 3 || d.ReportAfterBlocks == 0 || d.MaxConcurrent == 0 {
 		t.Fatalf("defaults %+v", d)

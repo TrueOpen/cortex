@@ -12,6 +12,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	nexusv1 "github.com/TrueOpen/cortex/proto/nexus/v1"
@@ -133,5 +134,49 @@ func TestTextModelIDsSkipDiffusionProfiles(t *testing.T) {
 	// A profile read failure keeps the node unready (never binds a guess).
 	if _, err := textModelIDs(context.Background(), v1Keeper{}, cfg); err == nil {
 		t.Fatal("an unreadable profile must surface")
+	}
+}
+
+type captureTx struct{ reqs []txclient.Request }
+
+func (c *captureTx) Submit(_ context.Context, r txclient.Request) (txclient.Observation, error) {
+	c.reqs = append(c.reqs, r)
+	return txclient.Observation{Accepted: true}, nil
+}
+
+// Every V1 transaction (and the C4 self-rescue) carries the fee cap: the
+// broadcaster refuses a request without one (found in the real-chain run).
+func TestV1TransactionsCarryTheFeeCap(t *testing.T) {
+	rt := &Runtime{cfg: config.Config{Tx: config.TxConfig{MaxFeeAmount: 1000, FeeDenom: "uusdc"}}}
+	ref := &captureTx{}
+	op, err := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{8}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := V1VerifyTx{Runtime: rt, Reference: ref, ReferenceAddress: op}
+	out, err := tx.SubmitReferenceVerdict(context.Background(), &taskv1.MsgSubmitReferenceVerdict{TaskId: make([]byte, 32),
+		BillingCheckVerdict: taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED, MetricSummary: &taskv1.MetricSummaryV1{}}, 99)
+	if err != nil || !out.Accepted || len(ref.reqs) != 1 {
+		t.Fatalf("reference verdict: %v %+v", err, out)
+	}
+	if fc := ref.reqs[0].FeeCap; fc.Amount != 1000 || fc.Denom != "uusdc" || ref.reqs[0].DeadlineHeight != 99 {
+		t.Fatalf("request %+v", ref.reqs[0])
+	}
+	work := &captureTx{}
+	rt.WorkloadTx, rt.ServiceAddress = work, op
+	if _, err := tx.SubmitReport(context.Background(), [32]byte{1}, v1verify.ReasonBuilderUnavailable, 50); err != nil {
+		t.Fatal(err)
+	}
+	if len(work.reqs) != 1 || work.reqs[0].FeeCap.Amount != 1000 || work.reqs[0].Kind != txclient.MsgReportDataUnavailable {
+		t.Fatalf("report %+v", work.reqs)
+	}
+	rescue := auditMaterialRescuer{submitter: rt.WorkloadSubmitter, feeCap: rt.TxFeeCap()}
+	if err := rescue.SubmitSignedMaterialReceipt(context.Background(), [32]byte{2}, &taskv1.MsgSubmitSignedMaterialReceipt{
+		Receipt: &taskv1.SignedMaterialReceiptV1{TaskId: make([]byte, 32), MaterialBundleHash: make([]byte, 32), AuditKeyFingerprint: make([]byte, 32),
+			BuilderServiceSignature: make([]byte, 64), BuilderOperatorAddress: op}}); err != nil {
+		t.Fatal(err)
+	}
+	if last := work.reqs[len(work.reqs)-1]; last.FeeCap.Amount != 1000 {
+		t.Fatalf("self-rescue without a fee cap: %+v", last)
 	}
 }

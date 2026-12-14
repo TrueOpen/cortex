@@ -83,8 +83,30 @@ func (v V1VerifyConfig) WithDefaults() V1VerifyConfig {
 	return v
 }
 
+// MinV1VerifyGasLimit is the least tx.gas_limit of a V1 Verifier. The
+// reveal that completes a panel concludes the audit and pays it in the same
+// transaction, and the reference verdict concludes it too: both ran out of
+// gas at 250000 in the package C real-chain run (251394 and 250818 used),
+// and a reveal that never lands is a commit left unrevealed (a slash).
+const MinV1VerifyGasLimit = 1_000_000
+
 // Validate checks the block only when it is enabled.
 func (v V1VerifyConfig) Validate(txEnabled bool) error {
+	return v.validate(txEnabled, MinV1VerifyGasLimit)
+}
+
+// ValidateWithGas is Validate with the configured tx.gas_limit checked.
+func (v V1VerifyConfig) ValidateWithGas(txEnabled bool, gasLimit uint64) error {
+	if err := v.validate(txEnabled, gasLimit); err != nil {
+		return err
+	}
+	if v.Enabled && gasLimit < MinV1VerifyGasLimit {
+		return fmt.Errorf("v1_verify needs tx.gas_limit >= %d: a reveal or reference verdict that concludes a panel needs more than the default", MinV1VerifyGasLimit)
+	}
+	return nil
+}
+
+func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	if !v.Enabled {
 		if v.Reference || strings.TrimSpace(v.ReferenceOperatorKeyRef) != "" {
 			return fmt.Errorf("v1_verify.reference needs v1_verify.enabled")

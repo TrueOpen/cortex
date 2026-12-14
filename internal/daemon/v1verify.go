@@ -261,6 +261,10 @@ type V1VerifyTx struct {
 	ReferenceAddress string
 }
 
+// feeCap is the per-transaction fee ceiling (tx.max_fee_amount): the
+// broadcaster refuses a request without one.
+func (t V1VerifyTx) feeCap() txclient.Coin { return t.Runtime.TxFeeCap() }
+
 func (t V1VerifyTx) workload() (txclient.Client, string, error) {
 	tx, addr := t.Runtime.WorkloadSubmitter()
 	if tx == nil || addr == "" {
@@ -292,7 +296,7 @@ func (t V1VerifyTx) SubmitCommit(ctx context.Context, c nodewire.VerifyCommitV1,
 		return v1verify.TxOutcome{}, err
 	}
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(c.TaskID), Kind: txclient.MsgSubmitVerifyCommit, Payload: payload,
-		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash)})
+		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash)})
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -347,7 +351,7 @@ func (t V1VerifyTx) SubmitResult(ctx context.Context, r nodewire.ResultReceiptV3
 		return v1verify.TxOutcome{}, err
 	}
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(r.TaskID), Kind: txclient.MsgSubmitVerifyResult, Payload: payload,
-		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
+		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -371,7 +375,7 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 		return v1verify.TxOutcome{}, err
 	}
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgReportDataUnavailable, Payload: payload,
-		DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
+		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -390,11 +394,19 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 		return v1verify.TxOutcome{}, err
 	}
 	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
-		Payload: payload, DeadlineHeight: deadline, MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
+		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
 	return outcome(obs), nil
+}
+
+// TxFeeCap is the fee ceiling of this node's own transactions.
+func (r *Runtime) TxFeeCap() txclient.Coin {
+	if r == nil {
+		return txclient.Coin{}
+	}
+	return txclient.Coin{Amount: r.cfg.Tx.MaxFeeAmount, Denom: r.cfg.Tx.FeeDenom}
 }
 
 // OperatorTxClient builds a transaction client that signs with keyRef of

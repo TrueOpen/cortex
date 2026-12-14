@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 
 	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -47,6 +48,12 @@ func (c *KeeperABCIClient) TaskBillingAttestation(ctx context.Context, taskID []
 	}
 	var out taskv1.QueryTaskBillingAttestationResponse
 	if err := c.query(ctx, taskQuery+"TaskBillingAttestation", 0, &taskv1.QueryTaskBillingAttestationRequest{TaskId: bytes.Clone(taskID)}, &out); err != nil {
+		// A chain without the C6 billing check has no such query: no task
+		// carries a billing attestation there (found on the package B
+		// node in the package C real-chain run, where every seat missed).
+		if IsUnknownQueryPath(err) {
+			return nil, fmt.Errorf("%w: the chain serves no TaskBillingAttestation query", ErrNotFound)
+		}
 		return nil, err
 	}
 	return &out, nil
@@ -75,4 +82,10 @@ func (c *KeeperABCIClient) ServiceRoleLock(ctx context.Context, operatorAddress 
 		return hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_UNSPECIFIED, fmt.Errorf("%w: no service bond of %s", ErrNotFound, operatorAddress)
 	}
 	return out.GetBond().GetRoleLock(), nil
+}
+
+// IsUnknownQueryPath reports whether the chain refused a query because it does
+// not register the path (codespace sdk code 6, "unknown query path").
+func IsUnknownQueryPath(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unknown query path")
 }
