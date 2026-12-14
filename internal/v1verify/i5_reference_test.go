@@ -16,7 +16,7 @@ func TestI5ReferenceSubmitHeightOrder(t *testing.T) {
 	refs := []string{addr(t, 0x71), addr(t, 0x72), addr(t, 0x73)}
 	ranks := map[uint64]string{}
 	for _, me := range refs {
-		at := ReferenceSubmitHeight(refs, id, me, 100, 600, 3, 3)
+		at := ReferenceSubmitHeight(refs, id, me, 100, 100, 600, 3, 3, 3)
 		if (at-100)%3 != 0 || at > 106 {
 			t.Fatalf("%s submits at %d", me, at)
 		}
@@ -34,7 +34,7 @@ func TestI5ReferenceSubmitHeightOrder(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		other := sha256.Sum256([]byte{byte(i)})
 		for _, me := range refs {
-			if ReferenceSubmitHeight(refs, other, me, 100, 600, 3, 3) == 100 {
+			if ReferenceSubmitHeight(refs, other, me, 100, 100, 600, 3, 3, 3) == 100 {
 				first[me] = true
 			}
 		}
@@ -43,15 +43,15 @@ func TestI5ReferenceSubmitHeightOrder(t *testing.T) {
 		t.Fatalf("the same Verifier goes first on every task: %v", first)
 	}
 	// Duplicates and an unlisted self do not shift the order.
-	if a, b := ReferenceSubmitHeight(append(refs, refs...), id, refs[1], 100, 600, 3, 3), ReferenceSubmitHeight(refs, id, refs[1], 100, 600, 3, 3); a != b {
+	if a, b := ReferenceSubmitHeight(append(refs, refs...), id, refs[1], 100, 100, 600, 3, 3, 3), ReferenceSubmitHeight(refs, id, refs[1], 100, 100, 600, 3, 3, 3); a != b {
 		t.Fatalf("duplicates moved the turn: %d vs %d", a, b)
 	}
 	// Never past the deadline less the margin, never before ready; 0 stagger is the default.
 	for _, me := range refs {
-		if at := ReferenceSubmitHeight(refs, id, me, 100, 104, 3, 3); at > 101 || at < 100 {
+		if at := ReferenceSubmitHeight(refs, id, me, 100, 100, 104, 3, 3, 3); at > 101 || at < 100 {
 			t.Fatalf("near deadline: %d", at)
 		}
-		if at := ReferenceSubmitHeight(refs, id, me, 100, 600, 0, 3); (at-100)%DefaultReferenceStaggerBlocks != 0 {
+		if at := ReferenceSubmitHeight(refs, id, me, 100, 100, 600, 0, 3, 3); (at-100)%DefaultReferenceStaggerBlocks != 0 {
 			t.Fatalf("default stagger: %d", at)
 		}
 	}
@@ -97,7 +97,7 @@ func TestI5ReferenceLaterTurnCoversAnAbsentFirst(t *testing.T) {
 	f := newFixture(t)
 	f.engine = f.newEngine(Config{Reference: true})
 	refs := i5RefsWhereMeIsSecond(t, f)
-	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 250, 3, 10)
+	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 8, 10)
 	if at != 113 {
 		t.Fatalf("second turn at %d", at)
 	}
@@ -153,10 +153,32 @@ func i5RefsWhereMeIsSecond(t *testing.T, f *fixture) []string {
 	t.Helper()
 	for b := byte(0x70); b < 0xF0; b++ {
 		refs := []string{f.me, addr(t, b)}
-		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 250, 3, 10) > 110 {
+		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 8, 10) > 110 {
 			return refs
 		}
 	}
 	t.Fatal("no reference Verifier ranks before this node")
 	return nil
+}
+
+// The turns also count from the chain's reference request: a Verifier whose
+// sample is ready early still waits rank x turn blocks from the request, so a
+// slower one ahead of it has room to recompute.
+func TestI5ReferenceTurnsCountFromTheRequest(t *testing.T) {
+	id := sha256.Sum256([]byte("task"))
+	refs := []string{addr(t, 0x71), addr(t, 0x72), addr(t, 0x73)}
+	got := map[uint64]bool{}
+	for _, me := range refs {
+		// ready at the request: rank r goes at 200 + 8r (turns), not 200 + 3r.
+		got[ReferenceSubmitHeight(refs, id, me, 200, 200, 650, 3, 8, 3)] = true
+	}
+	if !got[200] || !got[208] || !got[216] {
+		t.Fatalf("turns %v, want 200, 208, 216", got)
+	}
+	for _, me := range refs {
+		// ready late: rank r goes 3r after its own ready height.
+		if at := ReferenceSubmitHeight(refs, id, me, 230, 200, 650, 3, 8, 3); at != 230 && at != 233 && at != 236 {
+			t.Fatalf("late ready: %d", at)
+		}
+	}
 }

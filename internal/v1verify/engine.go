@@ -158,9 +158,11 @@ type Config struct {
 	// this node's transactions (a description when it cannot).
 	LowBalance func(ctx context.Context) (string, bool, error)
 	// ReferenceStaggerBlocks is the gap between two covering reference
-	// Verifiers' verdicts on one task (ReferenceSubmitHeight); 0 is
-	// DefaultReferenceStaggerBlocks.
-	ReferenceStaggerBlocks uint64
+	// Verifiers' verdicts on one task after each one's own sample is ready,
+	// and ReferenceTurnBlocks the gap between their turns counted from the
+	// chain's reference request (ReferenceSubmitHeight); 0 is
+	// DefaultReferenceStaggerBlocks / DefaultReferenceTurnBlocks.
+	ReferenceStaggerBlocks, ReferenceTurnBlocks uint64
 }
 
 // Engine drives this node's V1 panel seats and reference tasks.
@@ -182,8 +184,11 @@ type Engine struct {
 	inflight  map[string]bool
 	// taskLocks serialise the steps of one task.
 	taskLocks sync.Map
-	stats     Stats
-	statsMu   sync.Mutex
+	// refMu: this node's reference verdicts go out one at a time, each on a
+	// view read after the previous one was taken (I5 item 2).
+	refMu   sync.Mutex
+	stats   Stats
+	statsMu sync.Mutex
 	// stopped: the path was stopped (role lock switched away from VERIFIER);
 	// chain events are no longer taken.
 	stopped atomic.Bool
@@ -1266,8 +1271,21 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	// concludes the task and the others see it closed on their next view
 	// instead of paying for a verdict the chain refuses
 	// (ERR_INVALID_REFERENCE_VERDICT: the task has no V1 panel any more).
-	if at := ReferenceSubmitHeight(view.GetReferenceVerifiers(), id, e.cfg.Operator, rec.ReferenceReadyHeight, deadline,
-		e.cfg.ReferenceStaggerBlocks, e.cfg.ReportMarginBlocks); height < at {
+	if height < e.referenceSubmitHeight(view, id, rec.ReferenceReadyHeight, deadline) {
+		return nil
+	}
+	// The verdicts of this node wait for one another (each Submit waits for
+	// inclusion), so the task is read once more when this one's turn to send
+	// has come: a verdict queued behind others must not go out on a task
+	// another reference Verifier concluded meanwhile.
+	e.refMu.Lock()
+	defer e.refMu.Unlock()
+	fresh, now, done, err := e.freshReferenceView(ctx, rec, id, height)
+	if err != nil || done {
+		return err
+	}
+	view, height = fresh, now
+	if deadline = view.GetPanel().GetReferenceArbDeadlineHeight(); deadline == 0 || height > deadline {
 		return nil
 	}
 	s := rec.Sample
@@ -1328,22 +1346,38 @@ func (e *Engine) freshReferenceView(ctx context.Context, rec *Record, id [32]byt
 }
 
 // DefaultReferenceStaggerBlocks is the gap between two reference Verifiers'
-// verdicts on one task (Config.ReferenceStaggerBlocks 0): a verdict is in a
-// block one or two blocks after it is sent, and the next Verifier reads the
-// task on its next poll.
-const DefaultReferenceStaggerBlocks = 3
+// verdicts on one task after each one's sample is ready
+// (Config.ReferenceStaggerBlocks 0): a verdict is in a block one or two
+// blocks after it is sent, and the next Verifier reads the task on its next
+// poll. DefaultReferenceTurnBlocks is the gap between their turns counted
+// from the chain's reference request (Config.ReferenceTurnBlocks 0): room for
+// the Verifier ahead to download and recompute.
+const (
+	DefaultReferenceStaggerBlocks = 3
+	DefaultReferenceTurnBlocks    = 8
+)
+
+func (e *Engine) referenceSubmitHeight(view *taskv1.V1AuditMaterialViewV1, id [32]byte, ready, deadline uint64) uint64 {
+	return ReferenceSubmitHeight(view.GetReferenceVerifiers(), id, e.cfg.Operator, ready, view.GetPanel().GetReferenceRequestedHeight(),
+		deadline, e.cfg.ReferenceStaggerBlocks, e.cfg.ReferenceTurnBlocks, e.cfg.ReportMarginBlocks)
+}
 
 // ReferenceSubmitHeight is the height from which this reference Verifier
 // (me) submits its verdict on task id (I5 item 2). The covering reference
 // Verifiers the view names are ranked by SHA-256(task_id || operator), a
 // per-task order every one of them derives alike and nobody can choose: rank
-// r submits stagger x r blocks after its own sample is ready, so the first
-// concludes and the others see the task closed before their turn; any that
-// is down or slow is covered by the next one stagger blocks later. Never
-// later than the arbitration deadline less margin (and never before ready).
-func ReferenceSubmitHeight(refs []string, id [32]byte, me string, ready, deadline, stagger, margin uint64) uint64 {
+// r submits once both r x stagger blocks have passed since its own sample was
+// ready and r x turn blocks since the chain asked the reference group
+// (requested), so the first concludes and the others see the task closed
+// before their turn; any that is down or slow is covered by the next one.
+// Never later than the arbitration deadline less margin (and never before
+// ready).
+func ReferenceSubmitHeight(refs []string, id [32]byte, me string, ready, requested, deadline, stagger, turn, margin uint64) uint64 {
 	if stagger == 0 {
 		stagger = DefaultReferenceStaggerBlocks
+	}
+	if turn == 0 {
+		turn = DefaultReferenceTurnBlocks
 	}
 	key := func(operator string) [32]byte {
 		return sha256.Sum256(append(append([]byte(nil), id[:]...), operator...))
@@ -1359,7 +1393,7 @@ func ReferenceSubmitHeight(refs []string, id [32]byte, me string, ready, deadlin
 			rank++
 		}
 	}
-	at := ready + rank*stagger
+	at := max(ready+rank*stagger, requested+rank*turn)
 	if deadline > margin && at > deadline-margin {
 		at = max(deadline-margin, ready)
 	}
