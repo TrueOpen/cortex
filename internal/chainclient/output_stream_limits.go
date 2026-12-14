@@ -69,7 +69,8 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 	}
 	params := response.GetParams()
 	evidence := params.GetEvidence()
-	if params.GetSchemaVersion() != 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
+	// The evidence group is framed alike in every Task params schema (1-3).
+	if params.GetSchemaVersion() < 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
 		return OutputStreamLimitsSnapshot{}, fmt.Errorf("Keeper output stream limits require current Task params and positive leaf/frame limits")
 	}
 	return OutputStreamLimitsSnapshot{
