@@ -78,7 +78,7 @@ func eventVerifier(event chainclient.KeeperEvent) string {
 // task to drive and wakes the loop (no chain read); it returns an error only
 // when the record cannot be stored, so the poller replays the block.
 func (e *Engine) ObserveEvent(ctx context.Context, event chainclient.KeeperEvent) error {
-	if !IsEvent(event.RawType) {
+	if !IsEvent(event.RawType) || e.stopped.Load() {
 		return nil
 	}
 	me := e.cfg.Operator

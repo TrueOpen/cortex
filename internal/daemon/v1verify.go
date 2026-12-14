@@ -43,6 +43,7 @@ type V1VerifyKeeper interface {
 	CommittedCurrentServiceKey(ctx context.Context, participantType, operatorAddress string) (chainclient.ServiceKeySnapshot, uint64, error)
 	CurrentModelProfile(ctx context.Context, modelID, profileVersion string) (chainclient.CurrentModelProfileSnapshot, error)
 	ServiceRoleLock(ctx context.Context, operatorAddress string) (hubv1.ServiceRoleLockV1, error)
+	HubParamsSchemaVersion(ctx context.Context) (uint32, error)
 }
 
 // V1VerifyChain adapts the Keeper to v1verify.Chain.
@@ -432,6 +433,15 @@ func (r *Runtime) SetV1VerifyObserver(fn func(context.Context, chainclient.Keepe
 // configured reference Verifier. A Worker-locked or unlocked node never
 // starts it (plan 包 C: no V1 verifier goroutine on a Worker node).
 func V1VerifyRoleAllowed(ctx context.Context, keeper V1VerifyKeeper, operator string, reference bool) (bool, string, error) {
+	// The V1 path needs the V1 Hub params (schema 3: role lock, Verifier
+	// pause and capacity); an older chain has no V1 panels.
+	schema, err := keeper.HubParamsSchemaVersion(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	if schema < chainclient.HubParamsSchemaVersionV1 {
+		return false, fmt.Sprintf("hub params schema %d (the V1 path needs %d)", schema, chainclient.HubParamsSchemaVersionV1), nil
+	}
 	role, err := keeper.ServiceRoleLock(ctx, operator)
 	if err != nil {
 		return false, "", err
@@ -443,6 +453,37 @@ func V1VerifyRoleAllowed(ctx context.Context, keeper V1VerifyKeeper, operator st
 		return true, "reference:" + role.String(), nil
 	}
 	return false, role.String(), nil
+}
+
+// WatchV1VerifyRole re-reads the role lock at every new block (polled every
+// `every`) and returns the role once this node may no longer run the V1
+// Verifier path (LEAD_DECISIONS 第 4 条: a role switched away from VERIFIER stops
+// the path at the next block, not at the next restart). A read error keeps the
+// path running (the chain, not a failed read, decides). It returns "" when ctx
+// ends.
+func WatchV1VerifyRole(ctx context.Context, keeper V1VerifyKeeper, operator string, reference bool, every time.Duration) string {
+	if every <= 0 {
+		every = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	last := uint64(0)
+	for {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-ticker.C:
+		}
+		h, err := keeper.CommittedHeight(ctx)
+		if err != nil || h == last {
+			continue
+		}
+		last = h
+		allowed, role, err := V1VerifyRoleAllowed(ctx, keeper, operator, reference)
+		if err == nil && !allowed {
+			return role
+		}
+	}
 }
 
 // NewV1VerifyFetcher builds the fetcher over this runtime's Builder

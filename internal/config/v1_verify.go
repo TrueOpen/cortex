@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -35,10 +36,14 @@ type V1VerifyConfig struct {
 	// Reference makes this node act for the reference group of the models and
 	// environment classes the chain registered it for: it submits
 	// MsgSubmitReferenceVerdict, which the chain takes only from the reference
-	// Verifier's operator address, so ReferenceOperatorKeyRef names that key in
-	// the signer (the only place an operator key is loaded by cortexd).
-	Reference               bool   `yaml:"reference"`
-	ReferenceOperatorKeyRef string `yaml:"reference_operator_key_ref"`
+	// Verifier's operator address. ReferenceOperatorKeyFile is that key (a
+	// keystore v3 file) and ReferenceOperatorPasswordFile its password, both
+	// separate from the signer block, loaded only on a reference node, and
+	// refused unless they are regular files readable by their owner only
+	// (0600 or stricter). It is the only operator key cortexd ever loads.
+	Reference                     bool   `yaml:"reference"`
+	ReferenceOperatorKeyFile      string `yaml:"reference_operator_key_file"`
+	ReferenceOperatorPasswordFile string `yaml:"reference_operator_password_file"`
 	// MaxBundleBytes bounds a downloaded envelope.
 	MaxBundleBytes uint64 `yaml:"max_bundle_bytes"`
 }
@@ -108,7 +113,7 @@ func (v V1VerifyConfig) ValidateWithGas(txEnabled bool, gasLimit uint64) error {
 
 func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	if !v.Enabled {
-		if v.Reference || strings.TrimSpace(v.ReferenceOperatorKeyRef) != "" {
+		if v.Reference || v.referenceKeyConfigured() {
 			return fmt.Errorf("v1_verify.reference needs v1_verify.enabled")
 		}
 		return nil
@@ -120,11 +125,18 @@ func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	if d.ReportMarginBlocks < 3 {
 		return fmt.Errorf("v1_verify.report_margin_blocks must leave at least 3 blocks for the report to land")
 	}
-	if v.Reference && strings.TrimSpace(v.ReferenceOperatorKeyRef) == "" {
-		return fmt.Errorf("v1_verify.reference needs reference_operator_key_ref: the chain takes a reference verdict only from the operator address")
+	if v.Reference && (strings.TrimSpace(v.ReferenceOperatorKeyFile) == "" || strings.TrimSpace(v.ReferenceOperatorPasswordFile) == "") {
+		return fmt.Errorf("v1_verify.reference needs reference_operator_key_file and reference_operator_password_file: the chain takes a reference verdict only from the operator address")
 	}
-	if !v.Reference && strings.TrimSpace(v.ReferenceOperatorKeyRef) != "" {
-		return fmt.Errorf("v1_verify.reference_operator_key_ref is read only with v1_verify.reference")
+	if !v.Reference && v.referenceKeyConfigured() {
+		return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file are read only with v1_verify.reference")
+	}
+	if v.Reference && (!filepath.IsAbs(v.ReferenceOperatorKeyFile) || !filepath.IsAbs(v.ReferenceOperatorPasswordFile)) {
+		return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file must be absolute paths")
 	}
 	return nil
+}
+
+func (v V1VerifyConfig) referenceKeyConfigured() bool {
+	return strings.TrimSpace(v.ReferenceOperatorKeyFile) != "" || strings.TrimSpace(v.ReferenceOperatorPasswordFile) != ""
 }

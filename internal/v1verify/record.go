@@ -84,6 +84,9 @@ type Sample struct {
 	// GenerationParamsDigest and AcceptedTaskHash are the chain's (64-hex).
 	GenerationParamsDigest string `json:"generation_params_digest"`
 	AcceptedTaskHash       string `json:"accepted_task_hash"`
+	// Forged marks a reference verdict of HARD_REJECT on evidence provably
+	// forged (HardRejectSample); never set on a seat's sample.
+	Forged bool `json:"forged,omitempty"`
 }
 
 // Record is what this node keeps of one task (key: task id).

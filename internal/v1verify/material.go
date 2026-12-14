@@ -62,6 +62,13 @@ func checkFail(item uint32, format string, args ...any) error {
 // WORKER_EVIDENCE_INVALID, which hands the task to the reference group.
 var ErrWorkerEvidenceInvalid = errors.New("the Worker evidence is internally inconsistent")
 
+// ErrWorkerEvidenceForged is the part of ErrWorkerEvidenceInvalid that is
+// provable from the Worker's own signed data alone (a signature, hash or
+// commitment that does not match the content it binds; LEAD_DECISIONS 第 3
+// 条): a reference Verifier concludes such a task HARD_REJECT instead of only
+// reporting it. errors.Is(err, ErrWorkerEvidenceInvalid) holds for it too.
+var ErrWorkerEvidenceForged = fmt.Errorf("%w: a contradiction provable from the Worker's signed commitments", ErrWorkerEvidenceInvalid)
+
 // IsMediaOutput reports whether output.bin of the task type is the delivered
 // file (its SHA-256 is the receipt's output_hash). A text or ASR output is
 // bound by the token evidence instead: the receipt's output_hash is a stream

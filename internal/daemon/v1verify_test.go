@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 
@@ -20,9 +22,10 @@ import (
 )
 
 type v1Keeper struct {
-	role     hubv1.ServiceRoleLockV1
-	roleErr  error
-	profiles map[string]chainclient.CurrentModelProfileSnapshot
+	hubSchema uint32
+	role      hubv1.ServiceRoleLockV1
+	roleErr   error
+	profiles  map[string]chainclient.CurrentModelProfileSnapshot
 }
 
 func (k v1Keeper) CommittedHeight(context.Context) (uint64, error) { return 10, nil }
@@ -51,6 +54,12 @@ func (k v1Keeper) CurrentModelProfile(_ context.Context, model, _ string) (chain
 func (k v1Keeper) ServiceRoleLock(context.Context, string) (hubv1.ServiceRoleLockV1, error) {
 	return k.role, k.roleErr
 }
+func (k v1Keeper) HubParamsSchemaVersion(context.Context) (uint32, error) {
+	if k.hubSchema == 0 {
+		return 3, nil
+	}
+	return k.hubSchema, nil
+}
 
 // Plan 包 C 测试 7: the path runs on a Verifier-locked node or a configured
 // reference node only; a Worker-locked node never runs it.
@@ -74,6 +83,10 @@ func TestV1VerifyRunsOnlyOnVerifierOrReferenceNodes(t *testing.T) {
 	}
 	if ok, _, err := V1VerifyRoleAllowed(ctx, v1Keeper{roleErr: errors.New("down")}, "op", true); ok || err == nil {
 		t.Fatal("an unreadable role lock must not start the path")
+	}
+	// A chain on Hub params schema 2 has no V1 panels: the path does not run.
+	if ok, why, err := V1VerifyRoleAllowed(ctx, v1Keeper{hubSchema: 2, role: hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_VERIFIER}, "op", false); ok || err != nil || !strings.Contains(why, "schema 2") {
+		t.Fatalf("schema 2: %v %q %v", ok, why, err)
 	}
 }
 
@@ -178,5 +191,76 @@ func TestV1TransactionsCarryTheFeeCap(t *testing.T) {
 	}
 	if last := work.reqs[len(work.reqs)-1]; last.FeeCap.Amount != 1000 {
 		t.Fatalf("self-rescue without a fee cap: %+v", last)
+	}
+}
+
+type roleKeeper struct {
+	v1Keeper
+	mu     sync.Mutex
+	height uint64
+	role   hubv1.ServiceRoleLockV1
+}
+
+func (k *roleKeeper) CommittedHeight(context.Context) (uint64, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.height++
+	return k.height, nil
+}
+func (k *roleKeeper) ServiceRoleLock(context.Context, string) (hubv1.ServiceRoleLockV1, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.role, nil
+}
+
+// LEAD_DECISIONS 第 4 条: a role switched away from VERIFIER stops the V1 path
+// at the next block.
+func TestV1VerifyStopsWhenTheRoleLockSwitches(t *testing.T) {
+	k := &roleKeeper{role: hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_VERIFIER}
+	done := make(chan string, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() { done <- WatchV1VerifyRole(ctx, k, "op", false, 5*time.Millisecond) }()
+	select {
+	case r := <-done:
+		t.Fatalf("stopped while still a Verifier: %s", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	k.mu.Lock()
+	k.role = hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_WORKER
+	k.mu.Unlock()
+	select {
+	case r := <-done:
+		if r != hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_WORKER.String() {
+			t.Fatalf("role %s", r)
+		}
+	case <-ctx.Done():
+		t.Fatal("the path kept running after the switch")
+	}
+}
+
+type v1TaskReader struct {
+	KeeperTaskReader
+	v1 bool
+}
+
+func (r v1TaskReader) TaskV1ProtocolEnabled(context.Context, string) (bool, error) { return r.v1, nil }
+
+// LEAD_DECISIONS 第 5 条: the legacy verifier-assignment and settlement events
+// of a V1 task are skipped quietly, never quarantined; others are not.
+func TestReconcilerSkipsV1LegacyEvents(t *testing.T) {
+	ctx := context.Background()
+	v1 := NewReconciler(ReconcilerOptions{TaskReader: v1TaskReader{v1: true}})
+	for _, typ := range []chainclient.KeeperEventType{chainclient.KeeperEventOpenVerifyAccepted, chainclient.KeeperEventSettleAccepted} {
+		if !v1.skipV1LegacyEvent(ctx, chainclient.KeeperEvent{Type: typ, TaskID: "aa"}) {
+			t.Fatalf("%s of a V1 task must be skipped", typ)
+		}
+	}
+	if v1.skipV1LegacyEvent(ctx, chainclient.KeeperEvent{Type: chainclient.KeeperEventCommitAccepted, TaskID: "aa"}) {
+		t.Fatal("only the two legacy events are skipped")
+	}
+	legacy := NewReconciler(ReconcilerOptions{TaskReader: v1TaskReader{v1: false}})
+	if legacy.skipV1LegacyEvent(ctx, chainclient.KeeperEvent{Type: chainclient.KeeperEventSettleAccepted, TaskID: "aa"}) {
+		t.Fatal("a pre-V1 task's settlement is not skipped")
 	}
 }

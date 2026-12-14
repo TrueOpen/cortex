@@ -13,7 +13,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 )
@@ -53,17 +52,13 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	}
 	tx := daemon.V1VerifyTx{Runtime: rt}
 	if v.Reference {
-		refSigner, err := signer.Open(cfg.Signer.URI, signer.OpenOptions{PasswordEnv: cfg.Signer.PasswordEnv, PasswordFile: cfg.Signer.PasswordFile,
-			PasswordStdin: cfg.Signer.PasswordStdin, HRP: "trueopen", KeyRefs: []signer.KeyRef{{Ref: v.ReferenceOperatorKeyRef}}})
+		// The only operator key cortexd loads: on a reference node only, from
+		// its own files (0600), never logged (LEAD_DECISIONS 第 7 条).
+		refSigner, keyRef, err := daemon.LoadReferenceOperatorKey(v.ReferenceOperatorKeyFile, v.ReferenceOperatorPasswordFile, operator)
 		if err != nil {
 			return nil, fmt.Errorf("v1_verify reference operator key: %w", err)
 		}
-		if local, ok := refSigner.(*signer.LocalSigner); ok {
-			if addr, loaded := local.AddressFor(v.ReferenceOperatorKeyRef); !loaded || addr != operator {
-				return nil, fmt.Errorf("v1_verify.reference_operator_key_ref must be the key of operator %s", operator)
-			}
-		}
-		refTx, err := rt.OperatorTxClient(refSigner, v.ReferenceOperatorKeyRef, operator)
+		refTx, err := rt.OperatorTxClient(refSigner, keyRef, operator)
 		if err != nil {
 			return nil, fmt.Errorf("v1_verify reference verdicts: %w", err)
 		}
@@ -133,7 +128,24 @@ func (p *v1VerifyPath) run(ctx context.Context) error {
 		switch {
 		case err == nil && allowed:
 			p.log.Info("V1 Verifier path started", "operator", p.operator, "role", role, "reference", p.reference)
-			return p.engine.Run(ctx)
+			// The role lock is re-read at every block: a switch away from
+			// VERIFIER stops the path at once (LEAD_DECISIONS 第 4 条).
+			runCtx, cancel := context.WithCancel(ctx)
+			lost := make(chan string, 1)
+			go func() {
+				role := daemon.WatchV1VerifyRole(runCtx, p.keeper, p.operator, p.reference, 500*time.Millisecond)
+				if role != "" {
+					p.engine.Stop() // no more chain events are taken
+				}
+				lost <- role
+				cancel() // the engine returns once its context ends
+			}()
+			err := p.engine.Run(runCtx)
+			cancel()
+			if role := <-lost; role != "" && ctx.Err() == nil {
+				p.log.Warn("V1 Verifier path stopped: the chain no longer locks this operator to the Verifier role", "role", role)
+			}
+			return err
 		case err == nil && role == "SERVICE_ROLE_LOCK_V1_WORKER":
 			p.log.Warn("v1_verify is on but the chain locks this operator to the Worker role: the V1 Verifier path does not run")
 			return nil

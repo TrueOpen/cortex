@@ -89,3 +89,26 @@ func (c *KeeperABCIClient) ServiceRoleLock(ctx context.Context, operatorAddress 
 func IsUnknownQueryPath(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "unknown query path")
 }
+
+// Hub params schema versions Cortex reads. Schema 2 is the pre-V1 layout;
+// schema 3 adds the V1 fields (role lock, Verifier pause and capacity) and is
+// required on a chain with the V1 protocol on. A later schema keeps every
+// field 2 and 3 carry (the Hub only appends), so it is read too.
+const (
+	HubParamsSchemaVersionBase = uint32(2)
+	HubParamsSchemaVersionV1   = uint32(3)
+)
+
+// HubParamsSchemaSupported reports whether Cortex reads Hub params of this
+// schema (package A real-chain run: three reads required exactly 2 and a
+// Cortex on a V1 chain, which runs schema 3, did not start).
+func HubParamsSchemaSupported(version uint32) bool { return version >= HubParamsSchemaVersionBase }
+
+// HubParamsSchemaVersion reads the Hub params schema version.
+func (c *KeeperABCIClient) HubParamsSchemaVersion(ctx context.Context) (uint32, error) {
+	var response hubv1.QueryHubParamsResponse
+	if err := c.query(ctx, hubQuery+"Params", 0, &hubv1.QueryHubParamsRequest{}, &response); err != nil {
+		return 0, err
+	}
+	return response.GetParams().GetSchemaVersion(), nil
+}

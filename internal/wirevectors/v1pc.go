@@ -18,9 +18,10 @@ var v1pc embed.FS
 // v1pcSums are the SHA-256 of each file as the branch's testdata/v1/manifest.json
 // records them.
 var v1pcSums = map[string]string{
-	"task/v1_panel_result_v1.json":     "69941437239f800ea38f44c84c13e2157ac783c4ba79f6e50c6a3b266b762cbf",
-	"task/v1_panel_reveal_v1.json":     "da6a2c14d4717655804651bdad5d4f17ec8ab85b87dde9d24dc3dab52b3f20ba",
-	"task/v1_verifier_billing_v1.json": "3cfb258d3a15a5ba5abeeda3fa076da3084542724ea4a6c3c53b94ca59eda024",
+	"task/v1_panel_result_v1.json":          "69941437239f800ea38f44c84c13e2157ac783c4ba79f6e50c6a3b266b762cbf",
+	"task/v1_panel_reveal_v1.json":          "da6a2c14d4717655804651bdad5d4f17ec8ab85b87dde9d24dc3dab52b3f20ba",
+	"task/v1_verifier_billing_v1.json":      "3cfb258d3a15a5ba5abeeda3fa076da3084542724ea4a6c3c53b94ca59eda024",
+	"task/v1_step_sample_positions_v1.json": "a73bfbf65bd3bf179b5b4288c26202c5ebaed07ded54b3188c0d45e463fa6c77",
 }
 
 // V1PCFile returns exact V1 Verifier fixture bytes after checking them

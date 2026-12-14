@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -75,4 +77,46 @@ func (o OperatorTx) Submit(ctx context.Context, kind txclient.Kind, msg proto.Me
 	}
 	digest := codec.HashWithDomain("TRUEOPEN_V1_OPERATOR_MSG_V1", payload)
 	return o.Client.Submit(ctx, txclient.Request{TaskID: "operator-" + hex.EncodeToString(digest[:8]), Kind: kind, Payload: payload, FeeCap: o.FeeCap, MaterialDigest: digest})
+}
+
+// LoadReferenceOperatorKey opens the reference Verifier's operator key
+// (v1_verify.reference_operator_key_file / _password_file, LEAD_DECISIONS 第 7
+// 条): both must be regular files (not links) that only their owner can read
+// or write (0600 or stricter), the key must be the configured operator's, and
+// nothing about it but the address is ever logged.
+func LoadReferenceOperatorKey(keyFile, passwordFile, operator string) (signer.Signer, string, error) {
+	for _, f := range []string{keyFile, passwordFile} {
+		if err := checkOwnerOnlyFile(f); err != nil {
+			return nil, "", err
+		}
+	}
+	ref := filepath.Base(keyFile)
+	s, err := signer.Open("file://"+filepath.Dir(keyFile), signer.OpenOptions{PasswordFile: passwordFile, HRP: bech32HRP(operator),
+		KeyRefs: []signer.KeyRef{{Ref: ref}}})
+	if err != nil {
+		// The signer's own error names neither the password nor the key.
+		return nil, "", fmt.Errorf("open the reference operator key: %w", err)
+	}
+	local, ok := s.(*signer.LocalSigner)
+	if !ok {
+		return nil, "", fmt.Errorf("the reference operator key must be a local keystore file")
+	}
+	if addr, loaded := local.AddressFor(ref); !loaded || addr != operator {
+		return nil, "", fmt.Errorf("the reference operator key is not the key of operator %s", operator)
+	}
+	return s, ref, nil
+}
+
+func checkOwnerOnlyFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("reference operator key material: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("reference operator key material %s must be a regular file, not a link or directory", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("reference operator key material %s has mode %04o: it must be readable by its owner only (0600)", path, perm)
+	}
+	return nil
 }

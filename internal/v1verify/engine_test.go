@@ -770,3 +770,60 @@ func TestCheckMaterialItems(t *testing.T) {
 		t.Fatalf("text output compared against output_hash: %v", err)
 	}
 }
+
+// LEAD_DECISIONS 第 3 条: a reference Verifier concludes HARD_REJECT only on
+// evidence provably forged by the Worker's signed commitments; any other
+// contradiction is only reported, and a seat never concludes.
+func TestReferenceHardRejectsOnlyForgedEvidence(t *testing.T) {
+	toReference := func(f *fixture) {
+		f.engine = f.newEngine(Config{Reference: true})
+		f.chain.set(func(c *fakeChain) {
+			c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+			c.view.Panel.AwaitingReferenceArb = true
+			c.view.Panel.ReferenceArbDeadlineHeight = 250
+			c.view.Panel.Judge = &taskv1.V1JudgeSnapshotV1{StepPassMaxFp_1E6: []uint32{1, 1}, StepHardRejectMinFp_1E6: []uint32{2, 2}}
+			c.view.ReferenceVerifiers = []string{f.me}
+		})
+		if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := newFixture(t)
+	toReference(f)
+	f.compute.err = fmt.Errorf("%w: Worker value at position 3 names token 7, the committed token is 8", ErrWorkerEvidenceForged)
+	f.step()
+	if len(f.tx.refs) != 1 || len(f.tx.reports) != 0 {
+		t.Fatalf("forged evidence: refs=%d reports=%v", len(f.tx.refs), f.tx.reports)
+	}
+	r := f.tx.refs[0]
+	if r.GetBillingCheckVerdict() != taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_MISMATCH || r.GetVerifiedBillingUnits() != 0 ||
+		len(r.GetStepPrimaryMetricsFp_1E6()) != 2 || r.GetStepPrimaryMetricsFp_1E6()[0] != StepSlotReject {
+		t.Fatalf("hard reject verdict %+v", r)
+	}
+	g := newFixture(t)
+	toReference(g)
+	g.compute.err = fmt.Errorf("%w: generation_params not canonical", ErrWorkerEvidenceInvalid)
+	g.step()
+	if len(g.tx.refs) != 0 || len(g.tx.reports) != 1 || g.tx.reports[0] != ReasonWorkerEvidenceInvalid {
+		t.Fatalf("unprovable contradiction: refs=%d reports=%v", len(g.tx.refs), g.tx.reports)
+	}
+	h := newFixture(t)
+	h.compute.err = fmt.Errorf("%w: forged", ErrWorkerEvidenceForged)
+	h.track()
+	h.step()
+	if len(h.tx.refs) != 0 || len(h.tx.commits) != 0 || len(h.tx.reports) != 1 || h.tx.reports[0] != ReasonWorkerEvidenceInvalid {
+		t.Fatalf("a seat reports forged evidence, never concludes: %+v %v", h.tx.refs, h.tx.reports)
+	}
+	if !errors.Is(ErrWorkerEvidenceForged, ErrWorkerEvidenceInvalid) {
+		t.Fatal("forged evidence is evidence invalid")
+	}
+}
+
+func TestStoppedEngineTakesNoEvents(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Stop()
+	f.track()
+	if f.engine.Known(context.Background(), f.taskHex) {
+		t.Fatal("a stopped engine must not track seats")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TrueOpen/wire/auditmaterial"
@@ -130,7 +131,14 @@ type Engine struct {
 	taskLocks sync.Map
 	stats     Stats
 	statsMu   sync.Mutex
+	// stopped: the path was stopped (role lock switched away from VERIFIER);
+	// chain events are no longer taken.
+	stopped atomic.Bool
 }
+
+// Stop makes the engine take no more chain events; Run is ended by its
+// context.
+func (e *Engine) Stop() { e.stopped.Store(true) }
 
 // Stats are the engine's counters.
 type Stats struct {
@@ -507,6 +515,15 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	sample, err := e.compute.Compute(ctx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
 	<-e.sem
 	if err != nil {
+		if errors.Is(err, ErrWorkerEvidenceForged) && stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {
+			// The reference group judges: evidence provably forged by the
+			// Worker's own signed commitments is a hard reject, submitted
+			// as the reference verdict (LEAD_DECISIONS 第 3 条).
+			s := HardRejectSample(view)
+			rec.Sample, rec.Stage = &s, StageComputed
+			e.log.Warn("reference Verifier: forged Worker evidence, concluding HARD_REJECT", "task", rec.TaskID, "error", err)
+			return e.save(ctx, rec, height)
+		}
 		if errors.Is(err, ErrWorkerEvidenceInvalid) {
 			return e.fetchFailed(ctx, rec, id, height, deadline, stage, FailureEvidence, err)
 		}
@@ -835,6 +852,22 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	rec.Stage = StageReferenceSubmitted
 	e.log.Info("reference verdict taken", "task", rec.TaskID, "billing_check_verdict", s.BillingCheckVerdict, "height", height)
 	return e.save(ctx, rec, height)
+}
+
+// HardRejectSample is a reference verdict that judges HARD_REJECT whatever the
+// model's thresholds: a MISMATCH billing check (JudgeV1Sample hard-rejects it
+// before any metric), no measured units, an empty metric summary, and on a
+// step-sampled panel every slot at the REJECT value (the shape the chain
+// requires of that mode).
+func HardRejectSample(view *taskv1.V1AuditMaterialViewV1) Sample {
+	s := Sample{BillingCheckVerdict: nodewire.BillingCheckVerdictMismatch, Forged: true}
+	if IsStepSampled(view) {
+		s.PrimaryMetrics = make([]uint32, len(view.GetPanel().GetJudge().GetStepPassMaxFp_1E6()))
+		for i := range s.PrimaryMetrics {
+			s.PrimaryMetrics[i] = StepSlotReject
+		}
+	}
+	return s
 }
 
 // MetricSummaryProto projects the summary onto the generated type.

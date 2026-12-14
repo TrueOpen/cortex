@@ -15,13 +15,19 @@ func TestV1VerifyValidate(t *testing.T) {
 	if err := (V1VerifyConfig{Enabled: true, Reference: true}).Validate(true); err == nil {
 		t.Fatal("reference needs the operator key ref")
 	}
-	if err := (V1VerifyConfig{Enabled: true, ReferenceOperatorKeyRef: "op.json"}).Validate(true); err == nil {
+	if err := (V1VerifyConfig{Enabled: true, ReferenceOperatorKeyFile: "/k/op.json"}).Validate(true); err == nil {
 		t.Fatal("an operator key without reference must be refused")
+	}
+	if err := (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyFile: "k/op.json", ReferenceOperatorPasswordFile: "/k/pass"}).Validate(true); err == nil {
+		t.Fatal("relative key paths must be refused")
+	}
+	if err := (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyFile: "/k/op.json"}).Validate(true); err == nil {
+		t.Fatal("the password file is required")
 	}
 	if err := (V1VerifyConfig{Enabled: true, ReportMarginBlocks: 2}).Validate(true); err == nil {
 		t.Fatal("a report margin below 3 blocks must be refused")
 	}
-	if err := (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyRef: "op.json"}).Validate(true); err != nil {
+	if err := (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyFile: "/k/op.json", ReferenceOperatorPasswordFile: "/k/pass"}).Validate(true); err != nil {
 		t.Fatal(err)
 	}
 	if err := (V1VerifyConfig{Enabled: true}).ValidateWithGas(true, 250_000); err == nil {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/wirevectors"
 	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -107,5 +110,36 @@ func TestBillingVerdictRules(t *testing.T) {
 	f.Billing.BillingAnomalyClass = taskv1.BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED
 	if v, _ := BillingVerdict(f, 10, true, nil); v != 1 {
 		t.Fatal("rule uncovered passes")
+	}
+}
+
+// The position draw matches the wire vectors (computed independently).
+func TestStepPositionsMatchTheWireVectors(t *testing.T) {
+	raw, err := wirevectors.V1PCFile("task/v1_step_sample_positions_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Seed     string `json:"height_seed_hex"`
+			Task     string `json:"task_id_hex"`
+			Verifier string `json:"verifier_operator_address"`
+			P0       uint64 `json:"p0,string"`
+			P1       uint64 `json:"p1,string"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil || len(file.Vectors) == 0 {
+		t.Fatalf("vectors: %v", err)
+	}
+	for _, v := range file.Vectors {
+		seed, _ := hex.DecodeString(v.Seed)
+		task, err := ParseTaskID(v.Task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := StepPositions(seed, task, v.Verifier)
+		if err != nil || got != [2]uint64{v.P0, v.P1} {
+			t.Fatalf("%v %v, vector %d %d", got, err, v.P0, v.P1)
+		}
 	}
 }

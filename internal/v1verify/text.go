@@ -83,13 +83,17 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if err != nil {
 		return Sample{}, fmt.Errorf("%w: worker_values under the profile's required_top_k %d: %v", ErrWorkerEvidenceInvalid, binding.RequiredTopK, err)
 	}
+	// Both artifacts already recomputed to the receipt's signed
+	// WORKER_TOKEN_OPENING and WORKER_VALUE_OPENING commitments: a disagreement
+	// between them is the Worker's two signed commitments contradicting each
+	// other, provable to anyone (forged evidence).
 	if len(workerLeaves) != len(ev.GeneratedTokenIDs) {
-		return Sample{}, fmt.Errorf("%w: %d Worker values for %d generated tokens", ErrWorkerEvidenceInvalid, len(workerLeaves), len(ev.GeneratedTokenIDs))
+		return Sample{}, fmt.Errorf("%w: %d Worker values for %d generated tokens", ErrWorkerEvidenceForged, len(workerLeaves), len(ev.GeneratedTokenIDs))
 	}
 	for i := range workerLeaves {
 		if workerLeaves[i].TokenID != ev.GeneratedTokenIDs[i] {
 			return Sample{}, fmt.Errorf("%w: Worker value at position %d names token %d, the committed token is %d",
-				ErrWorkerEvidenceInvalid, i, workerLeaves[i].TokenID, ev.GeneratedTokenIDs[i])
+				ErrWorkerEvidenceForged, i, workerLeaves[i].TokenID, ev.GeneratedTokenIDs[i])
 		}
 	}
 	taskHex := hex.EncodeToString(in.TaskID[:])

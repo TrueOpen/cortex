@@ -3,7 +3,6 @@ package v1verify
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/nodewire"
 	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
 )
 
@@ -25,9 +23,10 @@ import (
 // hard_reject_min at most 1_000_000 judge it.
 
 // StepPositionsDomain prefixes the plain SHA-256 that draws this Verifier's two
-// raw step positions from the task's draw seed. The seed is unknown when the
-// Worker generates, and each Verifier draws its own positions.
-const StepPositionsDomain = "TRUEOPEN_V1_STEP_SAMPLE_POSITIONS_V1"
+// raw step positions from the task's draw seed (wire
+// docs/V1_AUDIT_MATERIAL.md "Step-sampled recompute"). The seed is unknown
+// when the Worker generates, and each Verifier draws its own positions.
+const StepPositionsDomain = dispatch.DomainV1StepSamplePositionsV1
 
 // StepSlotReject and StepSlotPass are the slot values of one position.
 const (
@@ -58,19 +57,10 @@ type StepComputer struct {
 	WorkUnits func(ctx context.Context, taskID [32]byte) (uint64, error)
 }
 
-// StepPositions draws the two raw positions.
+// StepPositions draws the two raw positions (shared wire code,
+// dispatch.V1StepSamplePositions).
 func StepPositions(seed []byte, taskID [32]byte, verifier string) ([2]uint64, error) {
-	raw, err := nodewire.CanonicalOperatorAddressBytes("verifier_operator_address", verifier)
-	if err != nil {
-		return [2]uint64{}, err
-	}
-	h := sha256.New()
-	h.Write([]byte(StepPositionsDomain))
-	h.Write(seed)
-	h.Write(taskID[:])
-	h.Write(raw)
-	sum := h.Sum(nil)
-	return [2]uint64{binary.BigEndian.Uint64(sum[0:8]), binary.BigEndian.Uint64(sum[8:16])}, nil
+	return dispatch.V1StepSamplePositions(seed, taskID, verifier)
 }
 
 type bundleMaterial struct{ input, opening, delivered []byte }
