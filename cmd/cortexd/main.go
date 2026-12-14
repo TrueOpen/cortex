@@ -501,7 +501,7 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 			p := c.State()
 			state.PanelDuties = &observability.PanelDutiesState{Open: p.Open, Max: p.Max, SkippedHandraises: p.SkippedHandraises}
 		}
-		state.ProfileTokenizers, state.VocabularyUnknownIDFallbacks = profileTokenizerMetrics(rt)
+		state.ProfileTokenizers, state.VocabularyUnknownIDFallbacks, state.TokenizerWarmupRefusals = profileTokenizerMetrics(rt)
 		if rt.Store != nil && rt.Dispatch != nil {
 			answers, err := layout.DispatchAnswerCounts(ctx, rt.Store)
 			if err != nil {
@@ -527,13 +527,13 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 
 // profileTokenizerMetrics reads the tokenizer vocabulary state of every
 // configured text profile of a local model service.
-func profileTokenizerMetrics(rt *daemon.Runtime) ([]observability.ProfileTokenizerRow, *uint64) {
+func profileTokenizerMetrics(rt *daemon.Runtime) ([]observability.ProfileTokenizerRow, *uint64, *uint64) {
 	if rt == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	local, ok := rt.Dependencies.Model.(*modelservice.LocalService)
 	if !ok || local == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	states := make([]string, len(modelservice.TokenizerStates))
 	for i, s := range modelservice.TokenizerStates {
@@ -544,8 +544,8 @@ func profileTokenizerMetrics(rt *daemon.Runtime) ([]observability.ProfileTokeniz
 		rows = append(rows, observability.ProfileTokenizerRow{ModelID: status.ModelID, ProfileVersion: status.ProfileVersion,
 			State: string(status.State), States: states, LoadSeconds: status.LoadDuration.Seconds()})
 	}
-	fallbacks := local.VocabularyUnknownIDFallbacks()
-	return rows, &fallbacks
+	fallbacks, refusals := local.VocabularyUnknownIDFallbacks(), local.TokenizerWarmupRefusals()
+	return rows, &fallbacks, &refusals
 }
 
 func newRuntimeHealth(cfg config.Config) *observability.Health {

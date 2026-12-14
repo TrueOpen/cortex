@@ -38,6 +38,10 @@ type NodeState struct {
 	// per-token bytes because a committed id was not in the loaded
 	// vocabulary; nil without a local model service.
 	VocabularyUnknownIDFallbacks *uint64
+	// TokenizerWarmupRefusals counts Worker handraises and acceptances held
+	// back while a profile's first tokenizer load ran; nil without a local
+	// model service.
+	TokenizerWarmupRefusals *uint64
 }
 
 // ProfileTokenizerRow is one profile's tokenizer vocabulary state: State is
@@ -113,6 +117,7 @@ var (
 	panelSkippedDesc    = prometheus.NewDesc("cortex_panel_handraises_held_back_total", "Panel rounds whose hand-raise was held back because the open panel duties were at capacity, since process start.", nil, nil)
 	tokenizerStateDesc  = prometheus.NewDesc("cortex_profile_tokenizer_state", "1 for the current tokenizer vocabulary state of each configured text profile, 0 for the others; any state but ok means its committed outputs are built from the engine's per-token bytes.", []string{"model_id", "profile_version", "state"}, nil)
 	tokenizerLoadDesc   = prometheus.NewDesc("cortex_profile_tokenizer_load_seconds", "Duration of the latest tokenizer vocabulary load of each configured text profile (fetch, hash, parse); absent before the first load ends.", []string{"model_id", "profile_version"}, nil)
+	warmupRefusalsDesc  = prometheus.NewDesc("cortex_profile_tokenizer_warmup_refusals_total", "Worker handraises and order acceptances refused because the profile's tokenizer vocabulary was on its first load, since process start.", nil, nil)
 	unknownIDDesc       = prometheus.NewDesc("cortex_vocabulary_unknown_id_fallbacks_total", "Chat outputs built from the engine's per-token bytes because a committed token id was not in the profile's loaded vocabulary, since process start.", nil, nil)
 )
 
@@ -135,7 +140,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -205,6 +210,9 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	if n := state.VocabularyUnknownIDFallbacks; n != nil {
 		ch <- prometheus.MustNewConstMetric(unknownIDDesc, prometheus.CounterValue, float64(*n))
+	}
+	if n := state.TokenizerWarmupRefusals; n != nil {
+		ch <- prometheus.MustNewConstMetric(warmupRefusalsDesc, prometheus.CounterValue, float64(*n))
 	}
 }
 

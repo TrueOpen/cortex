@@ -83,6 +83,9 @@ type LocalService struct {
 	// vocabUnknownIDFallbacks counts outputs built from per-token bytes
 	// because a committed id was missing from a loaded vocabulary.
 	vocabUnknownIDFallbacks atomic.Uint64
+	// tokenizerWarmupRefusals counts Worker orders held back while a
+	// profile's first tokenizer load runs (ProfileTokenizerWarming).
+	tokenizerWarmupRefusals atomic.Uint64
 
 	// relaxedTailSelfCheck lets this node's own decode corroboration accept
 	// a committed output that differs from the decode only in a truncation

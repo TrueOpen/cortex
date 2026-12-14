@@ -19,6 +19,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/kvmirror"
 	"github.com/TrueOpen/cortex/internal/lorahotswap"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/openingda"
 	"github.com/TrueOpen/cortex/internal/segmentring"
 	"github.com/TrueOpen/cortex/internal/worker"
@@ -267,6 +268,13 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		_ = segRing.Close()
 		_ = kvMirror.Close()
 		return err
+	}
+	// A text profile takes no Worker orders until its tokenizer vocabulary's
+	// first load ends (at most a few seconds after the model is bound).
+	if local, ok := rt.Dependencies.Model.(*modelservice.LocalService); ok && local != nil {
+		if hold := newTokenizerWarmupHold(cfg, local); hold != nil {
+			capGate.SetWorkerProfileHold(hold)
+		}
 	}
 
 	chainID := strings.TrimSpace(cfg.ChainID)

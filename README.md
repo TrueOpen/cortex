@@ -345,6 +345,16 @@ configured profile's state is reported, without ever holding the node down:
 Alert on any registered profile whose state is not `ok`: its Chinese and other
 multi-byte outputs are then the ones the decode check refuses.
 
+Until a text profile's first tokenizer load has ended, the Worker raises no
+hand for it and refuses its Builder-pushed orders (503 with the admission
+brake header, so the Builder fails over at once): `handraise:
+profile tokenizer vocabulary is still loading`, counted in
+`cortex_profile_tokenizer_warmup_refusals_total`. That is about half a second
+after the model is bound. Any end of the load lifts it -- `ok`, and also every
+failure (the profile is then served from per-token bytes and reported
+degraded, as above) -- and so does a 30 s cap, with a warning. Verifier
+duties are never held.
+
 Before it commits, a Worker compares the output with vLLM's `/detokenize` of
 the committed ids, and a Verifier runs the same comparison on the confirmed
 output. The Verifier compares byte-equal after folding ill-formed UTF-8 to

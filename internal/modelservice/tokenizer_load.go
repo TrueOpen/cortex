@@ -92,6 +92,15 @@ const (
 	// vocabularyLoadTimeout bounds one background load, manifest fetch
 	// included.
 	vocabularyLoadTimeout = 2 * time.Minute
+	// tokenizerWarmupCap bounds how long ProfileTokenizerWarming holds a
+	// profile's Worker orders back, whatever the reason the first load has
+	// not ended. A load is ~0.5 s for a 12.8 MB tokenizer (27B, measured) and
+	// a few seconds for a 20 MB one on a slow CPU, plus a manifest read from
+	// the cache; 30 s covers that with margin, while a Worker kept out of
+	// the network much longer would cost more than the few outputs the old
+	// path gets wrong. Past it the profile is offered from per-token bytes,
+	// with a warning.
+	tokenizerWarmupCap = 30 * time.Second
 )
 
 // vocabularyEntry is the load state of one manifest_hash.
@@ -115,6 +124,10 @@ type profileTokenizer struct {
 	manifest   string
 	resolveErr string
 	preloading bool
+	// heldSince is when ProfileTokenizerWarming first held the profile back;
+	// holdExpired is set once the hold outlived tokenizerWarmupCap.
+	heldSince   time.Time
+	holdExpired bool
 }
 
 var closedVocabularyWait = func() chan struct{} {
@@ -430,4 +443,81 @@ func (s *LocalService) ProfileTokenizerStatuses(refs []ProfileRef) []ProfileToke
 // committed id was not in it, since the process started.
 func (s *LocalService) VocabularyUnknownIDFallbacks() uint64 {
 	return s.vocabUnknownIDFallbacks.Load()
+}
+
+// ProfileTokenizerWarming reports whether Worker orders of ref should be held
+// back because its tokenizer vocabulary is on its first load, and why.
+//
+// It holds only while no load of the profile has ended: the first load is
+// running, or the profile has not been resolved yet -- in which case its
+// resolution and load are started here, in the background. Any end releases
+// the profile for good: ok; a deterministic failure (served from per-token
+// bytes, reported degraded); a transient one such as missing, which may
+// never clear by itself (hf_hub_cache unset) and must not keep the Worker
+// out of the network; a failed resolution. So does tokenizerWarmupCap. A
+// node without a tokenizer source never holds.
+func (s *LocalService) ProfileTokenizerWarming(ctx context.Context, ref ProfileRef) (bool, string) {
+	s.mu.RLock()
+	source := s.tokenizerSource
+	s.mu.RUnlock()
+	if source == nil {
+		return false, ""
+	}
+	key := profileTokenizerKey(ref.ModelID, ref.ProfileVersion)
+	now := time.Now()
+	s.vocabMu.Lock()
+	if s.profileTokenizers == nil {
+		s.profileTokenizers = make(map[string]*profileTokenizer)
+	}
+	p := s.profileTokenizers[key]
+	if p == nil {
+		p = &profileTokenizer{}
+		s.profileTokenizers[key] = p
+	}
+	reason, start := "", false
+	switch {
+	case p.holdExpired:
+	case p.manifest != "":
+		if entry := s.vocabularies[p.manifest]; entry == nil || entry.attempts == 0 {
+			reason = "the first load of its tokenizer is running"
+			start = entry == nil
+		}
+	case p.resolveErr != "" && !p.preloading:
+		// The resolution failed: the load cannot start, and an order would
+		// fail on the same resolution anyway.
+	default:
+		reason, start = "its tokenizer load has not started", !p.preloading
+	}
+	if reason == "" {
+		s.vocabMu.Unlock()
+		return false, ""
+	}
+	first := p.heldSince.IsZero()
+	if first {
+		p.heldSince = now
+	}
+	if now.Sub(p.heldSince) >= tokenizerWarmupCap {
+		p.holdExpired = true
+		heldFor := now.Sub(p.heldSince)
+		s.vocabMu.Unlock()
+		slog.Default().Warn("profile tokenizer still not loaded; Worker orders are taken again and built from the engine's per-token bytes",
+			"model_id", ref.ModelID, "profile_version", ref.ProfileVersion, "held_for", heldFor.String(), "why", reason)
+		return false, ""
+	}
+	s.vocabMu.Unlock()
+	s.tokenizerWarmupRefusals.Add(1)
+	if first {
+		slog.Default().Info("holding Worker orders until the profile tokenizer loads",
+			"model_id", ref.ModelID, "profile_version", ref.ProfileVersion, "why", reason, "at_most", tokenizerWarmupCap.String())
+	}
+	if start {
+		s.PreloadProfileTokenizers(ctx, []ProfileRef{ref})
+	}
+	return true, reason
+}
+
+// TokenizerWarmupRefusals counts Worker handraises and acceptances refused by
+// ProfileTokenizerWarming since the process started.
+func (s *LocalService) TokenizerWarmupRefusals() uint64 {
+	return s.tokenizerWarmupRefusals.Load()
 }

@@ -20,7 +20,19 @@ var (
 	ErrEnvClassMismatch              = errors.New("handraise: local env_class_id does not match required homogeneous profile env_class_id")
 	ErrCapabilityUnsupported         = errors.New("handraise: node lacks required quantization sphere or verification track capability")
 	ErrAdmissionBrakeEngaged         = errors.New("handraise: admission brake engaged (>=90% segment ring or InFlightKVRing backpressure)")
+	// ErrProfileTokenizerWarming is a WorkerProfileHold refusal: the profile's tokenizer
+	// vocabulary is still on its first load, so a Worker order taken now would be built from
+	// the engine's per-token bytes. It is transient, like the admission brake.
+	ErrProfileTokenizerWarming = errors.New("handraise: profile tokenizer vocabulary is still loading; no Worker orders for this profile until the load ends")
 )
+
+// WorkerProfileHold holds back Worker orders of one profile for a short local reason
+// (the first load of its tokenizer vocabulary). It applies to Worker handraises and
+// acceptances only (CanWorkerHandraiseOrAccept), never to Verifier duties, and returns an
+// error wrapping ErrProfileTokenizerWarming while it holds.
+type WorkerProfileHold interface {
+	WorkerProfileHold(modelID string, profileVersion uint32) error
+}
 
 // AdmissionBrakeSource reports whether local memory/spool backpressure forbids new work.
 type AdmissionBrakeSource interface {
@@ -223,9 +235,38 @@ func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []stri
 // NodeCapabilityGate enforces startup precision checks, ProfileVersion / from_height activation,
 // homogeneous env_class_id matching, verification track support, and AdmissionBrake backpressure.
 type NodeCapabilityGate struct {
-	mu      sync.RWMutex
-	caps    LocalNodeCapabilities
-	brakes  []AdmissionBrakeSource
+	mu     sync.RWMutex
+	caps   LocalNodeCapabilities
+	brakes []AdmissionBrakeSource
+	hold   WorkerProfileHold
+}
+
+// SetWorkerProfileHold installs the per-profile hold CanWorkerHandraiseOrAccept consults;
+// nil removes it.
+func (g *NodeCapabilityGate) SetWorkerProfileHold(hold WorkerProfileHold) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.hold = hold
+	g.mu.Unlock()
+}
+
+// CanWorkerHandraiseOrAccept is CanHandraiseOrAccept for a Worker handraise or order
+// acceptance: it also refuses while the WorkerProfileHold holds the profile back
+// (ErrProfileTokenizerWarming). Verifier duties use CanHandraiseOrAccept: a Verifier builds
+// no committed output, so a tokenizer still loading changes nothing for it.
+func (g *NodeCapabilityGate) CanWorkerHandraiseOrAccept(currentHeight uint64, spec ProfileSpec) error {
+	if err := g.CanHandraiseOrAccept(currentHeight, spec); err != nil || g == nil {
+		return err
+	}
+	g.mu.RLock()
+	hold := g.hold
+	g.mu.RUnlock()
+	if hold == nil {
+		return nil
+	}
+	return hold.WorkerProfileHold(spec.ModelID, spec.ProfileVersion)
 }
 
 // NewNodeCapabilityGate constructs a thread-safe capability and height gate.
