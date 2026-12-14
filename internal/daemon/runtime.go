@@ -106,12 +106,12 @@ type Runtime struct {
 	// this node's chain (the reference Verifier's operator key, V1 package C);
 	// nil when this node cannot broadcast.
 	operatorBroadcaster func(txclient.Signer, string) txclient.Client
-	txProbe               ReadinessProbe
-	builderDirectory      *builderdirectory.Resolver
-	builderMembers        *builderdirectory.Membership
-	closers               []interface{ Close() error }
-	diagnosticsMu         sync.RWMutex
-	diagnostics           diagnostics.Diagnostics
+	txProbe             ReadinessProbe
+	builderDirectory    *builderdirectory.Resolver
+	builderMembers      *builderdirectory.Membership
+	closers             []interface{ Close() error }
+	diagnosticsMu       sync.RWMutex
+	diagnostics         diagnostics.Diagnostics
 	// chainProgress is the last Keeper poll's view of the durable cursor and
 	// the chain tip. It starts unknown so a node that has not polled yet does
 	// not look caught up.
@@ -425,13 +425,15 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// dropped instead of broadcast to be refused (txclient/deadline.go).
 			heights, _ := keeperClient.(txclient.HeightReader)
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
-				return txclient.NewBroadcaster(txclient.BroadcasterConfig{
+				// Every submission of this node carries a fee cap: a caller
+				// that sets none gets tx.max_fee_amount (round 1, 问题 14).
+				return withConfiguredFeeCap(cfg, txclient.NewBroadcaster(txclient.BroadcasterConfig{
 					Heights: heights,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit,
 					Signer: txSigner, RPC: txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport}),
 					Confirmer: txclient.NewKeeperConfirmer(confirmationReader),
-				})
+				}))
 			}
 			operatorBroadcaster = newBroadcaster
 			if signingClient != nil && signingClient.CanSignCosmosTx() {
@@ -445,7 +447,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			}
 		}
 	} else if txClient != nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
-		workloadTxFactory = func(string) txclient.Client { return deps.Tx }
+		workloadTxFactory = func(string) txclient.Client { return withConfiguredFeeCap(cfg, deps.Tx) }
 	}
 	// Membership is the chain's own answer to which Builders may address this
 	// node on the bus. It is constructed before the reconciler so a BuilderSet
@@ -752,4 +754,10 @@ func (r *Runtime) SetVerifyRoundObserver(fn func(context.Context, chainclient.Ke
 		return
 	}
 	r.verifyRoundObserver.fn.Store(&fn)
+}
+
+// withConfiguredFeeCap fills a missing fee cap with tx.max_fee_amount in
+// tx.fee_denom.
+func withConfiguredFeeCap(cfg config.Config, c txclient.Client) txclient.Client {
+	return txclient.DefaultFeeCap(c, txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom})
 }

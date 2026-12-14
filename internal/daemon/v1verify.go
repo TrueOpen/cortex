@@ -12,8 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -73,10 +78,41 @@ func (c V1VerifyChain) Facts(ctx context.Context, taskID [32]byte) (v1verify.Fac
 	case err == nil:
 		f.Billing = billing
 	case errors.Is(err, chainclient.ErrNotFound):
+	case errors.Is(err, chainclient.ErrBillingQueryMissing):
+		// Only a chain that declares the C6 billing check off may lack the
+		// query; anywhere else a missing query would vote PASSED on a
+		// suspected billing mismatch (package C round 1, 问题 13).
+		if err := c.billingQueryMayBeMissing(ctx); err != nil {
+			return v1verify.Facts{}, err
+		}
 	default:
 		return v1verify.Facts{}, fmt.Errorf("billing attestation: %w", err)
 	}
 	return f, nil
+}
+
+// BillingCheckDeclarer reads whether the chain's task params declare the C6
+// billing check (chainclient.KeeperABCIClient.BillingCheckDeclared).
+type BillingCheckDeclarer interface {
+	BillingCheckDeclared(ctx context.Context) (enabled, declared bool, err error)
+}
+
+func (c V1VerifyChain) billingQueryMayBeMissing(ctx context.Context) error {
+	d, ok := c.Keeper.(BillingCheckDeclarer)
+	if !ok {
+		return fmt.Errorf("%w: ALARM: the chain serves no billing attestation query and this node cannot read whether the billing check is off", v1verify.ErrLocalFault)
+	}
+	enabled, declared, err := d.BillingCheckDeclared(ctx)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: read the billing check flag: %v", v1verify.ErrLocalFault, err)
+	case !declared:
+		return fmt.Errorf("%w: ALARM: the chain serves no billing attestation query and its params do not declare the billing check off (%s)",
+			v1verify.ErrLocalFault, chainclient.BillingCheckFieldName)
+	case enabled:
+		return fmt.Errorf("%w: ALARM: the chain declares the billing check on but serves no billing attestation query", v1verify.ErrLocalFault)
+	}
+	return nil
 }
 
 // DrawHeightSeed implements v1verify.SeedReader.
@@ -157,6 +193,14 @@ type V1VerifyFetcher struct {
 	HTTP     *http.Client
 	MaxBytes uint64
 	Now      func() time.Time
+	// RPCTimeout bounds the GetAuditDownloadURL call (default 20 s); the
+	// download itself ends with the caller's context (the seat's deadline).
+	RPCTimeout time.Duration
+	// DownloadHosts limits the presigned URL to these hosts (a host or a
+	// ".suffix"); empty: any public host, and private, loopback and
+	// link-local addresses only when AllowPrivateHosts (a dev stack).
+	DownloadHosts     []string
+	AllowPrivateHosts bool
 }
 
 var (
@@ -168,7 +212,7 @@ var (
 func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]byte) (v1verify.Download, error) {
 	nonce, err := serviceNonce(ctx, f.Keeper, f.Operator)
 	if err != nil {
-		return v1verify.Download{}, err
+		return v1verify.Download{}, fmt.Errorf("%w: service key nonce: %v", v1verify.ErrLocalFault, err)
 	}
 	now := time.Now
 	if f.Now != nil {
@@ -179,21 +223,29 @@ func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]by
 		ServiceAuthorizationNonce: nonce}
 	digest, err := dispatchwire.Digest(req)
 	if err != nil {
-		return v1verify.Download{}, err
+		return v1verify.Download{}, fmt.Errorf("%w: %v", v1verify.ErrLocalFault, err)
 	}
 	sig, err := f.Sign(ctx, digest)
 	if err != nil {
-		return v1verify.Download{}, err
+		return v1verify.Download{}, fmt.Errorf("%w: sign the download request: %v", v1verify.ErrLocalFault, err)
 	}
 	if len(sig) != dispatch.SignatureSize {
-		return v1verify.Download{}, fmt.Errorf("download request signature is %d bytes", len(sig))
+		return v1verify.Download{}, fmt.Errorf("%w: download request signature is %d bytes", v1verify.ErrLocalFault, len(sig))
 	}
 	req.ServiceSignature = sig
 	client, err := f.Builders.AuditMaterialClient(ctx, holder)
 	if err != nil {
-		return v1verify.Download{}, fmt.Errorf("dial holder %s: %w", holder, err)
+		// Resolving the holder's ingress from the chain and building the
+		// client are this node's steps.
+		return v1verify.Download{}, fmt.Errorf("%w: resolve holder %s: %v", v1verify.ErrLocalFault, holder, err)
 	}
-	resp, err := client.GetAuditDownloadURL(ctx, connect.NewRequest(req))
+	rpcTimeout := f.RPCTimeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = 20 * time.Second
+	}
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, rpcTimeout)
+	resp, err := client.GetAuditDownloadURL(rpcCtx, connect.NewRequest(req))
+	rpcCancel()
 	if err != nil {
 		if m := notHolderPattern.FindStringSubmatch(err.Error()); m != nil || connect.CodeOf(err) == connect.CodeFailedPrecondition && notHolderCode.MatchString(err.Error()) {
 			named := ""
@@ -213,16 +265,27 @@ func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]by
 		return v1verify.Download{}, fmt.Errorf("holder %s audit key: %w", holder, err)
 	}
 	limit := f.MaxBytes
-	if limit == 0 {
+	if limit == 0 || limit > auditmaterial.MaxEnvelopeBytes {
 		limit = auditmaterial.MaxEnvelopeBytes
 	}
 	if m.GetBundleSizeBytes() > limit {
 		key.Zero()
+		if limit < auditmaterial.MaxEnvelopeBytes && m.GetBundleSizeBytes() <= auditmaterial.MaxEnvelopeBytes {
+			// Within the protocol's limit, above this node's own.
+			return v1verify.Download{}, fmt.Errorf("%w: holder %s announces a %d-byte envelope, above this node's max_bundle_bytes %d",
+				v1verify.ErrLocalFault, holder, m.GetBundleSizeBytes(), limit)
+		}
 		return v1verify.Download{}, fmt.Errorf("holder %s announces a %d-byte envelope, above %d", holder, m.GetBundleSizeBytes(), limit)
+	}
+	if err := f.checkDownloadHost(m.GetGetUrl()); err != nil {
+		key.Zero()
+		return v1verify.Download{}, fmt.Errorf("holder %s: %w", holder, err)
 	}
 	httpClient := f.HTTP
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Minute}
+		// No overall timeout: the caller's context ends the attempt at the
+		// seat's deadline less the report margin.
+		httpClient = &http.Client{}
 	}
 	get, err := http.NewRequestWithContext(ctx, http.MethodGet, m.GetGetUrl(), nil)
 	if err != nil {
@@ -251,6 +314,39 @@ func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]by
 	return v1verify.Download{Envelope: body, Key: key}, nil
 }
 
+// checkDownloadHost refuses a presigned address outside the allowed hosts
+// (round 1, 问题 19): the holder names the address, so an address that would
+// make this node probe its own network is the holder's fault.
+func (f V1VerifyFetcher) checkDownloadHost(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("the download address is not an http(s) URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if len(f.DownloadHosts) > 0 {
+		for _, allowed := range f.DownloadHosts {
+			allowed = strings.ToLower(strings.TrimSpace(allowed))
+			if allowed == "" {
+				continue
+			}
+			if host == allowed || (strings.HasPrefix(allowed, ".") && strings.HasSuffix(host, allowed)) {
+				return nil
+			}
+		}
+		return fmt.Errorf("the download host %q is not one of v1_verify.download_hosts", host)
+	}
+	if f.AllowPrivateHosts {
+		return nil
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("the download host %q is local", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		return fmt.Errorf("the download host %s is a private, loopback or link-local address", host)
+	}
+	return nil
+}
+
 // V1VerifyTx submits this node's own V1 transactions: commit, reveal and
 // report under the current service address (never relayed by a Task
 // Builder), the reference verdict under the reference operator key.
@@ -260,6 +356,18 @@ type V1VerifyTx struct {
 	// this node is not a reference Verifier.
 	Reference        txclient.Client
 	ReferenceAddress string
+	// WorkloadSerial / ReferenceSerial serialise the transactions of each
+	// signer: Submit waits for inclusion, so one at a time keeps the
+	// account sequence in order (round 1, 问题 11). nil: no serialisation.
+	WorkloadSerial, ReferenceSerial *sync.Mutex
+}
+
+func lockSerial(m *sync.Mutex) func() {
+	if m == nil {
+		return func() {}
+	}
+	m.Lock()
+	return m.Unlock
 }
 
 // feeCap is the per-transaction fee ceiling (tx.max_fee_amount): the
@@ -296,8 +404,10 @@ func (t V1VerifyTx) SubmitCommit(ctx context.Context, c nodewire.VerifyCommitV1,
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := lockSerial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(c.TaskID), Kind: txclient.MsgSubmitVerifyCommit, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash)})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -351,8 +461,10 @@ func (t V1VerifyTx) SubmitResult(ctx context.Context, r nodewire.ResultReceiptV3
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := lockSerial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(r.TaskID), Kind: txclient.MsgSubmitVerifyResult, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -375,8 +487,10 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := lockSerial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgReportDataUnavailable, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -394,8 +508,10 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := lockSerial(t.ReferenceSerial)
 	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
 		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -496,4 +612,42 @@ func NewV1VerifyFetcher(rt *Runtime, keeper V1VerifyKeeper, chainID, operator st
 		Builders: auditMaterialDownloadDialer{b: auditMaterialBuilders{endpoints: rt.BuilderEndpoints, transport: transport,
 			http: builderclient.NewLoraStoreHTTPClient()}},
 		HTTP: &http.Client{Timeout: 5 * time.Minute}, MaxBytes: maxBytes}, nil
+}
+
+// KeeperCursorHeight is the Keeper event poller's processed height (the V1
+// engine alarms when it lags the chain).
+func (r *Runtime) KeeperCursorHeight(context.Context) (uint64, error) {
+	progress, known := r.chainProgressSnapshot()
+	if !known {
+		return 0, fmt.Errorf("the Keeper poller has not run yet")
+	}
+	return progress.CursorHeight, nil
+}
+
+// BalanceReader reads a bank balance (chainclient.KeeperABCIClient.Balance).
+type BalanceReader interface {
+	Balance(ctx context.Context, address, denom string) (*big.Int, error)
+}
+
+// V1VerifyLowBalanceTxs is how many transactions at the fee cap the service
+// address must be able to pay before the balance alarm fires.
+const V1VerifyLowBalanceTxs = 20
+
+// V1VerifyLowBalance reports whether the current service address holds less
+// than V1VerifyLowBalanceTxs fee caps (round 1, 问题 21): a Verifier that
+// cannot pay misses its commits and reveals.
+func V1VerifyLowBalance(rt *Runtime, bank BalanceReader) func(ctx context.Context) (string, bool, error) {
+	return func(ctx context.Context) (string, bool, error) {
+		_, addr := rt.WorkloadSubmitter()
+		feeCap := rt.TxFeeCap()
+		if addr == "" || feeCap.Denom == "" || feeCap.Amount == 0 {
+			return "", false, nil
+		}
+		have, err := bank.Balance(ctx, addr, feeCap.Denom)
+		if err != nil {
+			return "", false, err
+		}
+		need := new(big.Int).Mul(new(big.Int).SetUint64(feeCap.Amount), big.NewInt(V1VerifyLowBalanceTxs))
+		return fmt.Sprintf("%s%s at %s (alarm below %s%s)", have, feeCap.Denom, addr, need, feeCap.Denom), have.Cmp(need) < 0, nil
+	}
 }

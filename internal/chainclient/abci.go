@@ -114,6 +114,19 @@ func (c *KeeperABCIClient) queryServed(ctx context.Context, serviceMethod string
 	if err != nil {
 		return 0, fmt.Errorf("encode Keeper %s request: %w", serviceMethod, err)
 	}
+	payload, served, err := c.queryBytes(ctx, serviceMethod, height, requestBytes)
+	if err != nil {
+		return 0, err
+	}
+	if err := proto.Unmarshal(payload, response); err != nil {
+		return 0, fmt.Errorf("decode Keeper %s protobuf response: %w", serviceMethod, err)
+	}
+	return served, nil
+}
+
+// queryBytes is queryServed on encoded bytes: for a module whose generated
+// types Cortex does not carry (the bank balance).
+func (c *KeeperABCIClient) queryBytes(ctx context.Context, serviceMethod string, height uint64, requestBytes []byte) ([]byte, uint64, error) {
 	values := url.Values{
 		"path":  []string{strconv.Quote(serviceMethod)},
 		"data":  []string{"0x" + hex.EncodeToString(requestBytes)},
@@ -125,21 +138,21 @@ func (c *KeeperABCIClient) queryServed(ctx context.Context, serviceMethod string
 
 	var rpc cometRPCResponse
 	if err := c.getRPC(ctx, "/abci_query", values, &rpc); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if rpc.Error != nil {
-		return 0, fmt.Errorf("Keeper %s RPC error %d: %s", serviceMethod, rpc.Error.Code, rpc.Error.Message)
+		return nil, 0, fmt.Errorf("Keeper %s RPC error %d: %s", serviceMethod, rpc.Error.Code, rpc.Error.Message)
 	}
 	var result abciQueryResult
 	if err := json.Unmarshal(rpc.Result, &result); err != nil {
-		return 0, fmt.Errorf("decode Keeper %s ABCI result: %w", serviceMethod, err)
+		return nil, 0, fmt.Errorf("decode Keeper %s ABCI result: %w", serviceMethod, err)
 	}
 	if result.Response.Code != 0 {
 		// Cosmos SDK maps gRPC NotFound into an ABCI response whose numeric code
 		// is module/version dependent (the deployed Node currently returns 22).
 		// The canonical gRPC status in the log is the stable discriminator.
 		if result.Response.Code == uint32(5) || strings.Contains(result.Response.Log, "code = NotFound") {
-			return 0, ErrNotFound
+			return nil, 0, ErrNotFound
 		}
 		detail := strings.TrimSpace(result.Response.Log)
 		if detail == "" {
@@ -151,28 +164,25 @@ func (c *KeeperABCIClient) queryServed(ctx context.Context, serviceMethod string
 		// the SDK writes into the log is the stable discriminator. The detail is
 		// kept, because "not yet" still has to say what is not ready yet.
 		if strings.Contains(result.Response.Log, "FailedPrecondition") {
-			return 0, fmt.Errorf("%w: Keeper %s: %s", ErrFailedPrecondition, serviceMethod, detail)
+			return nil, 0, fmt.Errorf("%w: Keeper %s: %s", ErrFailedPrecondition, serviceMethod, detail)
 		}
-		return 0, fmt.Errorf("Keeper %s ABCI query failed (codespace %q code %d): %s", serviceMethod, result.Response.Codespace, result.Response.Code, detail)
+		return nil, 0, fmt.Errorf("Keeper %s ABCI query failed (codespace %q code %d): %s", serviceMethod, result.Response.Codespace, result.Response.Code, detail)
 	}
 	served, err := result.servedHeight()
 	if err != nil {
-		return 0, fmt.Errorf("Keeper %s: %w", serviceMethod, err)
+		return nil, 0, fmt.Errorf("Keeper %s: %w", serviceMethod, err)
 	}
 	switch {
 	case served == 0:
 		served = height
 	case height != 0 && served != height:
-		return 0, fmt.Errorf("Keeper %s was queried at height %d and answered at height %d", serviceMethod, height, served)
+		return nil, 0, fmt.Errorf("Keeper %s was queried at height %d and answered at height %d", serviceMethod, height, served)
 	}
 	payload, err := base64.StdEncoding.Strict().DecodeString(result.Response.Value)
 	if err != nil {
-		return 0, fmt.Errorf("decode Keeper %s ABCI value: %w", serviceMethod, err)
+		return nil, 0, fmt.Errorf("decode Keeper %s ABCI value: %w", serviceMethod, err)
 	}
-	if err := proto.Unmarshal(payload, response); err != nil {
-		return 0, fmt.Errorf("decode Keeper %s protobuf response: %w", serviceMethod, err)
-	}
-	return served, nil
+	return payload, served, nil
 }
 
 // servedHeight decodes the height CometBFT reported for the response. An absent

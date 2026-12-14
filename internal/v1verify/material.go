@@ -156,12 +156,15 @@ func checkContents(chainID string, taskID [32]byte, b auditmaterial.Bundle, fact
 			return checkFail(auditmaterial.ItemOutput, "%s differs from the receipt output", auditmaterial.OutputName)
 		}
 	}
+	tokens, values := 0, 0
 	for _, c := range r.GetRequiredEvidenceCommitments() {
 		var err error
 		switch c.GetEvidenceKind() {
 		case sharedv1.EvidenceKind_EVIDENCE_KIND_WORKER_TOKEN_OPENING:
+			tokens++
 			err = checkTokenCommitment(b, chainID, taskID, facts.AcceptedTaskHash, r, c.GetEvidenceHashOrRoot())
 		case sharedv1.EvidenceKind_EVIDENCE_KIND_WORKER_VALUE_OPENING:
+			values++
 			err = checkValueCommitment(b, chainID, taskID, facts.AcceptedTaskHash, r, c.GetEvidenceHashOrRoot())
 		default:
 			// WORKER_ANCHOR_OPENING (item 5) is checked by the step recompute.
@@ -170,6 +173,12 @@ func checkContents(chainID string, taskID [32]byte, b auditmaterial.Bundle, fact
 		if err != nil {
 			return &CheckError{Item: auditmaterial.ItemTextRoot, Err: err}
 		}
+	}
+	if !IsMediaOutput(facts.TaskType) && (tokens != 1 || values != 1) {
+		// A text or ASR receipt binds its output by exactly one token and one
+		// value commitment (round 1, 问题 17). The receipt is the chain's, so
+		// this is not the material's fault: this node refuses to judge it.
+		return fmt.Errorf("the accepted text receipt carries %d token and %d value commitments, want one of each", tokens, values)
 	}
 	return nil
 }

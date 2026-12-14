@@ -87,6 +87,9 @@ type Sample struct {
 	// Forged marks a reference verdict of HARD_REJECT on evidence provably
 	// forged (HardRejectSample); never set on a seat's sample.
 	Forged bool `json:"forged,omitempty"`
+	// BillingNote says why the billing check did not pass (diagnostics only:
+	// it is neither committed nor revealed).
+	BillingNote string `json:"billing_note,omitempty"`
 }
 
 // Record is what this node keeps of one task (key: task id).
@@ -131,11 +134,30 @@ type Record struct {
 	CreatedHeight      uint64 `json:"created_height,omitempty"`
 	UpdatedHeight      uint64 `json:"updated_height,omitempty"`
 	ClosedReason       string `json:"closed_reason,omitempty"`
+	// PrevSample / PrevSalt / PrevCommitHash keep the commit made on an
+	// earlier material: a commit sent before a re-upload and still pending
+	// may land after it, and is then opened with these (round 1, 问题 20).
+	PrevSample     *Sample `json:"prev_sample,omitempty"`
+	PrevSalt       string  `json:"prev_salt,omitempty"`
+	PrevCommitHash string  `json:"prev_commit_hash,omitempty"`
+	// TxRefusals / NextTxHeight: the chain refused this node's transaction
+	// for the current material; the next try waits (doubling, in blocks), and
+	// after MaxTxRefusals the refusal is taken as permanent (TxGivenUp).
+	TxRefusals   int    `json:"tx_refusals,omitempty"`
+	NextTxHeight uint64 `json:"next_tx_height,omitempty"`
+	TxGivenUp    bool   `json:"tx_given_up,omitempty"`
+	LastRefusal  string `json:"last_refusal,omitempty"`
 }
 
-// Failure kinds of a material that could not be used.
+// Failure kinds of a material that could not be used (round 1, 问题 9):
+// a transport failure (the holder did not answer, or the download broke) is
+// reported only when the seat's deadline is near; a corrupt material (bytes
+// that fail a check against the chain) and invalid Worker evidence are
+// deterministic and reported at once. A failure of this node itself
+// (ErrLocalFault) is never counted.
 const (
 	FailureUnavailable = "unavailable"
+	FailureCorrupt     = "corrupt"
 	FailureEvidence    = "evidence_invalid"
 )
 

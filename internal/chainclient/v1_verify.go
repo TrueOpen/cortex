@@ -3,8 +3,12 @@ package chainclient
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -52,11 +56,61 @@ func (c *KeeperABCIClient) TaskBillingAttestation(ctx context.Context, taskID []
 		// carries a billing attestation there (found on the package B
 		// node in the package C real-chain run, where every seat missed).
 		if IsUnknownQueryPath(err) {
-			return nil, fmt.Errorf("%w: the chain serves no TaskBillingAttestation query", ErrNotFound)
+			return nil, fmt.Errorf("%w: the chain serves no TaskBillingAttestation query", ErrBillingQueryMissing)
 		}
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ErrBillingQueryMissing: the chain does not serve TaskBillingAttestation.
+// It means "no billing record" only on a chain whose task params declare the
+// C6 billing check off (BillingCheckDeclared); anywhere else it is an error
+// (package C round 1, 问题 13).
+var ErrBillingQueryMissing = errors.New("the chain serves no TaskBillingAttestation query")
+
+// BillingCheckFieldName is the task params field (bool, in TaskParamsV1 or
+// one of its direct sub-messages) by which a chain declares whether the C6
+// billing check runs. It is read by name, so bindings that carry it are used
+// without a code change.
+const BillingCheckFieldName = "billing_check_enabled"
+
+// BillingCheckDeclared reads BillingCheckFieldName from the task params:
+// declared is false when the chain's params carry no such field.
+func (c *KeeperABCIClient) BillingCheckDeclared(ctx context.Context) (enabled, declared bool, err error) {
+	var response taskv1.QueryTaskParamsResponse
+	if err := c.query(ctx, taskQuery+"Params", 0, &taskv1.QueryTaskParamsRequest{}, &response); err != nil {
+		return false, false, err
+	}
+	enabled, declared = BillingCheckFlag(response.GetParams())
+	return enabled, declared, nil
+}
+
+// BillingCheckFlag finds BillingCheckFieldName in m or one of its direct
+// sub-messages.
+func BillingCheckFlag(m proto.Message) (enabled, declared bool) {
+	if m == nil {
+		return false, false
+	}
+	r := m.ProtoReflect()
+	if !r.IsValid() {
+		return false, false
+	}
+	fields := r.Descriptor().Fields()
+	if fd := fields.ByName(BillingCheckFieldName); fd != nil && fd.Kind() == protoreflect.BoolKind && !fd.IsList() {
+		return r.Get(fd).Bool(), true
+	}
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() || !r.Has(fd) {
+			continue
+		}
+		sub := r.Get(fd).Message()
+		if inner := sub.Descriptor().Fields().ByName(BillingCheckFieldName); inner != nil && inner.Kind() == protoreflect.BoolKind && !inner.IsList() {
+			return sub.Get(inner).Bool(), true
+		}
+	}
+	return false, false
 }
 
 // V1DrawHeightSeed reads the draw seed row of an anchor height.
@@ -82,6 +136,19 @@ func (c *KeeperABCIClient) ServiceRoleLock(ctx context.Context, operatorAddress 
 		return hubv1.ServiceRoleLockV1_SERVICE_ROLE_LOCK_V1_UNSPECIFIED, fmt.Errorf("%w: no service bond of %s", ErrNotFound, operatorAddress)
 	}
 	return out.GetBond().GetRoleLock(), nil
+}
+
+// VerifierCapacity reads the operator's registered max_concurrent_verifications
+// (ServiceBond field 24; 0 when none is set).
+func (c *KeeperABCIClient) VerifierCapacity(ctx context.Context, operatorAddress string) (uint32, error) {
+	var out hubv1.QueryServiceBondResponse
+	if err := c.query(ctx, hubQuery+"ServiceBond", 0, &hubv1.QueryServiceBondRequest{OperatorAddress: operatorAddress}, &out); err != nil {
+		return 0, err
+	}
+	if out.GetBond() == nil {
+		return 0, fmt.Errorf("%w: no service bond of %s", ErrNotFound, operatorAddress)
+	}
+	return out.GetBond().GetMaxConcurrentVerifications(), nil
 }
 
 // IsUnknownQueryPath reports whether the chain refused a query because it does

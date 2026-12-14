@@ -7,12 +7,16 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 )
@@ -25,7 +29,9 @@ type v1VerifyPath struct {
 	keeper    daemon.V1VerifyKeeper
 	operator  string
 	reference bool
-	log       *slog.Logger
+	// maxConcurrent is v1_verify.max_concurrent (checked against the chain).
+	maxConcurrent int
+	log           *slog.Logger
 }
 
 // newV1Verify builds the path from the v1_verify block. The event handler is
@@ -50,7 +56,9 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	if err != nil {
 		return nil, err
 	}
-	tx := daemon.V1VerifyTx{Runtime: rt}
+	fetcher.RPCTimeout = time.Duration(v.DownloadRPCTimeoutMS) * time.Millisecond
+	fetcher.DownloadHosts, fetcher.AllowPrivateHosts = v.DownloadHosts, v.AllowPrivateDownloadHosts
+	tx := daemon.V1VerifyTx{Runtime: rt, WorkloadSerial: &sync.Mutex{}, ReferenceSerial: &sync.Mutex{}}
 	if v.Reference {
 		// The only operator key cortexd loads: on a reference node only, from
 		// its own files (0600), never logged (LEAD_DECISIONS 第 7 条).
@@ -64,9 +72,13 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 		}
 		tx.Reference, tx.ReferenceAddress = refTx, operator
 	}
+	billing, err := newV1TextBilling(v, rt)
+	if err != nil {
+		return nil, err
+	}
 	router := v1verify.Router{Text: v1verify.TextComputer{Model: rt.Dependencies.Model, Profiles: chain,
-		ModelServiceID: cfg.LocalIdentity.ModelServiceID}}
-	if step, err := newV1StepComputer(cfg, chain, keeper); err != nil {
+		ModelServiceID: cfg.LocalIdentity.ModelServiceID, Billing: billing}}
+	if step, err := newV1StepComputer(cfg, rt, chain, keeper); err != nil {
 		return nil, err
 	} else if step != nil {
 		router.Step = *step
@@ -75,20 +87,89 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	engine, err := v1verify.New(v1verify.Config{ChainID: cfg.ChainID, Operator: operator, Reference: v.Reference,
 		MaxConcurrent: v.MaxConcurrent, FetchRetry: v.FetchRetry, ReportAfterBlocks: v.ReportAfterBlocks,
 		ReportMarginBlocks: v.ReportMarginBlocks, RevealWarnBlocks: v.RevealWarnBlocks, MaxBundleBytes: v.MaxBundleBytes,
-		PollEvery: time.Duration(v.PollIntervalMS) * time.Millisecond, ReconcileEvery: time.Duration(v.ReconcileIntervalMS) * time.Millisecond},
+		PollEvery: time.Duration(v.PollIntervalMS) * time.Millisecond, ReconcileEvery: time.Duration(v.ReconcileIntervalMS) * time.Millisecond,
+		PollerCursor: rt.KeeperCursorHeight, LowBalance: lowBalance(rt, keeper)},
 		chain, fetcher, router, daemon.V1VerifyIdentity{Keeper: keeper, Operator: operator, Sign: rt.DispatchSigner()}, tx, records, slog.Default())
 	if err != nil {
 		return nil, err
 	}
 	rt.SetV1VerifyObserver(engine.ObserveEvent)
-	return &v1VerifyPath{engine: engine, keeper: keeper, operator: operator, reference: v.Reference, log: slog.Default()}, nil
+	return &v1VerifyPath{engine: engine, keeper: keeper, operator: operator, reference: v.Reference, maxConcurrent: v.MaxConcurrent, log: slog.Default()}, nil
+}
+
+// newV1TextBilling builds the text billing check (C6 §3.2): the model
+// service's tokenizer and the billing template specs of v1_verify.billing_spec_dir.
+func newV1TextBilling(v config.V1VerifyConfig, rt *daemon.Runtime) (v1verify.TextBilling, error) {
+	var b v1verify.TextBilling
+	if tok, ok := rt.Dependencies.Model.(modelservice.OrderInputTokenizer); ok {
+		b.Tokenizer = tok
+	} else {
+		slog.Default().Warn("v1_verify: the model service cannot tokenize order input; V1 text tasks will not be verified by this node (this node's failure, never a report)")
+	}
+	if dir := strings.TrimSpace(v.BillingSpecDir); dir != "" {
+		loaded, err := dispatch.LoadBillingTemplateSpecsFromDir(dir)
+		if err != nil {
+			return b, fmt.Errorf("v1_verify.billing_spec_dir: %w", err)
+		}
+		for _, skipped := range loaded.Skipped {
+			slog.Default().Warn("v1_verify: billing template spec skipped", "path", skipped.Path, "model", skipped.ModelID, "reason", skipped.Reason)
+		}
+		b.Spec = func(modelID string, version uint32) (*dispatch.BillingTemplateSpecV1, bool) {
+			for _, p := range loaded.Profiles {
+				if strings.EqualFold(p.ModelID, modelID) && p.ProfileVersion == version {
+					spec := p.Spec
+					return &spec, true
+				}
+			}
+			if loaded.Default != nil {
+				spec := *loaded.Default
+				return &spec, true
+			}
+			return nil, false
+		}
+	}
+	return b, nil
+}
+
+// lowBalance is the service-address balance alarm, when the Keeper client
+// reads bank balances.
+func lowBalance(rt *daemon.Runtime, keeper daemon.V1VerifyKeeper) func(context.Context) (string, bool, error) {
+	bank, ok := keeper.(daemon.BalanceReader)
+	if !ok {
+		return nil
+	}
+	return daemon.V1VerifyLowBalance(rt, bank)
+}
+
+// verifierCapacityReader reads the operator's registered Verifier capacity.
+type verifierCapacityReader interface {
+	VerifierCapacity(ctx context.Context, operatorAddress string) (uint32, error)
+}
+
+// checkCapacity compares v1_verify.max_concurrent with the capacity the
+// chain registered for this operator (MsgSetVerifierCapacity): the chain may
+// seat this node on that many tasks at once (round 1, 问题 22).
+func (p *v1VerifyPath) checkCapacity(ctx context.Context) {
+	r, ok := p.keeper.(verifierCapacityReader)
+	if !ok {
+		return
+	}
+	capacity, err := r.VerifierCapacity(ctx, p.operator)
+	if err != nil {
+		p.log.Warn("v1_verify: read the registered Verifier capacity", "error", err)
+		return
+	}
+	if capacity > 0 && int(capacity) > p.maxConcurrent {
+		p.log.Warn("v1_verify: the chain may seat this node on more tasks than v1_verify.max_concurrent recomputes at once; seats queue and may miss their deadline",
+			"registered_capacity", capacity, "max_concurrent", p.maxConcurrent)
+	}
 }
 
 // newV1StepComputer builds the step-sampled recompute from the configured
 // step checker (verifier.audit.checker and more_checkers), or nil when this
 // node has none (its image tasks are then this node's own failure, never a
 // report).
-func newV1StepComputer(cfg config.Config, chain daemon.V1VerifyChain, keeper daemon.V1VerifyKeeper) (*v1verify.StepComputer, error) {
+func newV1StepComputer(cfg config.Config, rt *daemon.Runtime, chain daemon.V1VerifyChain, keeper daemon.V1VerifyKeeper) (*v1verify.StepComputer, error) {
 	primary := cfg.Verifier.Audit.Checker
 	if !primary.Enabled() || strings.TrimSpace(primary.RegistryFile) == "" {
 		return nil, nil
@@ -114,7 +195,23 @@ func newV1StepComputer(cfg config.Config, chain daemon.V1VerifyChain, keeper dae
 		}
 		return imgvid.Vote{}, fmt.Errorf("%w: %s", imgvid.ErrRegistrationNotHeld, task.RegistrationHash)
 	}
-	return &v1verify.StepComputer{Decide: decide, Seeds: chain, Profiles: chain}, nil
+	step := &v1verify.StepComputer{Decide: decide, Profiles: chain}
+	// LoRA files and MediaCAS assets come from the Task Builders' stores, as
+	// for the pre-V1 panel (round 1, 问题 4). The order's W of a speech task
+	// is not served by the chain yet, so the step computer refuses V1 speech.
+	if orders, ok := keeper.(daemon.DiffusionOrderChain); ok {
+		spoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
+		if spoolDir == "" {
+			spoolDir = filepath.Join(primary.WorkDir, "v1-cas-spool")
+		}
+		material := daemon.NewDiffusionPanelMaterial(daemon.DiffusionPanelConfig{
+			Chain: orders, Builders: rt.SelectedTaskBuilders, Endpoints: rt.BuilderEndpoints, TaskData: rt.Dependencies.TaskData,
+			Auth: rt.TaskDataAuth, SpoolDir: spoolDir, MediaCAS: rt.MediaCAS,
+			Transport: builderclient.TaskDataTransport{AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS},
+		})
+		step.Extra = func(taskID, worker string) imgvid.Material { return material.Material(taskID, worker, "", "") }
+	}
+	return step, nil
 }
 
 // run waits until the chain allows this node to verify, then drives the
@@ -123,43 +220,59 @@ func (p *v1VerifyPath) run(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
+	lastRole := ""
 	for {
 		allowed, role, err := daemon.V1VerifyRoleAllowed(ctx, p.keeper, p.operator, p.reference)
 		switch {
 		case err == nil && allowed:
 			p.log.Info("V1 Verifier path started", "operator", p.operator, "role", role, "reference", p.reference)
-			// The role lock is re-read at every block: a switch away from
-			// VERIFIER stops the path at once (LEAD_DECISIONS 第 4 条).
-			runCtx, cancel := context.WithCancel(ctx)
-			lost := make(chan string, 1)
-			go func() {
-				role := daemon.WatchV1VerifyRole(runCtx, p.keeper, p.operator, p.reference, 500*time.Millisecond)
-				if role != "" {
-					p.engine.Stop() // no more chain events are taken
-				}
-				lost <- role
-				cancel() // the engine returns once its context ends
-			}()
-			err := p.engine.Run(runCtx)
-			cancel()
-			if role := <-lost; role != "" && ctx.Err() == nil {
-				p.log.Warn("V1 Verifier path stopped: the chain no longer locks this operator to the Verifier role", "role", role)
+			p.checkCapacity(ctx)
+			lost, err := p.runWhileAllowed(ctx)
+			if err != nil || ctx.Err() != nil {
+				return err
 			}
-			return err
-		case err == nil && role == "SERVICE_ROLE_LOCK_V1_WORKER":
-			p.log.Warn("v1_verify is on but the chain locks this operator to the Worker role: the V1 Verifier path does not run")
-			return nil
+			p.log.Warn("V1 Verifier path stopped: the chain no longer locks this operator to the Verifier role; it restarts if the lock comes back", "role", lost)
+			lastRole = lost
+			continue
 		case err != nil:
 			p.log.Warn("v1_verify: read the role lock", "error", err)
-		default:
-			p.log.Info("v1_verify: waiting for the Verifier role lock (MsgSwitchServiceRoleLock) before taking V1 seats", "role", role)
+		case role != lastRole:
+			// Logged once per role; the lock is re-read every second so a
+			// switch to VERIFIER starts the path without a restart (round 1,
+			// 问题 15).
+			if role == "SERVICE_ROLE_LOCK_V1_WORKER" {
+				p.log.Warn("v1_verify is on but the chain locks this operator to the Worker role: the V1 Verifier path waits for a switch")
+			} else {
+				p.log.Info("v1_verify: waiting for the Verifier role lock (MsgSwitchServiceRoleLock) before taking V1 seats", "role", role)
+			}
+			lastRole = role
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(30 * time.Second):
+		case <-time.After(time.Second):
 		}
 	}
+}
+
+// runWhileAllowed runs the engine until the chain's role lock no longer
+// allows it (re-read at every block: LEAD_DECISIONS 第 4 条) or ctx ends. It
+// returns the role that stopped it.
+func (p *v1VerifyPath) runWhileAllowed(ctx context.Context) (string, error) {
+	p.engine.Resume()
+	runCtx, cancel := context.WithCancel(ctx)
+	lost := make(chan string, 1)
+	go func() {
+		role := daemon.WatchV1VerifyRole(runCtx, p.keeper, p.operator, p.reference, 500*time.Millisecond)
+		if role != "" {
+			p.engine.Stop() // no more chain events are taken
+		}
+		lost <- role
+		cancel() // the engine returns once its context ends
+	}()
+	err := p.engine.Run(runCtx)
+	cancel()
+	return <-lost, err
 }
 
 func v1VerifyRunners(p *v1VerifyPath) []runtimeRunner {

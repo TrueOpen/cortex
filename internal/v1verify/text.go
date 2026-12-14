@@ -39,6 +39,31 @@ type TextComputer struct {
 	Model          ModelVerifier
 	Profiles       ProfileReader
 	ModelServiceID string
+	// Billing is the C6 §3.2 billing check (input binding and count,
+	// generated count, special/stop tokens and delivered text).
+	Billing TextBilling
+}
+
+// ErrMediaInputUnsupported: the task's input carries audio or images, which
+// this node's teacher forcing cannot feed the model (it takes token ids
+// only). Recomputing it on the ids alone would score an honest Worker as a
+// cheat, so the task is this node's failure to compute, never a report or a
+// vote. No ASR or multimodal-input profile takes V1 audits until the model
+// service teacher-forces media input.
+var ErrMediaInputUnsupported = errors.New("teacher forcing of an audio or image input is not supported by this node's model service")
+
+// mediaInputMarkers are the OpenAI chat content part types that carry media.
+var mediaInputMarkers = [][]byte{[]byte(`"image_url"`), []byte(`"input_audio"`), []byte(`"audio_url"`), []byte(`"video_url"`),
+	[]byte(`"input_image"`), []byte(`"input_file"`)}
+
+// HasMediaInput reports whether a chat order input names media content parts.
+func HasMediaInput(input []byte) bool {
+	for _, m := range mediaInputMarkers {
+		if bytes.Contains(input, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // Compute implements Computer for text tasks; a step-sampled task is handed
@@ -51,6 +76,10 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	r := f.Receipt
 	if r == nil || len(f.AcceptedTaskHash) != 32 || len(f.ModelID) != 32 || f.ProfileVersion == 0 {
 		return Sample{}, fmt.Errorf("the chain facts of the task are incomplete")
+	}
+	input, _ := in.Bundle.Get("input.bin")
+	if f.TaskType == sharedv1.TaskType_TASK_TYPE_SPEECH_TRANSCRIPTION || HasMediaInput(input) {
+		return Sample{}, fmt.Errorf("task type %s: %w", f.TaskType, ErrMediaInputUnsupported)
 	}
 	modelHex := hex.EncodeToString(f.ModelID)
 	version := strconv.FormatUint(uint64(f.ProfileVersion), 10)
@@ -140,11 +169,19 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 		return Sample{}, fmt.Errorf("derive metric material: %w", err)
 	}
 	units := uint64(len(ev.GeneratedTokenIDs))
-	verdict, err := BillingVerdict(f, units, units >= r.GetGeneratedTokenCount(), nil)
+	output, _ := in.Bundle.Get("output.bin")
+	billing, err := c.Billing.Check(ctx, TextBillingInput{ChainID: in.ChainID, TaskID: in.TaskID, ModelID: modelHex,
+		ProfileVersion: f.ProfileVersion, Facts: f, Input: input, Output: output, InputIDs: ev.InputTokenIDs,
+		GeneratedIDs: ev.GeneratedTokenIDs, MaxOutputTks: generation.Params.MaxOutputTokens})
+	if err != nil {
+		return Sample{}, fmt.Errorf("billing check: %w", err)
+	}
+	verdict, err := billing.Verdict(f)
 	if err != nil {
 		return Sample{}, err
 	}
-	return Sample{MetricSummary: material.Summary, BillingCheckVerdict: verdict, VerifiedBillingUnits: units,
+
+	return Sample{MetricSummary: material.Summary, BillingCheckVerdict: verdict, VerifiedBillingUnits: units, BillingNote: billing.Reason,
 		MetricLeafCount: uint32(material.LeafCount), MetricRoot: material.Root.String(), AggregateProofHash: material.AggregateProof.Hash.String(),
 		GenerationParamsDigest: hex.EncodeToString(r.GetGenerationParamsDigest()), AcceptedTaskHash: hex.EncodeToString(f.AcceptedTaskHash)}, nil
 }
@@ -173,8 +210,10 @@ func IsStepSampled(view *taskv1.V1AuditMaterialViewV1) bool {
 	return j != nil && len(j.GetStepPassMaxFp_1E6()) > 0 && len(j.GetStepHardRejectMinFp_1E6()) > 0
 }
 
-// Router sends a task to the step computer when the panel judges step slots
-// or the task is a media generation, and to the text computer otherwise.
+// Router sends a task to the step computer when the panel judges it by step
+// slots, and to the teacher-forcing text computer otherwise (a logprob-judged
+// media profile included): the panel's judge mode decides, never the task
+// type (round 1, 问题 3).
 type Router struct {
 	Text Computer
 	Step Computer
@@ -182,7 +221,7 @@ type Router struct {
 
 // Compute implements Computer.
 func (r Router) Compute(ctx context.Context, in ComputeInput) (Sample, error) {
-	if IsStepSampled(in.View) || IsMediaOutput(in.Facts.TaskType) || in.Facts.TaskType == sharedv1.TaskType_TASK_TYPE_SPEECH_TRANSCRIPTION {
+	if IsStepSampled(in.View) {
 		if r.Step == nil {
 			return Sample{}, fmt.Errorf("this node has no step-sampling checker for task type %s", in.Facts.TaskType)
 		}

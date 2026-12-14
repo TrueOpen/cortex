@@ -507,10 +507,10 @@ func (h fetchHook) Fetch(ctx context.Context, holder string, id [32]byte) (Downl
 	return d, err
 }
 
-// 第 3 节第 9 条: a report only after several failures over several heights
-// (or near the deadline), once per material, BUILDER_UNAVAILABLE for a
-// material that does not match the chain.
-func TestBuilderUnavailableOnlyAfterRetriesAtDistinctHeights(t *testing.T) {
+// Round 1 问题 9: a transport failure is retried and reported only once the
+// seat's deadline is within the report margin, once per material; the seat
+// still commits if the material comes back.
+func TestTransportFailureReportedOnlyNearTheDeadline(t *testing.T) {
 	f := newFixture(t)
 	f.fetch.fail = errors.New("connection refused")
 	f.track()
@@ -520,19 +520,19 @@ func TestBuilderUnavailableOnlyAfterRetriesAtDistinctHeights(t *testing.T) {
 	if r := f.record(); r.FetchFailures != 1 || len(f.tx.reports) != 0 {
 		t.Fatalf("same-height retries: %+v reports=%v", r, f.tx.reports)
 	}
-	for h := uint64(111); h <= 113; h++ {
+	for h := uint64(111); h <= 185; h += 5 {
 		f.chain.set(func(c *fakeChain) { c.height = h })
 		f.step()
 	}
 	if len(f.tx.reports) != 0 {
-		t.Fatalf("reported before the span: %v", f.tx.reports)
+		t.Fatalf("a transport failure reported before the margin: %v", f.tx.reports)
 	}
-	f.chain.set(func(c *fakeChain) { c.height = 114 })
+	f.chain.set(func(c *fakeChain) { c.height = 190 })
 	f.step()
 	if len(f.tx.reports) != 1 || f.tx.reports[0] != ReasonBuilderUnavailable {
 		t.Fatalf("report %v", f.tx.reports)
 	}
-	f.chain.set(func(c *fakeChain) { c.height = 120 })
+	f.chain.set(func(c *fakeChain) { c.height = 191 })
 	f.step()
 	if len(f.tx.reports) != 1 {
 		t.Fatal("reported twice on one material")
@@ -541,7 +541,7 @@ func TestBuilderUnavailableOnlyAfterRetriesAtDistinctHeights(t *testing.T) {
 	f.fetch.mu.Lock()
 	f.fetch.fail = nil
 	f.fetch.mu.Unlock()
-	f.chain.set(func(c *fakeChain) { c.height = 121 })
+	f.chain.set(func(c *fakeChain) { c.height = 192 })
 	f.step()
 	if len(f.tx.commits) != 1 {
 		t.Fatal("a seat that reported must still commit once the material is served")
@@ -571,21 +571,25 @@ func TestReportMarginFollowsTheChainDeadline(t *testing.T) {
 	}
 }
 
-// A material that does not match the chain's lock is BUILDER_UNAVAILABLE
-// (the holder re-checks it); a content contradiction is WORKER_EVIDENCE_INVALID
-// at once, and no commit follows it.
+// A material that does not match the chain's lock is BUILDER_UNAVAILABLE at
+// once (deterministic; the holder re-checks it); a content contradiction is
+// WORKER_EVIDENCE_INVALID at once, and no commit follows it.
 func TestFailureKindsMapToTheTwoReasons(t *testing.T) {
 	f := newFixture(t)
 	bad := f.download
 	bad.Envelope = append(bytes.Clone(bad.Envelope[:len(bad.Envelope)-1]), bad.Envelope[len(bad.Envelope)-1]^1)
 	f.fetch.serve[f.holder] = bad
 	f.track()
-	for h := uint64(110); h <= 115; h++ {
+	f.step()
+	if len(f.tx.reports) != 1 || f.tx.reports[0] != ReasonBuilderUnavailable || f.record().LastFailureKind != FailureCorrupt {
+		t.Fatalf("hash mismatch must be reported at once: reports=%v %+v", f.tx.reports, f.record())
+	}
+	for h := uint64(111); h <= 115; h++ {
 		f.chain.set(func(c *fakeChain) { c.height = h })
 		f.step()
 	}
-	if len(f.tx.reports) != 1 || f.tx.reports[0] != ReasonBuilderUnavailable || f.record().LastFailureKind != FailureUnavailable {
-		t.Fatalf("hash mismatch: reports=%v %+v", f.tx.reports, f.record())
+	if len(f.tx.reports) != 1 {
+		t.Fatalf("one report per material: %v", f.tx.reports)
 	}
 
 	g := newFixture(t)
@@ -763,11 +767,15 @@ func TestCheckMaterialItems(t *testing.T) {
 	if _, err := CheckMaterial(testChain, f.taskID, lock, wrongOut, f.download, 0); item(err) != auditmaterial.ItemOutput {
 		t.Fatal("output mismatch must fail item 3")
 	}
-	// A text task's output.bin is not compared (the token evidence binds it).
+	// A text task's output.bin is not compared (the token evidence binds it),
+	// but its receipt must carry one token and one value commitment (问题 17):
+	// a receipt without them is not judged (not the material's fault).
 	text := wrongOut
 	text.TaskType = sharedv1.TaskType_TASK_TYPE_TEXT_GENERATION
-	if _, err := CheckMaterial(testChain, f.taskID, lock, text, f.download, 0); err != nil {
-		t.Fatalf("text output compared against output_hash: %v", err)
+	_, err = CheckMaterial(testChain, f.taskID, lock, text, f.download, 0)
+	var c *CheckError
+	if err == nil || errors.As(err, &c) || !strings.Contains(err.Error(), "one of each") {
+		t.Fatalf("a text receipt without both commitments: %v", err)
 	}
 }
 

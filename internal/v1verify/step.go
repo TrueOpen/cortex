@@ -1,6 +1,7 @@
 package v1verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,9 +10,11 @@ import (
 	"strconv"
 
 	"github.com/TrueOpen/wire/dispatch"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
 // The step-sampled recompute (image, video and speech generation) reuses the
@@ -41,33 +44,92 @@ const OpeningFileName = "anchor-opening.ivo"
 // Decider runs the step checker (imgvid.Decide in production).
 type Decider func(ctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error)
 
-// SeedReader reads the draw seed of an anchor height (QueryV1DrawHeightSeed
-// height_seed).
-type SeedReader interface {
-	DrawHeightSeed(ctx context.Context, anchorHeight uint64) ([]byte, error)
+// ErrStepSeedUnavailable: the panel carries no step_seed (a chain that does
+// not record it yet). No step-sampled profile takes V1 audits on such a
+// chain (package C round 1, ruling 2); a task reaching here is this node's
+// failure to compute, never a report.
+var ErrStepSeedUnavailable = errors.New("the panel carries no step_seed: step-sampled V1 audits need the chain to record it at the material lock")
+
+// StepSeed reads the panel's step_seed (V1PanelAssignmentState field
+// "step_seed", recorded by the chain at the material lock). It is read by
+// name through protoreflect, so bindings regenerated from a wire that
+// declares it are used without a code change.
+func StepSeed(view *taskv1.V1AuditMaterialViewV1) ([]byte, error) {
+	panel := view.GetPanel()
+	if panel == nil {
+		return nil, ErrStepSeedUnavailable
+	}
+	m := panel.ProtoReflect()
+	fd := m.Descriptor().Fields().ByName("step_seed")
+	if fd == nil || fd.Kind() != protoreflect.BytesKind || fd.IsList() {
+		return nil, ErrStepSeedUnavailable
+	}
+	seed := m.Get(fd).Bytes()
+	if len(seed) != 32 {
+		return nil, ErrStepSeedUnavailable
+	}
+	return bytes.Clone(seed), nil
 }
+
+// ExtraMaterial supplies, for one task, what the bundle does not carry: the
+// LoRA files and the MediaCAS assets an order names (imgvid.LoraMaterial,
+// imgvid.CASMaterial), from the Task Builders' stores (daemon
+// NewDiffusionPanelMaterial in production).
+type ExtraMaterial func(taskID, worker string) imgvid.Material
 
 // StepComputer recomputes a step-sampled task.
 type StepComputer struct {
 	Decide   Decider
-	Seeds    SeedReader
 	Profiles ProfileReader
-	// WorkUnits reads the order's W (the receipt's count is milliseconds on a
-	// V1 speech task, so W is read from the order facts).
+	// Extra supplies LoRA and CAS assets; nil refuses orders that need them
+	// (this node's failure, never a report).
+	Extra ExtraMaterial
+	// Seed reads the panel's step_seed; nil is StepSeed.
+	Seed func(*taskv1.V1AuditMaterialViewV1) ([]byte, error)
+	// WorkUnits reads the order's W. A V1 speech receipt counts milliseconds,
+	// so a speech task is refused without it (no V1 speech before the chain
+	// serves W).
 	WorkUnits func(ctx context.Context, taskID [32]byte) (uint64, error)
 }
 
-// StepPositions draws the two raw positions (shared wire code,
-// dispatch.V1StepSamplePositions).
-func StepPositions(seed []byte, taskID [32]byte, verifier string) ([2]uint64, error) {
-	return dispatch.V1StepSamplePositions(seed, taskID, verifier)
+// StepPositions draws the task's raw positions (shared wire code,
+// dispatch.V1StepSamplePositions): the same for every Verifier of the task.
+func StepPositions(stepSeed []byte, taskID [32]byte) ([2]uint64, error) {
+	return dispatch.V1StepSamplePositions(stepSeed, taskID)
 }
 
-type bundleMaterial struct{ input, opening, delivered []byte }
+// bundleMaterial serves the three checked bundle files and delegates the LoRA
+// files and CAS assets to the Task Builders' stores (extra).
+type bundleMaterial struct {
+	input, opening, delivered []byte
+	extra                     imgvid.Material
+}
 
 func (m bundleMaterial) Input(context.Context) ([]byte, error)     { return m.input, nil }
 func (m bundleMaterial) Opening(context.Context) ([]byte, error)   { return m.opening, nil }
 func (m bundleMaterial) Delivered(context.Context) ([]byte, error) { return m.delivered, nil }
+
+// ErrExtraMaterialUnavailable: this node has no source of LoRA files or CAS
+// assets (its own configuration, never a report).
+var ErrExtraMaterialUnavailable = errors.New("this node has no source of the order's LoRA files or MediaCAS assets")
+
+// Lora implements imgvid.LoraMaterial.
+func (m bundleMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64, dir string) error {
+	l, ok := m.extra.(imgvid.LoraMaterial)
+	if !ok {
+		return ErrExtraMaterialUnavailable
+	}
+	return l.Lora(ctx, sha256Hex, maxBytes, dir)
+}
+
+// PrepareTaskCAS implements imgvid.CASMaterial.
+func (m bundleMaterial) PrepareTaskCAS(ctx context.Context, taskID string, registry imgvid.Registry, request imgvid.Request) (string, string, func() error, bool, error) {
+	c, ok := m.extra.(imgvid.CASMaterial)
+	if !ok {
+		return "", "", nil, false, ErrExtraMaterialUnavailable
+	}
+	return c.PrepareTaskCAS(ctx, taskID, registry, request)
+}
 
 func imgvidTaskType(t sharedv1.TaskType) (imgvid.TaskType, error) {
 	switch t {
@@ -83,8 +145,8 @@ func imgvidTaskType(t sharedv1.TaskType) (imgvid.TaskType, error) {
 
 // Compute implements Computer.
 func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, error) {
-	if c.Decide == nil || c.Seeds == nil || c.Profiles == nil {
-		return Sample{}, errors.New("the step recompute needs the checker, the draw seed and the profile reader")
+	if c.Decide == nil || c.Profiles == nil {
+		return Sample{}, errors.New("the step recompute needs the checker and the profile reader")
 	}
 	f, r := in.Facts, in.Facts.Receipt
 	judge := in.View.GetPanel().GetJudge()
@@ -104,11 +166,15 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if registration == "" {
 		return Sample{}, fmt.Errorf("the task's profile names no step checker registration")
 	}
-	seed, err := c.Seeds.DrawHeightSeed(ctx, in.View.GetAnchorHeight())
-	if err != nil || len(seed) != 32 {
-		return Sample{}, fmt.Errorf("draw seed of anchor height %d: %v", in.View.GetAnchorHeight(), err)
+	seedOf := c.Seed
+	if seedOf == nil {
+		seedOf = StepSeed
 	}
-	positions, err := StepPositions(seed, in.TaskID, in.Verifier)
+	seed, err := seedOf(in.View)
+	if err != nil {
+		return Sample{}, err
+	}
+	positions, err := StepPositions(seed, in.TaskID)
 	if err != nil {
 		return Sample{}, err
 	}
@@ -125,16 +191,24 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 		}
 	}
 	work := r.GetGeneratedTokenCount()
-	if c.WorkUnits != nil {
+	switch {
+	case c.WorkUnits != nil:
 		if work, err = c.WorkUnits(ctx, in.TaskID); err != nil {
 			return Sample{}, fmt.Errorf("order work units: %w", err)
 		}
+	case f.TaskType == sharedv1.TaskType_TASK_TYPE_SPEECH_GENERATION:
+		// A V1 speech receipt counts milliseconds, not the order's W.
+		return Sample{}, errors.New("a V1 speech task needs the order's W from the chain, which this node cannot read yet")
 	}
 	task := imgvid.PanelTask{TaskID: hex.EncodeToString(in.TaskID[:]), RegistrationHash: registration, WorkUnits: work,
 		TaskType: taskType, Positions: positions, InputHash: sha256.Sum256(input), OpeningHash: sha256.Sum256(opening),
 		OpeningSizeBytes: uint64(len(opening)), AnchorRoot: anchorRoot}
 	copy(task.OutputHash[:], r.GetOutputHash())
-	vote, err := c.Decide(ctx, task, bundleMaterial{input: input, opening: opening, delivered: delivered})
+	m := bundleMaterial{input: input, opening: opening, delivered: delivered}
+	if c.Extra != nil {
+		m.extra = c.Extra(task.TaskID, r.GetWinnerWorker())
+	}
+	vote, err := c.Decide(ctx, task, m)
 	if err != nil {
 		return Sample{}, err
 	}
@@ -153,26 +227,40 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 }
 
 // StepSlots maps a checker vote onto the panel's slots: slot i takes the
-// verdict of position i (the last position for any further slot). A vote
-// that is not PASS or REJECT judged nothing about the Worker's steps: the
-// material held every file the chain binds, so an UNAVAILABLE opening is the
-// Worker's evidence contradicting itself, and an abstention is this node's
-// failure (not reported).
+// verdict of position i (the last position for any further slot), 0 for an
+// explicit PASS. When the overall verdict is REJECT every slot without an
+// explicit PASS is 1e6, and if that still leaves no slot at 1e6 (a REJECT the
+// checker reached outside the replayed positions, such as a substituted
+// delivered file, or a speech REJECT, whose positions carry no step verdict)
+// every slot is 1e6: an overall REJECT is never revealed as a PASS (package C
+// round 1, problem 1). A vote that is neither PASS nor REJECT judged nothing:
+// an UNAVAILABLE opening in a checked bundle is the Worker's evidence
+// contradicting itself; an abstention is this node's failure (not reported).
 func StepSlots(vote imgvid.Vote, slots int) ([]uint32, error) {
+	reject := false
 	switch vote.Verdict {
-	case imgvid.Passed, imgvid.WorkerFailed:
+	case imgvid.Passed:
+	case imgvid.WorkerFailed:
+		reject = true
 	case imgvid.OpeningUnavailable:
 		return nil, fmt.Errorf("%w: the step checker could not use the bundle's opening", ErrWorkerEvidenceInvalid)
 	default:
 		return nil, fmt.Errorf("the step checker did not judge the positions (verdict %v, %s)", vote.Verdict, vote.AbstainReason)
 	}
-	if len(vote.Positions) == 0 {
-		return nil, fmt.Errorf("the step checker judged no position")
-	}
 	out := make([]uint32, slots)
+	anyReject := false
 	for i := range out {
-		p := vote.Positions[min(i, len(vote.Positions)-1)]
-		if p.Verdict == imgvid.WorkerFailed {
+		verdict := imgvid.Outcome(0)
+		if len(vote.Positions) > 0 {
+			verdict = vote.Positions[min(i, len(vote.Positions)-1)].Verdict
+		}
+		switch {
+		case verdict == imgvid.WorkerFailed, reject && verdict != imgvid.Passed:
+			out[i], anyReject = StepSlotReject, true
+		}
+	}
+	if reject && !anyReject {
+		for i := range out {
 			out[i] = StepSlotReject
 		}
 	}

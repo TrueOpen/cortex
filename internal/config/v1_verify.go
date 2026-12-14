@@ -16,14 +16,14 @@ type V1VerifyConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// MaxConcurrent bounds the tasks recomputed at once.
 	MaxConcurrent int `yaml:"max_concurrent"`
-	// FetchRetry is how many failed material fetches, made at distinct chain
-	// heights, come before a BUILDER_UNAVAILABLE report (unless the commit
-	// deadline is near: see ReportAfterBlocks).
-	FetchRetry int `yaml:"fetch_retry"`
-	// ReportAfterBlocks is the least span, in blocks, between the first and
-	// the last failed fetch before a report (a transient outage is not
-	// reported). ReportMarginBlocks is how far before the seat's deadline a
-	// report is sent whatever the count, so it lands in time.
+	// FetchRetry and ReportAfterBlocks are kept for configuration
+	// compatibility and no longer used: a download that fails in transport
+	// is retried until ReportMarginBlocks before the seat's deadline and only
+	// then reported; a material that fails a check against the chain is
+	// reported at once (package C round 1, 问题 9). Every download attempt
+	// ends at the deadline less ReportMarginBlocks, so a stalled holder
+	// still leaves time for the report to land.
+	FetchRetry         int    `yaml:"fetch_retry"`
 	ReportAfterBlocks  uint64 `yaml:"report_after_blocks"`
 	ReportMarginBlocks uint64 `yaml:"report_margin_blocks"`
 	// RevealWarnBlocks: a commit not yet revealed this close to the verify
@@ -44,8 +44,23 @@ type V1VerifyConfig struct {
 	Reference                     bool   `yaml:"reference"`
 	ReferenceOperatorKeyFile      string `yaml:"reference_operator_key_file"`
 	ReferenceOperatorPasswordFile string `yaml:"reference_operator_password_file"`
-	// MaxBundleBytes bounds a downloaded envelope.
+	// MaxBundleBytes bounds a downloaded envelope; the default is the
+	// protocol's limit (auditmaterial.MaxEnvelopeBytes, 1 GiB). A smaller value
+	// makes a larger material this node's own fault (never reported).
 	MaxBundleBytes uint64 `yaml:"max_bundle_bytes"`
+	// DownloadRPCTimeoutMS bounds the GetAuditDownloadURL call.
+	DownloadRPCTimeoutMS int `yaml:"download_rpc_timeout_ms"`
+	// DownloadHosts limits the holder's presigned download address to these
+	// hosts (a host, or ".suffix" for a domain); empty allows any public
+	// host. AllowPrivateDownloadHosts admits private, loopback and link-local
+	// addresses (a dev stack only).
+	DownloadHosts             []string `yaml:"download_hosts"`
+	AllowPrivateDownloadHosts bool     `yaml:"allow_private_download_hosts"`
+	// BillingSpecDir holds the billing template spec files of the served
+	// models (the files the Task Builders load,
+	// dispatch.LoadBillingTemplateSpecsFromDir). Without a model's spec the
+	// generated-token check of the billing check is skipped.
+	BillingSpecDir string `yaml:"billing_spec_dir"`
 }
 
 const (
@@ -56,7 +71,8 @@ const (
 	defaultV1VerifyRevealWarn     = 30
 	defaultV1VerifyPollMS         = 2_000
 	defaultV1VerifyReconcileMS    = 60_000
-	defaultV1VerifyMaxBundleBytes = 256 << 20
+	defaultV1VerifyMaxBundleBytes = 1 << 30
+	defaultV1VerifyRPCTimeoutMS   = 20_000
 )
 
 // WithDefaults fills the unset fields.
@@ -84,6 +100,9 @@ func (v V1VerifyConfig) WithDefaults() V1VerifyConfig {
 	}
 	if v.MaxBundleBytes == 0 {
 		v.MaxBundleBytes = defaultV1VerifyMaxBundleBytes
+	}
+	if v.DownloadRPCTimeoutMS <= 0 {
+		v.DownloadRPCTimeoutMS = defaultV1VerifyRPCTimeoutMS
 	}
 	return v
 }

@@ -44,3 +44,12 @@ func TestV1VerifyValidate(t *testing.T) {
 		t.Fatalf("defaults %+v", d)
 	}
 }
+
+// Round 1 问题 9: the local bundle limit defaults to the protocol's (1 GiB);
+// the download RPC has a seconds-level default timeout.
+func TestV1VerifyDefaults(t *testing.T) {
+	d := V1VerifyConfig{}.WithDefaults()
+	if d.MaxBundleBytes != 1<<30 || d.DownloadRPCTimeoutMS != 20_000 {
+		t.Fatalf("defaults %+v", d)
+	}
+}

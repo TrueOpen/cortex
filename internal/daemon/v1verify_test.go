@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/txclient"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
@@ -262,5 +265,58 @@ func TestReconcilerSkipsV1LegacyEvents(t *testing.T) {
 	legacy := NewReconciler(ReconcilerOptions{TaskReader: v1TaskReader{v1: false}})
 	if legacy.skipV1LegacyEvent(ctx, chainclient.KeeperEvent{Type: chainclient.KeeperEventSettleAccepted, TaskID: "aa"}) {
 		t.Fatal("a pre-V1 task's settlement is not skipped")
+	}
+}
+
+// LEAD_DECISIONS 第 7 条: the reference operator key loads only from owner-only
+// regular files of the configured operator.
+func TestReferenceOperatorKeyFiles(t *testing.T) {
+	dir := t.TempDir()
+	doc, err := signer.EncryptKeystoreV3(strings.Repeat("11", 32), []byte("pw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, pass := filepath.Join(dir, "operator.json"), filepath.Join(dir, "pass")
+	if err := os.WriteFile(key, doc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pass, []byte("pw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := signer.Open("file://"+dir, signer.OpenOptions{PasswordFile: pass, HRP: "trueopen", KeyRefs: []signer.KeyRef{{Ref: "operator.json"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator, _ := probe.(*signer.LocalSigner).AddressFor("operator.json")
+	if _, ref, err := LoadReferenceOperatorKey(key, pass, operator); err != nil || ref != "operator.json" {
+		t.Fatalf("owner-only files of the operator refused: %v", err)
+	}
+	if _, _, err := LoadReferenceOperatorKey(key, pass, "trueopen1someoneelse"); err == nil {
+		t.Fatal("another operator's key accepted")
+	}
+	if err := os.Chmod(key, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadReferenceOperatorKey(key, pass, operator); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("a group-readable key accepted: %v", err)
+	}
+	if err := os.Chmod(key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(pass, 0o604); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadReferenceOperatorKey(key, pass, operator); err == nil {
+		t.Fatal("a world-readable password accepted")
+	}
+	if err := os.Chmod(pass, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(key, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadReferenceOperatorKey(link, pass, operator); err == nil {
+		t.Fatal("a symbolic link accepted")
 	}
 }

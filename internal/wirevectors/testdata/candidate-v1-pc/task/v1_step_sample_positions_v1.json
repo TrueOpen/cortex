@@ -1,58 +1,40 @@
 {
   "schema": "trueopen-v1-step-sample-positions-vectors-v1",
   "notes": [
-    "d = SHA-256(ascii('TRUEOPEN_V1_STEP_SAMPLE_POSITIONS_V1') || height_seed(32) || task_id(32) || verifier_raw20); p0 = uint64_be(d[0:8]), p1 = uint64_be(d[8:16]) (docs/V1_AUDIT_MATERIAL.md 'Step-sampled recompute'). Generated with Python hashlib, independently of the Go code. p0 and p1 are decimal strings (they exceed 2^53)."
+    "d = SHA-256(ascii('TRUEOPEN_V1_STEP_SAMPLE_POSITIONS_V1') || step_seed(32) || task_id(32)); p0 = uint64_be(d[0:8]), p1 = uint64_be(d[8:16]) (docs/V1_AUDIT_MATERIAL.md 'Step-sampled recompute'). step_seed is the panel's, recorded on chain at the material lock; every Verifier of the task uses the same positions. Generated with Python hashlib, independently of the Go code. p0 and p1 are decimal strings (they exceed 2^53)."
   ],
   "vectors": [
     {
       "name": "case_0",
-      "height_seed_hex": "e00961cc04e55c4533144d93fda113d960b6ad37e54a86a41bbba4f031e29d92",
+      "step_seed_hex": "e00961cc04e55c4533144d93fda113d960b6ad37e54a86a41bbba4f031e29d92",
       "task_id_hex": "37bbbbed5fd87cbc8c1b2084b1c48b52170cfe0d9d0ac70f0ebe26ef3d835c9b",
-      "verifier_raw20_hex": "0101010101010101010101010101010101010101",
-      "verifier_operator_address": "trueopen1qyqszqgpqyqszqgpqyqszqgpqyqszqgps7s86w",
-      "digest_hex": "8b6834884bc45b3c54714c965fe379301eb8adcab9eccf334a8a0c20ee44cd33",
-      "p0": "10045336728841247548",
-      "p1": "6084728780291799344"
+      "digest_hex": "0ee30ee8254eb57fcab6fbbb2b02cf7e284fdc7d1c5b357bbd2da89c4a62397f",
+      "p0": "1072717526465426815",
+      "p1": "14607139222721843070"
     },
     {
       "name": "case_1",
-      "height_seed_hex": "e00961cc04e55c4533144d93fda113d960b6ad37e54a86a41bbba4f031e29d92",
-      "task_id_hex": "37bbbbed5fd87cbc8c1b2084b1c48b52170cfe0d9d0ac70f0ebe26ef3d835c9b",
-      "verifier_raw20_hex": "0202020202020202020202020202020202020202",
-      "verifier_operator_address": "trueopen1qgpqyqszqgpqyqszqgpqyqszqgpqyqszp6kz3c",
-      "digest_hex": "1157537d41d743b890fa4a1ee3f588153fb031f2373ddc57237a3a43663cb1e9",
-      "p0": "1249559219059246008",
-      "p1": "10446743782173280277"
+      "step_seed_hex": "e00961cc04e55c4533144d93fda113d960b6ad37e54a86a41bbba4f031e29d92",
+      "task_id_hex": "b977da3c7aa32912c9718c37e6bc5830f89543921c9427bdaf3f6c8397210114",
+      "digest_hex": "30795b265c7e6fe7807fb3b33a4f617f7faaf2a76ffd40449b6eba22c5ecf6e7",
+      "p0": "3492923206321205223",
+      "p1": "9259316941255827839"
     },
     {
       "name": "case_2",
-      "height_seed_hex": "e00961cc04e55c4533144d93fda113d960b6ad37e54a86a41bbba4f031e29d92",
-      "task_id_hex": "b977da3c7aa32912c9718c37e6bc5830f89543921c9427bdaf3f6c8397210114",
-      "verifier_raw20_hex": "0101010101010101010101010101010101010101",
-      "verifier_operator_address": "trueopen1qyqszqgpqyqszqgpqyqszqgpqyqszqgps7s86w",
-      "digest_hex": "cafdcdaa8b3a75e8e979db203f077b4ca7d8aee6a755af8911f4f0702a0378db",
-      "p0": "14627073297133237736",
-      "p1": "16823718814562089804"
+      "step_seed_hex": "04f5d0e8d9ed2af7d1bb4641b2e4bd62d4501d6cfd3d65bbab785b3501c9426b",
+      "task_id_hex": "37bbbbed5fd87cbc8c1b2084b1c48b52170cfe0d9d0ac70f0ebe26ef3d835c9b",
+      "digest_hex": "03d27eafed6645f7ec29328fae9b56878bdf4c2d02f0cd1c02408ed6b8ba7ffb",
+      "p0": "275421821290300919",
+      "p1": "17017188259687257735"
     },
     {
       "name": "case_3",
-      "height_seed_hex": "04f5d0e8d9ed2af7d1bb4641b2e4bd62d4501d6cfd3d65bbab785b3501c9426b",
-      "task_id_hex": "37bbbbed5fd87cbc8c1b2084b1c48b52170cfe0d9d0ac70f0ebe26ef3d835c9b",
-      "verifier_raw20_hex": "0101010101010101010101010101010101010101",
-      "verifier_operator_address": "trueopen1qyqszqgpqyqszqgpqyqszqgpqyqszqgps7s86w",
-      "digest_hex": "370e4de6f47d72a4da04b73adc7d412aef95b196fbb788613694a2599569ca41",
-      "p0": "3967193976099664548",
-      "p1": "15709882863610315050"
-    },
-    {
-      "name": "case_4",
-      "height_seed_hex": "f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
-      "task_id_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "verifier_raw20_hex": "ffffffffffffffffffffffffffffffffffffffff",
-      "verifier_operator_address": "trueopen1llllllllllllllllllllllllllllllllalsfh9",
-      "digest_hex": "06924f731dc04158c4d577e154cb600f7e94adbe3ac28483374d3d1d0ae7094d",
-      "p0": "473528266666295640",
-      "p1": "14183374411147206671"
+      "step_seed_hex": "c974593e1234bead6493220a34f1c5721dc065b997d5ec263329b1033773dcdd",
+      "task_id_hex": "853d57cfb6b4b1d5746efd37e86ade0131ee15407020f3936b478ff22b06502e",
+      "digest_hex": "9fa4b1dbbc33e91d53b6500407e6e84459dfe02fc83445ad6c53f6d7d79524ff",
+      "p0": "11503514905524562205",
+      "p1": "6032096729152022596"
     }
   ]
 }
