@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
@@ -72,4 +74,58 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 		MinOutputStreamFrameBytes: evidence.MinOutputStreamFrameBytes,
 		SnapshotHeight:            height,
 	}, nil
+}
+
+// V1ProtocolReader reports whether the chain runs the V1 protocol
+// (task params verification.v1_protocol_enabled, field 44).
+type V1ProtocolReader interface {
+	V1ProtocolEnabled(ctx context.Context) (bool, error)
+}
+
+// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. This node's
+// generated params predate the V1 fields, so the value is read from the message's unknown fields.
+const verificationV1ProtocolEnabledField = 44
+
+// V1ProtocolEnabled reads task params at the committed height and returns
+// verification.v1_protocol_enabled. It is read on every call: the switch can change by governance.
+func (c *KeeperABCIClient) V1ProtocolEnabled(ctx context.Context) (bool, error) {
+	height, err := c.CommittedHeight(ctx)
+	if err != nil {
+		return false, err
+	}
+	var response taskv1.QueryTaskParamsResponse
+	if err := c.query(ctx, taskQuery+"Params", height, &taskv1.QueryTaskParamsRequest{}, &response); err != nil {
+		return false, err
+	}
+	return v1ProtocolEnabledIn(response.GetParams().GetVerification()), nil
+}
+
+func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
+	if verification == nil {
+		return false
+	}
+	raw := verification.ProtoReflect().GetUnknown()
+	enabled := false
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return false
+		}
+		raw = raw[n:]
+		if num == verificationV1ProtocolEnabledField && typ == protowire.VarintType {
+			v, vn := protowire.ConsumeVarint(raw)
+			if vn < 0 {
+				return false
+			}
+			enabled = v != 0
+			raw = raw[vn:]
+			continue
+		}
+		skip := protowire.ConsumeFieldValue(num, typ, raw)
+		if skip < 0 {
+			return false
+		}
+		raw = raw[skip:]
+	}
+	return enabled
 }

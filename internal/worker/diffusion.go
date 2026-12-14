@@ -198,7 +198,11 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	event.WinnerConfirmHeight, event.InferDeadlineHeight = state.RecordedHeight, state.InferDeadlineHeight
 
-	receipt, digest, err := w.ensureDiffusionReceipt(ctx, event, delivery, task.WorkUnits())
+	receiptUnits, err := w.diffusionReceiptUnits(ctx, generation.TaskType, delivery, task.WorkUnits())
+	if err != nil {
+		return InferResult{}, err
+	}
+	receipt, digest, err := w.ensureDiffusionReceipt(ctx, event, delivery, receiptUnits)
 	if err != nil {
 		return InferResult{}, err
 	}
@@ -236,6 +240,33 @@ func (w *Worker) checkDiffusionDelivery(delivery DiffusionDelivery, mediaType st
 		return fmt.Errorf("the opening is %d bytes, above the profile's max_encoded_size_bytes %d", delivery.OpeningSizeBytes, limit)
 	}
 	return nil
+}
+
+// Speech task types (wire TaskType numbers) whose V1 receipts count milliseconds.
+const (
+	taskTypeSpeechGeneration    = 8
+	taskTypeSpeechTranscription = 10
+)
+
+// diffusionReceiptUnits is the receipt's generated_token_count: the order's work units W, except
+// that under the V1 protocol a speech receipt counts the measured audio duration in milliseconds
+// (D5 round 3 new 2; node checks it against speech_max_billing_duration_ms). A V1 speech
+// delivery without a measured duration cannot be receipted honestly and fails.
+func (w *Worker) diffusionReceiptUnits(ctx context.Context, taskType uint32, delivery DiffusionDelivery, workUnits uint64) (uint64, error) {
+	if taskType != taskTypeSpeechGeneration && taskType != taskTypeSpeechTranscription || w.cfg.V1SpeechReceiptMilliseconds == nil {
+		return workUnits, nil
+	}
+	v1, err := w.cfg.V1SpeechReceiptMilliseconds(ctx)
+	if err != nil {
+		return 0, builderclient.Retryable(fmt.Errorf("read whether the V1 protocol is on: %w", err))
+	}
+	if !v1 {
+		return workUnits, nil
+	}
+	if delivery.MeasuredAudioDurationMS == 0 {
+		return 0, errors.New("a V1 speech receipt counts milliseconds, and this delivery has no measured audio duration")
+	}
+	return delivery.MeasuredAudioDurationMS, nil
 }
 
 // ensureDiffusionReceipt returns the receipt this node signed for the task,

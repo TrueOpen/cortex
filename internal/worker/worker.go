@@ -112,6 +112,10 @@ type Config struct {
 	// SegmentParserSpec carries the profile's reasoning and tool-call parser configuration
 	// for canonical 3-segment (visible, reasoning, tool_calls) extraction.
 	SegmentParserSpec dispatch.SegmentParserSpecV1
+	// V1SpeechReceiptMilliseconds reports whether the chain runs the V1 protocol, under which a
+	// speech receipt's generated_token_count is the measured duration in milliseconds. Nil keeps
+	// the baseline (work units).
+	V1SpeechReceiptMilliseconds func(ctx context.Context) (bool, error)
 }
 
 // SnapshotReader reads the current canonical task state from the chain.
@@ -445,7 +449,11 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 	// Fin, and the Builder only waits for a check whose metadata has already arrived (D5 round 2
 	// audit 7). A failure is traced and never holds the Fin.
 	if w.cfg.AttachBillingTokenMetadata {
-		if metaErr := w.deliverPreChainWorkerBillingMeta(ctx, event, output, tokenIDs); metaErr != nil {
+		// At most BillingMetadataSendTimeout before the Fin goes regardless (D5 round 3 new 4).
+		metaCtx, cancelMeta := context.WithTimeout(ctx, BillingMetadataSendTimeout)
+		metaErr := w.deliverPreChainWorkerBillingMeta(metaCtx, event, output, tokenIDs)
+		cancelMeta()
+		if metaErr != nil {
 			w.cfg.Trace.Event("worker_billing_meta_deferred",
 				tasktrace.Str("task", event.TaskID), tasktrace.Str("error", metaErr.Error()))
 		}
@@ -1192,6 +1200,10 @@ func (w *Worker) extractCanonicalSegments(rawOutput []byte) *dispatch.CanonicalT
 	seg, _, _ := dispatch.ExtractCanonicalTextSegments(rawOutput, base)
 	return &seg
 }
+
+// BillingMetadataSendTimeout bounds the billing metadata delivery that precedes the Fin, so a
+// slow Builder metadata endpoint never holds the user's [DONE] (D5 round 3 new 4).
+const BillingMetadataSendTimeout = 200 * time.Millisecond
 
 // submitInferReceipt relays the signed receipt through the one Builder that
 // carries it to the chain, retrying once past the descriptor cache when that
