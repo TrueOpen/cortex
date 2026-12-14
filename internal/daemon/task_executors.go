@@ -224,7 +224,8 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 		evidenceSchemaHash = profile.Profile.VerificationProfile.EvidenceSchemaHash.Hex()
 		requiredTopK = profile.Profile.RequiredTopK
 		diffusion, diffusionRegistration = profile.Profile.IsDiffusion(), profile.Profile.DiffusionRegistrationHash()
-		if !diffusion && e.cfg.SegmentParsers != nil {
+		// Off (the default), no manifest is read and no segment spec header is sent: the baseline.
+		if !diffusion && e.cfg.AttachBillingTokenMetadata && e.cfg.SegmentParsers != nil {
 			if rp, tc, spErr := e.cfg.SegmentParsers.SegmentParsers(ctx, profile.Profile); spErr == nil {
 				if rp.Parser != nil && rp.Parser.Name != "" {
 					pName := fmt.Sprintf("%s@%d", rp.Parser.Name, rp.Parser.Version)

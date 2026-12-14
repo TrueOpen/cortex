@@ -441,16 +441,19 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 	if state.Paused {
 		return InferResult{}, fmt.Errorf("%w: %s", ErrDeliveryPaused, state.Reason)
 	}
-	// Frames and the Fin are pre-chain delivery to the dispatching Builder
-	// (W7-W11); only the receipt and the evidence wait for the record.
-	if err := w.ensureFinDelivered(ctx, event); err != nil {
-		return InferResult{}, err
-	}
+	// The billing metadata goes before the Fin: the gateway asks for usage as soon as it sees the
+	// Fin, and the Builder only waits for a check whose metadata has already arrived (D5 round 2
+	// audit 7). A failure is traced and never holds the Fin.
 	if w.cfg.AttachBillingTokenMetadata {
 		if metaErr := w.deliverPreChainWorkerBillingMeta(ctx, event, output, tokenIDs); metaErr != nil {
 			w.cfg.Trace.Event("worker_billing_meta_deferred",
 				tasktrace.Str("task", event.TaskID), tasktrace.Str("error", metaErr.Error()))
 		}
+	}
+	// Frames and the Fin are pre-chain delivery to the dispatching Builder
+	// (W7-W11); only the receipt and the evidence wait for the record.
+	if err := w.ensureFinDelivered(ctx, event); err != nil {
+		return InferResult{}, err
 	}
 	if state.InferDeadlineHeight == 0 {
 		return InferResult{}, ErrAwaitingDispatchRecord
