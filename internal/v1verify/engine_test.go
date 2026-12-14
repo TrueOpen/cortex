@@ -808,6 +808,7 @@ func TestReferenceHardRejectsOnlyForgedEvidence(t *testing.T) {
 			c.view.Panel.AwaitingReferenceArb = true
 			c.view.Panel.ReferenceArbDeadlineHeight = 250
 			c.view.Panel.Judge = &taskv1.V1JudgeSnapshotV1{StepPassMaxFp_1E6: []uint32{1, 1}, StepHardRejectMinFp_1E6: []uint32{2, 2}}
+			c.view.Panel.StepSeed = bytes.Repeat([]byte{5}, 32) // drawn (CHAINFIX1 final)
 			c.view.ReferenceVerifiers = []string{f.me}
 		})
 		if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
