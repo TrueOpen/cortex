@@ -1138,6 +1138,8 @@ func TestValidateRealModeRequiresStrictCosmosTransactionRuntime(t *testing.T) {
 	}{
 		{name: "REST endpoint", mutate: func(c *Config) { c.Node.RESTEndpoint = "" }, want: "node.rest_endpoint"},
 		{name: "gas limit", mutate: func(c *Config) { c.Tx.GasLimit = 0 }, want: "tx.gas_limit"},
+		{name: "gas price format", mutate: func(c *Config) { c.Tx.GasPrice = "0.005uusdc" }, want: "tx.gas_price"},
+		{name: "gas price above the fee cap", mutate: func(c *Config) { c.Tx.GasPrice, c.Tx.MaxFeeAmount = "1", c.Tx.GasLimit-1 }, want: "tx.max_fee_amount"},
 		{name: "unsupported signer scheme", mutate: func(c *Config) { c.Signer.URI = "kms://cortex/operator" }, want: "signer.uri must be an HTTP(S) URL"},
 		{name: "signer credentials in url", mutate: func(c *Config) { c.Signer.URI = "http://user:pw@signer:9080" }, want: "signer.uri must be an HTTP(S) URL"},
 		{name: "both password sources", mutate: func(c *Config) { c.Signer.PasswordEnv, c.Signer.PasswordFile = "A", "/b" }, want: "mutually exclusive"},

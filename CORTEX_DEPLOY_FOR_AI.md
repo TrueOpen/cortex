@@ -803,6 +803,21 @@ evidence metadata record per task. It is not an audit database.
   in `node<i>/keystore/`
 - dispatch: stream cursors and acks are persisted in the store, so a restart
   resumes each Builder stream instead of starting it over
+- bond held by accepted orders: an offer is accepted only if its required task
+  liability fits the available bond together with what this node reserved for
+  the offers it is evaluating and the orders it accepted that the chain has not
+  recorded yet. The accepted amount is stored with the dispatch record and
+  counted again after a restart. Expected side effect: between the chain
+  recording an order and this node seeing that record, the order is counted
+  twice (once by the chain, once here), so a node whose bond is nearly used up
+  refuses some offers it could have taken (NO_CAPACITY winner_ineligible;
+  refusals are not penalised). A node that refuses offers with bond to spare
+  for longer than a minute or two is not seeing its records: check `chain_sync`.
+- tx fee: set `tx.gas_price` to at least the chain's `minimum-gas-prices`
+  (mainnet runbook: 0.005uusdc; devnet and localnet: 0) and keep
+  `tx.max_fee_amount` ≥ 20,000,000 × `tx.gas_price`, the most gas a simulated
+  transaction is signed with. With `tx.gas_price` empty every transaction pays
+  `tx.max_fee_amount`.
 
 **Never delete node state on a production deployment.** Evidence backs on-chain
 obligations. Never delete or regenerate a keystore that is bound on chain. On a test deployment after a chain reset, wiping `node<i>/data` is

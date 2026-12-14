@@ -130,6 +130,9 @@ tx:
   max_attempts: 5
   poll_attempts: 30
   gas_limit: 250000
+  # fee_denom per gas; at least the chain's minimum-gas-prices (mainnet runbook: 0.005uusdc).
+  # Set: a transaction pays gas x gas_price (rounded up, within max_fee_amount). Empty: pays max_fee_amount.
+  gas_price: ""
 artifacts:
   root: /var/lib/cortex/evidence
   retention_policy_version: retention-v1

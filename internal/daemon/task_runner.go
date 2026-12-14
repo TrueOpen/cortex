@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -465,13 +466,26 @@ func (r *TaskRunner) Run(ctx context.Context) error {
 	// against them.
 	stop := func(err error) error {
 		r.executions.Wait()
+		// The failure the drained executors parked is taken whatever the reason for stopping:
+		// left behind, the next Run (the readiness gate reopening with a new context) would take
+		// this generation's context.Canceled as its own fatal error and stop the daemon (D9
+		// round-01 #1: GPU1's cx3 exited 9 ms after its gate reopened).
+		pending := r.takeExecutionFailure()
 		if err == nil {
-			err = r.takeExecutionFailure()
+			err = pending
 		}
 		if isContextShutdown(ctx, err) {
 			return nil
 		}
 		return err
+	}
+	// A cancellation parked by a previous Run's executions belongs to that Run's context, not
+	// this one: it is dropped. Any other parked failure is still this node's store refusing a
+	// write and stops it below, as before.
+	if err := r.takeExecutionFailure(); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return stop(err)
+		}
 	}
 	for {
 		// Before dispatching, so a write failure parked by the previous

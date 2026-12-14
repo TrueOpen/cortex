@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -1029,6 +1030,27 @@ type TxConfig struct {
 	MaxAttempts  int    `yaml:"max_attempts"`
 	PollAttempts int    `yaml:"poll_attempts"`
 	GasLimit     uint64 `yaml:"gas_limit"`
+	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"). Set it to at least
+	// the chain's minimum-gas-prices wherever that is above zero: a transaction then pays its
+	// gas limit × gas_price rounded up (within max_fee_amount), so one whose gas was raised to
+	// its simulation is not refused for an insufficient fee. Empty or 0 pays max_fee_amount.
+	GasPrice string `yaml:"gas_price"`
+}
+
+// txGasPricePattern is a plain non-negative decimal.
+var txGasPricePattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+// GasPriceRat is tx.gas_price, nil when it is unset, zero or malformed (Validate reports that).
+func (t TxConfig) GasPriceRat() *big.Rat {
+	price := strings.TrimSpace(t.GasPrice)
+	if !txGasPricePattern.MatchString(price) {
+		return nil
+	}
+	r, ok := new(big.Rat).SetString(price)
+	if !ok || r.Sign() == 0 {
+		return nil
+	}
+	return r
 }
 
 // MinFastJoinLookbackBlocks is the smallest keeper.fast_join_lookback_blocks
@@ -2066,6 +2088,15 @@ func (c *Config) Validate() error {
 			}
 			if c.Tx.GasLimit == 0 {
 				problems = append(problems, "tx.gas_limit is required")
+			}
+			if price := strings.TrimSpace(c.Tx.GasPrice); price != "" && !txGasPricePattern.MatchString(price) {
+				problems = append(problems, fmt.Sprintf("tx.gas_price %q must be a plain non-negative decimal amount of fee_denom per gas", c.Tx.GasPrice))
+			} else if r := c.Tx.GasPriceRat(); r != nil && c.Tx.MaxFeeAmount > 0 {
+				// The configured gas limit must be payable; a simulated limit above it is checked
+				// per transaction.
+				if need := new(big.Rat).Mul(new(big.Rat).SetUint64(c.Tx.GasLimit), r); need.Cmp(new(big.Rat).SetUint64(c.Tx.MaxFeeAmount)) > 0 {
+					problems = append(problems, fmt.Sprintf("tx.max_fee_amount %d is below tx.gas_limit %d × tx.gas_price %s", c.Tx.MaxFeeAmount, c.Tx.GasLimit, c.Tx.GasPrice))
+				}
 			}
 			if c.Tx.PollAttempts <= 0 {
 				problems = append(problems, "tx.poll_attempts is required")

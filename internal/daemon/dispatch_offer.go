@@ -666,6 +666,7 @@ func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layou
 }
 
 func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, t *taskv1.DispatchTicketV1, nonce uint64, v *verdict) error {
+	d.liab.unstage(rec.TicketHash) // a reservation for a refused offer goes back (D9)
 	if deadline := d.acceptDeadline(rec); !d.cfg.Now().Before(deadline) {
 		return d.drop(ctx, rec.Builder, rec.TicketHash, fmt.Errorf("%s, but the accept deadline passed; nothing is signed%s", v.detail, d.answerTiming(rec.TicketHash, deadline)))
 	}
@@ -751,8 +752,12 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 	if err != nil {
 		return err
 	}
+	need := d.liab.stagedNeed(rec.TicketHash)
 	stored, err := layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 		r.State, r.Accept, r.AcceptDigest = layout.DispatchAccepted, raw, layout.StoredHash(digest)
+		if need != nil {
+			r.LiabilityNeed = need.String()
+		}
 		return nil
 	})
 	if err == nil {
