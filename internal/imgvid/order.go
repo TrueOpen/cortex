@@ -305,9 +305,12 @@ const RegistryFormat = "ivc-registry-1"
 type Entry struct {
 	// Kind is "image", "video" or "speech". An entry without one is an image or video entry, told apart by its
 	// specs' frames, as before the member existed.
-	Kind             string `json:"kind"`
-	Engine           string `json:"engine,omitempty"`
-	Profile          string `json:"profile,omitempty"`
+	Kind             string   `json:"kind"`
+	Engine           string   `json:"engine,omitempty"`
+	WorkerModel      string   `json:"worker_model,omitempty"`
+	FaceDetailer     bool     `json:"face_detailer,omitempty"`
+	Strength         *float64 `json:"strength,omitempty"`
+	Profile          string   `json:"profile,omitempty"`
 	CFGRule          string `json:"cfg_rule,omitempty"`
 	BLat             uint64 `json:"b_lat,omitempty"`
 	WWarmup          uint64 `json:"w_warmup,omitempty"`

@@ -38,6 +38,9 @@ type Checker struct {
 	// Worker's durable evidence until an audit ends, so it is never a temp dir
 	// the operating system may clear.
 	WorkDir string
+	// VoiceRefDir, when set, is forwarded to the checker subprocess as
+	// TRUEOPEN_VOICE_REF_DIR so MM7 speech verifiers locate preset voice references.
+	VoiceRefDir string
 	// Estimate is how long one run takes for an order's W, which a panel
 	// member keeps back from the fetch of the material and checks against the
 	// commit phase before it raises its hand. Zero fields take the defaults.
@@ -272,6 +275,9 @@ type VerifyResult struct {
 func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (VerifyResult, error) {
 	if task.CASDir != "" {
 		ctx = withCheckerEnv(ctx, CASDirEnv+"="+task.CASDir)
+	}
+	if c.VoiceRefDir != "" {
+		ctx = withCheckerEnv(ctx, VoiceRefDirEnv+"="+c.VoiceRefDir)
 	}
 	tasks, err := c.writeJSON("tasks-"+task.Request.RequestID+".json", []VerifyTask{task})
 	if err != nil {

@@ -94,6 +94,10 @@ type DiffusionWorker struct {
 	// materialRoom, when the V1 audit material plane is on, is narrowed to
 	// a delivered task's material size (C4 N5).
 	materialRoom atomic.Pointer[AuditMaterialRoom]
+
+	// mm7Mu guards mm7Cache, the RAM-only ZDR artifact cache for MM7 loopback tasks.
+	mm7Mu    sync.Mutex
+	mm7Cache map[string]*mm7TaskArtifacts
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -104,8 +108,9 @@ type DiffusionAuditChain interface {
 
 // DiffusionWorkerConfig configures a DiffusionWorker.
 type DiffusionWorkerConfig struct {
-	Service  *imgvid.Service
-	Registry imgvid.Registry
+	Service     *imgvid.Service
+	MM7Loopback *imgvid.MM7LoopbackClient
+	Registry    imgvid.Registry
 	// StateDir keeps the task records and the openings fetched for sampled
 	// tasks. It must survive restarts.
 	StateDir string
@@ -281,13 +286,22 @@ func LoadDiffusionRegistry(path, wantSHA256 string) (imgvid.Registry, error) {
 
 // NewDiffusionWorker builds the Worker's diffusion side.
 func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
-	if cfg.Service == nil {
+	if cfg.Service == nil && cfg.MM7Loopback == nil {
 		return nil, errors.New("diffusion needs the ivc worker service")
+	}
+	if cfg.MM7Loopback != nil {
+		if _, _, _, err := cfg.MM7Loopback.ValidateConfig(); err != nil {
+			return nil, fmt.Errorf("mm7 loopback client: %w", err)
+		}
 	}
 	if strings.TrimSpace(cfg.StateDir) == "" {
 		return nil, errors.New("diffusion needs a state directory")
 	}
-	files, err := imgvid.NewFileServer(cfg.PublicBaseURL)
+	publicBaseURL := cfg.PublicBaseURL
+	if cfg.MM7Loopback != nil && strings.TrimSpace(publicBaseURL) == "" {
+		publicBaseURL = "http://127.0.0.1/mm7-v1-only"
+	}
+	files, err := imgvid.NewFileServer(publicBaseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +339,7 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		loraStageLocks:  map[string]*sync.Mutex{},
 		activeLoRARefs:  map[string]int{},
 		privateCASLoRAs: map[string]privateCASLoRAState{},
+		mm7Cache:        map[string]*mm7TaskArtifacts{},
 	}
 	if strings.TrimSpace(cfg.LoraDir) != "" {
 		// R3-CX-06: Sweep any leftover .cas-stream-*.tmp files left by an interrupted download.
@@ -429,7 +444,7 @@ func (d *DiffusionWorker) ServesProfile(profile chainclient.CurrentProfileSnapsh
 	if err != nil {
 		return err
 	}
-	if entry.OrderInput != nil && entry.OrderInput.Lora != nil && strings.TrimSpace(d.cfg.LoraDir) == "" {
+	if entry.OrderInput != nil && entry.OrderInput.Lora != nil && strings.TrimSpace(d.cfg.LoraDir) == "" && !d.hasMM7LoraCatalog() {
 		return errors.New("the profile's orders name LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
 	}
 	if profileRequiresMediaCAS(profile, entry) {
@@ -604,6 +619,9 @@ func (d *DiffusionWorker) CheckInput(ctx context.Context, registration string, w
 			return err
 		}
 	}
+	if d.isMM7Loopback() {
+		return d.checkMM7CatalogLoras(req)
+	}
 	reason, err := d.cfg.Service.Assemble(ctx, registration, workUnits, taskType, taskID, input)
 	if err != nil {
 		return fmt.Errorf("the ivc service could not check the order input: %w", err)
@@ -713,7 +731,7 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
-	if len(request.Loras) > 0 && strings.TrimSpace(g.d.cfg.LoraDir) == "" {
+	if len(request.Loras) > 0 && strings.TrimSpace(g.d.cfg.LoraDir) == "" && !g.d.hasMM7LoraCatalog() {
 		return worker.DiffusionDelivery{}, errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
 	}
 	var recorded uint64
@@ -788,6 +806,18 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		ctx = imgvid.WithMaxAudioDurationMS(ctx, maxPaidDurationMS)
 	}
 	if len(request.Loras) > 0 && !privateLoRAStaged {
+		if g.d.isMM7Loopback() {
+			if err := g.d.checkMM7CatalogLoras(request); err != nil {
+				return worker.DiffusionDelivery{}, err
+			}
+			if strings.TrimSpace(g.d.cfg.LoraDir) == "" && g.d.hasMM7LoraCatalog() {
+				privateLoRAStaged = true
+			} else {
+				_ = g.d.stageMM7CatalogLorasIfNeeded(ctx, request)
+			}
+		}
+	}
+	if len(request.Loras) > 0 && !privateLoRAStaged {
 		// The files are fetched off the model slot: until every one is in the
 		// LoRA directory the attempt returns at once, retryable, and the slot
 		// goes to other work.
@@ -795,6 +825,13 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 			return worker.DiffusionDelivery{}, err
 		}
 		workerLoraReadDir = g.d.cfg.LoraDir
+	}
+	if g.d.isMM7Loopback() {
+		delivery, mErr := g.generateMM7Loopback(ctx, task, request, kind, recorded)
+		if mErr == nil {
+			recordPersisted = true
+		}
+		return delivery, mErr
 	}
 	// R5-CX-01: Recompute generation timeout AFTER CAS / LoRA downloads finish so GPU generation
 	// is bounded by the true remaining time to `InferDeadlineHeight`, not pre-download wall time.
@@ -1586,6 +1623,9 @@ type diffusionTaskRecord struct {
 	// OpeningSubmittedHeight and OpeningTx are the last opening submission.
 	OpeningSubmittedHeight uint64 `json:"opening_submitted_height,omitempty"`
 	OpeningTx              string `json:"opening_tx,omitempty"`
+	// MM7Loopback marks a task executed via local llm-multimodal-worker loopback
+	// whose commitment is staged under /internal/ivc/stage/{order_id}.
+	MM7Loopback bool `json:"mm7_loopback,omitempty"`
 }
 
 // diffusionTaskStore keeps one JSON file per task, written atomically.
@@ -1908,13 +1948,16 @@ func (d *DiffusionWorker) Step(ctx context.Context) error {
 func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskRecord) error {
 	audit, err := d.cfg.Chain.AnchorAudit(ctx, record.TaskID)
 	if errors.Is(err, chainclient.ErrNotFound) {
+		if handled, v1Err := d.stepV1AuditTask(ctx, record); handled || v1Err != nil {
+			return v1Err
+		}
 		// No audit yet (the receipt is not accepted, or the coin is not
 		// drawn), or none any more. A task whose receipt never landed keeps
 		// its record until the TTL. A V1 audit has no anchor audit: the
 		// record of a task whose V1 audit material is held in the key
 		// directory stays until that is destroyed (C4 N3).
 		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL && !d.holdsV1Material(record.TaskID) {
-			return d.forget(record, "no audit within the record TTL")
+			return d.forgetWithContext(ctx, record, "no audit within the record TTL")
 		}
 		return nil
 	}
@@ -2103,6 +2146,13 @@ func (d *DiffusionWorker) uris(taskID, prefix string) (opening, input string, er
 }
 
 func (d *DiffusionWorker) forget(record diffusionTaskRecord, why string) error {
+	return d.forgetWithContext(context.Background(), record, why)
+}
+
+func (d *DiffusionWorker) forgetWithContext(ctx context.Context, record diffusionTaskRecord, why string) error {
+	if record.MM7Loopback || d.isMM7Loopback() {
+		d.DestroyMM7Stage(ctx, record.TaskID, why)
+	}
 	d.files.Forget(record.TaskID)
 	if err := os.Remove(filepath.Join(d.cfg.StateDir, "openings", record.TaskID+".ivo")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

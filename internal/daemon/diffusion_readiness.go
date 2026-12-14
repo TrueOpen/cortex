@@ -94,7 +94,13 @@ func (r *Runtime) checkDiffusionServiceReadiness(ctx context.Context) diagnostic
 // Probe is the DiffusionWorker's readiness probe: the ivc worker service
 // answers its health endpoint and reports itself ok.
 func (d *DiffusionWorker) Probe(ctx context.Context) error {
-	if d == nil || d.cfg.Service == nil {
+	if d == nil {
+		return errors.New("diffusion needs the ivc worker service")
+	}
+	if d.isMM7Loopback() {
+		return d.cfg.MM7Loopback.Healthz(ctx)
+	}
+	if d.cfg.Service == nil {
 		return errors.New("diffusion needs the ivc worker service")
 	}
 	_, err := d.cfg.Service.Health(ctx)

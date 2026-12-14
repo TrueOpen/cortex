@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -36,7 +38,37 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	if cfg.Tx.Enabled {
 		submitter = rt.WorkloadSubmitter
 	}
-	service := &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
+	var (
+		service     *imgvid.Service
+		mm7Loopback *imgvid.MM7LoopbackClient
+	)
+	if d.MM7Loopback {
+		secret, sErr := readLoopbackSecret(d.MM7LoopbackSecretFile, "TRUEOPEN_IVC_LOOPBACK_SECRET")
+		if sErr != nil {
+			return nil, fmt.Errorf("diffusion.mm7_loopback_secret_file: %w", sErr)
+		}
+		bearer, bErr := readLoopbackSecret(d.MM7BearerTokenFile, "TRUEOPEN_MM7_BEARER_TOKEN", "WORKER_API_BEARER_TOKEN")
+		if bErr != nil {
+			return nil, fmt.Errorf("diffusion.mm7_bearer_token_file: %w", bErr)
+		}
+		loraCatalog, cErr := imgvid.LoadMM7LoraCatalog(d.MM7LoraCatalogPath)
+		if cErr != nil {
+			return nil, cErr
+		}
+		mm7Loopback = &imgvid.MM7LoopbackClient{
+			BaseURL:         d.ServiceURL,
+			Secret:          secret,
+			BearerToken:     bearer,
+			AllowedCIDRs:    d.MM7AllowedCIDRs,
+			LoraCatalog:     loraCatalog,
+			GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond,
+		}
+		if _, _, _, vErr := mm7Loopback.ValidateConfig(); vErr != nil {
+			return nil, fmt.Errorf("diffusion mm7_loopback: %w", vErr)
+		}
+	} else {
+		service = &imgvid.Service{BaseURL: d.ServiceURL, GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond}
+	}
 	// LoRA files are fetched from the task's Task Builders' stores, then the
 	// configured dispatch Builders, over the same pinned TLS as task data.
 	var loraSources func(context.Context, string, string, uint32) ([]imgvid.LoraSource, error)
@@ -58,7 +90,7 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		GenerateTimeouts: imgvid.GenerateTimeouts{Fixed: ms(d.GenerateTimeoutMS), Base: ms(d.GenerateTimeoutBaseMS),
 			WorkFactor: d.GenerateTimeoutWorkFactor, QueueWait: ms(d.GenerateQueueWaitMS)},
 		BlockInterval: ms(d.BlockIntervalMS),
-		Service:       service, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
+		Service:       service, MM7Loopback: mm7Loopback, Registry: registry, StateDir: d.StateDir, PublicBaseURL: d.DataPublicBaseURL,
 		LoraDir: d.LoraDir, LoraSources: loraSources, ChainID: cfg.ChainID, ServiceKeys: serviceKeys,
 		Operator: cfg.LocalIdentity.OperatorAddress, Chain: chain, Submitter: submitter, DiffusionOnly: cfg.DiffusionOnly(),
 		FeeCap:    txclient.Coin{Amount: cfg.Tx.MaxFeeAmount, Denom: cfg.Tx.FeeDenom},
@@ -79,12 +111,47 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	// and a task that reaches it before it answers is retried.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if health, err := service.Health(ctx); err != nil {
+	if mm7Loopback != nil {
+		if err := mm7Loopback.Healthz(ctx); err != nil {
+			slog.Warn("the local mm7 worker does not answer yet", "service_url", d.ServiceURL, "error", err)
+		} else {
+			slog.Info("local mm7 worker ready", "service_url", d.ServiceURL)
+		}
+	} else if health, err := service.Health(ctx); err != nil {
 		slog.Warn("the ivc worker service does not answer yet", "service_url", d.ServiceURL, "error", err)
 	} else {
 		slog.Info("ivc worker service ready", "model", health.Model, "model_id", health.ModelID, "env_class_id", health.EnvClassID)
 	}
 	return worker, nil
+}
+
+// readLoopbackSecret reads a secret from an owner-only (0600 or stricter) regular
+// file when path is set, otherwise from the first non-empty fallback environment variable.
+func readLoopbackSecret(path string, envNames ...string) (string, error) {
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath != "" {
+		info, err := os.Lstat(cleanPath)
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%q must be a regular file", cleanPath)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("%q must not be readable by group or others (0600 or stricter)", cleanPath)
+		}
+		raw, err := os.ReadFile(cleanPath)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	for _, env := range envNames {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			return v, nil
+		}
+	}
+	return "", nil
 }
 
 // registerDiffusionHealth adds the diffusion_service row before any readiness
@@ -103,7 +170,10 @@ func diffusionRunners(cfg config.Config, worker *daemon.DiffusionWorker) []runti
 	if worker == nil {
 		return nil
 	}
-	listen := cfg.Diffusion.DataListen
+	listen := strings.TrimSpace(cfg.Diffusion.DataListen)
+	if cfg.Diffusion.MM7Loopback && listen == "" {
+		return []runtimeRunner{worker.Run}
+	}
 	return []runtimeRunner{
 		func(ctx context.Context) error { return worker.ServeData(ctx, listen) },
 		worker.Run,

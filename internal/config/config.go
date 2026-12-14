@@ -22,6 +22,7 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/denom"
 	"github.com/TrueOpen/cortex/internal/identity"
+	"github.com/TrueOpen/cortex/internal/imgvid"
 )
 
 // The three deployment modes sit on two independent axes, which is why there
@@ -213,6 +214,24 @@ type DiffusionConfig struct {
 	// (max_chunks * chunk_seconds) on SPEECH_TRANSCRIPTION audio inputs and attaches
 	// actual measured_audio_duration_ms to receipt delivery metadata. Off by default.
 	EnforceASRPaidDurationCap bool `yaml:"enforce_asr_paid_duration_cap"`
+	// MM7Loopback switches the diffusion Worker from legacy ivc.service (/v1/generate)
+	// to a local llm-multimodal-worker FastAPI process over strict loopback HTTP,
+	// injecting x-trueopen-ivc-* headers (consume=defer) and driving post-lottery
+	// /internal/ivc/stage/{order_id} pin, consume-on-read GET, and unselected DELETE.
+	MM7Loopback bool `yaml:"mm7_loopback"`
+	// MM7LoopbackSecretFile names a 0600 regular file holding TRUEOPEN_IVC_LOOPBACK_SECRET
+	// (>= 16 chars); empty falls back to the TRUEOPEN_IVC_LOOPBACK_SECRET environment variable.
+	MM7LoopbackSecretFile string `yaml:"mm7_loopback_secret_file"`
+	// MM7BearerTokenFile names an optional 0600 regular file holding the Bearer token
+	// when llm-multimodal-worker runs with WORKER_REQUIRE_AUTH=true.
+	MM7BearerTokenFile string `yaml:"mm7_bearer_token_file"`
+	// MM7AllowedCIDRs is an optional comma-separated CIDR whitelist (matching
+	// TRUEOPEN_IVC_ALLOWED_CIDRS, e.g. "172.17.0.1/32" for an isolated Docker bridge);
+	// empty restricts service_url strictly to literal IP loopback (127.0.0.0/8, ::1).
+	MM7AllowedCIDRs string `yaml:"mm7_allowed_cidrs"`
+	// MM7LoraCatalogPath is an optional absolute path to lora_catalog.yaml mapping
+	// LoRA SHA-256 digests to whitelisted lora_id values and local .safetensors files.
+	MM7LoraCatalogPath string `yaml:"mm7_lora_catalog_path"`
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -228,11 +247,15 @@ func (c DiffusionConfig) Validate() error {
 	if !c.Enabled() {
 		return nil
 	}
-	var missing []string
-	for name, value := range map[string]string{
+	required := map[string]string{
 		"registry_path": c.RegistryPath, "registry_sha256": c.RegistrySHA256, "state_dir": c.StateDir,
-		"data_listen": c.DataListen, "data_public_base_url": c.DataPublicBaseURL,
-	} {
+	}
+	if !c.MM7Loopback {
+		required["data_listen"] = c.DataListen
+		required["data_public_base_url"] = c.DataPublicBaseURL
+	}
+	var missing []string
+	for name, value := range required {
 		if strings.TrimSpace(value) == "" {
 			missing = append(missing, name)
 		}
@@ -244,16 +267,32 @@ func (c DiffusionConfig) Validate() error {
 	if digest := strings.TrimPrefix(c.RegistrySHA256, "0x"); len(digest) != 64 || strings.Trim(strings.ToLower(digest), "0123456789abcdef") != "" {
 		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
 	}
-	if c.LoraDir != "" && (strings.TrimSpace(c.LoraDir) != c.LoraDir || !filepath.IsAbs(c.LoraDir)) {
-		return fmt.Errorf("diffusion.lora_dir must be an absolute path, got %q", c.LoraDir)
+	for name, pathVal := range map[string]string{
+		"lora_dir":                 c.LoraDir,
+		"mm7_loopback_secret_file": c.MM7LoopbackSecretFile,
+		"mm7_bearer_token_file":    c.MM7BearerTokenFile,
+		"mm7_lora_catalog_path":    c.MM7LoraCatalogPath,
+	} {
+		if pathVal != "" && (strings.TrimSpace(pathVal) != pathVal || !filepath.IsAbs(pathVal)) {
+			return fmt.Errorf("diffusion.%s must be an absolute path, got %q", name, pathVal)
+		}
 	}
 	if c.GenerateTimeoutWorkFactor < 0 || c.GenerateTimeoutWorkFactor > 1000 {
 		return fmt.Errorf("diffusion.generate_timeout_work_factor must be between 0 (the default, 3) and 1000, got %v", c.GenerateTimeoutWorkFactor)
 	}
-	for name, value := range map[string]string{"service_url": c.ServiceURL, "data_public_base_url": c.DataPublicBaseURL} {
+	urlChecks := map[string]string{"service_url": c.ServiceURL}
+	if !c.MM7Loopback || strings.TrimSpace(c.DataPublicBaseURL) != "" {
+		urlChecks["data_public_base_url"] = c.DataPublicBaseURL
+	}
+	for name, value := range urlChecks {
 		parsed, err := url.Parse(value)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return fmt.Errorf("diffusion.%s must be an http or https address, got %q", name, value)
+		}
+	}
+	if c.MM7Loopback {
+		if _, _, err := imgvid.ValidateMM7LoopbackURL(c.ServiceURL, c.MM7AllowedCIDRs); err != nil {
+			return fmt.Errorf("diffusion.service_url: %w", err)
 		}
 	}
 	return nil

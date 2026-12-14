@@ -117,6 +117,9 @@ func (d *DiffusionWorker) auditMaterialFiles(ctx context.Context, taskID string)
 	if err != nil {
 		return nil, nil, nil, true, fmt.Errorf("recorded opening hash: %w", err)
 	}
+	if record.MM7Loopback || d.isMM7Loopback() {
+		return d.mm7AuditMaterialFiles(ctx, taskID, record, inputHash, outputHash, openingHash)
+	}
 	if input, err = d.cfg.Service.Input(ctx, taskID); err != nil {
 		return nil, nil, nil, true, fmt.Errorf("order input from the step checker service: %w", err)
 	}

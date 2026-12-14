@@ -167,6 +167,11 @@ func (p *AuditMaterialPlane) ObserveEvent(ctx context.Context, event chainclient
 		}); err != nil {
 			p.log.Error("audit material: keep the sampled task", "task", hex.EncodeToString(id[:]), "error", err)
 		}
+		if p.cfg.Diffusion != nil {
+			if pinErr := p.cfg.Diffusion.PinMM7Stage(ctx, hex.EncodeToString(id[:])); pinErr != nil {
+				p.log.Debug("audit material: pin sampled mm7 stage", "task", hex.EncodeToString(id[:]), "error", pinErr)
+			}
+		}
 		p.enqueue(id, builder)
 		return nil
 	}
@@ -257,6 +262,9 @@ func (p *AuditMaterialPlane) drive(ctx context.Context) {
 		p.watch.settle(task.TaskID, status)
 		if status == auditmat.StatusDone {
 			p.svc.Forget(task.TaskID)
+			if p.cfg.Diffusion != nil {
+				p.cfg.Diffusion.OnV1AuditMaterialDone(ctx, hex.EncodeToString(task.TaskID[:]))
+			}
 		}
 	}
 }
@@ -284,7 +292,10 @@ func (p *AuditMaterialPlane) reconcile(ctx context.Context) {
 		if p.watch.add(id, "") {
 			continue
 		}
-		p.advance(ctx, auditmat.TaskRef{TaskID: id})
+		status := p.advance(ctx, auditmat.TaskRef{TaskID: id})
 		p.svc.Forget(id)
+		if status == auditmat.StatusDone && p.cfg.Diffusion != nil {
+			p.cfg.Diffusion.OnV1AuditMaterialDone(ctx, hex.EncodeToString(id[:]))
+		}
 	}
 }

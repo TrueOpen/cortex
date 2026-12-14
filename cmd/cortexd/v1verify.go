@@ -285,12 +285,19 @@ func newV1StepComputer(cfg config.Config, rt *daemon.Runtime, chain daemon.V1Ver
 		checker  *imgvid.Checker
 	}
 	var all []held
+	localCatalog, err := imgvid.LoadMM7LoraCatalog(cfg.V1Verify.LocalLoraCatalogPath)
+	if err != nil {
+		return nil, fmt.Errorf("v1_verify.local_lora_catalog_path: %w", err)
+	}
+	voiceRefDir := strings.TrimSpace(cfg.V1Verify.LocalVoiceRefDir)
 	for _, c := range append([]config.CheckerConfig{primary}, cfg.Verifier.Audit.MoreCheckers...) {
 		registry, err := daemon.LoadDiffusionRegistry(c.RegistryFile, c.RegistrySHA256)
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, held{registry: registry, checker: newChecker(c)})
+		chk := newChecker(c)
+		chk.VoiceRefDir = voiceRefDir
+		all = append(all, held{registry: registry, checker: chk})
 	}
 	store := daemon.DiffusionPanelStore{Dir: filepath.Join(primary.WorkDir, "v1-material"), LoraCacheBytes: cfg.Verifier.Audit.LoraCacheBytes}
 	decide := func(ctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
@@ -305,9 +312,10 @@ func newV1StepComputer(cfg config.Config, rt *daemon.Runtime, chain daemon.V1Ver
 	if chain.ServesWorkUnits() {
 		step.WorkUnits = chain.WorkUnits // the order's W (CHAINFIX1 G6)
 	}
-	// LoRA files and MediaCAS assets come from the Task Builders' stores, as
-	// for the pre-V1 panel (round 1, 问题 4). The order's W of a speech task
-	// is not served by the chain yet, so the step computer refuses V1 speech.
+	// LoRA files and MediaCAS assets come from local whitelisted LoRA catalogs/dirs
+	// first when configured, then from the Task Builders' stores (round 1, 问题 4).
+	// Speech order W comes from chain.WorkUnits (QueryV1TaskBillingInputs, CHAINFIX1 G6).
+	var baseExtra v1verify.ExtraMaterial
 	if orders, ok := keeper.(daemon.DiffusionOrderChain); ok {
 		spoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
 		if spoolDir == "" {
@@ -318,8 +326,9 @@ func newV1StepComputer(cfg config.Config, rt *daemon.Runtime, chain daemon.V1Ver
 			Auth: rt.TaskDataAuth, SpoolDir: spoolDir, MediaCAS: rt.MediaCAS,
 			Transport: builderclient.TaskDataTransport{AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS},
 		})
-		step.Extra = func(taskID, worker string) imgvid.Material { return material.Material(taskID, worker, "", "") }
+		baseExtra = func(taskID, worker string) imgvid.Material { return material.Material(taskID, worker, "", "") }
 	}
+	step.Extra = daemon.WrapWithLocalLoraMaterial(baseExtra, cfg.V1Verify.LocalLoraDir, localCatalog)
 	return step, nil
 }
 

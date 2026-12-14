@@ -263,3 +263,40 @@ func TestCheckerIsReadByTheV1VerifierPath(t *testing.T) {
 		t.Fatalf("a V1 Verifier reads the checker: %v", err)
 	}
 }
+
+func TestDiffusionMM7LoopbackValidation(t *testing.T) {
+	mm7Block := `  service_url: http://127.0.0.1:18090
+  mm7_loopback: true
+  registry_path: /etc/cortex/ivc/registry.json
+  registry_sha256: ` + strings.Repeat("a", 64) + `
+  state_dir: /var/lib/cortex/diffusion
+  mm7_loopback_secret_file: /etc/cortex/ivc/loopback.secret
+  mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+`
+	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, mm7Block), nil)
+	if err != nil {
+		t.Fatalf("valid mm7_loopback config: %v", err)
+	}
+	if !cfg.Diffusion.MM7Loopback || cfg.Diffusion.MM7LoopbackSecretFile != "/etc/cortex/ivc/loopback.secret" {
+		t.Fatalf("unexpected mm7 diffusion config: %+v", cfg.Diffusion)
+	}
+
+	// Non-loopback and DNS hostname service_url values must be rejected in mm7_loopback mode.
+	for _, badURL := range []string{
+		"http://203.0.113.10:18090",
+		"http://192.168.1.50:18090",
+		"http://worker.example.com:18090",
+		"http://localhost:18090",
+	} {
+		bad := strings.Replace(mm7Block, "http://127.0.0.1:18090", badURL, 1)
+		if _, err := LoadFileWithOverrides(validWithDiffusion(t, bad), nil); err == nil {
+			t.Fatalf("mm7_loopback accepted untrusted service_url %q", badURL)
+		}
+	}
+
+	// Explicit mm7_allowed_cidrs permits an isolated Docker bridge IP.
+	dockerBridge := strings.Replace(mm7Block, "http://127.0.0.1:18090", "http://172.17.0.1:18090\n  mm7_allowed_cidrs: 172.17.0.1/32", 1)
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, dockerBridge), nil); err != nil {
+		t.Fatalf("mm7_allowed_cidrs Docker bridge IP refused: %v", err)
+	}
+}

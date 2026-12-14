@@ -72,6 +72,15 @@ type V1VerifyConfig struct {
 	// manifest-pinned file. A text profile whose template cannot be read, or
 	// reads the clock, is not judgeable (package C round 5).
 	ChatTemplateFiles map[string]string `yaml:"chat_template_files"`
+	// LocalLoraDir is an optional absolute path to a local whitelisted LoRA directory
+	// (<sha256>.safetensors) checked before Builder LoRA stores during step recompute.
+	LocalLoraDir string `yaml:"local_lora_dir"`
+	// LocalLoraCatalogPath is an optional absolute path to lora_catalog.yaml
+	// mapping LoRA SHA-256 digests to local whitelisted .safetensors files.
+	LocalLoraCatalogPath string `yaml:"local_lora_catalog_path"`
+	// LocalVoiceRefDir is an optional absolute path to local preset voice reference
+	// files forwarded via TRUEOPEN_VOICE_REF_DIR to MM7 speech step checkers.
+	LocalVoiceRefDir string `yaml:"local_voice_ref_dir"`
 }
 
 const (
@@ -163,6 +172,15 @@ func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	}
 	if v.Reference && (!filepath.IsAbs(v.ReferenceOperatorKeyFile) || !filepath.IsAbs(v.ReferenceOperatorPasswordFile)) {
 		return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file must be absolute paths")
+	}
+	for name, pathVal := range map[string]string{
+		"local_lora_dir":          v.LocalLoraDir,
+		"local_lora_catalog_path": v.LocalLoraCatalogPath,
+		"local_voice_ref_dir":     v.LocalVoiceRefDir,
+	} {
+		if pathVal != "" && (strings.TrimSpace(pathVal) != pathVal || !filepath.IsAbs(pathVal)) {
+			return fmt.Errorf("v1_verify.%s must be an absolute path, got %q", name, pathVal)
+		}
 	}
 	return nil
 }
