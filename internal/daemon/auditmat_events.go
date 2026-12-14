@@ -264,6 +264,14 @@ func (p *AuditMaterialPlane) drive(ctx context.Context) {
 // reconcile wakes every task the key directory holds; one that does not fit
 // the watch set is advanced here directly.
 func (p *AuditMaterialPlane) reconcile(ctx context.Context) {
+	// Room held for orders whose draw has passed unsampled goes back (N5).
+	if head, err := p.cfg.Keeper.CommittedHeight(ctx); err == nil {
+		if n, err := p.keys.ExpireReservations(head); err != nil {
+			p.log.Warn("audit material: expire reservations", "error", err)
+		} else if n > 0 {
+			p.log.Debug("audit material: reservations expired", "count", n, "head", head)
+		}
+	}
 	tasks, err := p.keys.Tasks()
 	if err != nil {
 		p.log.Warn("audit material: list the key directory", "error", err)

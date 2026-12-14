@@ -129,3 +129,73 @@ func TestKeyStoreRetainsReadsAndDestroys(t *testing.T) {
 		t.Fatal("destroy is not idempotent")
 	}
 }
+
+// N5: an accepted order holds room for its material; the brake counts it, a
+// reservation that does not fit is refused, and the room goes back when the
+// material takes it, when the task is destroyed, or when it expires.
+func TestKeyStoreReservesRoomForAcceptedOrders(t *testing.T) {
+	dir := t.TempDir()
+	const mib = int64(1 << 20)
+	ks, err := OpenKeyStoreWithLimits(dir, true, Limits{MaxBytes: 10 * mib, MaxTasks: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	if err := ks.Reserve(a, 6*mib, 100); err != nil {
+		t.Fatal(err)
+	}
+	if ks.AdmissionBrakeActive() {
+		t.Fatal("brake at 60%")
+	}
+	if err := ks.Reserve(b, 3*mib, 200); err != nil {
+		t.Fatal(err)
+	}
+	if !ks.AdmissionBrakeActive() {
+		t.Fatal("no brake at 90% reserved")
+	}
+	if err := ks.Reserve(c, 2*mib, 300); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a reservation past the limit: %v", err)
+	}
+	if u := ks.Usage(); u.Reserved != 9*mib || u.Reservations != 2 {
+		t.Fatalf("usage %+v", u)
+	}
+
+	// A delivered file narrows a reservation; a restart of the process keeps them.
+	ks.Resize(b, mib)
+	ks, err = OpenKeyStoreWithLimits(dir, true, Limits{MaxBytes: 10 * mib, MaxTasks: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := ks.Usage(); u.Reserved != 7*mib || u.Reservations != 2 {
+		t.Fatalf("after reopen: %+v", u)
+	}
+
+	// The sampled task's material takes its room: PreparePhase may use room
+	// reserved for the task itself, and drops the reservation.
+	key, _ := auditmaterial.NewKey()
+	if _, err := ks.PreparePhase("c", a, "upload", key, make([]byte, 2*mib)); err != nil {
+		t.Fatal(err)
+	}
+	if u := ks.Usage(); u.Reserved != mib || u.Reservations != 1 {
+		t.Fatalf("after prepare: %+v", u)
+	}
+	// Expiry by height, and Destroy, drop the rest.
+	if n, err := ks.ExpireReservations(200); err != nil || n != 0 {
+		t.Fatalf("expired at its height: %d %v", n, err)
+	}
+	if n, err := ks.ExpireReservations(201); err != nil || n != 1 {
+		t.Fatalf("not expired past its height: %d %v", n, err)
+	}
+	if err := ks.Reserve(c, mib, 300); err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.Destroy(c); err != nil {
+		t.Fatal(err)
+	}
+	if u := ks.Usage(); u.Reserved != 0 || u.Reservations != 0 {
+		t.Fatalf("after destroy: %+v", u)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, reservationDir)); len(entries) != 0 {
+		t.Fatalf("%d reservation files left", len(entries))
+	}
+}

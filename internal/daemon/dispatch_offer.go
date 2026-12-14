@@ -184,6 +184,20 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	// C4 N5: room for the order's audit material, should it be sampled, is
+	// held in the key directory from the accept. Without room the order is
+	// refused NO_CAPACITY; it is never taken and then found without room.
+	if d.cfg.AuditMaterial && d.cfg.MaterialRoom != nil {
+		bytes := auditMaterialReservation(rec.InputSizeBytes, so.GetOrder().GetGenerationParams().GetMaxOutputTokens(), ev.diffusion != "")
+		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
+		if rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires); rerr != nil {
+			// The lease goes back, and the audit slot with it.
+			if err := d.releaseLease(ctx, ticket); err != nil {
+				return err
+			}
+			return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classMaterialRoom, "%v", rerr))
+		}
+	}
 	if len(inline) > 0 {
 		d.putInlineInput(ticket, inline)
 		defer d.dropInlineInput(ticket)

@@ -97,6 +97,25 @@ type MaterialSource interface {
 	Bundle(ctx context.Context, task TaskRef) (auditmaterial.Bundle, error)
 }
 
+// MaterialReleaser is implemented by a MaterialSource that keeps its own copy
+// of a sampled task's plaintext material for the whole audit (C4 code audit
+// round 2 N3): Release drops it when the task's keys are destroyed.
+type MaterialReleaser interface {
+	Release(taskID [32]byte) error
+}
+
+// destroy drops every key of a task and the source's own copy of its
+// material.
+func (s *Service) destroy(taskID [32]byte) error {
+	if err := s.cfg.Keys.Destroy(taskID); err != nil {
+		return err
+	}
+	if r, ok := s.source.(MaterialReleaser); ok {
+		return r.Release(taskID)
+	}
+	return nil
+}
+
 // Builders dials a Task Builder's AuditMaterialService.
 type Builders interface {
 	AuditMaterialClient(ctx context.Context, builder string) (nexusv1connect.AuditMaterialServiceClient, error)
@@ -289,7 +308,7 @@ func (s *Service) Advance(ctx context.Context, task TaskRef) (Status, error) {
 	if concluded || capped || (view.GetDrawHeight() != 0 && !view.GetSampled()) {
 		// Concluded, past the hard cap, or drawn and not sampled: nothing of
 		// this task is retained any longer (C4 §3.2).
-		if err := s.cfg.Keys.Destroy(task.TaskID); err != nil {
+		if err := s.destroy(task.TaskID); err != nil {
 			return StatusPending, err
 		}
 		st.done = true
@@ -371,7 +390,7 @@ func (s *Service) notFound(ctx context.Context, st *taskState, task TaskRef) (St
 	if head <= state.LifecycleBase()+s.cfg.LifecycleCapBlocks {
 		return StatusIdle, nil
 	}
-	if err := s.cfg.Keys.Destroy(task.TaskID); err != nil {
+	if err := s.destroy(task.TaskID); err != nil {
 		return StatusPending, err
 	}
 	st.done = true

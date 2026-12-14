@@ -57,6 +57,9 @@ const DefaultBrakeBPS = 8000
 type Usage struct {
 	Bytes int64
 	Tasks int
+	// Reserved is the room held for accepted orders not yet sampled.
+	Reserved     int64
+	Reservations int
 }
 
 // KeyStore keeps (K_obj, IV_0), the signed receipt and the sealed envelope of
@@ -80,6 +83,18 @@ type KeyStore struct {
 	brake  atomic.Bool
 	// onBrake, when set, is told when the admission brake engages or releases.
 	onBrake func(active bool, u Usage)
+	// reservations hold room for the material of accepted orders that may
+	// still be sampled (C4 code audit round 2 N5); reserved is their sum.
+	reservations map[[32]byte]Reservation
+	reserved     int64
+}
+
+// Reservation is the room held for one accepted order's audit material until
+// the order is sampled (its material then takes the room), or until
+// ExpiresHeight, by which its draw has passed.
+type Reservation struct {
+	Bytes         int64  `json:"bytes"`
+	ExpiresHeight uint64 `json:"expires_height"`
 }
 
 // RAMFSCheck tells whether dir lies on a ramfs mount according to the mount
@@ -151,8 +166,11 @@ func OpenKeyStoreWithLimits(dir string, allowNonRAMFS bool, limits Limits) (*Key
 	if limits.BrakeBPS == 0 || limits.BrakeBPS > 10_000 {
 		limits.BrakeBPS = DefaultBrakeBPS
 	}
-	ks := &KeyStore{dir: dir, limits: limits, sizes: map[[32]byte]int64{}}
+	ks := &KeyStore{dir: dir, limits: limits, sizes: map[[32]byte]int64{}, reservations: map[[32]byte]Reservation{}}
 	if err := ks.measure(); err != nil {
+		return nil, err
+	}
+	if err := ks.loadReservations(); err != nil {
 		return nil, err
 	}
 	ks.updateBrake()
@@ -211,11 +229,11 @@ func (s *KeyStore) SetBrakeObserver(fn func(active bool, u Usage)) {
 	s.mu.Unlock()
 }
 
-// Usage reports the bytes and task directories held.
+// Usage reports the bytes and task directories held, and the room reserved.
 func (s *KeyStore) Usage() Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Usage{Bytes: s.used, Tasks: len(s.sizes)}
+	return Usage{Bytes: s.used, Tasks: len(s.sizes), Reserved: s.reserved, Reservations: len(s.reservations)}
 }
 
 // AdmissionBrakeActive reports whether the key directory holds at least
@@ -233,8 +251,8 @@ func (s *KeyStore) account(taskID [32]byte, delta int64) {
 // (a no-op unless the state flipped). Callers hold s.mu, except at open.
 func (s *KeyStore) updateBrake() func() {
 	bps := int64(s.limits.BrakeBPS)
-	active := (s.limits.MaxBytes > 0 && s.used*10_000 >= s.limits.MaxBytes*bps) ||
-		(s.limits.MaxTasks > 0 && int64(len(s.sizes))*10_000 >= int64(s.limits.MaxTasks)*bps)
+	active := (s.limits.MaxBytes > 0 && (s.used+s.reserved)*10_000 >= s.limits.MaxBytes*bps) ||
+		(s.limits.MaxTasks > 0 && int64(len(s.sizes)+len(s.reservations))*10_000 >= int64(s.limits.MaxTasks)*bps)
 	if s.brake.Swap(active) == active || s.onBrake == nil {
 		return func() {}
 	}
@@ -486,6 +504,9 @@ func (s *KeyStore) Has(taskID [32]byte) bool {
 func (s *KeyStore) Destroy(taskID [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.unreserveLocked(taskID); err != nil {
+		return err
+	}
 	dir := s.taskDir(taskID)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -629,7 +650,140 @@ func (s *KeyStore) PreparePhase(chainID string, taskID [32]byte, phase string, k
 	if err := s.writeAccounted(taskID, fpName(fp)+".enc", envelope); err != nil {
 		return fp, err
 	}
-	return fp, s.writeAccounted(taskID, fpName(fp)+".phase", []byte(phase))
+	if err := s.writeAccounted(taskID, fpName(fp)+".phase", []byte(phase)); err != nil {
+		return fp, err
+	}
+	// The sampled order's material now takes the room held for it.
+	return fp, s.unreserveLocked(taskID)
+}
+
+// ---- reservations (C4 code audit round 2 N5) ----
+
+const reservationDir = "reservations"
+
+// Reserve holds bytes for the audit material of an accepted order until it is
+// sampled or until expiresHeight. It refuses with ErrCapacity when the
+// material held and the room already reserved leave no room for it, so that
+// the order is refused instead of being taken and, if sampled, found without
+// room for its material. Reserving a task again replaces its reservation.
+func (s *KeyStore) Reserve(taskID [32]byte, bytes int64, expiresHeight uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, had := s.reservations[taskID]
+	reserved, count := s.reserved-old.Bytes, len(s.reservations)
+	if had {
+		count--
+	}
+	if s.limits.MaxBytes > 0 && s.used+reserved+bytes > s.limits.MaxBytes {
+		return fmt.Errorf("%w: %d bytes held and %d reserved of %d, %d more needed", ErrCapacity, s.used, reserved, s.limits.MaxBytes, bytes)
+	}
+	if s.limits.MaxTasks > 0 && len(s.sizes)+count+1 > s.limits.MaxTasks {
+		return fmt.Errorf("%w: %d tasks held and %d reserved of %d", ErrCapacity, len(s.sizes), count, s.limits.MaxTasks)
+	}
+	defer s.brakeAfter()
+	r := Reservation{Bytes: bytes, ExpiresHeight: expiresHeight}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(s.dir, reservationDir), 0o700); err != nil {
+		return err
+	}
+	if err := writeReplace(filepath.Join(s.dir, reservationDir, taskDirName(taskID)), raw); err != nil {
+		return err
+	}
+	s.reservations[taskID] = r
+	s.reserved = reserved + bytes
+	return nil
+}
+
+// Resize sets the reservation of a task to bytes, once its material's size is
+// known (a delivered image, video or speech file). It never refuses: the order
+// is already taken. A task without a reservation is left alone.
+func (s *KeyStore) Resize(taskID [32]byte, bytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.reservations[taskID]
+	if !ok || bytes < 0 || r.Bytes == bytes {
+		return
+	}
+	defer s.brakeAfter()
+	next := Reservation{Bytes: bytes, ExpiresHeight: r.ExpiresHeight}
+	if raw, err := json.Marshal(next); err == nil {
+		_ = writeReplace(filepath.Join(s.dir, reservationDir, taskDirName(taskID)), raw)
+	}
+	s.reservations[taskID] = next
+	s.reserved += bytes - r.Bytes
+}
+
+// Unreserve drops the reservation of a task (nothing when it has none).
+func (s *KeyStore) Unreserve(taskID [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unreserveLocked(taskID)
+}
+
+func (s *KeyStore) unreserveLocked(taskID [32]byte) error {
+	r, ok := s.reservations[taskID]
+	if !ok {
+		return nil
+	}
+	defer s.brakeAfter()
+	if err := os.Remove(filepath.Join(s.dir, reservationDir, taskDirName(taskID))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.reservations, taskID)
+	s.reserved -= r.Bytes
+	return nil
+}
+
+// ExpireReservations drops every reservation whose height has passed.
+func (s *KeyStore) ExpireReservations(head uint64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var expired [][32]byte
+	for id, r := range s.reservations {
+		if head > r.ExpiresHeight {
+			expired = append(expired, id)
+		}
+	}
+	for _, id := range expired {
+		if err := s.unreserveLocked(id); err != nil {
+			return 0, err
+		}
+	}
+	return len(expired), nil
+}
+
+// loadReservations reads the reservations kept across a restart of the
+// process (the directory is ramfs: a reboot loses them with the keys).
+func (s *KeyStore) loadReservations() error {
+	entries, err := os.ReadDir(filepath.Join(s.dir, reservationDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		raw, err := hex.DecodeString(e.Name())
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != e.Name() || !e.Type().IsRegular() {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(s.dir, reservationDir, e.Name()))
+		if err != nil {
+			return err
+		}
+		var r Reservation
+		if err := json.Unmarshal(body, &r); err != nil || r.Bytes < 0 {
+			continue
+		}
+		var id [32]byte
+		copy(id[:], raw)
+		s.reservations[id] = r
+		s.reserved += r.Bytes
+	}
+	return nil
 }
 
 // ---- task state (what the Worker knows of a sampled task locally) ----

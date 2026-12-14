@@ -144,6 +144,9 @@ type handraiseGates struct {
 	// capGate enforces ADR-0047 from_height, env_class_id, bf16 KV, and 90% AdmissionBrake.
 	capGate      *handraise.NodeCapabilityGate
 	profileSpecs map[string]handraise.ProfileSpec
+	// auditMaterial is the V1 audit material plane switch: on, a Profile
+	// whose material this node cannot build is left out (N3).
+	auditMaterial bool
 
 	// Only the evaluating goroutine touches these.
 	facts        *chainFacts
@@ -437,6 +440,11 @@ func (g *handraiseGates) support(ctx context.Context, height uint64, bond chainc
 	// unless this node is configured for its registry entry.
 	if err := diffusionCapabilityProblem(g.diffusion, scope.Profile); err != nil {
 		return false, err
+	}
+	if g.auditMaterial {
+		if err := auditMaterialPackagingProblem(g.diffusion, scope.Profile); err != nil {
+			return false, err
+		}
 	}
 	return profileRequiresAnchorOpening(scope.Profile), anchorCapabilityProblem(ctx, g.anchor, scope.Profile)
 }

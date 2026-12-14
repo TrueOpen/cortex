@@ -86,6 +86,10 @@ type DiffusionWorker struct {
 	casPauseUntilUnixNano atomic.Int64
 	consecutiveCAS401     atomic.Int64
 	casProtocolLogged     atomic.Bool
+
+	// materialRoom, when the V1 audit material plane is on, is narrowed to
+	// a delivered task's material size (C4 N5).
+	materialRoom atomic.Pointer[AuditMaterialRoom]
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -737,6 +741,11 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		return worker.DiffusionDelivery{}, builderclient.Retryable(fmt.Errorf("record the diffusion task: %w", err))
 	}
 	recordPersisted = true
+	if room := g.d.materialRoom.Load(); room != nil {
+		if id, err := decodeHexHash32(request.RequestID); err == nil {
+			room.Resize(id, auditMaterialEnvelopeBound(uint64(len(task.Input))+uint64(len(file))+generated.OpeningSizeBytes))
+		}
+	}
 	return worker.DiffusionDelivery{
 		File: generated.File, MediaType: generated.MediaType, AnchorRoot: generated.AnchorRoot, FilePath: generated.FilePath,
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
@@ -1710,8 +1719,10 @@ func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskReco
 	if errors.Is(err, chainclient.ErrNotFound) {
 		// No audit yet (the receipt is not accepted, or the coin is not
 		// drawn), or none any more. A task whose receipt never landed keeps
-		// its record until the TTL.
-		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL {
+		// its record until the TTL. A V1 audit has no anchor audit: the
+		// record of a task whose V1 material is kept stays until that is
+		// released (C4 N3).
+		if d.cfg.Now().Sub(record.RecordedAt) > d.cfg.RecordTTL && !d.hasV1Snapshot(record.TaskID) {
 			return d.forget(record, "no audit within the record TTL")
 		}
 		return nil

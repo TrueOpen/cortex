@@ -56,6 +56,11 @@ type AuditMaterialConfig struct {
 	MaxKeyDirBytes    int64  `yaml:"max_key_dir_bytes"`
 	MaxKeyDirTasks    int    `yaml:"max_key_dir_tasks"`
 	AdmissionBrakeBPS uint32 `yaml:"admission_brake_bps"`
+	// ReservationGraceBlocks: an accepted order holds room in the key
+	// directory for its material until it is sampled, or until this many
+	// blocks past its order_expire_height (its draw has passed by then).
+	// Default 1000.
+	ReservationGraceBlocks uint64 `yaml:"reservation_grace_blocks"`
 }
 
 const (
@@ -70,6 +75,7 @@ const (
 	defaultAuditLifecycleCap     = 195_000
 	minAuditLifecycleCapBlocks   = 192_825
 	auditMaterialUploadWindowMax = 225
+	defaultAuditReservationGrace = 1_000
 )
 
 // WithDefaults fills the unset fields.
@@ -100,6 +106,9 @@ func (a AuditMaterialConfig) WithDefaults() AuditMaterialConfig {
 	}
 	if a.AdmissionBrakeBPS == 0 {
 		a.AdmissionBrakeBPS = defaultAuditBrakeBPS
+	}
+	if a.ReservationGraceBlocks == 0 {
+		a.ReservationGraceBlocks = defaultAuditReservationGrace
 	}
 	return a
 }

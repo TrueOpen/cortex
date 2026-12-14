@@ -111,6 +111,11 @@ type auditMaterialSource struct {
 // Builder's item-4 check and the Verifiers read the same names.
 func evidenceFileName(kind, artifactID string) string { return "evidence-" + kind + "-" + artifactID }
 
+// Release drops the copy of a diffusion task's material kept for its audit.
+func (s auditMaterialSource) Release(taskID [32]byte) error {
+	return s.diffusion.releaseV1Material(hex.EncodeToString(taskID[:]))
+}
+
 func (s auditMaterialSource) Bundle(ctx context.Context, task auditmat.TaskRef) (auditmaterial.Bundle, error) {
 	taskHash, rec, haveRecord, err := findInferRecord(ctx, s.store, task.TaskID)
 	if err != nil {
@@ -384,6 +389,11 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 	}
 	p := &AuditMaterialPlane{cfg: cfg, svc: svc, keys: keys, tls: identity, log: cfg.Logger,
 		watch: &auditWatch{limit: limit, tasks: map[[32]byte]*watchedTask{}}, wake: make(chan struct{}, 1)}
+	// Accepted orders hold room for their material in this key directory
+	// from now on (N5); the diffusion worker narrows it at delivery.
+	room := cfg.Runtime.AuditMaterialRoom()
+	room.Bind(keys)
+	cfg.Diffusion.setMaterialRoom(room)
 	// The sampling and material events of the Keeper poller drive the plane.
 	cfg.Runtime.SetAuditMaterialObserver(p.ObserveEvent)
 	return p, nil

@@ -129,6 +129,10 @@ type Runtime struct {
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
 
+	// auditMaterialRoom is the late-bound V1 audit material room (C4 N5),
+	// shared by the dispatch plane, the diffusion worker and the plane.
+	auditMaterialRoom AuditMaterialRoom
+
 	// panelCapacity counts the audit capability's open panel duties, shared
 	// by the panel hand-raiser, the audit duty Runner and /metrics.
 	panelCapacityOnce sync.Once

@@ -204,6 +204,16 @@ type DispatcherConfig struct {
 	// Diffusion serves image and video profiles (nil: an offer for one is
 	// refused PROFILE_UNAVAILABLE).
 	Diffusion *DiffusionWorker
+	// AuditMaterial is the V1 audit material plane switch: on, an offer for
+	// a Profile whose audit material this node cannot build is refused
+	// PROFILE_UNAVAILABLE (C4 N3), and an accepted order holds room for its
+	// material in MaterialRoom (N5).
+	AuditMaterial bool
+	// MaterialRoom holds that room (nil: none held).
+	MaterialRoom MaterialRoom
+	// MaterialReservationGraceBlocks is how long past the order's expiry
+	// height the room is held: long enough for the receipt's draw.
+	MaterialReservationGraceBlocks uint64
 	// OfferInputCheckOff answers image, video and speech offers without the
 	// offer-stage input read (config dispatch.offer_input_check_off): their
 	// input is then first checked after the accept.
