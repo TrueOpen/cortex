@@ -156,15 +156,20 @@ func (c *KeeperABCIClient) VerifierCapacity(ctx context.Context, operatorAddress
 // and standing substitute places, and the reference-stage tasks of the
 // reference groups it covers (CHAINFIX1 G2). The reference scan is paged:
 // every page is read.
-func (c *KeeperABCIClient) V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, error) {
+//
+// truncated is the chain's seats_truncated (the seat scan stopped at its
+// bound): the caller must not take the list as complete.
+func (c *KeeperABCIClient) V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, bool, error) {
 	var out []*taskv1.V1VerifierTaskEntryV1
+	truncated := false
 	seen := map[string]bool{}
 	var after []byte
 	for page := 0; page < 64; page++ {
 		var resp taskv1.QueryV1VerifierTasksResponse
 		if err := c.query(ctx, taskQuery+"V1VerifierTasks", 0, &taskv1.QueryV1VerifierTasksRequest{Verifier: verifier, ReferenceScanAfter: after}, &resp); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		truncated = truncated || resp.GetSeatsTruncated()
 		for _, t := range resp.GetTasks() {
 			key := string(t.GetTaskId()) + map[bool]string{true: "r", false: "s"}[t.GetIsReference()]
 			if seen[key] {
@@ -174,11 +179,11 @@ func (c *KeeperABCIClient) V1VerifierTasks(ctx context.Context, verifier string)
 			out = append(out, t)
 		}
 		if len(resp.GetReferenceScanNext()) == 0 {
-			return out, nil
+			return out, truncated, nil
 		}
 		after = resp.GetReferenceScanNext()
 	}
-	return out, fmt.Errorf("V1VerifierTasks: the reference scan did not end within 64 pages")
+	return out, true, fmt.Errorf("V1VerifierTasks: the reference scan did not end within 64 pages")
 }
 
 // V1PanelVote reads verifier's vote row on the task's panel (CHAINFIX1 G3);

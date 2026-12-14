@@ -17,14 +17,15 @@ import (
 
 type cf1Keeper struct {
 	v1Keeper
-	tasks  []*taskv1.V1VerifierTaskEntryV1
-	vote   *taskv1.V1PanelVoteState
-	found  bool
-	inputs *taskv1.QueryV1TaskBillingInputsResponse
+	tasks     []*taskv1.V1VerifierTaskEntryV1
+	vote      *taskv1.V1PanelVoteState
+	found     bool
+	inputs    *taskv1.QueryV1TaskBillingInputsResponse
+	truncated bool
 }
 
-func (k cf1Keeper) V1VerifierTasks(context.Context, string) ([]*taskv1.V1VerifierTaskEntryV1, error) {
-	return k.tasks, nil
+func (k cf1Keeper) V1VerifierTasks(context.Context, string) ([]*taskv1.V1VerifierTaskEntryV1, bool, error) {
+	return k.tasks, k.truncated, nil
 }
 func (k cf1Keeper) V1PanelVote(context.Context, []byte, string) (*taskv1.V1PanelVoteState, bool, error) {
 	return k.vote, k.found, nil
@@ -41,10 +42,10 @@ func TestV1VerifyChainServesTheCF1Queries(t *testing.T) {
 	commit := bytes.Repeat([]byte{3}, 32)
 	k := cf1Keeper{tasks: []*taskv1.V1VerifierTaskEntryV1{{TaskId: seat, Seated: true}, {TaskId: ref, IsReference: true}, {TaskId: []byte{1}}},
 		vote: &taskv1.V1PanelVoteState{CommitHash: commit}, found: true,
-		inputs: &taskv1.QueryV1TaskBillingInputsResponse{InputTokenCountKnown: true, InputTokenCount: 41, WorkUnits: 7000}}
+		inputs: &taskv1.QueryV1TaskBillingInputsResponse{InputTokenCountKnown: true, InputTokenCount: 41, WorkUnits: 7000}, truncated: true}
 	c := V1VerifyChain{Keeper: k}
-	seats, err := c.InFlightSeats(ctx, "v")
-	if err != nil || len(seats) != 2 || seats[0].TaskID != hex.EncodeToString(seat) || seats[0].Reference || seats[0].Standing || !seats[1].Reference {
+	seats, truncated, err := c.InFlightSeats(ctx, "v")
+	if err != nil || !truncated || len(seats) != 2 || seats[0].TaskID != hex.EncodeToString(seat) || seats[0].Reference || seats[0].Standing || !seats[1].Reference {
 		t.Fatalf("in-flight seats %+v %v", seats, err)
 	}
 	got, found, err := c.SeatCommit(ctx, [32]byte{1}, "v")
@@ -59,7 +60,7 @@ func TestV1VerifyChainServesTheCF1Queries(t *testing.T) {
 	}
 	// A Keeper client without the queries degrades: no seats, no commit, no W.
 	plain := V1VerifyChain{Keeper: v1Keeper{}}
-	if s, err := plain.InFlightSeats(ctx, "v"); err != nil || len(s) != 0 {
+	if s, truncated, err := plain.InFlightSeats(ctx, "v"); err != nil || truncated || len(s) != 0 {
 		t.Fatal("no lister: nothing listed")
 	}
 	if _, found, _ := plain.SeatCommit(ctx, [32]byte{1}, "v"); found || plain.ServesWorkUnits() {

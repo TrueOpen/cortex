@@ -277,11 +277,12 @@ func TestReopenAdoptsALateLandedCommit(t *testing.T) {
 // chainWithSeats lists the in-flight seats.
 type chainWithSeats struct {
 	*fakeChain
-	seats []SeatRef
+	seats     []SeatRef
+	truncated bool
 }
 
-func (c chainWithSeats) InFlightSeats(context.Context, string) ([]SeatRef, error) {
-	return c.seats, nil
+func (c chainWithSeats) InFlightSeats(context.Context, string) ([]SeatRef, bool, error) {
+	return c.seats, c.truncated, nil
 }
 
 // Round 1 问题 12 and 21: the full pass tracks seats the chain names that the
@@ -289,7 +290,7 @@ func (c chainWithSeats) InFlightSeats(context.Context, string) ([]SeatRef, error
 func TestReconcileFindsMissedSeatsAndAlarms(t *testing.T) {
 	f := newFixture(t)
 	standing := sha256.Sum256([]byte("standing substitute"))
-	chain := chainWithSeats{fakeChain: f.chain, seats: []SeatRef{{TaskID: f.taskHex}, {TaskID: hex.EncodeToString(standing[:]), Standing: true}}}
+	chain := chainWithSeats{fakeChain: f.chain, seats: []SeatRef{{TaskID: f.taskHex}, {TaskID: hex.EncodeToString(standing[:]), Standing: true}}, truncated: true}
 	low := false
 	e, err := New(Config{ChainID: testChain, Operator: f.me, ReportMarginBlocks: 10,
 		PollerCursor:         func(context.Context) (uint64, error) { return 50, nil },
@@ -307,7 +308,10 @@ func TestReconcileFindsMissedSeatsAndAlarms(t *testing.T) {
 		t.Fatal("a known seat is not added twice")
 	}
 	s := e.Stats()
-	if s.ReconciledSeats != 1 || s.PollerLagAlarms != 2 || s.BalanceAlarms != 1 || !e.Known(context.Background(), hex.EncodeToString(standing[:])) {
+	// CHAINFIX1 seats_truncated: the listed seats are still tracked, the
+	// truncation is counted, and nothing else changes.
+	if s.ReconciledSeats != 1 || s.PollerLagAlarms != 2 || s.BalanceAlarms != 1 || s.SeatListTruncated != 2 ||
+		!e.Known(context.Background(), hex.EncodeToString(standing[:])) {
 		t.Fatalf("stats %+v", s)
 	}
 }
@@ -493,8 +497,37 @@ func TestReferenceVerdictTurnsAClueIntoAConfirmation(t *testing.T) {
 	}
 	f.step()
 	if len(f.tx.refs) != 1 || f.tx.refs[0].GetBillingCheckVerdict() != taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED ||
-		!f.tx.refs[0].GetDigestMismatchConfirmed() {
+		f.tx.refs[0].GetDigestMismatchFinding() != taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_CONFIRMED {
 		t.Fatalf("reference verdict %+v", f.tx.refs)
+	}
+	// Three values: confirmed / not confirmed on a text task this node
+	// recomputed, unspecified where it could not (a media task).
+	for clue, want := range map[uint8]taskv1.DigestMismatchFindingV1{
+		DigestClueNone:      taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_UNSPECIFIED,
+		DigestClueConfirmed: taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_CONFIRMED,
+		DigestClueRefuted:   taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_NOT_CONFIRMED,
+	} {
+		if got := digestFinding(clue); got != want {
+			t.Fatalf("clue %d: %v, want %v", clue, got, want)
+		}
+	}
+}
+
+// A media task the reference Verifier cannot recompute states no finding.
+func TestReferenceLeavesTheFindingUnspecifiedOnAMediaTask(t *testing.T) {
+	f := newFixture(t) // an image task: the step computer gives no clue
+	f.engine = f.newEngine(Config{Reference: true})
+	f.chain.set(func(c *fakeChain) {
+		c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+		c.view.Panel.ReferenceArbDeadlineHeight = 250
+		c.view.ReferenceVerifiers = []string{f.me}
+	})
+	if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if len(f.tx.refs) != 1 || f.tx.refs[0].GetDigestMismatchFinding() != taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_UNSPECIFIED {
+		t.Fatalf("media reference verdict %+v", f.tx.refs)
 	}
 }
 

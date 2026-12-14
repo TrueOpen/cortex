@@ -51,8 +51,12 @@ type SeatRef struct {
 // seat or a substitute place in, or covers as a reference Verifier, that are
 // not concluded. The reconcile pass tracks every task it names, so a missed or
 // lagging event stream loses no seat (round 1, 问题 12).
+//
+// truncated is the chain's seats_truncated: the list stopped at the query's
+// scan bound, so seats it does not list may exist. The event stream stays
+// authoritative; nothing is concluded from a seat's absence (it never is).
 type SeatLister interface {
-	InFlightSeats(ctx context.Context, verifier string) ([]SeatRef, error)
+	InFlightSeats(ctx context.Context, verifier string) (seats []SeatRef, truncated bool, err error)
 }
 
 // SeatCommitReader is the optional chain query of the commit the chain holds
@@ -191,7 +195,7 @@ func (e *Engine) Resume() { e.stopped.Store(false) }
 // Stats are the engine's counters.
 type Stats struct {
 	Commits, Reveals, Reports, ReferenceVerdicts, FetchFailures, NotHolderReroutes, RevealAlarms uint64
-	LocalFaults, TxRefusals, ReconciledSeats, PollerLagAlarms, BalanceAlarms                     uint64
+	LocalFaults, TxRefusals, ReconciledSeats, PollerLagAlarms, BalanceAlarms, SeatListTruncated  uint64
 }
 
 // New builds an engine; it starts nothing.
@@ -387,9 +391,13 @@ func (e *Engine) pass(ctx context.Context, wg *sync.WaitGroup, full bool) {
 func (e *Engine) reconcile(ctx context.Context, height uint64) bool {
 	added := false
 	if l, ok := e.chain.(SeatLister); ok {
-		seats, err := l.InFlightSeats(ctx, e.cfg.Operator)
+		seats, truncated, err := l.InFlightSeats(ctx, e.cfg.Operator)
 		if err != nil {
 			e.log.Warn("reconcile: list this node's in-flight V1 seats", "error", err)
+		}
+		if truncated {
+			e.count(func(s *Stats) { s.SeatListTruncated++ })
+			e.log.Warn("reconcile: the chain's seat list is truncated; seats past it are found from the event stream only", "listed", len(seats))
 		}
 		for _, seat := range seats {
 			if e.Known(ctx, seat.TaskID) {
@@ -1189,7 +1197,7 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	msg := &taskv1.MsgSubmitReferenceVerdict{TaskId: bytes.Clone(id[:]), ReferenceOperator: e.cfg.Operator,
 		MetricSummary: MetricSummaryProto(s.MetricSummary), StepPrimaryMetricsFp_1E6: slices.Clone(s.PrimaryMetrics),
 		IsolatedPositionBreach: s.IsolatedPositionBreach, BillingCheckVerdict: taskv1.BillingCheckVerdictV1(verdict),
-		VerifiedBillingUnits: s.VerifiedBillingUnits, DigestMismatchConfirmed: s.DigestClue == DigestClueConfirmed}
+		VerifiedBillingUnits: s.VerifiedBillingUnits, DigestMismatchFinding: digestFinding(s.DigestClue)}
 	out, err := e.tx.SubmitReferenceVerdict(ctx, msg, deadline)
 	if err != nil {
 		return fmt.Errorf("reference verdict: %w", err)
@@ -1204,6 +1212,20 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	rec.Stage = StageReferenceSubmitted
 	e.log.Info("reference verdict taken", "task", rec.TaskID, "billing_check_verdict", s.BillingCheckVerdict, "height", height)
 	return e.save(ctx, rec, height)
+}
+
+// digestFinding maps the reference Verifier's digest clue finding onto the
+// chain's three-valued field (CHAINFIX1 F): confirmed or not confirmed on a
+// SUSPECTED_MISMATCH text task it recomputed, unspecified where it could not
+// (a media task): only an explicit NOT_CONFIRMED charges the clue givers.
+func digestFinding(clue uint8) taskv1.DigestMismatchFindingV1 {
+	switch clue {
+	case DigestClueConfirmed:
+		return taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_CONFIRMED
+	case DigestClueRefuted:
+		return taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_NOT_CONFIRMED
+	}
+	return taskv1.DigestMismatchFindingV1_DIGEST_MISMATCH_FINDING_V1_UNSPECIFIED
 }
 
 // HardRejectSample is a reference verdict that judges HARD_REJECT whatever the

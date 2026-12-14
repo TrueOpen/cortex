@@ -740,7 +740,7 @@ func V1VerifyLowBalance(rt *Runtime, bank BalanceReader) func(ctx context.Contex
 // V1TaskLister lists the V1 tasks the chain names a verifier for
 // (chainclient.KeeperABCIClient.V1VerifierTasks, CHAINFIX1 G2).
 type V1TaskLister interface {
-	V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, error)
+	V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, bool, error)
 }
 
 // V1VoteReader reads a seat's vote row (CHAINFIX1 G3).
@@ -761,14 +761,14 @@ var (
 
 // InFlightSeats implements v1verify.SeatLister; a Keeper client without the
 // query lists nothing.
-func (c V1VerifyChain) InFlightSeats(ctx context.Context, verifier string) ([]v1verify.SeatRef, error) {
+func (c V1VerifyChain) InFlightSeats(ctx context.Context, verifier string) ([]v1verify.SeatRef, bool, error) {
 	l, ok := c.Keeper.(V1TaskLister)
 	if !ok {
-		return nil, nil
+		return nil, false, nil
 	}
-	tasks, err := l.V1VerifierTasks(ctx, verifier)
+	tasks, truncated, err := l.V1VerifierTasks(ctx, verifier)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([]v1verify.SeatRef, 0, len(tasks))
 	for _, t := range tasks {
@@ -778,7 +778,7 @@ func (c V1VerifyChain) InFlightSeats(ctx context.Context, verifier string) ([]v1
 		out = append(out, v1verify.SeatRef{TaskID: hex.EncodeToString(t.GetTaskId()), Reference: t.GetIsReference(),
 			Standing: !t.GetSeated() && !t.GetIsReference()})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // SeatCommit implements v1verify.SeatCommitReader: the commit the chain
