@@ -87,8 +87,10 @@ type TaskV1ProtocolReader interface {
 	TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error)
 }
 
-// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. This node's
-// generated params predate the V1 fields, so the value is read from the message's unknown fields.
+// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. It is read
+// through the descriptor when the generated params declare it (bindings from the unified V1 wire
+// do), else from the message's unknown fields (bindings that predate the V1 fields), so the
+// answer does not depend on which generation decoded the params.
 const verificationV1ProtocolEnabledField = 44
 
 // taskParamsSchemaVersionV3 is the first task params schema that carries the V1 fields.
@@ -120,7 +122,11 @@ func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
 	if verification == nil {
 		return false
 	}
-	raw := verification.ProtoReflect().GetUnknown()
+	m := verification.ProtoReflect()
+	if fd := m.Descriptor().Fields().ByNumber(verificationV1ProtocolEnabledField); fd != nil {
+		return m.Get(fd).Bool()
+	}
+	raw := m.GetUnknown()
 	enabled := false
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
