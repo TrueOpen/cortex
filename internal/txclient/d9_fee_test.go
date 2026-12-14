@@ -13,7 +13,7 @@ func feeBroadcaster(rpc RPC, signer *recordingSigner, price string) *Broadcaster
 		gp, _ = new(big.Rat).SetString(price)
 	}
 	return NewBroadcaster(BroadcasterConfig{
-		ChainID: "trueopen-devnet-1", GasPayer: "cortex1operator", MaxFeeAmount: 5000, FeeDenom: "uusdc", GasLimit: 250000,
+		ChainID: "trueopen-devnet-1", GasPayer: "cortex1operator", MaxFeeAmount: 50000, FeeDenom: "uusdc", GasLimit: 250000,
 		GasPrice: gp, Signer: signer, RPC: rpc, Confirmer: confirmAlways(),
 	})
 }
@@ -29,7 +29,7 @@ func TestFeeFollowsTheSimulatedGas(t *testing.T) {
 	signer := &recordingSigner{address: "cortex1operator", signedTx: []byte("signed-tx")}
 	rpc := &simulatingRPC{scriptedRPC: &scriptedRPC{account: Account{Address: "cortex1operator", Sequence: 7},
 		results: []BroadcastResult{{Code: CodeOK, TxHash: "0xaccepted"}}}, used: 169_460}
-	if _, err := feeBroadcaster(rpc, signer, "0.005").Submit(context.Background(), feeRequest(t, MsgSubmitVerifyResult, 5000)); err != nil {
+	if _, err := feeBroadcaster(rpc, signer, "0.005").Submit(context.Background(), feeRequest(t, MsgSubmitVerifyResult, 20000)); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
 	last := signer.requests[len(signer.requests)-1]

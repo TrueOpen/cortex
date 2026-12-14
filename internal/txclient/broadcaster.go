@@ -60,24 +60,30 @@ const (
 // commit 141,840 -> 201,832, result 169,460 -> 291,124; a panel reveal that completes the panel
 // also settles it, PC: 251,394 against a 250,000 limit). The reserves are about 1.6 times the
 // measured extra cost. I3: a V1 panel reveal (MsgSubmitVerifyResult, panel schema) that
-// completes its panel concludes the audit and pays the seats: simulated 94,000-98,000, used up
-// to 408,846 (+312,000) in the INTEG2 layout; with the old 200,000 reserve nine of them ran out
-// of gas once tx.gas_limit no longer floored simulated transactions. A reference verdict closes
-// the same way.
+// completes its panel concludes the audit and pays the seats: a reveal that does not close uses
+// about 100,000-125,000, one that closes up to 1,359,629 and a closing reference verdict up to
+// 1,195,991 (I3 reruns, three independent and three reference Verifiers). Once tx.gas_limit no
+// longer floored simulated transactions, the 200,000 reserve ran 9 closing reveals out of gas,
+// and a 500,000 one still 4. The reserve below signs a reveal at about 1,700,000 gas, 25% above
+// the largest closing measured.
 func unsimulatedGasReserve(kind Kind) uint64 {
 	switch k := string(kind); {
 	case kind == MsgSubmitVerifyResult:
-		return 500_000
+		return v1PanelCloseGasReserve
 	case kind == MsgSubmitVerifyCommit:
 		return 100_000
 	case strings.Contains(k, "Verdict"):
-		return 500_000
+		return v1PanelCloseGasReserve
 	case strings.Contains(k, "Reveal"):
 		return 200_000
 	default:
 		return 0
 	}
 }
+
+// v1PanelCloseGasReserve is the reserve of a Verifier result or reference verdict for the V1 panel
+// close its simulation cannot see (see unsimulatedGasReserve).
+const v1PanelCloseGasReserve = 1_200_000
 
 type Account struct {
 	Address       string
