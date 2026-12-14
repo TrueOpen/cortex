@@ -503,6 +503,27 @@ func (e *Engine) close(ctx context.Context, rec *Record, height uint64, why stri
 	return e.save(ctx, rec, height)
 }
 
+// AwaitingStepSeed reports a step-sampled panel whose material is locked but
+// whose step_seed is not drawn yet (CHAINFIX1: drawn from the first proposer
+// beacons from the lock + 2 on).
+func AwaitingStepSeed(view *taskv1.V1AuditMaterialViewV1) bool {
+	if !IsStepSampled(view) {
+		return false
+	}
+	_, err := StepSeed(view)
+	return err != nil
+}
+
+// awaitSeed records that the task waits for its step seed.
+func (e *Engine) awaitSeed(ctx context.Context, rec *Record, height uint64) error {
+	if rec.Stage == StageAwaitingSeed {
+		return nil
+	}
+	rec.Stage = StageAwaitingSeed
+	e.log.Info("V1 step-sampled panel waits for its step seed", "task", rec.TaskID, "height", height)
+	return e.save(ctx, rec, height)
+}
+
 // seatOf returns this node's seat index, or -1.
 func seatOf(panel *taskv1.V1PanelAssignmentState, me string) int {
 	return slices.Index(panel.GetSeatOccupants(), me)
@@ -562,6 +583,12 @@ func (e *Engine) stepSeat(ctx context.Context, rec *Record, id [32]byte, view *t
 	}
 	rec.Role, rec.SeatIndex = RoleSeat, seat
 	resetForMaterial(rec, lockHeight, bundleHash)
+	if AwaitingStepSeed(view) {
+		// CHAINFIX1 final: a step-sampled panel waits for its seed after the
+		// lock; its windows run from the block that draws it. Nothing is
+		// downloaded, committed or reported until then.
+		return e.awaitSeed(ctx, rec, height)
+	}
 
 	verifyDeadline := panel.GetVerifyDeadlineHeight()
 	if panel.GetEarlyRevealOpen() {
@@ -1171,6 +1198,9 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	}
 	rec.Role = RoleReference
 	resetForMaterial(rec, panel.GetMaterialLockedHeight(), hex.EncodeToString(view.GetMaterial().GetBundleHash()))
+	if AwaitingStepSeed(view) {
+		return e.awaitSeed(ctx, rec, height) // no reference verdict before the seed
+	}
 	if rec.Stage == StageReferenceSubmitted || !e.txAllowed(rec, TxReference, height) {
 		return nil
 	}

@@ -569,3 +569,64 @@ func TestInputNotRenderedGoesToTheReferenceGroup(t *testing.T) {
 		t.Fatalf("reference does not confirm: %+v", clear.tx.refs)
 	}
 }
+
+// CHAINFIX1 final: a step-sampled panel with its material locked waits for
+// step_seed (drawn from the first proposer beacons from the lock + 2 on):
+// nothing is downloaded, committed or reported, whatever the deadlines read,
+// and the seat proceeds once the seed is drawn. A reference Verifier waits too.
+func TestStepSampledPanelWaitsForItsSeed(t *testing.T) {
+	stepJudge := &taskv1.V1JudgeSnapshotV1{StepPassMaxFp_1E6: []uint32{500000, 500000}, StepHardRejectMinFp_1E6: []uint32{1000000, 1000000}}
+	f := newFixture(t)
+	f.chain.set(func(c *fakeChain) {
+		c.view.Panel.Judge = stepJudge
+		c.view.Panel.StepSeedHeight = 100 // the lock; the seed is not drawn yet
+		c.view.Panel.PrimaryCommitDeadlineHeight = 0
+	})
+	f.track()
+	for h := uint64(110); h <= 400; h += 30 {
+		f.chain.set(func(c *fakeChain) { c.height = h })
+		f.step()
+	}
+	f.fetch.mu.Lock()
+	calls := len(f.fetch.calls)
+	f.fetch.mu.Unlock()
+	if calls != 0 || len(f.tx.commits) != 0 || len(f.tx.reports) != 0 || f.compute.calls != 0 || f.record().Stage != StageAwaitingSeed {
+		t.Fatalf("waiting for the seed: fetches=%d commits=%d reports=%v computes=%d %+v", calls, len(f.tx.commits), f.tx.reports, f.compute.calls, f.record())
+	}
+	f.chain.set(func(c *fakeChain) {
+		c.view.Panel.StepSeed = bytes.Repeat([]byte{5}, 32)
+		c.view.Panel.PrimaryCommitDeadlineHeight = 520 // the window runs from the seed block
+		c.height = 405
+	})
+	f.step()
+	if len(f.tx.commits) != 1 {
+		t.Fatalf("the seat commits once the seed is drawn: %+v", f.record())
+	}
+
+	g := newFixture(t)
+	g.engine = g.newEngine(Config{Reference: true})
+	g.chain.set(func(c *fakeChain) {
+		c.view.Panel.Judge = stepJudge
+		c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+		c.view.Panel.ReferenceArbDeadlineHeight = 250
+		c.view.ReferenceVerifiers = []string{g.me}
+	})
+	if err := g.engine.Track(context.Background(), g.taskHex, RoleReference, 110, 0); err != nil {
+		t.Fatal(err)
+	}
+	g.step()
+	if len(g.tx.refs) != 0 || g.compute.calls != 0 {
+		t.Fatal("no reference verdict before the seed")
+	}
+	g.chain.set(func(c *fakeChain) { c.view.Panel.StepSeed = bytes.Repeat([]byte{5}, 32) })
+	g.step()
+	if len(g.tx.refs) != 1 {
+		t.Fatal("the reference verdict follows the seed")
+	}
+
+	// A logprob panel never waits for a seed.
+	h := newFixture(t)
+	if AwaitingStepSeed(h.chain.view) {
+		t.Fatal("a logprob panel has no step seed to wait for")
+	}
+}

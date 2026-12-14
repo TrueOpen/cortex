@@ -35,6 +35,9 @@ const (
 	// StageAwaitingMaterial: the panel waits for the Worker's material (or a
 	// re-upload after a corrupt ruling).
 	StageAwaitingMaterial Stage = "awaiting_material"
+	// StageAwaitingSeed: a step-sampled panel with its material locked waits
+	// for step_seed (CHAINFIX1 final); its windows start when it is drawn.
+	StageAwaitingSeed Stage = "awaiting_seed"
 	// StageChecked: the material was downloaded and passed every check
 	// against the chain (held in memory only, while the recompute runs).
 	StageChecked Stage = "checked"
