@@ -1,12 +1,14 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -20,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/casclient"
@@ -161,9 +165,17 @@ type DiffusionWorkerConfig struct {
 	// CASKey and CASCredential optionally override MediaCAS's configured default signer / decryption credential.
 	CASKey        *[32]byte
 	CASCredential *casclient.AuthCredential
-	Now           func() time.Time
-	Logger        *slog.Logger
+	// EnforceASRPaidDurationCap enforces the order's paid duration budget cap
+	// (max_chunks * chunk_seconds) before/during ASR decode and attaches
+	// measured_audio_duration_ms to DiffusionDelivery. Off (false) by default.
+	EnforceASRPaidDurationCap bool
+	Now                       func() time.Time
+	Logger                    *slog.Logger
 }
+
+// ErrASRPaidDurationCapExceeded marks an ASR input whose audio duration exceeds the
+// maximum duration payable by the order's reserved budget (max_chunks * chunk_seconds).
+var ErrASRPaidDurationCapExceeded = errors.New("asr audio input exceeds order paid duration cap")
 
 const (
 	defaultDiffusionPoll         = 5 * time.Second
@@ -583,8 +595,14 @@ func (d *DiffusionWorker) CheckInput(ctx context.Context, registration string, w
 	if !ok {
 		return &imgvid.RequestError{Reason: imgvid.ReasonSpecTaskTypeMismatch}
 	}
-	if _, err := imgvid.BuildRequest(d.cfg.Registry, registration, workUnits, kind, taskID, input); err != nil {
+	req, err := imgvid.BuildRequest(d.cfg.Registry, registration, workUnits, kind, taskID, input)
+	if err != nil {
 		return err
+	}
+	if d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechTranscription && req.Transcribe != nil {
+		if err := d.checkOfferASRAudioCap(ctx, req); err != nil {
+			return err
+		}
 	}
 	reason, err := d.cfg.Service.Assemble(ctx, registration, workUnits, taskType, taskID, input)
 	if err != nil {
@@ -592,6 +610,60 @@ func (d *DiffusionWorker) CheckInput(ctx context.Context, registration string, w
 	}
 	if reason != "" {
 		return &InputRefusal{Reason: reason}
+	}
+	return nil
+}
+
+// checkOfferASRAudioCap validates the order's ASR WAV input duration against the paid budget
+// (max_chunks * chunk_seconds * 1000 ms) during offer-stage CheckInput so over-cap or spoofed
+// WAV orders take the clean DispatchRejectV1 (INVALID_TICKET) order-rejection path.
+func (d *DiffusionWorker) checkOfferASRAudioCap(ctx context.Context, req imgvid.Request) error {
+	if req.Transcribe == nil {
+		return &InputRefusal{Reason: "missing transcribe input"}
+	}
+	entry, err := d.cfg.Registry.Entry(req.Model)
+	if err != nil || entry.Transcribe == nil || entry.Transcribe.ChunkSeconds == 0 {
+		return fmt.Errorf("asr registry transcribe entry unavailable for paid duration cap: %v", err)
+	}
+	maxPaidDurationMS := req.Transcribe.MaxChunks * entry.Transcribe.ChunkSeconds * 1000
+	if d.cfg.MediaCAS != nil && d.cfg.MediaCAS.HasEndpoints() {
+		taskIDBytes, hErr := decodeHexHash32(req.RequestID)
+		if hErr != nil {
+			return &InputRefusal{Reason: "invalid transcribe request_id"}
+		}
+		audioSHA, aErr := decodeHexHash32(req.Transcribe.AudioSHA256)
+		if aErr != nil {
+			return &InputRefusal{Reason: "invalid transcribe audio_sha256"}
+		}
+		casKey, cred, rErr := d.resolveWorkerAuthAndKey(taskIDBytes)
+		if rErr != nil {
+			return rErr
+		}
+		secret, fErr := d.cfg.MediaCAS.FetchAudioInput(ctx, audioSHA, casKey, cred)
+		d.observeWorkerCASOutcome(fErr, true)
+		if fErr != nil {
+			if errors.Is(fErr, casclient.ErrCASHashMismatch) || errors.Is(fErr, casclient.ErrCASDecryptFailed) {
+				return &InputRefusal{Reason: fErr.Error()}
+			}
+			return fErr
+		}
+		defer func() { _ = secret.Close() }()
+		wavBytes, bErr := secret.Bytes()
+		if bErr != nil {
+			return bErr
+		}
+		if _, capErr := validateDecodedASRWAVStream(bytes.NewReader(wavBytes), int64(len(wavBytes)), maxPaidDurationMS); capErr != nil {
+			return &InputRefusal{Reason: capErr.Error()}
+		}
+		return nil
+	}
+	staticCAS := strings.TrimSpace(d.cfg.CASDir)
+	if staticCAS == "" {
+		return &InputRefusal{Reason: "asr cas root unavailable for wav paid duration cap"}
+	}
+	stagePath := filepath.Join(staticCAS, "cas", "audio-in", req.Transcribe.AudioSHA256)
+	if _, capErr := enforceStagedASRAudioCap(stagePath, maxPaidDurationMS); capErr != nil {
+		return &InputRefusal{Reason: capErr.Error()}
 	}
 	return nil
 }
@@ -686,6 +758,27 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, err
 	}
+	var (
+		maxPaidDurationMS       uint64
+		measuredAudioDurationMS uint64
+	)
+	if g.d.cfg.EnforceASRPaidDurationCap && kind == imgvid.SpeechTranscription && request.Transcribe != nil {
+		entry, eErr := g.d.cfg.Registry.Entry(request.Model)
+		if eErr != nil || entry.Transcribe == nil || entry.Transcribe.ChunkSeconds == 0 {
+			return worker.DiffusionDelivery{}, fmt.Errorf("asr registry transcribe entry unavailable for paid duration cap: %v", eErr)
+		}
+		maxPaidDurationMS = request.Transcribe.MaxChunks * entry.Transcribe.ChunkSeconds * 1000
+		if strings.TrimSpace(casRoot) == "" {
+			return worker.DiffusionDelivery{}, fmt.Errorf("%w: staged CAS root missing for ASR WAV input %s", ErrASRPaidDurationCapExceeded, request.Transcribe.AudioSHA256)
+		}
+		stagePath := filepath.Join(casRoot, "cas", "audio-in", request.Transcribe.AudioSHA256)
+		measured, capErr := enforceStagedASRAudioCap(stagePath, maxPaidDurationMS)
+		if capErr != nil {
+			return worker.DiffusionDelivery{}, capErr
+		}
+		measuredAudioDurationMS = measured
+		ctx = imgvid.WithMaxAudioDurationMS(ctx, maxPaidDurationMS)
+	}
 	if len(request.Loras) > 0 && !privateLoRAStaged {
 		// The files are fetched off the model slot: until every one is in the
 		// LoRA directory the attempt returns at once, retryable, and the slot
@@ -723,6 +816,24 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the step checker's commitment does not hold: %w", err)
 	}
+	if g.d.cfg.EnforceASRPaidDurationCap {
+		switch kind {
+		case imgvid.SpeechTranscription:
+			if segEndMS := transcriptMaxSegmentEndMS(generated.File); segEndMS > 0 {
+				if maxPaidDurationMS > 0 && segEndMS > maxPaidDurationMS+dispatch.MinAudioDurationToleranceMS {
+					return worker.DiffusionDelivery{}, fmt.Errorf("%w: transcript end %dms > paid cap %dms",
+						ErrASRPaidDurationCapExceeded, segEndMS, maxPaidDurationMS)
+				}
+				if measuredAudioDurationMS == 0 {
+					measuredAudioDurationMS = segEndMS
+				}
+			}
+		case imgvid.SpeechGeneration:
+			if scan := dispatch.ScanAudioDurationBytes(generated.File); scan.Recognized && !scan.HeaderSpoof {
+				measuredAudioDurationMS = scan.DurationMS
+			}
+		}
+	}
 	inputHash := sha256.Sum256(task.Input)
 	record := diffusionTaskRecord{
 		TaskID: request.RequestID, SessionID: task.SessionID, Model: request.Model,
@@ -749,7 +860,64 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	return worker.DiffusionDelivery{
 		File: generated.File, MediaType: generated.MediaType, AnchorRoot: generated.AnchorRoot, FilePath: generated.FilePath,
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
+		MeasuredAudioDurationMS: measuredAudioDurationMS,
 	}, nil
+}
+
+func enforceStagedASRAudioCap(stagePath string, maxPaidDurationMS uint64) (uint64, error) {
+	f, err := os.Open(stagePath)
+	if err != nil {
+		return 0, fmt.Errorf("%w: open staged ASR WAV %q: %v", ErrASRPaidDurationCapExceeded, stagePath, err)
+	}
+	defer func() { _ = f.Close() }()
+	stat, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("%w: stat staged ASR WAV %q: %v", ErrASRPaidDurationCapExceeded, stagePath, err)
+	}
+	return validateDecodedASRWAVStream(f, stat.Size(), maxPaidDurationMS)
+}
+
+func validateDecodedASRWAVStream(r io.Reader, totalBytes int64, maxPaidDurationMS uint64) (uint64, error) {
+	scan, scanErr := dispatch.ScanAudioStreamWithCap(r, totalBytes, maxPaidDurationMS)
+	if errors.Is(scanErr, dispatch.ErrAudioDurationCapExceeded) {
+		return scan.DurationMS, fmt.Errorf("%w: %v", ErrASRPaidDurationCapExceeded, scanErr)
+	}
+	if scanErr != nil {
+		return 0, fmt.Errorf("%w: %v", ErrASRPaidDurationCapExceeded, scanErr)
+	}
+	if scan.HeaderSpoof {
+		return scan.DurationMS, fmt.Errorf("%w: %s", ErrASRPaidDurationCapExceeded, scan.Reason)
+	}
+	if !scan.Recognized || scan.Format != dispatch.AudioFormatWAV {
+		return 0, fmt.Errorf("%w: expected canonical WAV input, got format=%q recognized=%v (%s)",
+			ErrASRPaidDurationCapExceeded, scan.Format, scan.Recognized, scan.Reason)
+	}
+	if maxPaidDurationMS > 0 && scan.DurationMS > maxPaidDurationMS {
+		return scan.DurationMS, fmt.Errorf("%w: decoded WAV %dms > paid cap %dms",
+			ErrASRPaidDurationCapExceeded, scan.DurationMS, maxPaidDurationMS)
+	}
+	return scan.DurationMS, nil
+}
+
+func transcriptMaxSegmentEndMS(rawJSON []byte) uint64 {
+	var parsed struct {
+		Segments []struct {
+			End float64 `json:"end"`
+		} `json:"segments"`
+	}
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
+		return 0
+	}
+	var maxEnd float64
+	for _, seg := range parsed.Segments {
+		if seg.End > maxEnd && !math.IsNaN(seg.End) && !math.IsInf(seg.End, 0) {
+			maxEnd = seg.End
+		}
+	}
+	if maxEnd <= 0 {
+		return 0
+	}
+	return uint64(math.Round(maxEnd * 1000))
 }
 
 func decodeHexHash32(hexStr string) ([32]byte, error) {

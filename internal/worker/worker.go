@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -104,6 +106,17 @@ type Config struct {
 	// *true: enabled by default; *false: synchronous per-frame persistence
 	// before each network send).
 	AsyncFramePersistence *bool
+	// AttachBillingTokenMetadata attaches engine-reported prompt_tokens and
+	// generated_token_ids (uint32[]) to pre-chain Fin metadata and SubmitInferReceipt.
+	// Off (false) by default.
+	AttachBillingTokenMetadata bool
+	// InlineOutputMaxBytes streams multimedia outputs <= InlineOutputMaxBytes inline
+	// to the dispatching Builder immediately after generation without waiting for
+	// on-chain dispatch or receipt blocks. Off (0) by default.
+	InlineOutputMaxBytes uint64
+	// SegmentParserSpec carries the profile's reasoning and tool-call parser configuration
+	// for canonical 3-segment (visible, reasoning, tool_calls) extraction.
+	SegmentParserSpec dispatch.SegmentParserSpecV1
 }
 
 func (w *Worker) asyncFramePersistenceEnabled() bool {
@@ -452,6 +465,15 @@ func (w *Worker) handleAssignmentFinalized(ctx context.Context, event chainclien
 	}
 	if state.Paused {
 		return InferResult{}, fmt.Errorf("%w: %s", ErrDeliveryPaused, state.Reason)
+	}
+	// The billing metadata goes before the Fin: the gateway asks for usage as soon as it sees the
+	// Fin, and the Builder only waits for a check whose metadata has already arrived (D5 round 2
+	// audit 7). A failure is traced and never holds the Fin.
+	if w.cfg.AttachBillingTokenMetadata {
+		if metaErr := w.deliverPreChainWorkerBillingMeta(ctx, event, output, tokenIDs); metaErr != nil {
+			w.cfg.Trace.Event("worker_billing_meta_deferred",
+				tasktrace.Str("task", event.TaskID), tasktrace.Str("error", metaErr.Error()))
+		}
 	}
 	// Frames and the Fin are pre-chain delivery to the dispatching Builder
 	// (W7-W11); only the receipt and the evidence wait for the record.
@@ -1191,14 +1213,36 @@ func (w *Worker) relayReceiptAndUpload(ctx context.Context, event chainclient.As
 	return nil
 }
 
+// extractCanonicalSegments splits the committed output into the three canonical segments with the
+// wire function the Builder runs on the streamed bytes (dispatch.ExtractCanonicalTextSegments): the
+// profile's declared parsers first, then the shared marker auto-detection. An uncovered template
+// returns the whole output as visible text, which the Builder classifies as rule-uncovered itself.
+func (w *Worker) extractCanonicalSegments(rawOutput []byte) *dispatch.CanonicalTextSegmentsV1 {
+	base := dispatch.ApplySegmentParserSpec(dispatch.BillingTemplateSpecV1{}, w.cfg.SegmentParserSpec)
+	seg, _, _ := dispatch.ExtractCanonicalTextSegments(rawOutput, base)
+	return &seg
+}
+
 // submitInferReceipt relays the signed receipt through the one Builder that
 // carries it to the chain, retrying once past the descriptor cache when that
 // Builder has rotated its certificate (ADR-0015).
 func (w *Worker) submitInferReceipt(ctx context.Context, ref ReceivingBuilderRef, receipt builderclient.SignedInferReceipt, relay BuilderEndpoint) error {
+	req := builderclient.SubmitInferReceiptRequest{Receipt: receipt}
+	if w.cfg.AttachBillingTokenMetadata && w.cfg.Persistence != nil {
+		if rawTokenIDs, err := w.cfg.Persistence.ReadArtifact(ctx, receipt.TaskID, "worker-token-ids-material"); err == nil && len(rawTokenIDs) > 0 {
+			if ids, decErr := modelservice.DecodeTokenIDsArtifact(rawTokenIDs); decErr == nil {
+				promptCount := uint64(len(ids.Input))
+				req.PromptTokens = &promptCount
+				req.GeneratedTokenIDs = ids.Generated
+			}
+		}
+		if rawOutput, err := w.cfg.Persistence.ReadArtifact(ctx, receipt.TaskID, "worker-output"); err == nil && len(rawOutput) > 0 {
+			req.Segments = w.extractCanonicalSegments(rawOutput)
+		}
+	}
 	submit := func(endpoint BuilderEndpoint) error {
 		return w.cfg.TaskData.SubmitInferReceipt(
-			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash), endpoint.Endpoint,
-			builderclient.SubmitInferReceiptRequest{Receipt: receipt})
+			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash), endpoint.Endpoint, req)
 	}
 	err := submit(relay)
 	if !errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
@@ -1209,6 +1253,95 @@ func (w *Worker) submitInferReceipt(ctx context.Context, ref ReceivingBuilderRef
 		return err
 	}
 	return submit(fresh)
+}
+
+func (w *Worker) deliverPreChainWorkerBillingMeta(ctx context.Context, event chainclient.AssignmentFinalized, output, tokenIDs []byte) error {
+	if !w.cfg.AttachBillingTokenMetadata || len(tokenIDs) == 0 || w.cfg.Persistence == nil || w.cfg.TaskDataAuth == nil {
+		return nil
+	}
+	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-billing-meta-sent"); err == nil && len(existing) > 0 {
+		return nil
+	}
+	deliverer, ok := w.cfg.TaskData.(builderclient.WorkerBillingMetaDeliverer)
+	if !ok {
+		return nil
+	}
+	ids, err := modelservice.DecodeTokenIDsArtifact(tokenIDs)
+	if err != nil {
+		return err
+	}
+	facts, err := w.taskFacts(ctx, event.TaskID)
+	if err != nil {
+		return err
+	}
+	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	if err != nil {
+		return err
+	}
+	genHash, err := nodewire.GeneratedTokenIDsHash(ids.Generated)
+	if err != nil {
+		return err
+	}
+	proof := dispatch.WorkerBillingMetadataProofV1{
+		ChainID:                   w.cfg.ChainID,
+		SessionID:                 canonicalHash32Hex(event.SessionID),
+		TaskID:                    canonicalHash32Hex(event.TaskID),
+		TaskHash:                  canonicalHash32Hex(facts.AcceptedTaskHash.Hex()),
+		DispatchTicketHash:        canonicalHash32Hex(w.cfg.DispatchTicketHash.String()),
+		WorkerOperatorAddress:     w.cfg.WorkerAddress,
+		ServiceAuthorizationNonce: nonce,
+		PromptTokens:              uint64(len(ids.Input)),
+		GeneratedTokenCount:       uint64(len(ids.Generated)),
+		GeneratedTokenIDsHash:     canonicalHash32Hex(genHash.String()),
+	}
+	digest, err := proof.SigningDigest()
+	if err != nil {
+		return err
+	}
+	sig, err := w.signDigest(ctx, codec.Hash(digest))
+	if err != nil {
+		return err
+	}
+	proof.ServiceSignature = hex.EncodeToString(sig)
+
+	segments := w.extractCanonicalSegments(output)
+	ref := receivingBuilderRef(event)
+	relay, err := w.receivingBuilder(ctx, ref)
+	if err != nil {
+		return err
+	}
+	send := func(endpoint BuilderEndpoint) error {
+		return deliverer.SubmitWorkerBillingMetadata(
+			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash),
+			endpoint.Endpoint,
+			proof,
+			ids.Generated,
+			segments,
+		)
+	}
+	if err := send(relay); err != nil {
+		if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
+			if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
+				err = send(fresh)
+			}
+		}
+		if err != nil {
+			if !builderclient.IsRetryable(err) {
+				_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+					TaskID: event.TaskID,
+					Kind:   "worker-billing-meta-sent",
+					Data:   []byte("fallback"),
+				})
+			}
+			return err
+		}
+	}
+	_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID,
+		Kind:   "worker-billing-meta-sent",
+		Data:   []byte("1"),
+	})
+	return nil
 }
 
 // finalizeOnBuilder stages and finalizes this task's evidence on one Task

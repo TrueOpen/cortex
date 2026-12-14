@@ -14,6 +14,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/modelmanifest"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store"
@@ -92,7 +93,10 @@ type TaskRunnerConfig struct {
 	InferDeadlineDeltaHeights, VerifyDeadlineDeltaHeight              uint64
 	// MaxOutputBytes bounds the verifier's output artifact fetch. Zero lets the
 	// verifier apply its own default; it never means unbounded.
-	MaxOutputBytes uint64
+	MaxOutputBytes             uint64
+	AttachBillingTokenMetadata bool
+	InlineOutputMaxBytes       uint64
+	SegmentParsers             SegmentParserReader
 	// AsyncFramePersistence toggles asynchronous batched output-frame disk
 	// persistence on the Worker (nil or *true: enabled; *false: synchronous
 	// per-frame persistence before sending).
@@ -164,6 +168,12 @@ type TaskRunnerConfig struct {
 }
 type KeeperProfileReader interface {
 	CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error)
+}
+
+// SegmentParserReader reads the hash-verified reasoning_parsing and tool_calling blocks
+// from a registered model profile's manifest for canonical 3-segment billing metadata.
+type SegmentParserReader interface {
+	SegmentParsers(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.ReasoningParsing, modelmanifest.ToolCalling, error)
 }
 
 type TaskRunnerDiagnostic struct {

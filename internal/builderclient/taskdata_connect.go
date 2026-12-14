@@ -3,13 +3,19 @@ package builderclient
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+
+	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/nodewire"
@@ -314,6 +320,9 @@ func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endp
 	}
 	stream := client.UploadTaskResultObject(ctx)
 	c.authorize(stream.RequestHeader())
+	if request.MeasuredAudioDurationMS > 0 {
+		stream.RequestHeader().Set(dispatch.BillingAudioDurationMSHeader, strconv.FormatUint(request.MeasuredAudioDurationMS, 10))
+	}
 	header := &nexusv1.UploadTaskResultObjectHeaderV1{ObjectRef: taskDataKeyToProto(request.Key), SizeBytes: request.SizeBytes, MediaType: request.MediaType, RequestAuth: taskDataRequestAuthToProto(request.Auth)}
 	if request.InferReceipt != nil {
 		header.InferReceipt = signedInferReceiptToProto(*request.InferReceipt)
@@ -496,12 +505,131 @@ func (c *ConnectTaskDataClient) SubmitInferReceipt(ctx context.Context, endpoint
 	}
 	req := connect.NewRequest(&nexusv1.SubmitInferReceiptRequest{Receipt: signedInferReceiptToProto(request.Receipt)})
 	c.authorize(req.Header())
+	if request.PromptTokens != nil {
+		req.Header().Set(dispatch.BillingPromptTokensHeader, strconv.FormatUint(*request.PromptTokens, 10))
+	}
+	if len(request.GeneratedTokenIDs) > 0 && len(request.GeneratedTokenIDs) <= dispatch.MaxInlineHeaderTokenIDs {
+		if encoded, encErr := dispatch.EncodeTokenIDsHeader(request.GeneratedTokenIDs); encErr == nil {
+			req.Header().Set(dispatch.BillingTokenIDsHeader, encoded)
+		}
+	}
+	if request.Segments != nil {
+		encodedSeg := base64.RawURLEncoding.EncodeToString(dispatch.EncodeCanonicalSegmentsV1(*request.Segments))
+		if len(encodedSeg) <= 16*1024 {
+			req.Header().Set(dispatch.BillingSegmentsHeader, encodedSeg)
+		}
+	}
 	response, err := client.SubmitInferReceipt(ctx, req)
 	if err != nil {
 		return classifyConnectError(nexusv1connect.IngressAPISubmitInferReceiptProcedure, err)
 	}
 	if response == nil || response.Msg == nil || !response.Msg.RelayAccepted || response.Msg.InferReceiptHash != ToIngressHash32(hex.EncodeToString(digest[:])) {
 		return fmt.Errorf("infer receipt relay acknowledgment has wrong material digest")
+	}
+	return nil
+}
+
+func canonicalIngressHash32(v string) string {
+	if norm, err := dispatch.CanonicalHexHash32(v); err == nil {
+		return norm
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(v))
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(trimmed, "0x")
+	return "0x" + trimmed
+}
+
+// SubmitWorkerBillingMetadata sends Worker-signed off-chain billing metadata (prompt_tokens,
+// generatedTokenIDs, optional 3-segment canonical text breakdown, and optional measured_audio_duration_ms)
+// to Nexus right after stream Fin or generation completion with zero chain-block wait.
+func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
+	ctx context.Context,
+	endpoint string,
+	proof dispatch.WorkerBillingMetadataProofV1,
+	generatedTokenIDs []uint32,
+	segments *dispatch.CanonicalTextSegmentsV1,
+) error {
+	baseURL, err := c.dialOrigin(endpoint)
+	if err != nil {
+		return err
+	}
+	hdr, err := dispatch.EncodeWorkerBillingMetaHeader(proof)
+	if err != nil {
+		return err
+	}
+	rawBody, err := dispatch.EncodeWorkerBillingMetaBody(generatedTokenIDs, segments)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimRight(baseURL, "/") + "/v1/billing/worker-meta/" +
+		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	c.authorize(req.Header)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set(dispatch.BillingWorkerMetaProofHeader, hdr)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return Retryable(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented {
+		return Retryable(fmt.Errorf("submit worker billing metadata answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("submit worker billing metadata refused HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// DeliverInlineMedia streams a small multimedia artifact (<= InlineOutputMaxBytes) and its
+// Worker-signed InlineMediaDeliveryProofV1 directly to the dispatching Builder immediately
+// upon generation completion with zero chain-block wait.
+func (c *ConnectTaskDataClient) DeliverInlineMedia(
+	ctx context.Context,
+	endpoint string,
+	proof dispatch.InlineMediaDeliveryProofV1,
+	data []byte,
+) error {
+	baseURL, err := c.dialOrigin(endpoint)
+	if err != nil {
+		return err
+	}
+	if uint64(len(data)) != proof.OutputSizeBytes {
+		return fmt.Errorf("inline media data size %d != proof output_size_bytes %d", len(data), proof.OutputSizeBytes)
+	}
+	hdr, err := dispatch.EncodeInlineMediaProofHeader(proof)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimRight(baseURL, "/") + "/v1/media/inline/" +
+		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = int64(len(data))
+	c.authorize(req.Header)
+	req.Header.Set("Content-Type", proof.MediaType)
+	req.Header.Set(dispatch.InlineMediaProofHeader, hdr)
+	req.Header.Set(dispatch.InlineMediaOutputHashHeader, canonicalIngressHash32(proof.OutputHash))
+	req.Header.Set(dispatch.InlineMediaOutputSizeHeader, strconv.FormatUint(proof.OutputSizeBytes, 10))
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return Retryable(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented {
+		return Retryable(fmt.Errorf("deliver inline media answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("deliver inline media refused HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

@@ -1052,7 +1052,16 @@ func (w *Worker) openOutputStreamTimed(ctx context.Context, event chainclient.As
 			}
 			stream, err := w.cfg.TaskData.OpenTaskOutputStream(
 				builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash), endpoint.Endpoint,
-				builderclient.OutputStreamRequest{TaskHash: taskHash.String(), SessionID: event.SessionID, TaskID: event.TaskID, Auth: auth, HeaderSignature: headerSignature, ReplayChunks: frames, DispatchTicketHash: w.cfg.DispatchTicketHash})
+				builderclient.OutputStreamRequest{
+					TaskHash:           taskHash.String(),
+					SessionID:          event.SessionID,
+					TaskID:             event.TaskID,
+					Auth:               auth,
+					HeaderSignature:    headerSignature,
+					ReplayChunks:       frames,
+					DispatchTicketHash: w.cfg.DispatchTicketHash,
+					SegmentParserSpec:  w.cfg.SegmentParserSpec,
+				})
 			if err != nil {
 				errs[i] = fmt.Errorf("open output stream to Task Builder %s: %w", endpoint.OperatorAddress, err)
 				return

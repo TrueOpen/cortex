@@ -90,6 +90,7 @@ func requireUsableKeeperClient(keeper KeeperClient) error {
 
 type Dependencies struct {
 	Model          modelservice.Client
+	Manifests      *modelmanifest.Fetcher
 	Builder        builderclient.Client
 	OutputPackages builderclient.OutputPackageStore
 	TaskData       builderclient.TaskDataClient
@@ -216,6 +217,7 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		if err != nil {
 			return Dependencies{}, fmt.Errorf("model_manifest: %w", err)
 		}
+		deps.Manifests = manifests
 		local.SetAnchorCommitTimeout(cfg.ModelManagement.AnchorCommitTimeout())
 		local.SetAnchorSeedRule(cfg.ModelManagement.AnchorSeedRule)
 		local.SetOutputDecodingSource(manifests)
