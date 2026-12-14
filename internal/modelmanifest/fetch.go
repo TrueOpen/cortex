@@ -26,6 +26,11 @@ type FetcherConfig struct {
 	// Mirrors are https base URLs of services that serve a manifest by its
 	// hash, at <mirror>/<manifest_hash hex>.
 	Mirrors []string
+	// HFHubCacheDirs are Hugging Face hub cache directories (the layout
+	// huggingface_hub writes and vLLM loads from) that TokenizerJSON reads a
+	// profile's pinned tokenizer.json from. Only bytes hashing to the
+	// manifest's digest are accepted.
+	HFHubCacheDirs []string
 }
 
 // Fetcher obtains a registered profile's manifest and returns it only after
@@ -56,6 +61,13 @@ func NewFetcher(cfg FetcherConfig, downloader *Downloader) (*Fetcher, error) {
 		mirrors[index] = strings.TrimSuffix(mirror, "/")
 	}
 	cfg.Mirrors = mirrors
+	var hubs []string
+	for _, hub := range cfg.HFHubCacheDirs {
+		if hub = strings.TrimSpace(hub); hub != "" {
+			hubs = append(hubs, filepath.Clean(hub))
+		}
+	}
+	cfg.HFHubCacheDirs = hubs
 	return &Fetcher{cfg: cfg, downloader: downloader}, nil
 }
 

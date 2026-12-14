@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // This file is the tokenizer source for issue #35: the committed output must
@@ -173,14 +175,17 @@ func (s *LocalService) DetokenizeCommitted(ctx context.Context, modelID, profile
 // two independent ways.
 //
 // The committed output is built from the generated tokens' own bytes (the chat
-// path concatenates logprobs.content[i].bytes; the completions path commits
+// path concatenates each id's bytes in the profile tokenizer's vocabulary when
+// it has one, else logprobs.content[i].bytes; the completions path commits
 // the engine's text only when checkRawTextCommittedOutput proved it can equal
 // that concatenation). The protocol defines it as decode(T minus one trailing
 // EOS) under the profile's tokenizer. Those two agree for a byte-level BPE
 // with cleanup off, and they are not guaranteed to agree in general. A Worker
 // whose two derivations disagree must not publish: the Verifier now runs this
 // same comparison (internal/verifier) and faults the Worker on a mismatch, so
-// refusing here is what keeps an honest Worker out of that fault.
+// refusing here is what keeps an honest Worker out of that fault. Both run
+// CommittedOutputMatchesDecode, which treats a generation cut inside a
+// character the same whether its tail was committed as U+FFFD or withheld.
 //
 // It costs one extra round trip per generation (plus one calibration round
 // trip per served model per process). That is the price of not committing
@@ -209,7 +214,7 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(decoded, canonical) {
+	if CommittedOutputMatchesDecode(decoded, canonical) {
 		return nil
 	}
 	// Both renderings are quoted. The difference is usually whitespace, and an
@@ -218,6 +223,24 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 	return fmt.Errorf("modelservice local: committed output does not decode from its token ids: "+
 		"per-token bytes gave %q (%d bytes), the tokenizer gave %q (%d bytes) over %d committed tokens",
 		canonical, len(canonical), decoded, len(decoded), len(committed))
+}
+
+// CommittedOutputMatchesDecode is the decode check both the Worker's
+// corroboration and the Verifier run: output is the decode of the committed
+// token ids when the two are byte-equal after folding ill-formed UTF-8
+// (CanonicalUTF8) and normalizing the truncation tail by the network's
+// canonical rule (dispatch.NormalizeCanonicalUTF8Tail: a trailing U+FFFD or
+// 1..3 dangling bytes of an incomplete character are the same as none).
+//
+// The tail rule is what lets a generation cut at max_output_tokens inside a
+// character pass whichever convention built it: the tokenizer decodes the
+// partial character as U+FFFD, and an engine that withholds it (vLLM's
+// per-token bytes give the partial token as "") commits nothing there. Any
+// other difference, including a different character at the end, still fails.
+func CommittedOutputMatchesDecode(decoded, output []byte) bool {
+	return bytes.Equal(
+		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(decoded)),
+		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(output)))
 }
 
 // SetDetokenizeCorroboration turns corroborateOutputDecodes on for every

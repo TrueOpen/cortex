@@ -150,6 +150,11 @@ model_manifest:
   ipfs_gateway: ""
   # https base URLs serving manifests at <mirror>/<manifest_hash hex>.
   mirrors: []
+  # Hugging Face hub cache the local vLLM downloaded its models into; the
+  # profile's pinned tokenizer.json is read from it (hash-checked) to build
+  # committed outputs. Empty: $HF_HUB_CACHE, else $HF_HOME/hub, else
+  # ~/.cache/huggingface/hub of the user cortexd runs as.
+  hf_hub_cache: ""
 signer:
   uri: http://127.0.0.1:9080
   readiness_proof_interval_ms: 30000

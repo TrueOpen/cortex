@@ -48,6 +48,13 @@ func TestCheckOutputDecodesFromTokens(t *testing.T) {
 		{"matching decode scores", &detokenizingModel{decoded: []byte("hello world")}, "hello world", ""},
 		{"tampered output faults", &detokenizingModel{decoded: []byte("hello world")}, "hello world!", "WORKER_EVIDENCE_FAULT"},
 		{"truncated tail folds to U+FFFD", &detokenizingModel{decoded: []byte("ok�")}, "ok\xE4\xB8", ""},
+		// A generation cut inside a character whose Worker withheld the
+		// partial character (vLLM's per-token bytes give it as "") is the same
+		// output under the network's truncation-tail rule.
+		{"withheld truncated tail scores", &detokenizingModel{decoded: []byte("SUMIFS�")}, "SUMIFS", ""},
+		{"vocabulary-built truncated tail scores", &detokenizingModel{decoded: []byte("SUMIFS �")}, "SUMIFS �", ""},
+		{"another last character faults", &detokenizingModel{decoded: []byte("SUMIFS �")}, "SUMIFS 函", "WORKER_EVIDENCE_FAULT"},
+		{"per-token rendering of a split character faults", &detokenizingModel{decoded: []byte("SUMIFS 函数")}, "SUMIFS�数", "WORKER_EVIDENCE_FAULT"},
 		{"no declared decoding skips", &detokenizingModel{err: fmt.Errorf("profile x: %w", modelservice.ErrNoOutputDecoding)}, "anything", ""},
 		{"decode failure is not a fault", &detokenizingModel{err: errors.New("engine down")}, "hello world", "engine down"},
 		{"undetokenizing model service skips", &plainModel{}, "anything", ""},
