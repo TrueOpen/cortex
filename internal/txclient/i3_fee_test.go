@@ -50,7 +50,7 @@ func TestI3ChainPriceZeroPaysNothing(t *testing.T) {
 		if last.Fee.Amount != 0 || obs.Fee.Amount != 0 {
 			t.Fatalf("%s: fee %d (observed %d), want 0", kind, last.Fee.Amount, obs.Fee.Amount)
 		}
-		if want := (150_000+unsimulatedGasReserve(kind))*13/10 + 20_000; last.GasLimit != want {
+		if want := (150_000+unsimulatedGasReserve(kind, validPayload(t, kind)))*13/10 + 20_000; last.GasLimit != want {
 			t.Fatalf("%s: gas %d, want the simulated %d", kind, last.GasLimit, want)
 		}
 	}
@@ -64,7 +64,7 @@ func TestI3FeeIsGasTimesTheChainPrice(t *testing.T) {
 	if last.Fee.Amount != want || obs.Fee.Amount != want {
 		t.Fatalf("fee %d (observed %d) for %d gas, want gas × 0.0025 = %d", last.Fee.Amount, obs.Fee.Amount, last.GasLimit, want)
 	}
-	if last.GasLimit != (169_460+1_200_000)*13/10+20_000 {
+	if last.GasLimit != (169_460+200_000)*13/10+20_000 {
 		t.Fatalf("gas %d is not the simulated gas with margin and reserve", last.GasLimit)
 	}
 }

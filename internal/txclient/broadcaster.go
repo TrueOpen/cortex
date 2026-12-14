@@ -2,6 +2,7 @@ package txclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -59,31 +60,54 @@ const (
 // block executes last starts the reveal or closes the round (D9 measurement, three Verifiers:
 // commit 141,840 -> 201,832, result 169,460 -> 291,124; a panel reveal that completes the panel
 // also settles it, PC: 251,394 against a 250,000 limit). The reserves are about 1.6 times the
-// measured extra cost. I3: a V1 panel reveal (MsgSubmitVerifyResult, panel schema) that
-// completes its panel concludes the audit and pays the seats: a reveal that does not close uses
-// about 100,000-125,000, one that closes up to 1,359,629 and a closing reference verdict up to
-// 1,195,991 (I3 reruns, three independent and three reference Verifiers). Once tx.gas_limit no
-// longer floored simulated transactions, the 200,000 reserve ran 9 closing reveals out of gas,
-// and a 500,000 one still 4. The reserve below signs a reveal at about 1,700,000 gas, 25% above
-// the largest closing measured.
-func unsimulatedGasReserve(kind Kind) uint64 {
+// measured extra cost.
+//
+// A V1 panel reveal (MsgSubmitVerifyResult with a schema_version 4 receipt) and a reference
+// verdict are sized apart (I4 item 4). I3 found the reveal that completes a V1 panel paying for the
+// whole conclusion (up to 1,359,629 gas against about 100,000-125,000 for one that does not
+// close) and raised every result's reserve to 1,200,000 (signed at about 1,700,000 gas). The chain
+// now runs that conclusion under an infinite gas meter (node 3b72435), so a closing reveal costs
+// what any reveal costs; the reserves below are the largest gas a V1 reveal / verdict used beyond
+// its simulation in the I4 runs, plus about 30%.
+func unsimulatedGasReserve(kind Kind, payload []byte) uint64 {
 	switch k := string(kind); {
 	case kind == MsgSubmitVerifyResult:
-		return v1PanelCloseGasReserve
+		if isV1PanelResult(payload) {
+			return v1PanelResultGasReserve
+		}
+		return 200_000
+	case kind == MsgSubmitReferenceVerdict:
+		return v1ReferenceVerdictGasReserve
 	case kind == MsgSubmitVerifyCommit:
 		return 100_000
-	case strings.Contains(k, "Verdict"):
-		return v1PanelCloseGasReserve
-	case strings.Contains(k, "Reveal"):
+	case strings.Contains(k, "Reveal"), strings.Contains(k, "Verdict"):
 		return 200_000
 	default:
 		return 0
 	}
 }
 
-// v1PanelCloseGasReserve is the reserve of a Verifier result or reference verdict for the V1 panel
-// close its simulation cannot see (see unsimulatedGasReserve).
-const v1PanelCloseGasReserve = 1_200_000
+// The reserves of a V1 panel reveal and a reference verdict (see unsimulatedGasReserve). I4
+// measured on the integration stack after the chain fix (0.005 uusdc/gas, three independent and
+// three reference Verifiers, 84 orders, 138 V1 reveals of which 34 closed a panel, 3 reference
+// verdicts): a reveal used 109,515-123,108 gas whether or not it closed its panel, at most 4,903
+// beyond its simulation; a verdict 65,371-65,374, at most 4,783 beyond. The reserve is the larger,
+// plus about 30%: a V1 reveal is now signed at about 170,000-190,000 gas instead of 1,700,000.
+const (
+	v1PanelResultGasReserve      = 6_500
+	v1ReferenceVerdictGasReserve = 6_500
+)
+
+// isV1PanelResult reports whether a MsgSubmitVerifyResult payload carries a V1 panel receipt
+// (schema_version 4); a schema 3 receipt (an anchor panel or a legacy round) keeps the D9 reserve.
+func isV1PanelResult(payload []byte) bool {
+	var msg struct {
+		Receipt struct {
+			SchemaVersion ProtoUint32 `json:"schema_version"`
+		} `json:"receipt"`
+	}
+	return json.Unmarshal(payload, &msg) == nil && msg.Receipt.SchemaVersion == ResultReceiptSchemaVersionV1Panel
+}
 
 type Account struct {
 	Address       string
@@ -327,7 +351,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		signed, err := b.cfg.Signer.Sign(ctx, signReq)
 		if err == nil && !gasSized {
 			gasSized = true
-			if sized := b.sizeGas(ctx, req.Kind, signed, gasLimit); sized != gasLimit {
+			if sized := b.sizeGas(ctx, req.Kind, req.Payload, signed, gasLimit); sized != gasLimit {
 				gasLimit, signReq.GasLimit = sized, sized
 				// The fee follows the gas (gas × price), within the fee cap.
 				if paid, err = b.feeFor(fee, gasLimit, feeFloor, price); err != nil {
@@ -488,7 +512,7 @@ func (b *Broadcaster) raiseFee(capFee, paid Coin, log string, floor *uint64) boo
 // state the limit was not chosen for does the same to any kind. current (tx.gas_limit) is
 // returned only when the RPC cannot simulate or the simulation fails: a simulated transaction is
 // signed with its simulated gas even below tx.gas_limit, since its fee is that gas × the price.
-func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, signed []byte, current uint64) uint64 {
+func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, payload, signed []byte, current uint64) uint64 {
 	sim, ok := b.cfg.RPC.(GasSimulator)
 	if !ok {
 		return current
@@ -499,7 +523,7 @@ func (b *Broadcaster) sizeGas(ctx context.Context, kind Kind, signed []byte, cur
 	if err != nil || used == 0 {
 		return current
 	}
-	need := (used+unsimulatedGasReserve(kind))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
+	need := (used+unsimulatedGasReserve(kind, payload))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
 	return min(need, uint64(maxSimulatedGas))
 }
 
