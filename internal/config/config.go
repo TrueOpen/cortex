@@ -1931,8 +1931,10 @@ func (c *Config) Validate() error {
 		// more_checkers entry would be ignored without a word.
 		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its program and registry_file")
 	}
-	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
-		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")
+	if !c.Verifier.Audit.Enabled && !c.V1Verify.Enabled && c.Verifier.Audit.Checker.Enabled() {
+		// The V1 Verifier path judges step-sampled tasks with the same
+		// checker (package C round 6), without the pre-V1 panel duty.
+		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled or v1_verify.enabled: the step checker is only read when this node takes panel rounds")
 	}
 	if err := c.Diffusion.Validate(); err != nil {
 		problems = append(problems, err.Error())

@@ -647,6 +647,9 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	if lock.GetPhase() != taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_LOCKED {
 		return nil
 	}
+	if height < rec.LocalRetryHeight {
+		return nil // this node's own failure a few blocks ago: wait (LocalRetryBlocks)
+	}
 	facts, err := e.chain.Facts(ctx, id)
 	if err != nil {
 		return fmt.Errorf("chain facts: %w", err)
@@ -669,7 +672,7 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 			return ctx.Err()
 		}
 		if errors.Is(err, ErrLocalFault) {
-			e.count(func(s *Stats) { s.LocalFaults++ })
+			e.localFault(ctx, rec, height)
 			e.log.Error("ALARM: this node could not ask for the V1 material (its own fault, not reported)", "task", rec.TaskID, "error", err)
 			return err
 		}
@@ -693,7 +696,7 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		case errors.As(err, &key):
 			return e.fetchFailed(ctx, rec, id, height, deadline, stage, FailureUnavailable, err)
 		}
-		e.count(func(s *Stats) { s.LocalFaults++ })
+		e.localFault(ctx, rec, height)
 		e.log.Error("ALARM: this node could not check a fully downloaded material (its own fault; not reported)", "task", rec.TaskID, "error", err)
 		return err
 	}
@@ -710,7 +713,7 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		}
 		// Every recompute slot stayed busy until the deadline less the
 		// margin: this node's own capacity, never reported.
-		e.count(func(s *Stats) { s.LocalFaults++ })
+		e.localFault(ctx, rec, height)
 		e.log.Error("ALARM: no recompute slot before the seat's deadline (this node's capacity; not reported)", "task", rec.TaskID, "deadline", deadline)
 		return fmt.Errorf("%w: no recompute slot before the deadline", ErrLocalFault)
 	}
@@ -732,7 +735,7 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		if errors.Is(err, ErrWorkerEvidenceInvalid) {
 			return e.fetchFailed(ctx, rec, id, height, deadline, stage, FailureEvidence, err)
 		}
-		e.count(func(s *Stats) { s.LocalFaults++ })
+		e.localFault(ctx, rec, height)
 		e.log.Error("ALARM: this node could not recompute a checked material (not reported: the failure is this node's)", "task", rec.TaskID, "error", err)
 		return err
 	}
@@ -761,6 +764,21 @@ func attemptLimit(height, deadline, margin uint64) uint64 {
 }
 
 const minAttemptBlocks = 3
+
+// LocalRetryBlocks spaces the tries of a task after this node's own failure
+// (a recompute or check it could not make): each try downloads the material
+// again, so it is not repeated on every poll.
+const LocalRetryBlocks = 3
+
+// localFault counts a failure of this node itself and defers the task's next
+// try by LocalRetryBlocks.
+func (e *Engine) localFault(ctx context.Context, rec *Record, height uint64) {
+	e.count(func(s *Stats) { s.LocalFaults++ })
+	rec.LocalRetryHeight = height + LocalRetryBlocks
+	if err := e.save(ctx, rec, height); err != nil {
+		e.log.Error("store the retry height after a local failure", "task", rec.TaskID, "error", err)
+	}
+}
 
 // untilHeight is ctx ended once the chain reaches limit (polled every
 // PollEvery); limit 0 is ctx itself.

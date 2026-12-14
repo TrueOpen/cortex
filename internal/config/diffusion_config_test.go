@@ -246,3 +246,20 @@ func TestDiffusionGenerateTimeoutKeys(t *testing.T) {
 		t.Fatalf("a negative work factor: %v", err)
 	}
 }
+
+// Package C round 6: the V1 Verifier path judges step-sampled tasks with
+// verifier.audit.checker, without the pre-V1 panel duty; neither on refuses
+// the checker as before.
+func TestCheckerIsReadByTheV1VerifierPath(t *testing.T) {
+	checker := CheckerConfig{Program: "ivc", RegistryDir: "/r", WorkDir: "/w",
+		RegistryFile: "/r/registry.json", RegistrySHA256: strings.Repeat("ab", 32)}
+	cfg := validRealConfig()
+	cfg.Verifier.Audit.Checker = checker
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "step checker is only read") {
+		t.Fatalf("a checker with no duty that reads it: %v", err)
+	}
+	cfg.V1Verify.Enabled = true
+	if err := cfg.Validate(); err != nil && strings.Contains(err.Error(), "step checker is only read") {
+		t.Fatalf("a V1 Verifier reads the checker: %v", err)
+	}
+}

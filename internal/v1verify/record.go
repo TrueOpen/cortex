@@ -163,6 +163,9 @@ type Record struct {
 	Refusals    map[string]int    `json:"refusals,omitempty"`
 	NextTx      map[string]uint64 `json:"next_tx,omitempty"`
 	LastRefusal string            `json:"last_refusal,omitempty"`
+	// LocalRetryHeight: after this node's own failure the task is not tried
+	// again before this height (not persisted across materials).
+	LocalRetryHeight uint64 `json:"local_retry_height,omitempty"`
 	// CommitBlocked: the chain already holds a commit for this seat that
 	// this node cannot open; no commit is sent on this material.
 	CommitBlocked bool `json:"commit_blocked,omitempty"`
