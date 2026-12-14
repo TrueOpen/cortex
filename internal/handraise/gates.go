@@ -260,6 +260,18 @@ func cloneNodeCapabilities(in LocalNodeCapabilities) LocalNodeCapabilities {
 	return out
 }
 
+// AddAdmissionBrake adds a backpressure source built after the gate (the V1
+// audit material key directory). While it reports active, CanHandraiseOrAccept
+// refuses with ErrAdmissionBrakeEngaged like the built-in brakes.
+func (g *NodeCapabilityGate) AddAdmissionBrake(b AdmissionBrakeSource) {
+	if g == nil || b == nil {
+		return
+	}
+	g.mu.Lock()
+	g.brakes = append(g.brakes, b)
+	g.mu.Unlock()
+}
+
 // Capabilities returns a deep copy of the gate's configured LocalNodeCapabilities.
 func (g *NodeCapabilityGate) Capabilities() LocalNodeCapabilities {
 	if g == nil {

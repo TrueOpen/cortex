@@ -76,6 +76,9 @@ type StandingHandraiseConfig struct {
 	Diffusion      *DiffusionWorker
 	CapabilityGate *handraise.NodeCapabilityGate
 	ProfileSpecs   map[string]handraise.ProfileSpec
+	// AuditMaterial is the V1 audit material plane switch: on, a Profile
+	// whose audit material this node cannot build is left out (C4 N3).
+	AuditMaterial bool
 }
 
 // StandingHandraiser keeps one current StandingHandraiseV1 per Builder and
@@ -177,7 +180,7 @@ func NewStandingHandraiser(ctx context.Context, cfg StandingHandraiseConfig) (*S
 		return nil, err
 	}
 	gates.anchor, gates.admission, gates.diffusion = cfg.Anchor, cfg.AnchorAdmission, cfg.Diffusion
-	gates.capGate, gates.profileSpecs = cfg.CapabilityGate, cfg.ProfileSpecs
+	gates.capGate, gates.profileSpecs, gates.auditMaterial = cfg.CapabilityGate, cfg.ProfileSpecs, cfg.AuditMaterial
 	h := &StandingHandraiser{
 		cfg: cfg, gates: gates, db: handraiseStore{st: cfg.Store},
 		builders: slices.Sorted(maps.Keys(cfg.Builders)), wake: make(chan struct{}, 1),

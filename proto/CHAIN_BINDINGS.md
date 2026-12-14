@@ -438,3 +438,59 @@ This migration does not introduce that workflow.
 Deploy with compatible Node and Nexus builds together. Drain outstanding work
 before replacing the previous protocol: V2 orders, receipts and evidence cannot
 be resumed as V3 material by changing their version labels.
+
+## C4 candidate overlay (development state, not mergeable as is)
+
+The V1 audit material plane (C4) needs messages that no wire release carries
+yet: `task.v1.SignedMaterialReceiptV1`, `MsgSubmitSignedMaterialReceipt`, the
+read-only `task.v1.Query/V1AuditMaterial` and `V1DrawHeightSeed` with
+`MaterialLockState`, `DrawHeightSeedState` and their enums (C1/C2/C4), the
+Worker-to-Builder `nexus.v1.AuditMaterialService` and the Builder-to-Worker
+`cortex.v1.AuditKeyService`. They come from the unreleased candidate
+descriptor `proto/testdata/wire-c4-candidate.binpb` (SHA-256
+`f0a4c8c965a8c0eafe8f1a029d75b66229c89d1a3b2b1db7c7c8be6f5e22431d`,
+`buf build` v1.71.0 of TrueOpen/wire `feat/v1-C4-materials` at `b9a10d1`:
+the C4 contract `00e0a6b` merged with the D3 integration wire `fd1972f`
+(`35c05e5`), plus the additive C4 `VerificationParamsV1` fields 106/107
+(`c2a4e2b`) and the audit round 1 changes (`b9a10d1`:
+`AuditUploadConfirmRequestV1.key_service_endpoint = 10` and
+`key_service_tls_cert_sha256 = 11`, `ModelAuditConfigState.v1_audit_material_supported = 12`,
+`DISPATCH_REJECT_CODE_V1_MODEL_V1_AUDIT_UNSUPPORTED = 46`). Of the six generated
+files only `nexus/v1/audit_material.pb.go` changed with `b9a10d1`; the two
+released-file additions of `b9a10d1` (hub `ModelAuditConfigState`, task
+`DispatchRejectCodeV1`) are not reached by the six files and are not
+regenerated: Cortex reads neither.
+`go.mod` points `replace github.com/TrueOpen/wire` at the sibling
+`../v1-C4-wire` checkout for the same reason (`wire/auditmaterial`).
+
+`go run ./scripts/wiregen -c4-candidate -out <empty dir>` regenerates exactly
+six files and nothing else:
+
+- `task/v1/msg_verification.pb.go` (the only released file among them: the
+  candidate adds messages, keeps every released message, enum and import),
+- `task/v1/v1_audit.pb.go`, `task/v1/v1_consequence.pb.go`,
+  `task/v1/query_v1_material.pb.go`,
+- `nexus/v1/audit_material.pb.go` + `nexusv1connect/audit_material.connect.go`,
+- `cortex/v1/audit_key.pb.go` + `cortexv1connect/audit_key.connect.go`.
+
+Generated with protoc-gen-go v1.36.11 and protoc-gen-connect-go v1.18.1 through
+buf (no protoc), so their header reads `protoc (unknown)`. Every other binding
+is unchanged and still from v0.6.3.
+
+Guards (`internal/devex/chain_bindings_test.go`):
+`TestChainBindingsMatchReleasedDescriptor` skips these six files;
+`TestC4CandidateBindingsMatchCandidateDescriptor` requires them to equal the
+candidate descriptor and requires every type they reach outside themselves to
+be defined identically in the release and in the candidate (so the released
+bindings they resolve to encode what the candidate encodes), except the enum
+values listed in `c4AdditiveEnumValues` (today `DispatchRejectCodeV1` 46,
+reached through `msg_verification.proto`): an added value of an open proto3
+enum encodes as its number in the released binding too;
+`TestC4CandidateKeepsReleasedMsgVerification` requires the candidate
+`msg_verification.proto` to keep every released message and enum unchanged.
+
+**Undo at release:** tag the wire release that carries C1/C2/C4, pin it in
+`go.mod` and delete the `replace` line, put its descriptor in `proto/testdata`,
+regenerate all bindings from it with plain `wiregen`, then delete
+`wire-c4-candidate.binpb`, the `-c4-candidate` mode and `C4CandidateFiles` of
+`scripts/wiregen`, and the two `TestC4Candidate*` tests with their helpers.

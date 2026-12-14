@@ -129,6 +129,10 @@ type Runtime struct {
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
 
+	// auditMaterialRoom is the late-bound V1 audit material room (C4 N5),
+	// shared by the dispatch plane, the diffusion worker and the plane.
+	auditMaterialRoom AuditMaterialRoom
+
 	// panelCapacity counts the audit capability's open panel duties, shared
 	// by the panel hand-raiser, the audit duty Runner and /metrics.
 	panelCapacityOnce sync.Once
@@ -152,6 +156,10 @@ type Runtime struct {
 	openingPanelTarget  openingda.PanelPushTarget
 	openingProverTarget openingda.ProverPushTarget
 	segmentVRFObserver  *segmentVRFObserverSlot
+	// auditMaterialObserver hands the V1 audit sampling and material events
+	// to the audit material plane (C4) once it is built; empty, they are
+	// ignored.
+	auditMaterialObserver *auditMaterialObserverSlot
 }
 
 // ObserveChainProgress records what the last Keeper poll saw. The poller calls
@@ -446,6 +454,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	var reconciler *Reconciler
 	verifyRoundObserver := &verifyRoundObserverSlot{}
 	segmentVRFObserver := &segmentVRFObserverSlot{}
+	auditMaterialObserver := &auditMaterialObserverSlot{}
 	if cfg.UsesRealDependencies() && deps.Keeper != nil {
 		taskReader, _ := deps.Keeper.(KeeperTaskReader)
 		modelReader, _ := deps.Keeper.(KeeperModelRegistryReader)
@@ -454,6 +463,9 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			ModelReader:        modelReader,
 			OnVerifyRoundEvent: verifyRoundObserver.observe,
 			OnSegmentVRFEvent:  segmentVRFObserver.observe,
+			// V1 audit sampling and material events (C4); a no-op until the
+			// audit material plane registers (audit_material.enabled).
+			OnAuditMaterialEvent: auditMaterialObserver.observe,
 			// Quarantined events are skipped so the cursor can advance past
 			// permanent chain history the node cannot parse. Skipping silently
 			// would hide a contract mismatch, so log every one.
@@ -640,6 +652,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	runtime := &Runtime{
 		verifyRoundObserver:         verifyRoundObserver,
 		segmentVRFObserver:          segmentVRFObserver,
+		auditMaterialObserver:       auditMaterialObserver,
 		Store:                       db,
 		Dependencies:                deps,
 		KeeperEvents:                keeperEvents,

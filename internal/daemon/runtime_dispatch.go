@@ -71,6 +71,15 @@ func (l runtimeHandraiseLocal) FreeSlots(context.Context) (uint32, bool) {
 }
 func (r *Runtime) HandraiseLocal() HandraiseLocal { return runtimeHandraiseLocal{rt: r} }
 
+// AuditMaterialRoom is the room the V1 audit material plane holds for
+// accepted orders; it holds nothing until the plane binds its key directory.
+func (r *Runtime) AuditMaterialRoom() *AuditMaterialRoom {
+	if r == nil {
+		return nil
+	}
+	return &r.auditMaterialRoom
+}
+
 // AnchorAdmission is the node's one ADR-0040 admission gate, shared by the
 // dispatch plane and /metrics; nil when dispatch.anchor_admission.file is
 // unset.

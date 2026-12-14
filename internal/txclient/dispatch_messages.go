@@ -21,12 +21,16 @@ const (
 	MsgClaimDispatchCompensation       Kind = "/task.v1.MsgClaimDispatchCompensation"
 	MsgChallengeDispatchOmission       Kind = "/task.v1.MsgChallengeDispatchOmission"
 	MsgReportDispatchRosterUnavailable Kind = "/task.v1.MsgReportDispatchRosterUnavailable"
+	// MsgSubmitSignedMaterialReceipt is the Worker's V1 material self-rescue
+	// (C4): it carries the Task Builder's signed receipt unchanged.
+	MsgSubmitSignedMaterialReceipt Kind = "/task.v1.MsgSubmitSignedMaterialReceipt"
 )
 
 var dispatchKinds = map[Kind]func() proto.Message{
 	MsgClaimDispatchCompensation:       func() proto.Message { return &taskv1.MsgClaimDispatchCompensation{} },
 	MsgChallengeDispatchOmission:       func() proto.Message { return &taskv1.MsgChallengeDispatchOmission{} },
 	MsgReportDispatchRosterUnavailable: func() proto.Message { return &taskv1.MsgReportDispatchRosterUnavailable{} },
+	MsgSubmitSignedMaterialReceipt:     func() proto.Message { return &taskv1.MsgSubmitSignedMaterialReceipt{} },
 }
 
 func isDispatchKind(k Kind) bool { _, ok := dispatchKinds[k]; return ok }
@@ -80,6 +84,13 @@ func validateDispatchMessage(kind Kind, msg proto.Message) error {
 	case *taskv1.MsgReportDispatchRosterUnavailable:
 		if len(m.GetTaskId()) != 32 || m.GetReporterAddress() == "" {
 			return fmt.Errorf("roster report needs task_id and reporter_address")
+		}
+		return nil
+	case *taskv1.MsgSubmitSignedMaterialReceipt:
+		r := m.GetReceipt()
+		if m.GetSubmitterAddress() == "" || r == nil || len(r.GetTaskId()) != 32 || len(r.GetMaterialBundleHash()) != 32 ||
+			len(r.GetAuditKeyFingerprint()) != 32 || len(r.GetBuilderServiceSignature()) != 64 || r.GetBuilderOperatorAddress() == "" {
+			return fmt.Errorf("material self-rescue needs submitter_address and a complete signed receipt")
 		}
 		return nil
 	}

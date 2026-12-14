@@ -404,6 +404,16 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if auditRunner != nil {
 		runners = append(runners, auditRunner.Run)
 	}
+	auditMaterial, err := newAuditMaterialPlane(cfg, runtime, diffusion)
+	if err != nil {
+		cleanupRuntime()
+		stopRuntime()
+		close(runtimeDone)
+		_ = adminServer.Close()
+		_ = server.Shutdown(context.Background())
+		return err
+	}
+	runners = append(runners, auditMaterialRunners(auditMaterial)...)
 	runners = append(runners, diffusionRunners(cfg, diffusion)...)
 	if len(runners) > 0 {
 		go func() {

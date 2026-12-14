@@ -54,6 +54,7 @@ const (
 	// be opened for is known to this node.
 	classAnchorSequenceLimitUnknown = "anchor_sequence_limit_unknown"
 	classNoFreeSlot                 = "no_free_slot"
+	classMaterialRoom               = "audit_material_room"
 	// classBondBelowOrderMultiple: this node's bond is below
 	// worker_bond_order_value_multiple times the order's value; the chain
 	// would refuse the record, and it confirms a LIABILITY_EXHAUSTED reject.
@@ -362,6 +363,11 @@ func (d *Dispatcher) checkProfile(ctx context.Context, modelHex string, version 
 	}
 	if err := diffusionCapabilityProblem(d.cfg.Diffusion, scope.Profile); err != nil {
 		return refuse(reasonProfile, classProfileUnavailable, "%v", err), nil
+	}
+	if d.cfg.AuditMaterial {
+		if err := auditMaterialPackagingProblem(d.cfg.Diffusion, scope.Profile); err != nil {
+			return refuse(reasonProfile, classProfileUnavailable, "%v", err), nil
+		}
 	}
 	// The Profile itself is fine; the node cannot take on its audit
 	// obligation at this moment. The standing handraise already advertises
