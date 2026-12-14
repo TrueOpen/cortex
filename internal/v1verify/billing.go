@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/TrueOpen/wire/dispatch"
 
@@ -28,10 +29,13 @@ import (
 //     recomputes the attested billing digest the chain's SUSPECTED_MISMATCH
 //     names.
 //
-// Only the first three are the material contradicting itself (MISMATCH, a
-// hard reject once agreed). A disagreement found by the fourth is sent to the
-// reference group (DIGEST_CLUE_REFER_ARB): the delivered text is not bound by
-// the receipt, so it never convicts on its own.
+// Only the count checks are the material contradicting itself (MISMATCH, a
+// hard reject once agreed). A rendering of input.bin that differs from the
+// Worker's input ids, and a disagreement found by the fourth check, are sent
+// to the reference group (DIGEST_CLUE_REFER_ARB): the rendering depends on the
+// chat template and engine, which are not yet proven deterministic (a template
+// that reads the clock renders differently by date: round 2, N4), and the
+// delivered text is not bound by the receipt, so neither convicts on its own.
 type TextBilling struct {
 	Tokenizer modelservice.OrderInputTokenizer
 	// Spec is the billing template spec of a model profile (the files the
@@ -61,6 +65,9 @@ type TextBillingResult struct {
 	// SelfConsistent is false when the material itself proves the billing
 	// inflated (MISMATCH).
 	SelfConsistent bool
+	// InputDisagrees: this node's rendering of input.bin is not the Worker's
+	// input ids (sent to the reference group, never a mismatch).
+	InputDisagrees bool
 	// ContentDisagrees: the fourth check found the generated ids disagree
 	// with the delivered text; RecomputedDigest is its attested digest.
 	ContentDisagrees bool
@@ -98,8 +105,9 @@ func (b TextBilling) Check(ctx context.Context, in TextBillingInput) (TextBillin
 		}
 		diff := absDiff(uint64(len(verIDs)), uint64(len(in.InputIDs)))
 		if !bytes.Equal(mine, theirs) || diff > dispatch.V1InputTokenExactTolerance {
-			return TextBillingResult{Reason: fmt.Sprintf("the Worker's %d input token ids are not input.bin (%d ids, same text: %v)",
-				len(in.InputIDs), len(verIDs), bytes.Equal(mine, theirs))}, nil
+			ok.InputDisagrees = true
+			ok.Reason = fmt.Sprintf("the Worker's %d input token ids are not this node's rendering of input.bin (%d ids, same text: %v)",
+				len(in.InputIDs), len(verIDs), bytes.Equal(mine, theirs))
 		}
 	}
 	billed := uint64(len(in.InputIDs))
@@ -113,7 +121,14 @@ func (b TextBilling) Check(ctx context.Context, in TextBillingInput) (TextBillin
 		}
 	}
 	if !dispatch.InputTokensWithinV1AuditTolerance(billed, uint64(len(verIDs))) {
-		return TextBillingResult{Reason: fmt.Sprintf("%d input tokens billed, input.bin has %d", billed, len(verIDs))}, nil
+		why := fmt.Sprintf("%d input tokens billed, this node's rendering of input.bin has %d", billed, len(verIDs))
+		if ok.InputDisagrees {
+			// The count rests on a rendering that already differs from the
+			// Worker's: the reference group decides.
+			ok.Reason += "; " + why
+		} else {
+			return TextBillingResult{Reason: why}, nil
+		}
 	}
 	if b.Spec == nil {
 		return ok, nil
@@ -136,7 +151,8 @@ func (b TextBilling) Check(ctx context.Context, in TextBillingInput) (TextBillin
 		return TextBillingResult{}, fmt.Errorf("text billing rule: %w", err)
 	}
 	if res.AnomalyClass == dispatch.BillingAnomalySuspectedMismatch {
-		ok.ContentDisagrees, ok.RecomputedDigest, ok.Reason = true, bytes.Clone(res.AttestedBillingDigest[:]), res.Reason
+		ok.ContentDisagrees, ok.RecomputedDigest = true, bytes.Clone(res.AttestedBillingDigest[:])
+		ok.Reason = strings.TrimPrefix(ok.Reason+"; "+res.Reason, "; ")
 	}
 	return ok, nil
 }
@@ -147,6 +163,9 @@ func (b TextBilling) Check(ctx context.Context, in TextBillingInput) (TextBillin
 func (res TextBillingResult) Verdict(f Facts) (uint32, error) {
 	if !res.SelfConsistent {
 		return dispatch.BillingCheckVerdictMismatch, nil
+	}
+	if res.InputDisagrees {
+		return dispatch.BillingCheckVerdictDigestClueReferArb, nil
 	}
 	class, onChain := uint32(0), []byte(nil)
 	if b := f.Billing; b != nil {

@@ -177,6 +177,8 @@ type fakeTx struct {
 	onCommit  func()
 	saltSeen  bool
 	rejectAll string
+	// refuseCommits / refuseReveals: the next that many are refused.
+	refuseCommits, refuseReveals int
 }
 
 func (t *fakeTx) SubmitCommit(_ context.Context, c nodewire.VerifyCommitV1, _ uint64) (TxOutcome, error) {
@@ -196,6 +198,10 @@ func (t *fakeTx) SubmitCommit(_ context.Context, c nodewire.VerifyCommitV1, _ ui
 		return TxOutcome{}, err
 	}
 	t.commits = append(t.commits, c)
+	if t.refuseCommits > 0 {
+		t.refuseCommits--
+		return TxOutcome{Reason: "account sequence mismatch"}, nil
+	}
 	if t.onChain != nil && !bytes.Equal(t.onChain, c.CommitHash) {
 		return TxOutcome{Reason: "conflicting verify commit replay"}, nil
 	}
@@ -206,6 +212,10 @@ func (t *fakeTx) SubmitResult(_ context.Context, r nodewire.ResultReceiptV3, _ u
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.results = append(t.results, r)
+	if t.refuseReveals > 0 {
+		t.refuseReveals--
+		return TxOutcome{Reason: "insufficient fees"}, nil
+	}
 	return TxOutcome{Accepted: true}, nil
 }
 func (t *fakeTx) SubmitReport(_ context.Context, _ [32]byte, reason uint32, _ uint64) (TxOutcome, error) {

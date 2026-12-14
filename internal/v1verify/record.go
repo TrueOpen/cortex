@@ -140,14 +140,29 @@ type Record struct {
 	PrevSample     *Sample `json:"prev_sample,omitempty"`
 	PrevSalt       string  `json:"prev_salt,omitempty"`
 	PrevCommitHash string  `json:"prev_commit_hash,omitempty"`
-	// TxRefusals / NextTxHeight: the chain refused this node's transaction
-	// for the current material; the next try waits (doubling, in blocks), and
-	// after MaxTxRefusals the refusal is taken as permanent (TxGivenUp).
-	TxRefusals   int    `json:"tx_refusals,omitempty"`
-	NextTxHeight uint64 `json:"next_tx_height,omitempty"`
-	TxGivenUp    bool   `json:"tx_given_up,omitempty"`
-	LastRefusal  string `json:"last_refusal,omitempty"`
+	// Refusals / NextTx: per transaction kind (TxCommit, TxReveal, TxReport,
+	// TxReference), how often the chain refused this node's transaction on
+	// the current material, and the height before which it is not re-sent
+	// (a doubling wait capped at MaxTxBackoffBlocks). A success clears its
+	// kind; nothing is given up before the chain's deadline (round 2, N1).
+	Refusals    map[string]int    `json:"refusals,omitempty"`
+	NextTx      map[string]uint64 `json:"next_tx,omitempty"`
+	LastRefusal string            `json:"last_refusal,omitempty"`
+	// CommitBlocked: the chain already holds a commit for this seat that
+	// this node cannot open; no commit is sent on this material.
+	CommitBlocked bool `json:"commit_blocked,omitempty"`
 }
+
+// Transaction kinds of the refusal back-off.
+const (
+	TxCommit    = "commit"
+	TxReveal    = "reveal"
+	TxReport    = "report"
+	TxReference = "reference"
+)
+
+// MaxTxBackoffBlocks caps the wait before a refused transaction is re-sent.
+const MaxTxBackoffBlocks = 8
 
 // Failure kinds of a material that could not be used (round 1, 问题 9):
 // a transport failure (the holder did not answer, or the download broke) is

@@ -85,7 +85,7 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	}
 	records := v1verify.NewRecords(rt.Store, func(err error) bool { return errors.Is(err, store.ErrNotFound) })
 	engine, err := v1verify.New(v1verify.Config{ChainID: cfg.ChainID, Operator: operator, Reference: v.Reference,
-		MaxConcurrent: v.MaxConcurrent, FetchRetry: v.FetchRetry, ReportAfterBlocks: v.ReportAfterBlocks,
+		MaxConcurrent: v.MaxConcurrent, MaxDownloads: v.MaxDownloads, MaxDownloadsPerHolder: v.MaxDownloadsPerHolder, FetchRetry: v.FetchRetry, ReportAfterBlocks: v.ReportAfterBlocks,
 		ReportMarginBlocks: v.ReportMarginBlocks, RevealWarnBlocks: v.RevealWarnBlocks, MaxBundleBytes: v.MaxBundleBytes,
 		PollEvery: time.Duration(v.PollIntervalMS) * time.Millisecond, ReconcileEvery: time.Duration(v.ReconcileIntervalMS) * time.Millisecond,
 		PollerCursor: rt.KeeperCursorHeight, LowBalance: lowBalance(rt, keeper)},
@@ -95,6 +95,46 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	}
 	rt.SetV1VerifyObserver(engine.ObserveEvent)
 	return &v1VerifyPath{engine: engine, keeper: keeper, operator: operator, reference: v.Reference, maxConcurrent: v.MaxConcurrent, log: slog.Default()}, nil
+}
+
+// v1JudgeHolder is the V1 judgeability check, nil when v1_verify is off.
+type v1JudgeHolder struct{ judge *daemon.V1Judge }
+
+// newV1Judge builds the judgeability check of the configured profiles and
+// makes it part of readiness (round 2, N3 and N7).
+func newV1Judge(cfg config.Config, rt *daemon.Runtime) (v1JudgeHolder, error) {
+	v := cfg.V1Verify
+	if !v.Enabled || rt == nil {
+		return v1JudgeHolder{}, nil
+	}
+	keeper, ok := rt.Dependencies.Keeper.(daemon.V1VerifyKeeper)
+	if !ok {
+		return v1JudgeHolder{}, fmt.Errorf("v1_verify needs a Keeper client that reads the V1 audit material, task facts and service keys")
+	}
+	profiles, err := cfg.LocalIdentity.ModelProfiles()
+	if err != nil {
+		return v1JudgeHolder{}, err
+	}
+	billing, err := newV1TextBilling(v.WithDefaults(), rt)
+	if err != nil {
+		return v1JudgeHolder{}, err
+	}
+	j := &daemon.V1Judge{Keeper: keeper, Profiles: profiles, Tokenizer: billing.Tokenizer != nil}
+	if billing.Spec != nil {
+		j.BillingSpec = func(modelID string, version uint32) bool {
+			_, ok := billing.Spec(modelID, version)
+			return ok
+		}
+	}
+	rt.SetV1VerifyReadiness(j.Readiness)
+	return v1JudgeHolder{judge: j}, nil
+}
+
+func (h v1JudgeHolder) supportGate() func(context.Context, string) error {
+	if h.judge == nil {
+		return nil
+	}
+	return h.judge.SupportGate
 }
 
 // newV1TextBilling builds the text billing check (C6 §3.2): the model

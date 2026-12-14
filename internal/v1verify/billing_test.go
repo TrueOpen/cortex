@@ -53,35 +53,36 @@ func TestTextBillingInputBindingAndCounts(t *testing.T) {
 	tok := fakeTokenizer{ids: []uint32{1, 2}, vocab: vocab}
 	b := TextBilling{Tokenizer: tok}
 	ctx := context.Background()
-	check := func(name string, in TextBillingInput, billing TextBilling, wantConsistent bool) {
+	const pass, mismatch, refer = dispatch.BillingCheckVerdictPassed, dispatch.BillingCheckVerdictMismatch, dispatch.BillingCheckVerdictDigestClueReferArb
+	check := func(name string, in TextBillingInput, billing TextBilling, want uint32) {
 		t.Helper()
 		res, err := billing.Check(ctx, in)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if res.SelfConsistent != wantConsistent {
-			t.Fatalf("%s: self-consistent %v (%s), want %v", name, res.SelfConsistent, res.Reason, wantConsistent)
-		}
 		v, err := res.Verdict(in.Facts)
 		if err != nil {
 			t.Fatalf("%s: verdict: %v", name, err)
 		}
-		if want := map[bool]uint32{true: dispatch.BillingCheckVerdictPassed, false: dispatch.BillingCheckVerdictMismatch}[wantConsistent]; v != want {
-			t.Fatalf("%s: verdict %d, want %d", name, v, want)
+		if v != want {
+			t.Fatalf("%s: verdict %d (%s), want %d", name, v, res.Reason, want)
 		}
 	}
-	check("same ids", billingInput([]uint32{1, 2}, 4, 4), b, true)
+	check("same ids", billingInput([]uint32{1, 2}, 4, 4), b, pass)
 	check("same text, other split within 2", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), TextBilling{Tokenizer: fakeTokenizer{ids: []uint32{1, 2, 6}, vocab: map[uint32]string{
-		1: "he", 2: "ll", 6: "o", 3: "h", 4: "e", 5: "l"}}}, true)
-	check("same text, split differs by 3", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), b, false)
-	check("another prompt", billingInput([]uint32{7}, 4, 4), b, false)
-	check("fewer generated tokens than billed", billingInput([]uint32{1, 2}, 3, 4), b, false)
+		1: "he", 2: "ll", 6: "o", 3: "h", 4: "e", 5: "l"}}}, pass)
+	// Round 2 N4: a rendering that differs from the Worker's ids is sent to
+	// the reference group, never judged a mismatch.
+	check("same text, split differs by 3", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), b, refer)
+	check("another prompt", billingInput([]uint32{7}, 4, 4), b, refer)
+	check("fewer generated tokens than billed", billingInput([]uint32{1, 2}, 3, 4), b, mismatch)
 	over := b
 	over.BilledInputTokens = func(context.Context, [32]byte) (uint64, bool, error) { return 5, true, nil }
-	check("billed input above the recount + 2", billingInput([]uint32{1, 2}, 4, 4), over, false)
+	check("billed input above the recount + 2", billingInput([]uint32{1, 2}, 4, 4), over, mismatch)
+	check("billed input above a recount that already differs", billingInput([]uint32{7}, 4, 4), over, refer)
 	within := b
 	within.BilledInputTokens = func(context.Context, [32]byte) (uint64, bool, error) { return 4, true, nil }
-	check("billed input within the recount + 2", billingInput([]uint32{1, 2}, 4, 4), within, true)
+	check("billed input within the recount + 2", billingInput([]uint32{1, 2}, 4, 4), within, pass)
 	if _, err := (TextBilling{}).Check(ctx, billingInput([]uint32{1, 2}, 4, 4)); !errors.Is(err, ErrNoTokenizer) {
 		t.Fatalf("no tokenizer is this node's failure: %v", err)
 	}
@@ -227,4 +228,53 @@ type noModel struct{}
 
 func (noModel) Verify(context.Context, modelservice.VerifyRequest) (modelservice.VerifyResponse, error) {
 	return modelservice.VerifyResponse{}, errors.New("not reached")
+}
+
+// Round 2 N4: real chat templates (Qwen3, Llama 3.1, Llama 3.2) rendered on
+// two dates. The Worker rendered on the first date, this node on the second:
+// a template that reads the clock renders differently and is sent to the
+// reference group; the others pass.
+func TestTextBillingRealTemplateRenders(t *testing.T) {
+	raw, err := wirevectors.V1PCFile("task/v1_chat_template_render_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name          string   `json:"name"`
+			Rendered      []string `json:"rendered"`
+			TimeDependent bool     `json:"time_dependent"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil || len(file.Vectors) < 3 {
+		t.Fatalf("vectors: %v", err)
+	}
+	bytesIDs := func(s string) []uint32 {
+		ids := make([]uint32, len(s))
+		for i := 0; i < len(s); i++ {
+			ids[i] = uint32(s[i])
+		}
+		return ids
+	}
+	vocab := map[uint32]string{}
+	for i := 0; i < 256; i++ {
+		vocab[uint32(i)] = string([]byte{byte(i)})
+	}
+	for _, v := range file.Vectors {
+		worker, mine := bytesIDs(v.Rendered[0]), bytesIDs(v.Rendered[1])
+		b := TextBilling{Tokenizer: fakeTokenizer{ids: mine, vocab: vocab}}
+		in := billingInput(worker, 4, 4)
+		res, err := b.Check(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := res.Verdict(in.Facts)
+		want := dispatch.BillingCheckVerdictPassed
+		if v.TimeDependent {
+			want = dispatch.BillingCheckVerdictDigestClueReferArb
+		}
+		if got != want {
+			t.Fatalf("%s: verdict %d, want %d (%s)", v.Name, got, want, res.Reason)
+		}
+	}
 }

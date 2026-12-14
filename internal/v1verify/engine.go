@@ -136,10 +136,12 @@ type Config struct {
 	ReconcileEvery     time.Duration
 	// ClosedRetentionBlocks keeps a closed record for diagnostics.
 	ClosedRetentionBlocks uint64
-	// MaxTxRefusals is how many refusals of this node's transaction on one
-	// material are retried (with a doubling wait in blocks) before the
-	// refusal is taken as permanent.
-	MaxTxRefusals int
+	// MaxDownloads bounds the downloads running at once, and
+	// MaxDownloadsPerHolder those from one holding Task Builder, so a holder
+	// that stalls its downloads holds up only its own tasks. Downloads do not
+	// take a MaxConcurrent slot: those bound the recomputes (round 2, N2).
+	MaxDownloads          int
+	MaxDownloadsPerHolder int
 	// PollerCursor reads the Keeper event poller's processed height; a pass
 	// alarms when it lags the chain by PollerLagAlarmBlocks or more.
 	PollerCursor         func(ctx context.Context) (uint64, error)
@@ -151,18 +153,21 @@ type Config struct {
 
 // Engine drives this node's V1 panel seats and reference tasks.
 type Engine struct {
-	cfg      Config
-	chain    Chain
-	fetch    Fetcher
-	compute  Computer
-	id       Identity
-	tx       Tx
-	records  *Records
-	log      *slog.Logger
-	sem      chan struct{}
-	wake     chan struct{}
-	mu       sync.Mutex
-	inflight map[string]bool
+	cfg     Config
+	chain   Chain
+	fetch   Fetcher
+	compute Computer
+	id      Identity
+	tx      Tx
+	records *Records
+	log     *slog.Logger
+	sem     chan struct{}
+	dl      chan struct{}
+	// perHolder bounds the downloads from each holding Task Builder.
+	perHolder map[string]chan struct{}
+	wake      chan struct{}
+	mu        sync.Mutex
+	inflight  map[string]bool
 	// taskLocks serialise the steps of one task.
 	taskLocks sync.Map
 	stats     Stats
@@ -212,8 +217,11 @@ func New(cfg Config, chain Chain, fetch Fetcher, compute Computer, id Identity, 
 	if cfg.ClosedRetentionBlocks == 0 {
 		cfg.ClosedRetentionBlocks = 20_000
 	}
-	if cfg.MaxTxRefusals <= 0 {
-		cfg.MaxTxRefusals = 4
+	if cfg.MaxDownloads <= 0 {
+		cfg.MaxDownloads = 16
+	}
+	if cfg.MaxDownloadsPerHolder <= 0 {
+		cfg.MaxDownloadsPerHolder = 2
 	}
 	if cfg.PollerLagAlarmBlocks == 0 {
 		cfg.PollerLagAlarmBlocks = 30
@@ -222,7 +230,7 @@ func New(cfg Config, chain Chain, fetch Fetcher, compute Computer, id Identity, 
 		log = slog.Default()
 	}
 	return &Engine{cfg: cfg, chain: chain, fetch: fetch, compute: compute, id: id, tx: tx, records: records,
-		log: log.With("component", "v1verify"), sem: make(chan struct{}, cfg.MaxConcurrent), wake: make(chan struct{}, 1),
+		log: log.With("component", "v1verify"), sem: make(chan struct{}, cfg.MaxConcurrent), dl: make(chan struct{}, cfg.MaxDownloads), wake: make(chan struct{}, 1),
 		inflight: map[string]bool{}}, nil
 }
 
@@ -515,7 +523,7 @@ func resetForMaterial(rec *Record, lockHeight uint64, bundleHash string) {
 	if rec.CommitHash != "" && !rec.RevealConfirmed {
 		rec.PrevSample, rec.PrevSalt, rec.PrevCommitHash = rec.Sample, rec.Salt, rec.CommitHash
 	}
-	rec.TxRefusals, rec.NextTxHeight, rec.TxGivenUp, rec.LastRefusal = 0, 0, false, ""
+	rec.Refusals, rec.NextTx, rec.LastRefusal, rec.CommitBlocked = nil, nil, "", false
 	rec.Sample, rec.Salt, rec.ValueRoot, rec.CommitHash = nil, "", "", ""
 	rec.CommitSentHeight, rec.CommitConfirmed, rec.RevealConfirmed = 0, false, false
 	rec.FetchFailures, rec.FirstFailHeight, rec.LastFailHeight, rec.LastFailure, rec.LastFailureKind = 0, 0, 0, "", ""
@@ -541,9 +549,6 @@ func (e *Engine) stepSeat(ctx context.Context, rec *Record, id [32]byte, view *t
 	resetForMaterial(rec, lockHeight, bundleHash)
 
 	verifyDeadline := panel.GetVerifyDeadlineHeight()
-	if !e.txAllowed(rec, height) {
-		return nil
-	}
 	if panel.GetEarlyRevealOpen() {
 		if rec.CommitHash == "" || !rec.CommitConfirmed {
 			if rec.CommitHash != "" {
@@ -574,6 +579,9 @@ func (e *Engine) stepSeat(ctx context.Context, rec *Record, id [32]byte, view *t
 	if rec.ReportedLockHeight == lockHeight && rec.ReportedReason == ReasonWorkerEvidenceInvalid {
 		return nil // the task went to the reference group
 	}
+	if rec.CommitBlocked {
+		return nil // the chain holds a commit this node cannot open: an alarm was raised
+	}
 	if rec.Sample == nil {
 		if err := e.obtainSample(ctx, rec, id, view, height, deadline, taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_PANEL); err != nil {
 			return err
@@ -586,10 +594,12 @@ func (e *Engine) stepSeat(ctx context.Context, rec *Record, id [32]byte, view *t
 }
 
 // obtainSample downloads, checks and recomputes, recording failures and
-// reporting them when due. It leaves rec.Sample set on success. The download
-// and the recompute hold one of MaxConcurrent slots, and every download
-// attempt ends when the chain reaches the seat's deadline less the report
-// margin, so a holder that stalls still leaves time to report (问题 6, 22).
+// reporting them when due. It leaves rec.Sample set on success. A download
+// holds a download slot (MaxDownloads, MaxDownloadsPerHolder) and a
+// recompute holds one of MaxConcurrent slots; a report never waits for
+// either. Every download attempt, and every wait for a recompute slot, ends
+// when the chain reaches the seat's deadline less the report margin (问题 6,
+// 22; round 2, N2).
 func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, view *taskv1.V1AuditMaterialViewV1, height, deadline uint64, stage taskv1.V1DataUnavailableStageV1) error {
 	lock := view.GetMaterial()
 	if lock.GetPhase() != taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_LOCKED {
@@ -599,12 +609,6 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	if err != nil {
 		return fmt.Errorf("chain facts: %w", err)
 	}
-	select {
-	case e.sem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-e.sem }()
 	if deadline > 0 && height+e.cfg.ReportMarginBlocks >= deadline && rec.FetchFailures > 0 &&
 		rec.LastFailureKind == FailureUnavailable && rec.ReportedLockHeight != rec.MaterialLockedHeight {
 		// Inside the margin after earlier failures: the report goes first,
@@ -614,8 +618,9 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 			return err
 		}
 	}
-	attemptCtx, cancel := e.untilHeight(ctx, attemptLimit(height, deadline, e.cfg.ReportMarginBlocks))
-	download, err := e.download(attemptCtx, id, lock.GetHolderBuilder())
+	limit := attemptLimit(height, deadline, e.cfg.ReportMarginBlocks)
+	attemptCtx, cancel := e.untilHeight(ctx, limit)
+	download, err := e.downloadInSlot(attemptCtx, id, lock.GetHolderBuilder())
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -642,6 +647,22 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	}
 	defer bundle.Zero()
 	rec.Stage = StageChecked
+	slotCtx, slotCancel := e.untilHeight(ctx, limit)
+	select {
+	case e.sem <- struct{}{}:
+		slotCancel()
+	case <-slotCtx.Done():
+		slotCancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Every recompute slot stayed busy until the deadline less the
+		// margin: this node's own capacity, never reported.
+		e.count(func(s *Stats) { s.LocalFaults++ })
+		e.log.Error("ALARM: no recompute slot before the seat's deadline (this node's capacity; not reported)", "task", rec.TaskID, "deadline", deadline)
+		return fmt.Errorf("%w: no recompute slot before the deadline", ErrLocalFault)
+	}
+	defer func() { <-e.sem }()
 	sample, err := e.compute.Compute(ctx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
 	if err != nil {
 		if errors.Is(err, ErrWorkerEvidenceForged) && stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {
@@ -709,6 +730,45 @@ func (e *Engine) untilHeight(ctx context.Context, limit uint64) (context.Context
 		}
 	}()
 	return attempt, cancel
+}
+
+// errDownloadSlot: every download slot of the holder stayed busy until the
+// attempt ended (that holder's own downloads are stalled).
+var errDownloadSlot = errors.New("no download slot for this holder before the attempt ended")
+
+// downloadInSlot is download within a per-holder and a global download
+// slot. A holder whose slots stay busy (its own downloads stall) fails the
+// attempt as a transport failure of that holder; a global slot that stays
+// busy is this node's own capacity (ErrLocalFault).
+func (e *Engine) downloadInSlot(ctx context.Context, id [32]byte, holder string) (Download, error) {
+	hs := e.holderSlots(holder)
+	select {
+	case hs <- struct{}{}:
+	case <-ctx.Done():
+		return Download{}, errDownloadSlot
+	}
+	defer func() { <-hs }()
+	select {
+	case e.dl <- struct{}{}:
+	case <-ctx.Done():
+		return Download{}, fmt.Errorf("%w: every download slot of this node stayed busy", ErrLocalFault)
+	}
+	defer func() { <-e.dl }()
+	return e.download(ctx, id, holder)
+}
+
+func (e *Engine) holderSlots(holder string) chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.perHolder == nil {
+		e.perHolder = map[string]chan struct{}{}
+	}
+	c, ok := e.perHolder[holder]
+	if !ok {
+		c = make(chan struct{}, e.cfg.MaxDownloadsPerHolder)
+		e.perHolder[holder] = c
+	}
+	return c
 }
 
 // download asks the holder the chain names; a NOT_HOLDER answer re-reads the
@@ -780,7 +840,7 @@ func (e *Engine) fetchFailed(ctx context.Context, rec *Record, id [32]byte, heig
 	if deadline > 0 && height > deadline {
 		return nil
 	}
-	if !e.txAllowed(rec, height) {
+	if !e.txAllowed(rec, TxReport, height) {
 		return nil
 	}
 	out, err := e.tx.SubmitReport(ctx, id, reason, deadline)
@@ -788,8 +848,9 @@ func (e *Engine) fetchFailed(ctx context.Context, rec *Record, id [32]byte, heig
 		return fmt.Errorf("report: %w", err)
 	}
 	if !out.Accepted {
-		return e.refused(ctx, rec, height, "material report", out.Reason)
+		return e.refused(ctx, rec, height, TxReport, out.Reason)
 	}
+	e.accepted(rec, TxReport)
 	e.count(func(s *Stats) { s.Reports++ })
 	rec.ReportedReason, rec.ReportedLockHeight, rec.ReportedStage, rec.ReportedHeight = reason, rec.MaterialLockedHeight, stage.String(), height
 	rec.Stage = StageReported
@@ -892,37 +953,50 @@ func (e *Engine) adoptChainCommit(ctx context.Context, rec *Record, id [32]byte,
 		return true, e.save(ctx, rec, height)
 	default:
 		e.log.Error("ALARM: the chain holds a commit for this seat that this node cannot open", "task", rec.TaskID, "commit", have)
-		rec.TxGivenUp, rec.LastRefusal = true, "the chain holds a commit this node cannot open"
+		rec.CommitBlocked, rec.LastRefusal = true, "the chain holds a commit this node cannot open"
 		return true, e.save(ctx, rec, height)
 	}
 }
 
-// txAllowed reports whether this node may send a transaction for the record
-// now: not after a permanent refusal, and not before the refusal wait ends.
-func (e *Engine) txAllowed(rec *Record, height uint64) bool {
-	return !rec.TxGivenUp && (rec.NextTxHeight == 0 || height >= rec.NextTxHeight)
+// txAllowed reports whether this node may send a transaction of kind now:
+// not before the wait after a refusal of that kind ends.
+func (e *Engine) txAllowed(rec *Record, kind string, height uint64) bool {
+	next := rec.NextTx[kind]
+	return next == 0 || height >= next
 }
 
-// refused records a refusal of this node's transaction (round 1, 问题 10):
-// the next try waits 2^n blocks; after MaxTxRefusals the refusal is
-// permanent for this material and nothing more is sent.
-func (e *Engine) refused(ctx context.Context, rec *Record, height uint64, what, reason string) error {
+// refused records a refusal of this node's transaction of kind (round 2,
+// N1): the next try of that kind waits 2^n blocks, at most
+// MaxTxBackoffBlocks. Nothing is given up: the chain's own state (deadline
+// passed, task concluded, reveal taken) ends the tries.
+func (e *Engine) refused(ctx context.Context, rec *Record, height uint64, kind, reason string) error {
 	e.count(func(s *Stats) { s.TxRefusals++ })
-	rec.TxRefusals++
-	rec.LastRefusal = what + ": " + reason
-	if rec.TxRefusals >= e.cfg.MaxTxRefusals {
-		rec.TxGivenUp = true
-		e.log.Error("ALARM: the chain keeps refusing this node's transaction; no more are sent for this material", "task", rec.TaskID, "what", what, "chain", reason, "refusals", rec.TxRefusals)
-	} else {
-		rec.NextTxHeight = height + uint64(1)<<min(rec.TxRefusals, 6)
-		e.log.Error("V1 transaction refused", "task", rec.TaskID, "what", what, "chain", reason, "retry_at", rec.NextTxHeight)
+	if rec.Refusals == nil {
+		rec.Refusals, rec.NextTx = map[string]int{}, map[string]uint64{}
 	}
+	if rec.NextTx == nil {
+		rec.NextTx = map[string]uint64{}
+	}
+	rec.Refusals[kind]++
+	wait := uint64(1) << min(rec.Refusals[kind], 3)
+	rec.NextTx[kind] = height + min(wait, MaxTxBackoffBlocks)
+	rec.LastRefusal = kind + ": " + reason
+	e.log.Error("V1 transaction refused", "task", rec.TaskID, "kind", kind, "chain", reason, "refusals", rec.Refusals[kind], "retry_at", rec.NextTx[kind])
 	return e.save(ctx, rec, height)
+}
+
+// accepted clears the refusals of kind.
+func (e *Engine) accepted(rec *Record, kind string) {
+	delete(rec.Refusals, kind)
+	delete(rec.NextTx, kind)
 }
 
 // sendCommit signs and sends the stored commit; re-sending it after a
 // restart is a replay the chain takes.
 func (e *Engine) sendCommit(ctx context.Context, rec *Record, id [32]byte, height, verifyDeadline uint64) error {
+	if !e.txAllowed(rec, TxCommit, height) {
+		return nil
+	}
 	commitHash, err := hash32Hex(rec.CommitHash)
 	if err != nil {
 		return err
@@ -950,8 +1024,9 @@ func (e *Engine) sendCommit(ctx context.Context, rec *Record, id [32]byte, heigh
 		return fmt.Errorf("commit: %w", err)
 	}
 	if !out.Accepted {
-		return e.refused(ctx, rec, height, "commit", out.Reason)
+		return e.refused(ctx, rec, height, TxCommit, out.Reason)
 	}
+	e.accepted(rec, TxCommit)
 	e.count(func(s *Stats) { s.Commits++ })
 	rec.CommitConfirmed = true
 	e.log.Info("V1 commit taken", "task", rec.TaskID, "seat", rec.SeatIndex, "height", height)
@@ -968,6 +1043,9 @@ func (e *Engine) reveal(ctx context.Context, rec *Record, id [32]byte, view *tas
 	verifyDeadline := panel.GetVerifyDeadlineHeight()
 	if height > verifyDeadline {
 		e.log.Error("ALARM: the verify deadline passed with this node's commit unrevealed", "task", rec.TaskID, "deadline", verifyDeadline)
+		return nil
+	}
+	if !e.txAllowed(rec, TxReveal, height) {
 		return nil
 	}
 	if verifyDeadline-height < e.cfg.RevealWarnBlocks {
@@ -1037,8 +1115,9 @@ func (e *Engine) reveal(ctx context.Context, rec *Record, id [32]byte, view *tas
 		return fmt.Errorf("reveal: %w", err)
 	}
 	if !out.Accepted {
-		return e.refused(ctx, rec, height, "reveal", out.Reason)
+		return e.refused(ctx, rec, height, TxReveal, out.Reason)
 	}
+	e.accepted(rec, TxReveal)
 	e.count(func(s *Stats) { s.Reveals++ })
 	rec.RevealConfirmed, rec.Stage = true, StageRevealed
 	e.log.Info("V1 reveal taken", "task", rec.TaskID, "billing_check_verdict", s.BillingCheckVerdict, "units", s.VerifiedBillingUnits, "height", height)
@@ -1064,7 +1143,7 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	}
 	rec.Role = RoleReference
 	resetForMaterial(rec, panel.GetMaterialLockedHeight(), hex.EncodeToString(view.GetMaterial().GetBundleHash()))
-	if rec.Stage == StageReferenceSubmitted || !e.txAllowed(rec, height) {
+	if rec.Stage == StageReferenceSubmitted || !e.txAllowed(rec, TxReference, height) {
 		return nil
 	}
 	if rec.ReportedLockHeight == rec.MaterialLockedHeight && rec.ReportedReason == ReasonWorkerEvidenceInvalid &&
@@ -1091,8 +1170,9 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	if !out.Accepted {
 		// Another reference Verifier may have concluded first; the next view
 		// closes the record. Otherwise the refusal waits and is retried.
-		return e.refused(ctx, rec, height, "reference verdict", out.Reason)
+		return e.refused(ctx, rec, height, TxReference, out.Reason)
 	}
+	e.accepted(rec, TxReference)
 	e.count(func(s *Stats) { s.ReferenceVerdicts++ })
 	rec.Stage = StageReferenceSubmitted
 	e.log.Info("reference verdict taken", "task", rec.TaskID, "billing_check_verdict", s.BillingCheckVerdict, "height", height)

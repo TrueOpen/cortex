@@ -14,8 +14,13 @@ import (
 // cannot get. Off, the node starts nothing for it.
 type V1VerifyConfig struct {
 	Enabled bool `yaml:"enabled"`
-	// MaxConcurrent bounds the tasks recomputed at once.
-	MaxConcurrent int `yaml:"max_concurrent"`
+	// MaxConcurrent bounds the tasks recomputed at once. Downloads have
+	// their own bounds: MaxDownloads in all, MaxDownloadsPerHolder from one
+	// holding Task Builder, so a holder that stalls holds up only its own
+	// tasks (package C round 2, N2).
+	MaxConcurrent         int `yaml:"max_concurrent"`
+	MaxDownloads          int `yaml:"max_downloads"`
+	MaxDownloadsPerHolder int `yaml:"max_downloads_per_holder"`
 	// FetchRetry and ReportAfterBlocks are kept for configuration
 	// compatibility and no longer used: a download that fails in transport
 	// is retried until ReportMarginBlocks before the seat's deadline and only

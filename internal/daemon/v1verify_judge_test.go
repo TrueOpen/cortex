@@ -1,0 +1,78 @@
+package daemon
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/TrueOpen/cortex/internal/adminapi"
+	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/config"
+	"github.com/TrueOpen/cortex/internal/modelregistry"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+)
+
+type judgeKeeper struct {
+	v1Keeper
+	billingErr error
+}
+
+func (k judgeKeeper) TaskBillingAttestation(context.Context, []byte) (*taskv1.QueryTaskBillingAttestationResponse, error) {
+	return nil, k.billingErr
+}
+
+// Round 2 N3 and N7: readiness fails while a configured profile cannot be
+// judged, and no support intent is prepared for it.
+func TestV1JudgeReadinessAndSupportGate(t *testing.T) {
+	text, image := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	var tp, ip chainclient.CurrentModelProfileSnapshot
+	tp.Profile.ModelID, tp.Profile.RuntimeClass, tp.Profile.TaskTypes = text, chainclient.RuntimeClassCausalLMPrefillLogprobs, []string{"TASK_TYPE_CHAT"}
+	ip.Profile.ModelID, ip.Profile.RuntimeClass, ip.Profile.TaskTypes = image, chainclient.RuntimeClassDiffusionStepSample, []string{"TASK_TYPE_IMAGE_GENERATION"}
+	keeper := judgeKeeper{v1Keeper: v1Keeper{profiles: map[string]chainclient.CurrentModelProfileSnapshot{text: tp, image: ip}}, billingErr: chainclient.ErrNotFound}
+	spec := func(string, uint32) bool { return true }
+	ctx := context.Background()
+	j := V1Judge{Keeper: keeper, Profiles: []config.ModelProfileRef{{ModelID: text, ProfileVersion: 1}}, Tokenizer: true, BillingSpec: spec}
+	if err := j.Readiness(ctx); err != nil {
+		t.Fatalf("a judgeable text profile: %v", err)
+	}
+	if err := j.SupportGate(ctx, text); err != nil {
+		t.Fatal(err)
+	}
+	noSpec := j
+	noSpec.BillingSpec = nil
+	if err := noSpec.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "billing template spec") {
+		t.Fatalf("billing_spec_dir is required for text (N7): %v", err)
+	}
+	noTok := j
+	noTok.Tokenizer = false
+	if err := noTok.Readiness(ctx); err == nil {
+		t.Fatal("a model service that cannot tokenize fails readiness")
+	}
+	missing := j
+	missing.Keeper = judgeKeeper{v1Keeper: keeper.v1Keeper, billingErr: chainclient.ErrBillingQueryMissing}
+	if err := missing.Readiness(ctx); err == nil {
+		t.Fatal("a chain without the billing query fails readiness")
+	}
+	withImage := j
+	withImage.Profiles = append(withImage.Profiles, config.ModelProfileRef{ModelID: image, ProfileVersion: 1})
+	if err := withImage.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "step_seed") {
+		t.Fatalf("a step-sampled profile without step_seed fails readiness: %v", err)
+	}
+	if err := withImage.SupportGate(ctx, image); err == nil {
+		t.Fatal("no support intent for a profile this node cannot judge")
+	}
+	if err := withImage.SupportGate(ctx, strings.Repeat("c", 64)); err == nil {
+		t.Fatal("no support intent for an unconfigured model")
+	}
+
+	rt := &Runtime{}
+	rt.SetV1VerifyReadiness(withImage.Readiness)
+	if err := rt.checkV1VerifyReadiness(ctx); err == nil {
+		t.Fatal("the runtime readiness carries the V1 check")
+	}
+
+	svc := adminapi.New(adminapi.ServiceConfig{ModelRegistry: &modelregistry.Registry{}, SupportGate: withImage.SupportGate})
+	if _, err := svc.ModelSupport(ctx, modelregistry.SupportRequest{ModelID: image, Supported: true}); err == nil || !strings.Contains(err.Error(), "v1_verify") {
+		t.Fatalf("the admin support intent passes the gate: %v", err)
+	}
+}

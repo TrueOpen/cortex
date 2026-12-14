@@ -106,12 +106,14 @@ type Runtime struct {
 	// this node's chain (the reference Verifier's operator key, V1 package C);
 	// nil when this node cannot broadcast.
 	operatorBroadcaster func(txclient.Signer, string) txclient.Client
-	txProbe             ReadinessProbe
-	builderDirectory    *builderdirectory.Resolver
-	builderMembers      *builderdirectory.Membership
-	closers             []interface{ Close() error }
-	diagnosticsMu       sync.RWMutex
-	diagnostics         diagnostics.Diagnostics
+	// v1Readiness is the V1 Verifier's judgeability check (round 2, N3).
+	v1Readiness      v1ReadinessHolder
+	txProbe          ReadinessProbe
+	builderDirectory *builderdirectory.Resolver
+	builderMembers   *builderdirectory.Membership
+	closers          []interface{ Close() error }
+	diagnosticsMu    sync.RWMutex
+	diagnostics      diagnostics.Diagnostics
 	// chainProgress is the last Keeper poll's view of the durable cursor and
 	// the chain tip. It starts unknown so a node that has not polled yet does
 	// not look caught up.

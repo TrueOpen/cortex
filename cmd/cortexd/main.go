@@ -332,6 +332,10 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	v1Judge, err := newV1Judge(cfg, runtime)
+	if err != nil {
+		return err
+	}
 	adminServer := adminapi.NewServer(cfg.Admin.UDSPath, adminapi.New(adminapi.ServiceConfig{
 		ModelRegistry: registry,
 		TreasuryStatus: adminapi.TreasuryStatus{
@@ -351,6 +355,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		TaskQueueList:              taskQueueLister(runtime, taskManager),
 		TaskSettlement:             taskSettlementSubmitter(runtime),
 		ModelAvailable:             modelAvailabilityLister(cfg, runtime),
+		SupportGate:                v1Judge.supportGate(),
 	}))
 	if err := adminServer.Start(ctx); err != nil {
 		return err

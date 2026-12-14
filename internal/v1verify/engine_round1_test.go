@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/TrueOpen/wire/auditmaterial"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -109,11 +112,12 @@ func (c *countingFetcher) Fetch(ctx context.Context, holder string, id [32]byte)
 	return c.inner.Fetch(ctx, holder, id)
 }
 
-// Round 1 问题 22: downloads hold one of MaxConcurrent slots.
-func TestDownloadsAreBoundedByMaxConcurrent(t *testing.T) {
+// Round 1 问题 22, round 2 N2: downloads are bounded by their own slots
+// (per holder here), not by the recompute slots.
+func TestDownloadsAreBoundedPerHolder(t *testing.T) {
 	f := newFixture(t)
 	cf := &countingFetcher{inner: f.fetch, hold: 30 * time.Millisecond, calledForTasks: map[[32]byte]bool{}}
-	e, err := New(Config{ChainID: testChain, Operator: f.me, MaxConcurrent: 1, ReportMarginBlocks: 10},
+	e, err := New(Config{ChainID: testChain, Operator: f.me, MaxConcurrent: 4, MaxDownloadsPerHolder: 1, ReportMarginBlocks: 10},
 		f.chain, cf, f.compute, fakeIdentity{}, f.tx, NewRecords(f.kv, func(err error) bool { return errors.Is(err, errMemNotFound) }), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -140,39 +144,43 @@ func TestDownloadsAreBoundedByMaxConcurrent(t *testing.T) {
 	}
 }
 
-// Round 1 问题 10: a refused transaction is retried after a doubling wait
-// and given up after MaxTxRefusals; nothing is sent while waiting.
-func TestRefusedTransactionsBackOffThenStop(t *testing.T) {
+// Round 2 N1: refusals are counted per transaction kind and cleared by a
+// success; the wait doubles up to MaxTxBackoffBlocks and nothing is given up
+// before the chain's deadline.
+func TestRefusalsArePerKindAndNeverGiveUpBeforeTheDeadline(t *testing.T) {
 	f := newFixture(t)
-	f.engine = f.newEngine(Config{MaxTxRefusals: 3})
-	f.tx.onChain = bytes.Repeat([]byte{0xCC}, 32) // the chain refuses every commit of ours
+	f.tx.refuseCommits = 5
 	f.track()
 	sent := func() int { f.tx.mu.Lock(); defer f.tx.mu.Unlock(); return len(f.tx.commits) }
-	f.step() // height 110: refused, wait 2 blocks
-	if sent() != 1 || f.record().NextTxHeight != 112 {
-		t.Fatalf("first refusal: sent=%d %+v", sent(), f.record())
-	}
-	f.chain.set(func(c *fakeChain) { c.height = 111 })
-	f.step()
-	if sent() != 1 {
-		t.Fatal("a refused commit was re-sent before its wait ended")
-	}
-	f.chain.set(func(c *fakeChain) { c.height = 112 })
-	f.step() // refused again: wait 4 blocks
-	if sent() != 2 || f.record().NextTxHeight != 116 {
-		t.Fatalf("second refusal: sent=%d %+v", sent(), f.record())
-	}
-	f.chain.set(func(c *fakeChain) { c.height = 116 })
-	f.step() // third refusal: permanent
-	if sent() != 3 || !f.record().TxGivenUp {
-		t.Fatalf("third refusal: sent=%d %+v", sent(), f.record())
-	}
-	for h := uint64(117); h < 200; h += 20 {
+	waits := []uint64{}
+	for h := uint64(110); h < 200 && !f.record().CommitConfirmed; h++ {
 		f.chain.set(func(c *fakeChain) { c.height = h })
+		before := sent()
 		f.step()
+		if sent() > before && !f.record().CommitConfirmed {
+			waits = append(waits, f.record().NextTx[TxCommit]-h)
+		}
 	}
-	if sent() != 3 {
-		t.Fatal("a permanently refused commit is not sent again")
+	if !f.record().CommitConfirmed || sent() != 6 {
+		t.Fatalf("five refused commits then one taken: sent=%d %+v", sent(), f.record())
+	}
+	if want := []uint64{2, 4, 8, 8, 8}; !slices.Equal(waits, want) {
+		t.Fatalf("waits %v, want %v (capped at %d)", waits, want, MaxTxBackoffBlocks)
+	}
+	if len(f.record().Refusals) != 0 {
+		t.Fatalf("a success clears its kind: %+v", f.record().Refusals)
+	}
+	// One refused reveal after many refused commits: retried, then taken.
+	f.tx.refuseReveals = 1
+	f.openReveals()
+	f.step()
+	if f.record().RevealConfirmed || f.record().Refusals[TxReveal] != 1 {
+		t.Fatalf("first reveal refused: %+v", f.record())
+	}
+	f.chain.set(func(c *fakeChain) { c.height = f.record().NextTx[TxReveal] })
+	f.step()
+	if !f.record().RevealConfirmed || len(f.tx.results) != 2 {
+		t.Fatalf("the reveal must be re-sent and taken: results=%d %+v", len(f.tx.results), f.record())
 	}
 }
 
@@ -261,7 +269,7 @@ func TestReopenAdoptsALateLandedCommit(t *testing.T) {
 	g.tx.onChain = bytes.Repeat([]byte{0xAB}, 32)
 	g.track()
 	g.step()
-	if len(g.tx.commits) != 0 || !g.record().TxGivenUp {
+	if len(g.tx.commits) != 0 || !g.record().CommitBlocked {
 		t.Fatalf("an unknown commit on chain: commits=%d %+v", len(g.tx.commits), g.record())
 	}
 }
@@ -311,5 +319,127 @@ func TestResumedEngineTakesEvents(t *testing.T) {
 	f.track()
 	if !f.engine.Known(context.Background(), f.taskHex) {
 		t.Fatal("a resumed engine tracks seats")
+	}
+}
+
+// multiChain serves several tasks, each with its own view and facts.
+type multiChain struct {
+	mu     sync.Mutex
+	height uint64
+	tasks  map[[32]byte]*fixture
+}
+
+func (c *multiChain) Height(context.Context) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.height, nil
+}
+func (c *multiChain) View(ctx context.Context, id [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
+	return c.tasks[id].chain.View(ctx, id)
+}
+func (c *multiChain) Facts(ctx context.Context, id [32]byte) (Facts, error) {
+	return c.tasks[id].chain.Facts(ctx, id)
+}
+
+// holderFetcher stalls every download from the stalling holder and serves
+// the others from their fixtures.
+type holderFetcher struct {
+	stalling string
+	tasks    map[[32]byte]*fixture
+	stalled  atomic.Int32
+}
+
+func (h *holderFetcher) Fetch(ctx context.Context, holder string, id [32]byte) (Download, error) {
+	if holder == h.stalling {
+		h.stalled.Add(1)
+		<-ctx.Done()
+		return Download{}, fmt.Errorf("stalled: %w", ctx.Err())
+	}
+	return h.tasks[id].fetch.Fetch(ctx, holder, id)
+}
+
+// fixtureFor is newFixture for another task id and holder.
+func fixtureFor(t *testing.T, name string, holder byte) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.taskID = sha256.Sum256([]byte(name))
+	f.taskHex = hex.EncodeToString(f.taskID[:])
+	f.holder = addr(t, holder)
+	plain, err := auditmaterial.Pack(auditmaterial.Bundle{Files: []auditmaterial.File{
+		{Name: auditmaterial.InputName, Data: []byte("order input")}, {Name: auditmaterial.OutputName, Data: []byte("delivered file")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := auditmaterial.NewKey()
+	env, err := auditmaterial.Seal(testChain, f.taskID, key, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.download = Download{Envelope: env, Key: key}
+	sum, fp := sha256.Sum256(env), auditmaterial.Fingerprint(testChain, f.taskID, key)
+	f.chain.set(func(c *fakeChain) {
+		c.view.TaskId, c.view.Panel.TaskId, c.view.Material.TaskId = f.taskID[:], f.taskID[:], f.taskID[:]
+		c.view.Material.BundleHash, c.view.Material.SizeBytes, c.view.Material.KeyFingerprint = sum[:], uint64(len(env)), fp[:]
+		c.view.Material.HolderBuilder = f.holder
+	})
+	f.fetch = &fakeFetcher{serve: map[string]Download{f.holder: f.download}}
+	return f
+}
+
+// Round 2 N2: a holder that stalls two downloads holds up only its own
+// tasks: with one recompute slot, the other tasks still commit, and the
+// stalled ones are still reported before their deadline.
+func TestStalledHolderDoesNotStarveOtherSeats(t *testing.T) {
+	tasks := map[[32]byte]*fixture{}
+	var stalledTasks, goodTasks []*fixture
+	for i := 0; i < 2; i++ {
+		f := fixtureFor(t, fmt.Sprintf("stalled %d", i), 0xBB)
+		tasks[f.taskID], stalledTasks = f, append(stalledTasks, f)
+	}
+	for i := 0; i < 3; i++ {
+		f := fixtureFor(t, fmt.Sprintf("good %d", i), 0xB1)
+		tasks[f.taskID], goodTasks = f, append(goodTasks, f)
+	}
+	chain := &multiChain{height: 110, tasks: tasks}
+	fetch := &holderFetcher{stalling: addr(t, 0xBB), tasks: tasks}
+	tx := &fakeTx{}
+	kv := newMemKV()
+	e, err := New(Config{ChainID: testChain, Operator: goodTasks[0].me, MaxConcurrent: 1, ReportMarginBlocks: 10, PollEvery: 5 * time.Millisecond},
+		chain, fetch, goodTasks[0].compute, fakeIdentity{}, tx, NewRecords(kv, func(err error) bool { return errors.Is(err, errMemNotFound) }), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range tasks {
+		if err := e.Track(context.Background(), f.taskHex, RoleSeat, 101, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for _, f := range stalledTasks {
+		wg.Add(1)
+		go func(task string) { defer wg.Done(); _ = e.Step(context.Background(), task) }(f.taskHex)
+	}
+	for fetch.stalled.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	for _, f := range goodTasks {
+		if err := e.Step(context.Background(), f.taskHex); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx.mu.Lock()
+	commits := len(tx.commits)
+	tx.mu.Unlock()
+	if commits != len(goodTasks) {
+		t.Fatalf("seats on a healthy holder must commit while another holder stalls: %d commits", commits)
+	}
+	chain.mu.Lock()
+	chain.height = 190 // deadline 200, margin 10: the stalled attempts end
+	chain.mu.Unlock()
+	wg.Wait()
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if len(tx.reports) != 2 {
+		t.Fatalf("the stalled seats must still be reported: %v", tx.reports)
 	}
 }
