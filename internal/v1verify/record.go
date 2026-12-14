@@ -166,6 +166,10 @@ type Record struct {
 	// LocalRetryHeight: after this node's own failure the task is not tried
 	// again before this height (not persisted across materials).
 	LocalRetryHeight uint64 `json:"local_retry_height,omitempty"`
+	// ReferenceReadyHeight: the height at which this reference Verifier's
+	// sample on the current material was ready; its verdict goes out
+	// ReferenceSubmitHeight blocks after it (I5 item 2).
+	ReferenceReadyHeight uint64 `json:"reference_ready_height,omitempty"`
 	// CommitBlocked: the chain already holds a commit for this seat that
 	// this node cannot open; no commit is sent on this material.
 	CommitBlocked bool `json:"commit_blocked,omitempty"`

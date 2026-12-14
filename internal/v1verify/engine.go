@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -156,6 +157,10 @@ type Config struct {
 	// LowBalance reports whether the service address can no longer pay for
 	// this node's transactions (a description when it cannot).
 	LowBalance func(ctx context.Context) (string, bool, error)
+	// ReferenceStaggerBlocks is the gap between two covering reference
+	// Verifiers' verdicts on one task (ReferenceSubmitHeight); 0 is
+	// DefaultReferenceStaggerBlocks.
+	ReferenceStaggerBlocks uint64
 }
 
 // Engine drives this node's V1 panel seats and reference tasks.
@@ -562,6 +567,7 @@ func resetForMaterial(rec *Record, lockHeight uint64, bundleHash string) {
 	rec.Refusals, rec.NextTx, rec.LastRefusal, rec.CommitBlocked = nil, nil, "", false
 	rec.Sample, rec.Salt, rec.ValueRoot, rec.CommitHash = nil, "", "", ""
 	rec.CommitSentHeight, rec.CommitConfirmed, rec.RevealConfirmed = 0, false, false
+	rec.ReferenceReadyHeight = 0
 	rec.FetchFailures, rec.FirstFailHeight, rec.LastFailHeight, rec.LastFailure, rec.LastFailureKind = 0, 0, 0, "", ""
 }
 
@@ -1233,6 +1239,36 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 		if rec.Sample == nil {
 			return nil
 		}
+		// I5 item 2: the download and recompute may have taken blocks; the
+		// verdict goes out only on a view read after them.
+		fresh, now, done, err := e.freshReferenceView(ctx, rec, id, height)
+		if err != nil || done {
+			return err
+		}
+		view, height = fresh, now
+		if deadline = view.GetPanel().GetReferenceArbDeadlineHeight(); deadline == 0 || height > deadline {
+			return e.save(ctx, rec, height)
+		}
+		rec.ReferenceReadyHeight = height
+		if err := e.save(ctx, rec, height); err != nil {
+			return err
+		}
+	}
+	if rec.ReferenceReadyHeight == 0 {
+		// A sample stored before the stagger existed: ready now.
+		rec.ReferenceReadyHeight = height
+		if err := e.save(ctx, rec, height); err != nil {
+			return err
+		}
+	}
+	// I5 item 2: every covering reference Verifier recomputes, but they submit
+	// one after another (ReferenceSubmitHeight), so the first verdict
+	// concludes the task and the others see it closed on their next view
+	// instead of paying for a verdict the chain refuses
+	// (ERR_INVALID_REFERENCE_VERDICT: the task has no V1 panel any more).
+	if at := ReferenceSubmitHeight(view.GetReferenceVerifiers(), id, e.cfg.Operator, rec.ReferenceReadyHeight, deadline,
+		e.cfg.ReferenceStaggerBlocks, e.cfg.ReportMarginBlocks); height < at {
+		return nil
 	}
 	s := rec.Sample
 	// A reference verdict decides: it never gives a clue (the chain refuses
@@ -1260,6 +1296,74 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	rec.Stage = StageReferenceSubmitted
 	e.log.Info("reference verdict taken", "task", rec.TaskID, "billing_check_verdict", s.BillingCheckVerdict, "height", height)
 	return e.save(ctx, rec, height)
+}
+
+// freshReferenceView reads the task again after this node's recompute: done
+// when the task is no longer with the reference group (the record is closed
+// when the audit concluded, or left to the next step when the stage moved).
+func (e *Engine) freshReferenceView(ctx context.Context, rec *Record, id [32]byte, height uint64) (*taskv1.V1AuditMaterialViewV1, uint64, bool, error) {
+	now, err := e.chain.Height(ctx)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	now = max(now, height)
+	view, err := e.chain.View(ctx, id)
+	if errors.Is(err, ErrTaskNotFound) {
+		return nil, now, true, e.close(ctx, rec, now, "the chain no longer knows the task")
+	}
+	if err != nil {
+		return nil, now, true, err
+	}
+	panel := view.GetPanel()
+	if view.GetConclusion() != taskv1.AuditConclusionV1_AUDIT_CONCLUSION_V1_UNSPECIFIED ||
+		(panel != nil && panel.GetStage() == taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_CLOSED) {
+		return nil, now, true, e.close(ctx, rec, now, "the audit concluded: "+view.GetConclusion().String())
+	}
+	if panel.GetStage() != taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE || panel.GetMaterialLockedHeight() != rec.MaterialLockedHeight ||
+		hex.EncodeToString(view.GetMaterial().GetBundleHash()) != rec.BundleHash {
+		// Another stage or another material: the next step decides on it.
+		return nil, now, true, e.save(ctx, rec, now)
+	}
+	return view, now, false, nil
+}
+
+// DefaultReferenceStaggerBlocks is the gap between two reference Verifiers'
+// verdicts on one task (Config.ReferenceStaggerBlocks 0): a verdict is in a
+// block one or two blocks after it is sent, and the next Verifier reads the
+// task on its next poll.
+const DefaultReferenceStaggerBlocks = 3
+
+// ReferenceSubmitHeight is the height from which this reference Verifier
+// (me) submits its verdict on task id (I5 item 2). The covering reference
+// Verifiers the view names are ranked by SHA-256(task_id || operator), a
+// per-task order every one of them derives alike and nobody can choose: rank
+// r submits stagger x r blocks after its own sample is ready, so the first
+// concludes and the others see the task closed before their turn; any that
+// is down or slow is covered by the next one stagger blocks later. Never
+// later than the arbitration deadline less margin (and never before ready).
+func ReferenceSubmitHeight(refs []string, id [32]byte, me string, ready, deadline, stagger, margin uint64) uint64 {
+	if stagger == 0 {
+		stagger = DefaultReferenceStaggerBlocks
+	}
+	key := func(operator string) [32]byte {
+		return sha256.Sum256(append(append([]byte(nil), id[:]...), operator...))
+	}
+	mine := key(me)
+	rank, seen := uint64(0), map[string]bool{me: true}
+	for _, operator := range refs {
+		if seen[operator] {
+			continue
+		}
+		seen[operator] = true
+		if k := key(operator); bytes.Compare(k[:], mine[:]) < 0 {
+			rank++
+		}
+	}
+	at := ready + rank*stagger
+	if deadline > margin && at > deadline-margin {
+		at = max(deadline-margin, ready)
+	}
+	return at
 }
 
 // digestFinding maps the reference Verifier's digest clue finding onto the

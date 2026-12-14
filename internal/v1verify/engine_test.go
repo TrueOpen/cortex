@@ -149,10 +149,15 @@ type fakeComputer struct {
 	sample Sample
 	err    error
 	calls  int
+	// onCompute runs inside Compute (I5: the chain moves during a recompute).
+	onCompute func()
 }
 
 func (c *fakeComputer) Compute(context.Context, ComputeInput) (Sample, error) {
 	c.calls++
+	if c.onCompute != nil {
+		c.onCompute()
+	}
 	return c.sample, c.err
 }
 
