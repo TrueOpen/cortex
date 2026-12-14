@@ -355,8 +355,13 @@ func (d *Dispatcher) submitClaim(ctx context.Context, rec layout.DispatchRecord,
 
 // claimRefused reports a rejection the chain will repeat for this claim
 // (S6 Q5). The ERR_* literals are not frozen in wire yet.
+//
+// The chain renders the reject code by its enum name
+// (DISPATCH_REJECT_CODE_V1_COMPENSATION_NOT_CLAIMABLE: ...), so the match is on the code's
+// suffix: I4 saw a Worker refused NOT_CLAIMABLE resubmit its claim every ClaimRetryBlocks, which
+// would go on, paying gas each time, until the 7,200-block claim window closed.
 func claimRefused(reason string) bool {
-	return strings.Contains(reason, "ERR_COMPENSATION_NOT_CLAIMABLE") || strings.Contains(reason, "ERR_COMPENSATION_RECORD_PRUNED")
+	return strings.Contains(reason, "COMPENSATION_NOT_CLAIMABLE") || strings.Contains(reason, "COMPENSATION_RECORD_PRUNED")
 }
 
 // syncClaim reads QueryDispatchCompensationClaim, the authority, and moves
