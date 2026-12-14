@@ -285,6 +285,11 @@ type fakeDispatchChain struct {
 	ineligible     map[[32]byte]chainclient.DispatchWinnerIneligibleSnapshot
 	byBuilderCalls int
 	byBuilderErr   error
+	// D9: nextHeights, when set, are what the next CommittedHeight calls answer, in order (then
+	// height); epochFrom, when set, is the first height whose epoch reads carry the beacon (below
+	// it the epoch-start block is not committed yet).
+	nextHeights []uint64
+	epochFrom   uint64
 }
 
 func (f *fakeDispatchChain) DispatchCompensationClaim(_ context.Context, ticket []byte) (chainclient.DispatchClaimSnapshot, error) {
@@ -363,6 +368,11 @@ func (f *fakeDispatchChain) CommittedHeight(context.Context) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.heightCalls++
+	if len(f.nextHeights) > 0 {
+		h := f.nextHeights[0]
+		f.nextHeights = f.nextHeights[1:]
+		return h, nil
+	}
 	return f.height, nil
 }
 
@@ -444,6 +454,11 @@ func (f *fakeDispatchChain) DispatchEpochAt(_ context.Context, _, height uint64)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pinned(height)
+	if f.epochFrom != 0 && height < f.epochFrom {
+		ep := f.epoch
+		ep.Verified, ep.Randomness = false, nil
+		return ep, nil
+	}
 	return f.epoch, nil
 }
 

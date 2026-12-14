@@ -72,6 +72,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	evalStart := d.cfg.Now()
 	ev, dropErr, err := d.evaluateOffer(ctx, builder, t, so)
+	if err == nil && dropErr != nil {
+		ev, dropErr, err = d.evaluateAtEpochStart(ctx, builder, t, so, deadline, ev, dropErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -314,6 +317,40 @@ type offerEval struct {
 	// diffusion is the registration_hash of an image, video or speech
 	// order's profile: its input is read and checked before the accept.
 	diffusion string
+}
+
+// epochStartPoll is how often evaluateAtEpochStart reads the committed height again.
+const epochStartPoll = 50 * time.Millisecond
+
+// evaluateAtEpochStart gives an offer dropped for its VRF epoch one more evaluation when the
+// order's earliest_submit_height is above the height it was evaluated at: the first block of a new
+// epoch carries the epoch-start beacon, a Builder dispatches an order once its head is one block
+// below earliest_submit_height, and this node's committed height is cached, so an order whose
+// earliest_submit_height opens an epoch was dropped ("verified epoch-start beacon is unavailable")
+// although the block was on chain or about to be (D9 item 6; OFF P0 §5: the gateway resent the
+// order on another session, +650 ms first token). The committed height is read afresh until it
+// reaches earliest_submit_height, within what the accept window leaves (AcceptSignMargin kept for
+// signing); otherwise the first answer stands.
+func (d *Dispatcher) evaluateAtEpochStart(ctx context.Context, builder string, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2,
+	deadline time.Time, ev offerEval, dropErr error) (offerEval, error, error) {
+	esh := so.GetOrder().GetEarliestSubmitHeight()
+	if !errors.Is(dropErr, dispatchwire.ErrTicketEpoch) || esh <= ev.height || esh > ev.height+2 {
+		return ev, dropErr, nil
+	}
+	for {
+		height, err := d.chain.CommittedHeight(chainclient.WithMinCommittedHeight(ctx, esh))
+		if err == nil {
+			return d.evaluateOfferAt(ctx, builder, t, so, height)
+		}
+		if !chainclient.IsRetryable(err) || !d.cfg.Now().Add(d.cfg.AcceptSignMargin+epochStartPoll).Before(deadline) {
+			return ev, dropErr, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ev, dropErr, nil
+		case <-time.After(epochStartPoll):
+		}
+	}
 }
 
 // evaluateOffer runs check 1, the rotation stop (issue #83) and checks 2–7
