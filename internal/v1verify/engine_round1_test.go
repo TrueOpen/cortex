@@ -630,3 +630,23 @@ func TestStepSampledPanelWaitsForItsSeed(t *testing.T) {
 		t.Fatal("a logprob panel has no step seed to wait for")
 	}
 }
+
+// Round 6 (found in the image run): after this node's own failure the task
+// is not downloaded and recomputed again on every poll, only after
+// LocalRetryBlocks.
+func TestLocalFailureIsRetriedOnlyAfterSomeBlocks(t *testing.T) {
+	f := newFixture(t)
+	f.compute.err = errors.New("model service down")
+	f.track()
+	for i := 0; i < 5; i++ {
+		_ = f.engine.Step(context.Background(), f.taskHex)
+	}
+	if f.compute.calls != 1 {
+		t.Fatalf("recomputed %d times in one block", f.compute.calls)
+	}
+	f.chain.set(func(c *fakeChain) { c.height = 110 + LocalRetryBlocks })
+	_ = f.engine.Step(context.Background(), f.taskHex)
+	if f.compute.calls != 2 || len(f.tx.reports) != 0 {
+		t.Fatalf("retry after LocalRetryBlocks: calls=%d reports=%v", f.compute.calls, f.tx.reports)
+	}
+}
