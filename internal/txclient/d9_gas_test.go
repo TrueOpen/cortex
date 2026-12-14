@@ -62,11 +62,16 @@ func TestBroadcasterSignsWithTheSimulatedGas(t *testing.T) {
 func TestBroadcasterReservesTheClosingPathOfAVerifyResult(t *testing.T) {
 	signer, _ := submitWithSimulation(t, MsgSubmitVerifyResult, 169_460)
 	got := signer.requests[len(signer.requests)-1].GasLimit
-	if want := uint64((169_460+200_000)*13/10 + 20_000); got != want {
+	if want := uint64((169_460+500_000)*13/10 + 20_000); got != want {
 		t.Fatalf("verify result gas = %d, want %d", got, want)
 	}
-	if got < 291_124 {
-		t.Fatalf("verify result gas %d is below the measured closing path 291124", got)
+	if got < 408_846 {
+		t.Fatalf("verify result gas %d is below the measured V1 panel closing path 408846", got)
+	}
+	// I3: the V1 panel reveal simulated at 97,524 (not closing) used 408,846 when it closed the panel.
+	signer, _ = submitWithSimulation(t, MsgSubmitVerifyResult, 97_524)
+	if got := signer.requests[len(signer.requests)-1].GasLimit; got < 408_846 {
+		t.Fatalf("V1 panel reveal gas %d is below its measured closing path 408846", got)
 	}
 }
 

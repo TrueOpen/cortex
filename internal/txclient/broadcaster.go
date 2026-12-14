@@ -59,14 +59,20 @@ const (
 // block executes last starts the reveal or closes the round (D9 measurement, three Verifiers:
 // commit 141,840 -> 201,832, result 169,460 -> 291,124; a panel reveal that completes the panel
 // also settles it, PC: 251,394 against a 250,000 limit). The reserves are about 1.6 times the
-// measured extra cost.
+// measured extra cost. I3: a V1 panel reveal (MsgSubmitVerifyResult, panel schema) that
+// completes its panel concludes the audit and pays the seats: simulated 94,000-98,000, used up
+// to 408,846 (+312,000) in the INTEG2 layout; with the old 200,000 reserve nine of them ran out
+// of gas once tx.gas_limit no longer floored simulated transactions. A reference verdict closes
+// the same way.
 func unsimulatedGasReserve(kind Kind) uint64 {
 	switch k := string(kind); {
 	case kind == MsgSubmitVerifyResult:
-		return 200_000
+		return 500_000
 	case kind == MsgSubmitVerifyCommit:
 		return 100_000
-	case strings.Contains(k, "Reveal"), strings.Contains(k, "Verdict"):
+	case strings.Contains(k, "Verdict"):
+		return 500_000
+	case strings.Contains(k, "Reveal"):
 		return 200_000
 	default:
 		return 0

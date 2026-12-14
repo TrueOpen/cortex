@@ -64,7 +64,7 @@ func TestI3FeeIsGasTimesTheChainPrice(t *testing.T) {
 	if last.Fee.Amount != want || obs.Fee.Amount != want {
 		t.Fatalf("fee %d (observed %d) for %d gas, want gas × 0.0025 = %d", last.Fee.Amount, obs.Fee.Amount, last.GasLimit, want)
 	}
-	if last.GasLimit != (169_460+200_000)*13/10+20_000 {
+	if last.GasLimit != (169_460+500_000)*13/10+20_000 {
 		t.Fatalf("gas %d is not the simulated gas with margin and reserve", last.GasLimit)
 	}
 }
