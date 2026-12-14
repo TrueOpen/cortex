@@ -86,9 +86,17 @@ type V1AuditMaterialViewV1 struct {
 	// True when a material row exists (sampled V1 audits only).
 	MaterialKnown bool `protobuf:"varint,8,opt,name=material_known,json=materialKnown,proto3" json:"material_known,omitempty"`
 	// The material row, when material_known.
-	Material      *MaterialLockState `protobuf:"bytes,9,opt,name=material,proto3" json:"material,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Material *MaterialLockState `protobuf:"bytes,9,opt,name=material,proto3" json:"material,omitempty"`
+	// The C3 Verifier panel of a sampled task, once drawn. The Task Builder
+	// serves a version-pinned download only to a current seat occupant, or to an
+	// active reference Verifier of the model and environment class while the
+	// reference stage is open.
+	Panel *V1PanelAssignmentState `protobuf:"bytes,10,opt,name=panel,proto3" json:"panel,omitempty"`
+	// Active reference Verifiers registered for the panel's model and
+	// environment class (at most 64), when a panel exists.
+	ReferenceVerifiers []string `protobuf:"bytes,11,rep,name=reference_verifiers,json=referenceVerifiers,proto3" json:"reference_verifiers,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *V1AuditMaterialViewV1) Reset() {
@@ -180,6 +188,20 @@ func (x *V1AuditMaterialViewV1) GetMaterialKnown() bool {
 func (x *V1AuditMaterialViewV1) GetMaterial() *MaterialLockState {
 	if x != nil {
 		return x.Material
+	}
+	return nil
+}
+
+func (x *V1AuditMaterialViewV1) GetPanel() *V1PanelAssignmentState {
+	if x != nil {
+		return x.Panel
+	}
+	return nil
+}
+
+func (x *V1AuditMaterialViewV1) GetReferenceVerifiers() []string {
+	if x != nil {
+		return x.ReferenceVerifiers
 	}
 	return nil
 }
@@ -322,13 +344,124 @@ func (x *QueryV1DrawHeightSeedResponse) GetSeed() *DrawHeightSeedState {
 	return nil
 }
 
+// QueryV1OutageClockRequest has no fields: the outage clock is global.
+type QueryV1OutageClockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryV1OutageClockRequest) Reset() {
+	*x = QueryV1OutageClockRequest{}
+	mi := &file_task_v1_query_v1_material_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryV1OutageClockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryV1OutageClockRequest) ProtoMessage() {}
+
+func (x *QueryV1OutageClockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_task_v1_query_v1_material_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryV1OutageClockRequest.ProtoReflect.Descriptor instead.
+func (*QueryV1OutageClockRequest) Descriptor() ([]byte, []int) {
+	return file_task_v1_query_v1_material_proto_rawDescGZIP(), []int{5}
+}
+
+// QueryV1OutageClockResponse returns the global outage clock, so that a Task
+// Builder in a self-declared outage can see that another Builder lifted it
+// (C4 code audit round 2 N2) and declare again at once.
+type QueryV1OutageClockResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// False before the first V1 activity created the clock.
+	Known bool                   `protobuf:"varint,1,opt,name=known,proto3" json:"known,omitempty"`
+	Clock *OutagePauseClockState `protobuf:"bytes,2,opt,name=clock,proto3" json:"clock,omitempty"`
+	// Height of the state the answer was read at.
+	Height uint64 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`
+	// manual_outage_active and height below manual_outage_expires_height.
+	ManualOutageInForce bool `protobuf:"varint,4,opt,name=manual_outage_in_force,json=manualOutageInForce,proto3" json:"manual_outage_in_force,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *QueryV1OutageClockResponse) Reset() {
+	*x = QueryV1OutageClockResponse{}
+	mi := &file_task_v1_query_v1_material_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryV1OutageClockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryV1OutageClockResponse) ProtoMessage() {}
+
+func (x *QueryV1OutageClockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_task_v1_query_v1_material_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryV1OutageClockResponse.ProtoReflect.Descriptor instead.
+func (*QueryV1OutageClockResponse) Descriptor() ([]byte, []int) {
+	return file_task_v1_query_v1_material_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *QueryV1OutageClockResponse) GetKnown() bool {
+	if x != nil {
+		return x.Known
+	}
+	return false
+}
+
+func (x *QueryV1OutageClockResponse) GetClock() *OutagePauseClockState {
+	if x != nil {
+		return x.Clock
+	}
+	return nil
+}
+
+func (x *QueryV1OutageClockResponse) GetHeight() uint64 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
+}
+
+func (x *QueryV1OutageClockResponse) GetManualOutageInForce() bool {
+	if x != nil {
+		return x.ManualOutageInForce
+	}
+	return false
+}
+
 var File_task_v1_query_v1_material_proto protoreflect.FileDescriptor
 
 const file_task_v1_query_v1_material_proto_rawDesc = "" +
 	"\n" +
-	"\x1ftask/v1/query_v1_material.proto\x12\atask.v1\x1a\x19cosmos_proto/cosmos.proto\x1a\x1dshared/v1/rest_encoding.proto\x1a\x16task/v1/v1_audit.proto\x1a\x1ctask/v1/v1_consequence.proto\"<\n" +
+	"\x1ftask/v1/query_v1_material.proto\x12\atask.v1\x1a\x19cosmos_proto/cosmos.proto\x1a\x1dshared/v1/rest_encoding.proto\x1a\x16task/v1/v1_audit.proto\x1a\x1ctask/v1/v1_consequence.proto\x1a\x16task/v1/v1_panel.proto\"<\n" +
 	"\x1bQueryV1AuditMaterialRequest\x12\x1d\n" +
-	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\"\x84\x03\n" +
+	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\"\x86\x04\n" +
 	"\x15V1AuditMaterialViewV1\x12\x1d\n" +
 	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\x12\x1f\n" +
 	"\vaudit_known\x18\x02 \x01(\bR\n" +
@@ -342,13 +475,22 @@ const file_task_v1_query_v1_material_proto_rawDesc = "" +
 	"\ranchor_height\x18\x06 \x01(\x04R\fanchorHeight\x120\n" +
 	"\x06worker\x18\a \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\x06worker\x12%\n" +
 	"\x0ematerial_known\x18\b \x01(\bR\rmaterialKnown\x126\n" +
-	"\bmaterial\x18\t \x01(\v2\x1a.task.v1.MaterialLockStateR\bmaterial\"R\n" +
+	"\bmaterial\x18\t \x01(\v2\x1a.task.v1.MaterialLockStateR\bmaterial\x125\n" +
+	"\x05panel\x18\n" +
+	" \x01(\v2\x1f.task.v1.V1PanelAssignmentStateR\x05panel\x12I\n" +
+	"\x13reference_verifiers\x18\v \x03(\tB\x18Ҵ-\x14cosmos.AddressStringR\x12referenceVerifiers\"R\n" +
 	"\x1cQueryV1AuditMaterialResponse\x122\n" +
 	"\x04view\x18\x01 \x01(\v2\x1e.task.v1.V1AuditMaterialViewV1R\x04view\"C\n" +
 	"\x1cQueryV1DrawHeightSeedRequest\x12#\n" +
 	"\ranchor_height\x18\x01 \x01(\x04R\fanchorHeight\"Q\n" +
 	"\x1dQueryV1DrawHeightSeedResponse\x120\n" +
-	"\x04seed\x18\x01 \x01(\v2\x1c.task.v1.DrawHeightSeedStateR\x04seedB'Z%github.com/TrueOpen/node/x/task/typesb\x06proto3"
+	"\x04seed\x18\x01 \x01(\v2\x1c.task.v1.DrawHeightSeedStateR\x04seed\"\x1b\n" +
+	"\x19QueryV1OutageClockRequest\"\xb5\x01\n" +
+	"\x1aQueryV1OutageClockResponse\x12\x14\n" +
+	"\x05known\x18\x01 \x01(\bR\x05known\x124\n" +
+	"\x05clock\x18\x02 \x01(\v2\x1e.task.v1.OutagePauseClockStateR\x05clock\x12\x16\n" +
+	"\x06height\x18\x03 \x01(\x04R\x06height\x123\n" +
+	"\x16manual_outage_in_force\x18\x04 \x01(\bR\x13manualOutageInForceB'Z%github.com/TrueOpen/node/x/task/typesb\x06proto3"
 
 var (
 	file_task_v1_query_v1_material_proto_rawDescOnce sync.Once
@@ -362,27 +504,33 @@ func file_task_v1_query_v1_material_proto_rawDescGZIP() []byte {
 	return file_task_v1_query_v1_material_proto_rawDescData
 }
 
-var file_task_v1_query_v1_material_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_task_v1_query_v1_material_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_task_v1_query_v1_material_proto_goTypes = []any{
 	(*QueryV1AuditMaterialRequest)(nil),   // 0: task.v1.QueryV1AuditMaterialRequest
 	(*V1AuditMaterialViewV1)(nil),         // 1: task.v1.V1AuditMaterialViewV1
 	(*QueryV1AuditMaterialResponse)(nil),  // 2: task.v1.QueryV1AuditMaterialResponse
 	(*QueryV1DrawHeightSeedRequest)(nil),  // 3: task.v1.QueryV1DrawHeightSeedRequest
 	(*QueryV1DrawHeightSeedResponse)(nil), // 4: task.v1.QueryV1DrawHeightSeedResponse
-	(AuditConclusionV1)(0),                // 5: task.v1.AuditConclusionV1
-	(*MaterialLockState)(nil),             // 6: task.v1.MaterialLockState
-	(*DrawHeightSeedState)(nil),           // 7: task.v1.DrawHeightSeedState
+	(*QueryV1OutageClockRequest)(nil),     // 5: task.v1.QueryV1OutageClockRequest
+	(*QueryV1OutageClockResponse)(nil),    // 6: task.v1.QueryV1OutageClockResponse
+	(AuditConclusionV1)(0),                // 7: task.v1.AuditConclusionV1
+	(*MaterialLockState)(nil),             // 8: task.v1.MaterialLockState
+	(*V1PanelAssignmentState)(nil),        // 9: task.v1.V1PanelAssignmentState
+	(*DrawHeightSeedState)(nil),           // 10: task.v1.DrawHeightSeedState
+	(*OutagePauseClockState)(nil),         // 11: task.v1.OutagePauseClockState
 }
 var file_task_v1_query_v1_material_proto_depIdxs = []int32{
-	5, // 0: task.v1.V1AuditMaterialViewV1.conclusion:type_name -> task.v1.AuditConclusionV1
-	6, // 1: task.v1.V1AuditMaterialViewV1.material:type_name -> task.v1.MaterialLockState
-	1, // 2: task.v1.QueryV1AuditMaterialResponse.view:type_name -> task.v1.V1AuditMaterialViewV1
-	7, // 3: task.v1.QueryV1DrawHeightSeedResponse.seed:type_name -> task.v1.DrawHeightSeedState
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	7,  // 0: task.v1.V1AuditMaterialViewV1.conclusion:type_name -> task.v1.AuditConclusionV1
+	8,  // 1: task.v1.V1AuditMaterialViewV1.material:type_name -> task.v1.MaterialLockState
+	9,  // 2: task.v1.V1AuditMaterialViewV1.panel:type_name -> task.v1.V1PanelAssignmentState
+	1,  // 3: task.v1.QueryV1AuditMaterialResponse.view:type_name -> task.v1.V1AuditMaterialViewV1
+	10, // 4: task.v1.QueryV1DrawHeightSeedResponse.seed:type_name -> task.v1.DrawHeightSeedState
+	11, // 5: task.v1.QueryV1OutageClockResponse.clock:type_name -> task.v1.OutagePauseClockState
+	6,  // [6:6] is the sub-list for method output_type
+	6,  // [6:6] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_task_v1_query_v1_material_proto_init() }
@@ -392,13 +540,14 @@ func file_task_v1_query_v1_material_proto_init() {
 	}
 	file_task_v1_v1_audit_proto_init()
 	file_task_v1_v1_consequence_proto_init()
+	file_task_v1_v1_panel_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_task_v1_query_v1_material_proto_rawDesc), len(file_task_v1_query_v1_material_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

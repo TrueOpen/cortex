@@ -81,6 +81,68 @@ func (BillingCheckStatusV1) EnumDescriptor() ([]byte, []int) {
 	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{0}
 }
 
+// BillingAnomalyClassV1 distinguishes why a Task Builder reported a receipt as
+// BILLING_CHECK_STATUS_V1_PENDING (C6). Both non-zero classes require
+// billing_status == PENDING and trigger a mandatory 100% audit draw.
+type BillingAnomalyClassV1 int32
+
+const (
+	// Required when billing_status is VERIFIED (and on an unattested slow receipt).
+	BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_UNSPECIFIED BillingAnomalyClassV1 = 0
+	// Deterministic rule mismatch (inflated token count, illegal empty special
+	// tokens, trailing tokens past a stop token, or media/header duration out of
+	// tolerance). Carries a 32-byte attested_billing_digest
+	// (TRUEOPEN_BILLING_ATTEST_V2) used only as a clue to escalate to reference
+	// arbitration, never as a direct single-sample hard reject (N-11).
+	BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH BillingAnomalyClassV1 = 1
+	// Rare template or headerless proprietary container not covered by fast
+	// scanning rules: 100% audited for exact measurement, skips
+	// attested_billing_digest comparison completely (N-11), and counts 0 toward
+	// the Worker's off-chain billing anomaly rate (N-12).
+	BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED BillingAnomalyClassV1 = 2
+)
+
+// Enum value maps for BillingAnomalyClassV1.
+var (
+	BillingAnomalyClassV1_name = map[int32]string{
+		0: "BILLING_ANOMALY_CLASS_V1_UNSPECIFIED",
+		1: "BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH",
+		2: "BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED",
+	}
+	BillingAnomalyClassV1_value = map[string]int32{
+		"BILLING_ANOMALY_CLASS_V1_UNSPECIFIED":        0,
+		"BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH": 1,
+		"BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED":     2,
+	}
+)
+
+func (x BillingAnomalyClassV1) Enum() *BillingAnomalyClassV1 {
+	p := new(BillingAnomalyClassV1)
+	*p = x
+	return p
+}
+
+func (x BillingAnomalyClassV1) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BillingAnomalyClassV1) Descriptor() protoreflect.EnumDescriptor {
+	return file_task_v1_v1_audit_proto_enumTypes[1].Descriptor()
+}
+
+func (BillingAnomalyClassV1) Type() protoreflect.EnumType {
+	return &file_task_v1_v1_audit_proto_enumTypes[1]
+}
+
+func (x BillingAnomalyClassV1) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BillingAnomalyClassV1.Descriptor instead.
+func (BillingAnomalyClassV1) EnumDescriptor() ([]byte, []int) {
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{1}
+}
+
 // AuditTriggerKindV1 says why a task was (or would have been) audited. It is
 // shared by C1, C2 and C3.
 type AuditTriggerKindV1 int32
@@ -128,11 +190,11 @@ func (x AuditTriggerKindV1) String() string {
 }
 
 func (AuditTriggerKindV1) Descriptor() protoreflect.EnumDescriptor {
-	return file_task_v1_v1_audit_proto_enumTypes[1].Descriptor()
+	return file_task_v1_v1_audit_proto_enumTypes[2].Descriptor()
 }
 
 func (AuditTriggerKindV1) Type() protoreflect.EnumType {
-	return &file_task_v1_v1_audit_proto_enumTypes[1]
+	return &file_task_v1_v1_audit_proto_enumTypes[2]
 }
 
 func (x AuditTriggerKindV1) Number() protoreflect.EnumNumber {
@@ -141,7 +203,7 @@ func (x AuditTriggerKindV1) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AuditTriggerKindV1.Descriptor instead.
 func (AuditTriggerKindV1) EnumDescriptor() ([]byte, []int) {
-	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{1}
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{2}
 }
 
 // AuditConclusionV1 is the final conclusion of one task's audit.
@@ -198,11 +260,11 @@ func (x AuditConclusionV1) String() string {
 }
 
 func (AuditConclusionV1) Descriptor() protoreflect.EnumDescriptor {
-	return file_task_v1_v1_audit_proto_enumTypes[2].Descriptor()
+	return file_task_v1_v1_audit_proto_enumTypes[3].Descriptor()
 }
 
 func (AuditConclusionV1) Type() protoreflect.EnumType {
-	return &file_task_v1_v1_audit_proto_enumTypes[2]
+	return &file_task_v1_v1_audit_proto_enumTypes[3]
 }
 
 func (x AuditConclusionV1) Number() protoreflect.EnumNumber {
@@ -211,7 +273,7 @@ func (x AuditConclusionV1) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AuditConclusionV1.Descriptor instead.
 func (AuditConclusionV1) EnumDescriptor() ([]byte, []int) {
-	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{2}
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{3}
 }
 
 // DrawSeedStatusV1 is the state of one receipt height's shared draw seed.
@@ -251,11 +313,11 @@ func (x DrawSeedStatusV1) String() string {
 }
 
 func (DrawSeedStatusV1) Descriptor() protoreflect.EnumDescriptor {
-	return file_task_v1_v1_audit_proto_enumTypes[3].Descriptor()
+	return file_task_v1_v1_audit_proto_enumTypes[4].Descriptor()
 }
 
 func (DrawSeedStatusV1) Type() protoreflect.EnumType {
-	return &file_task_v1_v1_audit_proto_enumTypes[3]
+	return &file_task_v1_v1_audit_proto_enumTypes[4]
 }
 
 func (x DrawSeedStatusV1) Number() protoreflect.EnumNumber {
@@ -264,7 +326,7 @@ func (x DrawSeedStatusV1) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DrawSeedStatusV1.Descriptor instead.
 func (DrawSeedStatusV1) EnumDescriptor() ([]byte, []int) {
-	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{3}
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{4}
 }
 
 // V1QueueKindV1 names the three V1 block queues an item can be quarantined
@@ -313,11 +375,11 @@ func (x V1QueueKindV1) String() string {
 }
 
 func (V1QueueKindV1) Descriptor() protoreflect.EnumDescriptor {
-	return file_task_v1_v1_audit_proto_enumTypes[4].Descriptor()
+	return file_task_v1_v1_audit_proto_enumTypes[5].Descriptor()
 }
 
 func (V1QueueKindV1) Type() protoreflect.EnumType {
-	return &file_task_v1_v1_audit_proto_enumTypes[4]
+	return &file_task_v1_v1_audit_proto_enumTypes[5]
 }
 
 func (x V1QueueKindV1) Number() protoreflect.EnumNumber {
@@ -326,7 +388,7 @@ func (x V1QueueKindV1) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use V1QueueKindV1.Descriptor instead.
 func (V1QueueKindV1) EnumDescriptor() ([]byte, []int) {
-	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{4}
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{5}
 }
 
 // SettlementPeriodEpochV1 is one segment of the settlement period schedule:
@@ -896,8 +958,14 @@ type TaskAuditMetaState struct {
 	// Height the task was closed at after failing in quarantine for its whole
 	// lifecycle; zero otherwise.
 	ForceClosedHeight uint64 `protobuf:"varint,38,opt,name=force_closed_height,json=forceClosedHeight,proto3" json:"force_closed_height,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// C6 (tags 39-40): 32-byte canonical content billing attestation digest
+	// (TRUEOPEN_BILLING_ATTEST_V2) when billing_anomaly_class is
+	// SUSPECTED_MISMATCH; empty for VERIFIED and RULE_UNCOVERED (N-11).
+	AttestedBillingDigest []byte `protobuf:"bytes,39,opt,name=attested_billing_digest,json=attestedBillingDigest,proto3" json:"attested_billing_digest,omitempty"`
+	// C6: cause of a Task Builder PENDING billing check (0 when VERIFIED or unattested).
+	BillingAnomalyClass BillingAnomalyClassV1 `protobuf:"varint,40,opt,name=billing_anomaly_class,json=billingAnomalyClass,proto3,enum=task.v1.BillingAnomalyClassV1" json:"billing_anomaly_class,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *TaskAuditMetaState) Reset() {
@@ -1194,6 +1262,20 @@ func (x *TaskAuditMetaState) GetForceClosedHeight() uint64 {
 		return x.ForceClosedHeight
 	}
 	return 0
+}
+
+func (x *TaskAuditMetaState) GetAttestedBillingDigest() []byte {
+	if x != nil {
+		return x.AttestedBillingDigest
+	}
+	return nil
+}
+
+func (x *TaskAuditMetaState) GetBillingAnomalyClass() BillingAnomalyClassV1 {
+	if x != nil {
+		return x.BillingAnomalyClass
+	}
+	return BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_UNSPECIFIED
 }
 
 // DrawHeightSeedState is the draw seed every receipt anchored at one height
@@ -1728,6 +1810,140 @@ func (x *WorkerPeriodPruneDueState) GetBuilder() bool {
 	return false
 }
 
+// QueryTaskBillingAttestationRequest selects one task's public V1 billing
+// check attestation record.
+type QueryTaskBillingAttestationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        []byte                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryTaskBillingAttestationRequest) Reset() {
+	*x = QueryTaskBillingAttestationRequest{}
+	mi := &file_task_v1_v1_audit_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryTaskBillingAttestationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryTaskBillingAttestationRequest) ProtoMessage() {}
+
+func (x *QueryTaskBillingAttestationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_task_v1_v1_audit_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryTaskBillingAttestationRequest.ProtoReflect.Descriptor instead.
+func (*QueryTaskBillingAttestationRequest) Descriptor() ([]byte, []int) {
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *QueryTaskBillingAttestationRequest) GetTaskId() []byte {
+	if x != nil {
+		return x.TaskId
+	}
+	return nil
+}
+
+// QueryTaskBillingAttestationResponse returns the public V1 billing check
+// attestation fields of one task for Verifiers and off-chain auditors (C6).
+// Per ruling R3-N3, audit draw trigger reasons (trigger_kind) and internal
+// forced-audit flags are strictly excluded.
+type QueryTaskBillingAttestationResponse struct {
+	state                        protoimpl.MessageState `protogen:"open.v1"`
+	TaskId                       []byte                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	BillingCheckStatus           BillingCheckStatusV1   `protobuf:"varint,2,opt,name=billing_check_status,json=billingCheckStatus,proto3,enum=task.v1.BillingCheckStatusV1" json:"billing_check_status,omitempty"`
+	HasBuilderBillingAttestation bool                   `protobuf:"varint,3,opt,name=has_builder_billing_attestation,json=hasBuilderBillingAttestation,proto3" json:"has_builder_billing_attestation,omitempty"`
+	BuilderAttestedBillingUnits  uint64                 `protobuf:"varint,4,opt,name=builder_attested_billing_units,json=builderAttestedBillingUnits,proto3" json:"builder_attested_billing_units,omitempty"`
+	AttestedBillingDigest        []byte                 `protobuf:"bytes,5,opt,name=attested_billing_digest,json=attestedBillingDigest,proto3" json:"attested_billing_digest,omitempty"`
+	BillingAnomalyClass          BillingAnomalyClassV1  `protobuf:"varint,6,opt,name=billing_anomaly_class,json=billingAnomalyClass,proto3,enum=task.v1.BillingAnomalyClassV1" json:"billing_anomaly_class,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
+}
+
+func (x *QueryTaskBillingAttestationResponse) Reset() {
+	*x = QueryTaskBillingAttestationResponse{}
+	mi := &file_task_v1_v1_audit_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryTaskBillingAttestationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryTaskBillingAttestationResponse) ProtoMessage() {}
+
+func (x *QueryTaskBillingAttestationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_task_v1_v1_audit_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryTaskBillingAttestationResponse.ProtoReflect.Descriptor instead.
+func (*QueryTaskBillingAttestationResponse) Descriptor() ([]byte, []int) {
+	return file_task_v1_v1_audit_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetTaskId() []byte {
+	if x != nil {
+		return x.TaskId
+	}
+	return nil
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetBillingCheckStatus() BillingCheckStatusV1 {
+	if x != nil {
+		return x.BillingCheckStatus
+	}
+	return BillingCheckStatusV1_BILLING_CHECK_STATUS_V1_UNSPECIFIED
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetHasBuilderBillingAttestation() bool {
+	if x != nil {
+		return x.HasBuilderBillingAttestation
+	}
+	return false
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetBuilderAttestedBillingUnits() uint64 {
+	if x != nil {
+		return x.BuilderAttestedBillingUnits
+	}
+	return 0
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetAttestedBillingDigest() []byte {
+	if x != nil {
+		return x.AttestedBillingDigest
+	}
+	return nil
+}
+
+func (x *QueryTaskBillingAttestationResponse) GetBillingAnomalyClass() BillingAnomalyClassV1 {
+	if x != nil {
+		return x.BillingAnomalyClass
+	}
+	return BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_UNSPECIFIED
+}
+
 var File_task_v1_v1_audit_proto protoreflect.FileDescriptor
 
 const file_task_v1_v1_audit_proto_rawDesc = "" +
@@ -1773,7 +1989,7 @@ const file_task_v1_v1_audit_proto_rawDesc = "" +
 	"\bfailures\x18\t \x01(\rR\bfailures\x12)\n" +
 	"\x10quarantine_count\x18\n" +
 	" \x01(\rR\x0fquarantineCount\x126\n" +
-	"\x17quarantine_retry_height\x18\v \x01(\x04R\x15quarantineRetryHeight\"\xa2\x0e\n" +
+	"\x17quarantine_retry_height\x18\v \x01(\x04R\x15quarantineRetryHeight\"\xb4\x0f\n" +
 	"\x12TaskAuditMetaState\x12\x1d\n" +
 	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\x12'\n" +
 	"\x0fdispatch_period\x18\x02 \x01(\x04R\x0edispatchPeriod\x12!\n" +
@@ -1816,7 +2032,9 @@ const file_task_v1_v1_audit_proto_rawDesc = "" +
 	"\x10quarantine_count\x18# \x01(\rR\x0fquarantineCount\x128\n" +
 	"\x18first_quarantined_height\x18$ \x01(\x04R\x16firstQuarantinedHeight\x126\n" +
 	"\x17quarantine_retry_height\x18% \x01(\x04R\x15quarantineRetryHeight\x12.\n" +
-	"\x13force_closed_height\x18& \x01(\x04R\x11forceClosedHeight\"\xba\x03\n" +
+	"\x13force_closed_height\x18& \x01(\x04R\x11forceClosedHeight\x12<\n" +
+	"\x17attested_billing_digest\x18' \x01(\fB\x04\xc8\xf3\x18\x02R\x15attestedBillingDigest\x12R\n" +
+	"\x15billing_anomaly_class\x18( \x01(\x0e2\x1e.task.v1.BillingAnomalyClassV1R\x13billingAnomalyClass\"\xba\x03\n" +
 	"\x13DrawHeightSeedState\x12#\n" +
 	"\ranchor_height\x18\x01 \x01(\x04R\fanchorHeight\x121\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x19.task.v1.DrawSeedStatusV1R\x06status\x12\x0e\n" +
@@ -1860,12 +2078,25 @@ const file_task_v1_v1_audit_proto_rawDesc = "" +
 	"due_height\x18\x01 \x01(\x04R\tdueHeight\x120\n" +
 	"\x06worker\x18\x02 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\x06worker\x12\x16\n" +
 	"\x06period\x18\x03 \x01(\x04R\x06period\x12\x18\n" +
-	"\abuilder\x18\x04 \x01(\bR\abuilder*\xb6\x01\n" +
+	"\abuilder\x18\x04 \x01(\bR\abuilder\"C\n" +
+	"\"QueryTaskBillingAttestationRequest\x12\x1d\n" +
+	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\"\xb3\x03\n" +
+	"#QueryTaskBillingAttestationResponse\x12\x1d\n" +
+	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\x12O\n" +
+	"\x14billing_check_status\x18\x02 \x01(\x0e2\x1d.task.v1.BillingCheckStatusV1R\x12billingCheckStatus\x12E\n" +
+	"\x1fhas_builder_billing_attestation\x18\x03 \x01(\bR\x1chasBuilderBillingAttestation\x12C\n" +
+	"\x1ebuilder_attested_billing_units\x18\x04 \x01(\x04R\x1bbuilderAttestedBillingUnits\x12<\n" +
+	"\x17attested_billing_digest\x18\x05 \x01(\fB\x04\xc8\xf3\x18\x02R\x15attestedBillingDigest\x12R\n" +
+	"\x15billing_anomaly_class\x18\x06 \x01(\x0e2\x1e.task.v1.BillingAnomalyClassV1R\x13billingAnomalyClass*\xb6\x01\n" +
 	"\x14BillingCheckStatusV1\x12'\n" +
 	"#BILLING_CHECK_STATUS_V1_UNSPECIFIED\x10\x00\x12$\n" +
 	" BILLING_CHECK_STATUS_V1_VERIFIED\x10\x01\x12#\n" +
 	"\x1fBILLING_CHECK_STATUS_V1_PENDING\x10\x02\x12*\n" +
-	"&BILLING_CHECK_STATUS_V1_UNCHECKED_SLOW\x10\x03*\xd8\x01\n" +
+	"&BILLING_CHECK_STATUS_V1_UNCHECKED_SLOW\x10\x03*\x9f\x01\n" +
+	"\x15BillingAnomalyClassV1\x12(\n" +
+	"$BILLING_ANOMALY_CLASS_V1_UNSPECIFIED\x10\x00\x12/\n" +
+	"+BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH\x10\x01\x12+\n" +
+	"'BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED\x10\x02*\xd8\x01\n" +
 	"\x12AuditTriggerKindV1\x12%\n" +
 	"!AUDIT_TRIGGER_KIND_V1_UNSPECIFIED\x10\x00\x12%\n" +
 	"!AUDIT_TRIGGER_KIND_V1_RANDOM_TIER\x10\x01\x12)\n" +
@@ -1903,50 +2134,56 @@ func file_task_v1_v1_audit_proto_rawDescGZIP() []byte {
 	return file_task_v1_v1_audit_proto_rawDescData
 }
 
-var file_task_v1_v1_audit_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_task_v1_v1_audit_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_task_v1_v1_audit_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_task_v1_v1_audit_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_task_v1_v1_audit_proto_goTypes = []any{
-	(BillingCheckStatusV1)(0),              // 0: task.v1.BillingCheckStatusV1
-	(AuditTriggerKindV1)(0),                // 1: task.v1.AuditTriggerKindV1
-	(AuditConclusionV1)(0),                 // 2: task.v1.AuditConclusionV1
-	(DrawSeedStatusV1)(0),                  // 3: task.v1.DrawSeedStatusV1
-	(V1QueueKindV1)(0),                     // 4: task.v1.V1QueueKindV1
-	(*SettlementPeriodEpochV1)(nil),        // 5: task.v1.SettlementPeriodEpochV1
-	(*SettlementPeriodBaseState)(nil),      // 6: task.v1.SettlementPeriodBaseState
-	(*OutagePauseClockState)(nil),          // 7: task.v1.OutagePauseClockState
-	(*BuilderHeartbeatState)(nil),          // 8: task.v1.BuilderHeartbeatState
-	(*AuditPoolLedgerState)(nil),           // 9: task.v1.AuditPoolLedgerState
-	(*VerifierArrearsState)(nil),           // 10: task.v1.VerifierArrearsState
-	(*TaskAuditMetaState)(nil),             // 11: task.v1.TaskAuditMetaState
-	(*DrawHeightSeedState)(nil),            // 12: task.v1.DrawHeightSeedState
-	(*WorkerPeriodDispatchSeqState)(nil),   // 13: task.v1.WorkerPeriodDispatchSeqState
-	(*WorkerPeriodFloorState)(nil),         // 14: task.v1.WorkerPeriodFloorState
-	(*WorkerPeriodSlowUncheckedState)(nil), // 15: task.v1.WorkerPeriodSlowUncheckedState
-	(*BuilderPeriodOpsForceState)(nil),     // 16: task.v1.BuilderPeriodOpsForceState
-	(*WorkerPeriodFenwickNodeState)(nil),   // 17: task.v1.WorkerPeriodFenwickNodeState
-	(*WorkerPeriodPruneDueState)(nil),      // 18: task.v1.WorkerPeriodPruneDueState
-	(*v1.Amount)(nil),                      // 19: shared.v1.Amount
+	(BillingCheckStatusV1)(0),                   // 0: task.v1.BillingCheckStatusV1
+	(BillingAnomalyClassV1)(0),                  // 1: task.v1.BillingAnomalyClassV1
+	(AuditTriggerKindV1)(0),                     // 2: task.v1.AuditTriggerKindV1
+	(AuditConclusionV1)(0),                      // 3: task.v1.AuditConclusionV1
+	(DrawSeedStatusV1)(0),                       // 4: task.v1.DrawSeedStatusV1
+	(V1QueueKindV1)(0),                          // 5: task.v1.V1QueueKindV1
+	(*SettlementPeriodEpochV1)(nil),             // 6: task.v1.SettlementPeriodEpochV1
+	(*SettlementPeriodBaseState)(nil),           // 7: task.v1.SettlementPeriodBaseState
+	(*OutagePauseClockState)(nil),               // 8: task.v1.OutagePauseClockState
+	(*BuilderHeartbeatState)(nil),               // 9: task.v1.BuilderHeartbeatState
+	(*AuditPoolLedgerState)(nil),                // 10: task.v1.AuditPoolLedgerState
+	(*VerifierArrearsState)(nil),                // 11: task.v1.VerifierArrearsState
+	(*TaskAuditMetaState)(nil),                  // 12: task.v1.TaskAuditMetaState
+	(*DrawHeightSeedState)(nil),                 // 13: task.v1.DrawHeightSeedState
+	(*WorkerPeriodDispatchSeqState)(nil),        // 14: task.v1.WorkerPeriodDispatchSeqState
+	(*WorkerPeriodFloorState)(nil),              // 15: task.v1.WorkerPeriodFloorState
+	(*WorkerPeriodSlowUncheckedState)(nil),      // 16: task.v1.WorkerPeriodSlowUncheckedState
+	(*BuilderPeriodOpsForceState)(nil),          // 17: task.v1.BuilderPeriodOpsForceState
+	(*WorkerPeriodFenwickNodeState)(nil),        // 18: task.v1.WorkerPeriodFenwickNodeState
+	(*WorkerPeriodPruneDueState)(nil),           // 19: task.v1.WorkerPeriodPruneDueState
+	(*QueryTaskBillingAttestationRequest)(nil),  // 20: task.v1.QueryTaskBillingAttestationRequest
+	(*QueryTaskBillingAttestationResponse)(nil), // 21: task.v1.QueryTaskBillingAttestationResponse
+	(*v1.Amount)(nil),                           // 22: shared.v1.Amount
 }
 var file_task_v1_v1_audit_proto_depIdxs = []int32{
-	5,  // 0: task.v1.SettlementPeriodBaseState.epochs:type_name -> task.v1.SettlementPeriodEpochV1
-	19, // 1: task.v1.AuditPoolLedgerState.balance_total:type_name -> shared.v1.Amount
-	19, // 2: task.v1.AuditPoolLedgerState.arrears_total:type_name -> shared.v1.Amount
-	19, // 3: task.v1.AuditPoolLedgerState.quarantined_total:type_name -> shared.v1.Amount
-	19, // 4: task.v1.VerifierArrearsState.net_due:type_name -> shared.v1.Amount
-	19, // 5: task.v1.VerifierArrearsState.maint_due:type_name -> shared.v1.Amount
-	19, // 6: task.v1.TaskAuditMetaState.receipt_gross_amount:type_name -> shared.v1.Amount
+	6,  // 0: task.v1.SettlementPeriodBaseState.epochs:type_name -> task.v1.SettlementPeriodEpochV1
+	22, // 1: task.v1.AuditPoolLedgerState.balance_total:type_name -> shared.v1.Amount
+	22, // 2: task.v1.AuditPoolLedgerState.arrears_total:type_name -> shared.v1.Amount
+	22, // 3: task.v1.AuditPoolLedgerState.quarantined_total:type_name -> shared.v1.Amount
+	22, // 4: task.v1.VerifierArrearsState.net_due:type_name -> shared.v1.Amount
+	22, // 5: task.v1.VerifierArrearsState.maint_due:type_name -> shared.v1.Amount
+	22, // 6: task.v1.TaskAuditMetaState.receipt_gross_amount:type_name -> shared.v1.Amount
 	0,  // 7: task.v1.TaskAuditMetaState.billing_status:type_name -> task.v1.BillingCheckStatusV1
-	1,  // 8: task.v1.TaskAuditMetaState.trigger_kind:type_name -> task.v1.AuditTriggerKindV1
-	2,  // 9: task.v1.TaskAuditMetaState.conclusion:type_name -> task.v1.AuditConclusionV1
-	19, // 10: task.v1.TaskAuditMetaState.fenwick_revenue:type_name -> shared.v1.Amount
-	4,  // 11: task.v1.TaskAuditMetaState.quarantined_queue:type_name -> task.v1.V1QueueKindV1
-	3,  // 12: task.v1.DrawHeightSeedState.status:type_name -> task.v1.DrawSeedStatusV1
-	19, // 13: task.v1.WorkerPeriodFloorState.floor_amount:type_name -> shared.v1.Amount
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	2,  // 8: task.v1.TaskAuditMetaState.trigger_kind:type_name -> task.v1.AuditTriggerKindV1
+	3,  // 9: task.v1.TaskAuditMetaState.conclusion:type_name -> task.v1.AuditConclusionV1
+	22, // 10: task.v1.TaskAuditMetaState.fenwick_revenue:type_name -> shared.v1.Amount
+	5,  // 11: task.v1.TaskAuditMetaState.quarantined_queue:type_name -> task.v1.V1QueueKindV1
+	1,  // 12: task.v1.TaskAuditMetaState.billing_anomaly_class:type_name -> task.v1.BillingAnomalyClassV1
+	4,  // 13: task.v1.DrawHeightSeedState.status:type_name -> task.v1.DrawSeedStatusV1
+	22, // 14: task.v1.WorkerPeriodFloorState.floor_amount:type_name -> shared.v1.Amount
+	0,  // 15: task.v1.QueryTaskBillingAttestationResponse.billing_check_status:type_name -> task.v1.BillingCheckStatusV1
+	1,  // 16: task.v1.QueryTaskBillingAttestationResponse.billing_anomaly_class:type_name -> task.v1.BillingAnomalyClassV1
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_task_v1_v1_audit_proto_init() }
@@ -1959,8 +2196,8 @@ func file_task_v1_v1_audit_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_task_v1_v1_audit_proto_rawDesc), len(file_task_v1_v1_audit_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   14,
+			NumEnums:      6,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

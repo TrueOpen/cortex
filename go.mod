@@ -58,6 +58,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240318140521-94a12d6c2237 // indirect
 )
 
-// local sibling C4 wire checkout (C4 materials on top of the D3 inline-dispatch
-// integration wire). Pin a tagged wire release before merge and delete this line.
-replace github.com/TrueOpen/wire => ../v1-C4-wire
+// local sibling unified off-chain wire checkout (integ/v1-offchain: C5 + C4 + C6/D5).
+// Pin a tagged wire release before merge and delete this line.
+replace github.com/TrueOpen/wire => ../v1-OFF-wire
