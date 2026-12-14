@@ -28,11 +28,13 @@ func TestV1JudgeReadinessAndSupportGate(t *testing.T) {
 	text, image := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	var tp, ip chainclient.CurrentModelProfileSnapshot
 	tp.Profile.ModelID, tp.Profile.RuntimeClass, tp.Profile.TaskTypes = text, chainclient.RuntimeClassCausalLMPrefillLogprobs, []string{"TASK_TYPE_CHAT"}
-	ip.Profile.ModelID, ip.Profile.RuntimeClass, ip.Profile.TaskTypes = image, chainclient.RuntimeClassDiffusionStepSample, []string{"TASK_TYPE_IMAGE_GENERATION"}
+	ip.Profile.ModelID, ip.Profile.RuntimeClass, ip.Profile.TaskTypes = image, chainclient.RuntimeClassSpeechTranscribeV1, []string{"TASK_TYPE_SPEECH_TRANSCRIPTION"}
 	keeper := judgeKeeper{v1Keeper: v1Keeper{profiles: map[string]chainclient.CurrentModelProfileSnapshot{text: tp, image: ip}}, billingErr: chainclient.ErrNotFound}
 	spec := func(string, uint32) bool { return true }
 	ctx := context.Background()
-	j := V1Judge{Keeper: keeper, Profiles: []config.ModelProfileRef{{ModelID: text, ProfileVersion: 1}}, Tokenizer: true, BillingSpec: spec}
+	template := "{% for m in messages %}{{ m.content }}{% endfor %}"
+	tmpl := func(context.Context, chainclient.CurrentModelProfileSnapshot) (string, error) { return template, nil }
+	j := V1Judge{Keeper: keeper, Profiles: []config.ModelProfileRef{{ModelID: text, ProfileVersion: 1}}, Tokenizer: true, BillingSpec: spec, ChatTemplate: tmpl}
 	if err := j.Readiness(ctx); err != nil {
 		t.Fatalf("a judgeable text profile: %v", err)
 	}
@@ -54,10 +56,24 @@ func TestV1JudgeReadinessAndSupportGate(t *testing.T) {
 	if err := missing.Readiness(ctx); err == nil {
 		t.Fatal("a chain without the billing query fails readiness")
 	}
+	// Round 5: a chat template that reads the clock, or one this node cannot
+	// read, makes the text profile unjudgeable.
+	clock := j
+	clock.ChatTemplate = func(context.Context, chainclient.CurrentModelProfileSnapshot) (string, error) {
+		return "Today Date: {{ strftime_now('%d %b %Y') }}", nil
+	}
+	if err := clock.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "clock") {
+		t.Fatalf("a clock-reading template: %v", err)
+	}
+	unread := j
+	unread.ChatTemplate = nil
+	if err := unread.Readiness(ctx); err == nil {
+		t.Fatal("an unread template is not judgeable")
+	}
 	withImage := j
 	withImage.Profiles = append(withImage.Profiles, config.ModelProfileRef{ModelID: image, ProfileVersion: 1})
-	if err := withImage.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "step_seed") {
-		t.Fatalf("a step-sampled profile without step_seed fails readiness: %v", err)
+	if err := withImage.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "audio or image input") {
+		t.Fatalf("an ASR profile is not judgeable: %v", err)
 	}
 	if err := withImage.SupportGate(ctx, image); err == nil {
 		t.Fatal("no support intent for a profile this node cannot judge")

@@ -90,7 +90,19 @@ type Sample struct {
 	// BillingNote says why the billing check did not pass (diagnostics only:
 	// it is neither committed nor revealed).
 	BillingNote string `json:"billing_note,omitempty"`
+	// DigestClue is what a reference verdict states about a digest clue
+	// (CHAINFIX1 F): DigestClueConfirmed or DigestClueRefuted on a
+	// SUSPECTED_MISMATCH task this node recomputed, DigestClueNone elsewhere.
+	// Never committed or revealed by a seat.
+	DigestClue uint8 `json:"digest_clue,omitempty"`
 }
+
+// Digest clue findings of a reference Verifier.
+const (
+	DigestClueNone      uint8 = 0
+	DigestClueConfirmed uint8 = 1
+	DigestClueRefuted   uint8 = 2
+)
 
 // Record is what this node keeps of one task (key: task id).
 type Record struct {

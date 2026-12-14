@@ -1334,7 +1334,7 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 		// A V1 Verifier neither renews nor keeps support for a model it
 		// cannot judge (package C round 3 R1).
 		Judge:    v1Judge.model(),
-		Withdraw: v1Judge.withdraw(registry),
+		Withdraw: v1Judge.withdraw(cfg, rt),
 		OnWithdraw: func(modelID string, reason error) {
 			slog.Warn("withdrew model support: this V1 Verifier cannot judge the model", slog.String("model", modelID), slog.Any("reason", reason))
 		},

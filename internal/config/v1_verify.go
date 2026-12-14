@@ -66,6 +66,12 @@ type V1VerifyConfig struct {
 	// dispatch.LoadBillingTemplateSpecsFromDir). Without a model's spec the
 	// generated-token check of the billing check is skipped.
 	BillingSpecDir string `yaml:"billing_spec_dir"`
+	// ChatTemplateFiles maps a model id (64 hex) to the chat template this
+	// node's engine renders it with, for an engine started with its own
+	// template (vLLM --chat-template); otherwise the template is the
+	// manifest-pinned file. A text profile whose template cannot be read, or
+	// reads the clock, is not judgeable (package C round 5).
+	ChatTemplateFiles map[string]string `yaml:"chat_template_files"`
 }
 
 const (

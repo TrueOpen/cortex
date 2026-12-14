@@ -44,6 +44,31 @@ type TextComputer struct {
 	Billing TextBilling
 }
 
+// ErrInputNotRendered: this node's rendering of input.bin, with the profile's
+// pinned chat template (a clock-reading one is not judgeable), is not the
+// Worker's committed input ids -- the Worker ran another prompt than the
+// order's, which the logprob recompute on the Worker's own input ids cannot
+// see (package C round 5 ruling 1). A seat reports it WORKER_EVIDENCE_INVALID;
+// the reference group re-renders and concludes HARD_REJECT on the same
+// finding.
+var ErrInputNotRendered = fmt.Errorf("%w: the Worker's input ids are not input.bin as rendered by the profile's chat template", ErrWorkerEvidenceInvalid)
+
+// billingCheck runs the text billing check and refuses a material whose
+// input ids are not input.bin.
+func (c TextComputer) billingCheck(ctx context.Context, in ComputeInput, f Facts, modelHex string, input []byte, ev TextEvidence, maxOutput uint64) (TextBillingResult, error) {
+	output, _ := in.Bundle.Get("output.bin")
+	billing, err := c.Billing.Check(ctx, TextBillingInput{ChainID: in.ChainID, TaskID: in.TaskID, ModelID: modelHex,
+		ProfileVersion: f.ProfileVersion, Facts: f, Input: input, Output: output, InputIDs: ev.InputTokenIDs,
+		GeneratedIDs: ev.GeneratedTokenIDs, MaxOutputTks: maxOutput})
+	if err != nil {
+		return TextBillingResult{}, fmt.Errorf("billing check: %w", err)
+	}
+	if billing.InputDisagrees {
+		return TextBillingResult{}, fmt.Errorf("%w (%s)", ErrInputNotRendered, billing.Reason)
+	}
+	return billing, nil
+}
+
 // ErrMediaInputUnsupported: the task's input carries audio or images, which
 // this node's teacher forcing cannot feed the model (it takes token ids
 // only). Recomputing it on the ids alone would score an honest Worker as a
@@ -125,6 +150,13 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 				ErrWorkerEvidenceForged, i, workerLeaves[i].TokenID, ev.GeneratedTokenIDs[i])
 		}
 	}
+	// The billing check runs before the recompute: the Worker's input ids
+	// must be input.bin (package C round 5 ruling 1), or the recompute would
+	// only confirm a generation on a substituted prompt.
+	billing, err := c.billingCheck(ctx, in, f, modelHex, input, ev, generation.Params.MaxOutputTokens)
+	if err != nil {
+		return Sample{}, err
+	}
 	taskHex := hex.EncodeToString(in.TaskID[:])
 	resp, err := c.Model.Verify(ctx, modelservice.VerifyRequest{
 		RequestID: "v1-verify-" + taskHex, ModelServiceID: c.ModelServiceID, JobID: "v1-verify-" + taskHex, TaskID: taskHex,
@@ -169,19 +201,13 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 		return Sample{}, fmt.Errorf("derive metric material: %w", err)
 	}
 	units := uint64(len(ev.GeneratedTokenIDs))
-	output, _ := in.Bundle.Get("output.bin")
-	billing, err := c.Billing.Check(ctx, TextBillingInput{ChainID: in.ChainID, TaskID: in.TaskID, ModelID: modelHex,
-		ProfileVersion: f.ProfileVersion, Facts: f, Input: input, Output: output, InputIDs: ev.InputTokenIDs,
-		GeneratedIDs: ev.GeneratedTokenIDs, MaxOutputTks: generation.Params.MaxOutputTokens})
-	if err != nil {
-		return Sample{}, fmt.Errorf("billing check: %w", err)
-	}
 	verdict, err := billing.Verdict(f)
 	if err != nil {
 		return Sample{}, err
 	}
 
 	return Sample{MetricSummary: material.Summary, BillingCheckVerdict: verdict, VerifiedBillingUnits: units, BillingNote: billing.Reason,
+		DigestClue:      billing.DigestClue(f),
 		MetricLeafCount: uint32(material.LeafCount), MetricRoot: material.Root.String(), AggregateProofHash: material.AggregateProof.Hash.String(),
 		GenerationParamsDigest: hex.EncodeToString(r.GetGenerationParamsDigest()), AcceptedTaskHash: hex.EncodeToString(f.AcceptedTaskHash)}, nil
 }
@@ -198,7 +224,9 @@ func BillingVerdict(f Facts, measuredUnits uint64, selfConsistent bool, recomput
 		class, onChain = uint32(b.GetBillingAnomalyClass()), b.GetAttestedBillingDigest()
 	}
 	if selfConsistent && class == dispatch.BillingAnomalySuspectedMismatch && len(recomputedDigest) == 0 {
-		return dispatch.BillingCheckVerdictDigestClueReferArb, nil
+		// This node cannot recompute the digest, so it has no clue to give
+		// (the chain charges an unconfirmed clue as a miss, CHAINFIX1 F).
+		return dispatch.BillingCheckVerdictPassed, nil
 	}
 	_ = measuredUnits
 	return dispatch.EvaluateV1VerifierBillingCheck(class, onChain, selfConsistent, recomputedDigest)

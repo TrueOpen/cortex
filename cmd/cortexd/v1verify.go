@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,10 +14,11 @@ import (
 	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
+	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/daemon"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/modelregistry"
+	"github.com/TrueOpen/cortex/internal/modelmanifest"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/v1verify"
@@ -77,6 +79,7 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	if err != nil {
 		return nil, err
 	}
+	billing.BilledInputTokens = chain.BilledInputTokens
 	router := v1verify.Router{Text: v1verify.TextComputer{Model: rt.Dependencies.Model, Profiles: chain,
 		ModelServiceID: cfg.LocalIdentity.ModelServiceID, Billing: billing}}
 	if step, err := newV1StepComputer(cfg, rt, chain, keeper); err != nil {
@@ -120,7 +123,8 @@ func newV1Judge(cfg config.Config, rt *daemon.Runtime) (v1JudgeHolder, error) {
 	if err != nil {
 		return v1JudgeHolder{}, err
 	}
-	j := &daemon.V1Judge{Keeper: keeper, Profiles: profiles, Tokenizer: billing.Tokenizer != nil}
+	j := &daemon.V1Judge{Keeper: keeper, Profiles: profiles, Tokenizer: billing.Tokenizer != nil,
+		OrderWorkUnits: daemon.V1VerifyChain{Keeper: keeper}.ServesWorkUnits(), ChatTemplate: v1ChatTemplate(v, rt)}
 	if billing.Spec != nil {
 		j.BillingSpec = func(modelID string, version uint32) bool {
 			_, ok := billing.Spec(modelID, version)
@@ -162,23 +166,31 @@ func (h v1JudgeHolder) excluded(models []string) func(context.Context) (map[stri
 	}
 }
 
-// errNoSupportWithdrawal: the chain defines no message a service key can
-// send to withdraw a model's support (requested from CHAINFIX1). Until it
-// does, support for a model left out of the daily confirmation lapses when
-// its freshness window ends.
-var errNoSupportWithdrawal = errors.New("the chain defines no support withdrawal message for the service key; support lapses at the end of its freshness window")
-
-// withdraw sends support=false for the model through the registry (the same
-// call as cortexctl daily-support --enabled=false).
-func (h v1JudgeHolder) withdraw(registry *modelregistry.Registry) func(context.Context, string) error {
-	if h.judge == nil || registry == nil {
+// withdraw sends MsgWithdrawModelSupport for the model under this node's
+// service address (CHAINFIX1 K): the chain stops drawing this node for it at
+// once.
+func (h v1JudgeHolder) withdraw(cfg config.Config, rt *daemon.Runtime) func(context.Context, string) error {
+	if h.judge == nil || rt == nil {
 		return nil
 	}
-	return func(ctx context.Context, modelID string) error {
-		if _, err := registry.DailySupport(ctx, modelregistry.DailySupportRequest{ModelID: modelID, Enabled: false}); err != nil {
-			return fmt.Errorf("%w (%v)", errNoSupportWithdrawal, err)
+	return daemon.V1WithdrawSupport(rt, cfg.LocalIdentity.OperatorAddress)
+}
+
+// v1ChatTemplate reads the chat template of a profile: the operator's file
+// for the model (v1_verify.chat_template_files) or the manifest-pinned one.
+func v1ChatTemplate(v config.V1VerifyConfig, rt *daemon.Runtime) func(context.Context, chainclient.CurrentModelProfileSnapshot) (string, error) {
+	return func(ctx context.Context, p chainclient.CurrentModelProfileSnapshot) (string, error) {
+		if path, ok := v.ChatTemplateFiles[strings.ToLower(p.Profile.ModelID)]; ok {
+			body, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			return modelmanifest.ExtractChatTemplate(filepath.Base(path), body)
 		}
-		return nil
+		if rt.Dependencies.Manifests == nil {
+			return "", errors.New("no model manifest fetcher")
+		}
+		return rt.Dependencies.Manifests.ChatTemplate(ctx, p.Profile)
 	}
 }
 
@@ -288,6 +300,9 @@ func newV1StepComputer(cfg config.Config, rt *daemon.Runtime, chain daemon.V1Ver
 		return imgvid.Vote{}, fmt.Errorf("%w: %s", imgvid.ErrRegistrationNotHeld, task.RegistrationHash)
 	}
 	step := &v1verify.StepComputer{Decide: decide, Profiles: chain}
+	if chain.ServesWorkUnits() {
+		step.WorkUnits = chain.WorkUnits // the order's W (CHAINFIX1 G6)
+	}
 	// LoRA files and MediaCAS assets come from the Task Builders' stores, as
 	// for the pre-V1 panel (round 1, 问题 4). The order's W of a speech task
 	// is not served by the chain yet, so the step computer refuses V1 speech.

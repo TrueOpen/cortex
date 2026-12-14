@@ -71,9 +71,10 @@ var ErrBillingQueryMissing = errors.New("the chain serves no TaskBillingAttestat
 
 // BillingCheckFieldName is the task params field (bool, in TaskParamsV1 or
 // one of its direct sub-messages) by which a chain declares whether the C6
-// billing check runs. It is read by name, so bindings that carry it are used
-// without a code change.
-const BillingCheckFieldName = "billing_check_enabled"
+// billing check runs: verification.v1_protocol_enabled (VerificationParamsV1
+// 44). With V1 on every receipt carries the billing check fields and the
+// TaskBillingAttestation query exists (CHAINFIX1 G4).
+const BillingCheckFieldName = "v1_protocol_enabled"
 
 // BillingCheckDeclared reads BillingCheckFieldName from the task params:
 // declared is false when the chain's params carry no such field.
@@ -149,6 +150,55 @@ func (c *KeeperABCIClient) VerifierCapacity(ctx context.Context, operatorAddress
 		return 0, fmt.Errorf("%w: no service bond of %s", ErrNotFound, operatorAddress)
 	}
 	return out.GetBond().GetMaxConcurrentVerifications(), nil
+}
+
+// V1VerifierTasks lists the V1 tasks the chain names verifier for: its seats
+// and standing substitute places, and the reference-stage tasks of the
+// reference groups it covers (CHAINFIX1 G2). The reference scan is paged:
+// every page is read.
+func (c *KeeperABCIClient) V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, error) {
+	var out []*taskv1.V1VerifierTaskEntryV1
+	seen := map[string]bool{}
+	var after []byte
+	for page := 0; page < 64; page++ {
+		var resp taskv1.QueryV1VerifierTasksResponse
+		if err := c.query(ctx, taskQuery+"V1VerifierTasks", 0, &taskv1.QueryV1VerifierTasksRequest{Verifier: verifier, ReferenceScanAfter: after}, &resp); err != nil {
+			return nil, err
+		}
+		for _, t := range resp.GetTasks() {
+			key := string(t.GetTaskId()) + map[bool]string{true: "r", false: "s"}[t.GetIsReference()]
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, t)
+		}
+		if len(resp.GetReferenceScanNext()) == 0 {
+			return out, nil
+		}
+		after = resp.GetReferenceScanNext()
+	}
+	return out, fmt.Errorf("V1VerifierTasks: the reference scan did not end within 64 pages")
+}
+
+// V1PanelVote reads verifier's vote row on the task's panel (CHAINFIX1 G3);
+// found is false when there is none.
+func (c *KeeperABCIClient) V1PanelVote(ctx context.Context, taskID []byte, verifier string) (*taskv1.V1PanelVoteState, bool, error) {
+	var resp taskv1.QueryV1PanelVoteResponse
+	if err := c.query(ctx, taskQuery+"V1PanelVote", 0, &taskv1.QueryV1PanelVoteRequest{TaskId: bytes.Clone(taskID), Verifier: verifier}, &resp); err != nil {
+		return nil, false, err
+	}
+	return resp.GetVote(), resp.GetFound(), nil
+}
+
+// V1TaskBillingInputs reads a task's billed input token count (when the
+// order attested one) and its W (CHAINFIX1 G5, G6).
+func (c *KeeperABCIClient) V1TaskBillingInputs(ctx context.Context, taskID []byte) (*taskv1.QueryV1TaskBillingInputsResponse, error) {
+	var resp taskv1.QueryV1TaskBillingInputsResponse
+	if err := c.query(ctx, taskQuery+"V1TaskBillingInputs", 0, &taskv1.QueryV1TaskBillingInputsRequest{TaskId: bytes.Clone(taskID)}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 // IsUnknownQueryPath reports whether the chain refused a query because it does

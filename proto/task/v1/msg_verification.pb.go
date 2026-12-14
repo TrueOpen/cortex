@@ -3384,8 +3384,15 @@ type MsgSubmitReferenceVerdict struct {
 	VerifiedBillingUnits     uint64                 `protobuf:"varint,7,opt,name=verified_billing_units,json=verifiedBillingUnits,proto3" json:"verified_billing_units,omitempty"`
 	// Digest of the reference group's evidence package, kept off chain.
 	EvidenceDigest []byte `protobuf:"bytes,8,opt,name=evidence_digest,json=evidenceDigest,proto3" json:"evidence_digest,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The reference Verifier recomputed the canonical billing digest from the
+	// material and found that it does not match the Task Builder's attested
+	// digest (CHAINFIX1, C6 clue). When false, every non-reference seat that
+	// revealed a digest clue (BILLING_CHECK_VERDICT_V1_DIGEST_CLUE_REFER_ARB) is
+	// charged one miss and not paid, unless an infrastructure fault or a paused
+	// outage clock excuses it. May be true only on a SUSPECTED_MISMATCH task.
+	DigestMismatchConfirmed bool `protobuf:"varint,9,opt,name=digest_mismatch_confirmed,json=digestMismatchConfirmed,proto3" json:"digest_mismatch_confirmed,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *MsgSubmitReferenceVerdict) Reset() {
@@ -3472,6 +3479,13 @@ func (x *MsgSubmitReferenceVerdict) GetEvidenceDigest() []byte {
 		return x.EvidenceDigest
 	}
 	return nil
+}
+
+func (x *MsgSubmitReferenceVerdict) GetDigestMismatchConfirmed() bool {
+	if x != nil {
+		return x.DigestMismatchConfirmed
+	}
+	return false
 }
 
 // MsgSubmitReferenceVerdictResponse reports the conclusion.
@@ -4449,7 +4463,7 @@ const file_task_v1_msg_verification_proto_rawDesc = "" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x126\n" +
 	"\tauthority\x18\x04 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\tauthority:?\x82\xe7\xb0*\tauthority\x8a\xe7\xb0*,trueopen/x/task/MsgResolvePendingCheatEffect\"B\n" +
 	"$MsgResolvePendingCheatEffectResponse\x12\x1a\n" +
-	"\bresolved\x18\x01 \x01(\rR\bresolved\"\xc2\x04\n" +
+	"\bresolved\x18\x01 \x01(\rR\bresolved\"\xfe\x04\n" +
 	"\x19MsgSubmitReferenceVerdict\x12\x1d\n" +
 	"\atask_id\x18\x01 \x01(\fB\x04\xc8\xf3\x18\x02R\x06taskId\x12G\n" +
 	"\x12reference_operator\x18\x02 \x01(\tB\x18Ҵ-\x14cosmos.AddressStringR\x11referenceOperator\x12E\n" +
@@ -4458,7 +4472,8 @@ const file_task_v1_msg_verification_proto_rawDesc = "" +
 	"\x18isolated_position_breach\x18\x05 \x01(\bR\x16isolatedPositionBreach\x12R\n" +
 	"\x15billing_check_verdict\x18\x06 \x01(\x0e2\x1e.task.v1.BillingCheckVerdictV1R\x13billingCheckVerdict\x124\n" +
 	"\x16verified_billing_units\x18\a \x01(\x04R\x14verifiedBillingUnits\x12-\n" +
-	"\x0fevidence_digest\x18\b \x01(\fB\x04\xc8\xf3\x18\x02R\x0eevidenceDigest:E\x82\xe7\xb0*\x12reference_operator\x8a\xe7\xb0*)trueopen/x/task/MsgSubmitReferenceVerdict\"\x94\x01\n" +
+	"\x0fevidence_digest\x18\b \x01(\fB\x04\xc8\xf3\x18\x02R\x0eevidenceDigest\x12:\n" +
+	"\x19digest_mismatch_confirmed\x18\t \x01(\bR\x17digestMismatchConfirmed:E\x82\xe7\xb0*\x12reference_operator\x8a\xe7\xb0*)trueopen/x/task/MsgSubmitReferenceVerdict\"\x94\x01\n" +
 	"!MsgSubmitReferenceVerdictResponse\x12:\n" +
 	"\n" +
 	"conclusion\x18\x01 \x01(\x0e2\x1a.task.v1.AuditConclusionV1R\n" +

@@ -40,13 +40,21 @@ func TestBankBalanceCodec(t *testing.T) {
 	}
 }
 
-// Round 1 问题 13: the flag is read by name; bindings without it are "not
-// declared".
-func TestBillingCheckFlagUnknownInTodaysBindings(t *testing.T) {
-	if _, declared := BillingCheckFlag(&taskv1.TaskParamsV1{}); declared {
-		t.Fatal("today's task params carry no billing_check_enabled")
-	}
+// Round 1 问题 13: nil params declare nothing.
+func TestBillingCheckFlagNilParams(t *testing.T) {
 	if _, declared := BillingCheckFlag(nil); declared {
 		t.Fatal("nil params declare nothing")
+	}
+}
+
+// CHAINFIX1 G4: the billing check runs exactly when V1 is on.
+func TestBillingCheckFlagIsTheV1Switch(t *testing.T) {
+	p := &taskv1.TaskParamsV1{Verification: &taskv1.VerificationParamsV1{V1ProtocolEnabled: true}}
+	if on, declared := BillingCheckFlag(p); !declared || !on {
+		t.Fatalf("v1_protocol_enabled: on=%v declared=%v", on, declared)
+	}
+	p.Verification.V1ProtocolEnabled = false
+	if on, declared := BillingCheckFlag(p); !declared || on {
+		t.Fatal("V1 off declares the billing check off")
 	}
 }

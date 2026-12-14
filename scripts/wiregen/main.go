@@ -36,7 +36,7 @@ import (
 // bf2186f47f9c4d6df4d6b58296ec7ee55186f24c3d007756be7e200a7bda0398, and the
 // head of TrueOpen/wire#69, be633fcdb038, to
 // 12b762684ce5c6c2b69e946e78960dca29b4c367c9698cf2883078e5aff5be18.
-const descriptorSHA256 = "6b566ddd80a02379d7c1f4cc1e0f2a78ef43f0b01fe696ed629f6cf1c59e6e5b"
+const descriptorSHA256 = "4ce448fe5a9a9b0b2f155c1705b25d85e6bb1af6b8edf78bf9edfcbcd60667fc"
 
 // nexusFiles are the nexus/v1 contracts Cortex is a client of: the ingress
 // (connect-go) and the audit material plane (C4, connect-go). Their imports

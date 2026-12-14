@@ -71,15 +71,22 @@ func TestTextBillingInputBindingAndCounts(t *testing.T) {
 	check("same ids", billingInput([]uint32{1, 2}, 4, 4), b, pass)
 	check("same text, other split within 2", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), TextBilling{Tokenizer: fakeTokenizer{ids: []uint32{1, 2, 6}, vocab: map[uint32]string{
 		1: "he", 2: "ll", 6: "o", 3: "h", 4: "e", 5: "l"}}}, pass)
-	// Round 2 N4: a rendering that differs from the Worker's ids is sent to
-	// the reference group, never judged a mismatch.
-	check("same text, split differs by 3", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), b, refer)
-	check("another prompt", billingInput([]uint32{7}, 4, 4), b, refer)
+	// A rendering that differs from the Worker's ids is InputDisagrees, which
+	// TextComputer reports as invalid evidence (round 5 ruling 1); the
+	// verdict mapping itself does not use it.
+	check("same text, split differs by 3", billingInput([]uint32{3, 4, 5, 5, 6}, 4, 4), b, pass)
+	check("another prompt", billingInput([]uint32{7}, 4, 4), b, pass)
+	for _, ids := range [][]uint32{{3, 4, 5, 5, 6}, {7}} {
+		if res, _ := b.Check(ctx, billingInput(ids, 4, 4)); !res.InputDisagrees {
+			t.Fatalf("%v: the rendering disagrees (TextComputer reports it, round 5 ruling 1)", ids)
+		}
+	}
 	check("fewer generated tokens than billed", billingInput([]uint32{1, 2}, 3, 4), b, mismatch)
 	over := b
 	over.BilledInputTokens = func(context.Context, [32]byte) (uint64, bool, error) { return 5, true, nil }
 	check("billed input above the recount + 2", billingInput([]uint32{1, 2}, 4, 4), over, mismatch)
-	check("billed input above a recount that already differs", billingInput([]uint32{7}, 4, 4), over, refer)
+	check("billed input above a recount that already differs", billingInput([]uint32{7}, 4, 4), over, pass)
+	_ = refer
 	within := b
 	within.BilledInputTokens = func(context.Context, [32]byte) (uint64, bool, error) { return 4, true, nil }
 	check("billed input within the recount + 2", billingInput([]uint32{1, 2}, 4, 4), within, pass)
@@ -158,21 +165,21 @@ func TestTextBillingContentDisagreementIsReferred(t *testing.T) {
 	if err != nil || !res.SelfConsistent || !res.ContentDisagrees || len(res.RecomputedDigest) != 32 {
 		t.Fatalf("content disagreement: %+v %v", res, err)
 	}
-	if v, _ := res.Verdict(in.Facts); v != dispatch.BillingCheckVerdictDigestClueReferArb {
-		t.Fatalf("found by this node alone: verdict %d, want 3", v)
+	if v, _ := res.Verdict(in.Facts); v != dispatch.BillingCheckVerdictPassed || res.DigestClue(in.Facts) != DigestClueNone {
+		t.Fatalf("found by this node alone, on a task the Builder did not suspect: verdict %d, want 1 (no clue)", v)
 	}
 	in.Facts.Billing = &taskv1.QueryTaskBillingAttestationResponse{
 		BillingAnomalyClass: taskv1.BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH, AttestedBillingDigest: res.RecomputedDigest}
-	if v, _ := res.Verdict(in.Facts); v != dispatch.BillingCheckVerdictPassed {
-		t.Fatalf("the Task Builder's digest recomputed: verdict %d, want 1", v)
+	if v, _ := res.Verdict(in.Facts); v != dispatch.BillingCheckVerdictPassed || res.DigestClue(in.Facts) != DigestClueRefuted {
+		t.Fatalf("the Task Builder's digest recomputed: verdict %d, want 1 and the clue refuted", v)
 	}
 	in.Output = bytes.Repeat([]byte("a"), 120)
 	honest, err := b.Check(context.Background(), in)
 	if err != nil || honest.ContentDisagrees {
 		t.Fatalf("honest content: %+v %v", honest, err)
 	}
-	if v, _ := honest.Verdict(in.Facts); v != dispatch.BillingCheckVerdictDigestClueReferArb {
-		t.Fatalf("a suspicion this node does not share goes to the reference group: %d", v)
+	if v, _ := honest.Verdict(in.Facts); v != dispatch.BillingCheckVerdictDigestClueReferArb || honest.DigestClue(in.Facts) != DigestClueConfirmed {
+		t.Fatalf("a suspicion this node does not share is a clue (and a reference confirms it): %d", v)
 	}
 }
 
@@ -232,8 +239,9 @@ func (noModel) Verify(context.Context, modelservice.VerifyRequest) (modelservice
 
 // Round 2 N4: real chat templates (Qwen3, Llama 3.1, Llama 3.2) rendered on
 // two dates. The Worker rendered on the first date, this node on the second:
-// a template that reads the clock renders differently and is sent to the
-// reference group; the others pass.
+// a template that reads the clock renders differently, which never convicts
+// (PASSED with the disagreement noted; such a profile is not judgeable, see
+// TestJudgeable); the others match.
 func TestTextBillingRealTemplateRenders(t *testing.T) {
 	raw, err := wirevectors.V1PCFile("task/v1_chat_template_render_v1.json")
 	if err != nil {
@@ -269,12 +277,27 @@ func TestTextBillingRealTemplateRenders(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, _ := res.Verdict(in.Facts)
-		want := dispatch.BillingCheckVerdictPassed
-		if v.TimeDependent {
-			want = dispatch.BillingCheckVerdictDigestClueReferArb
+		if got != dispatch.BillingCheckVerdictPassed || res.InputDisagrees != v.TimeDependent {
+			t.Fatalf("%s: verdict %d, input disagrees %v (%s)", v.Name, got, res.InputDisagrees, res.Reason)
 		}
-		if got != want {
-			t.Fatalf("%s: verdict %d, want %d (%s)", v.Name, got, want, res.Reason)
-		}
+	}
+}
+
+// Round 5 ruling 1: input ids that are not this node's rendering of
+// input.bin are reported as invalid evidence (never PASSED): the logprob
+// recompute on the Worker's own input ids cannot see a substituted prompt.
+func TestInputNotRenderedIsInvalidEvidence(t *testing.T) {
+	vocab := map[uint32]string{1: "he", 2: "llo", 7: "bye"}
+	c := TextComputer{Billing: TextBilling{Tokenizer: fakeTokenizer{ids: []uint32{1, 2}, vocab: vocab}}}
+	in := ComputeInput{ChainID: testChain}
+	f := Facts{Receipt: &taskv1.InferReceiptState{GeneratedTokenCount: 4}}
+	gen := make([]uint32, 4)
+	_, err := c.billingCheck(context.Background(), in, f, strings.Repeat("ab", 32), []byte("hello"), TextEvidence{InputTokenIDs: []uint32{7}, GeneratedTokenIDs: gen}, 0)
+	if !errors.Is(err, ErrInputNotRendered) || !errors.Is(err, ErrWorkerEvidenceInvalid) || errors.Is(err, ErrWorkerEvidenceForged) {
+		t.Fatalf("a substituted prompt: %v", err)
+	}
+	res, err := c.billingCheck(context.Background(), in, f, strings.Repeat("ab", 32), []byte("hello"), TextEvidence{InputTokenIDs: []uint32{1, 2}, GeneratedTokenIDs: gen}, 0)
+	if err != nil || res.InputDisagrees {
+		t.Fatalf("the order's own prompt: %+v %v", res, err)
 	}
 }

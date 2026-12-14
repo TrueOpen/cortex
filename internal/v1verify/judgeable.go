@@ -27,6 +27,13 @@ type Ability struct {
 	// BillingQuery: the chain serves the task billing attestation, or
 	// declares the billing check off.
 	BillingQuery bool
+	// TemplateChecked: this node read the profile's chat template;
+	// TemplateReadsClock: it reads the clock (dispatch.ChatTemplateTimeDependent),
+	// so the same order input renders differently by date and every task of
+	// the profile would end on a digest clue (CHAINFIX1 J is not on chain:
+	// package C round 5).
+	TemplateChecked    bool
+	TemplateReadsClock bool
 }
 
 // ErrNotJudgeable is a profile this node cannot judge in V1.
@@ -69,6 +76,10 @@ func Judgeable(p chainclient.CurrentProfileSnapshot, a Ability) error {
 			return fail("no billing template spec for it in v1_verify.billing_spec_dir")
 		case !a.BillingQuery:
 			return fail("the chain serves no billing attestation query and does not declare the billing check off")
+		case !a.TemplateChecked:
+			return fail("its chat template could not be read, so whether it reads the clock is unchecked")
+		case a.TemplateReadsClock:
+			return fail("its chat template reads the clock (strftime_now): the same input renders differently by date")
 		}
 		return nil
 	}

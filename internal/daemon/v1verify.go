@@ -736,3 +736,129 @@ func V1VerifyLowBalance(rt *Runtime, bank BalanceReader) func(ctx context.Contex
 		return fmt.Sprintf("%s%s at %s (alarm below %s%s)", have, feeCap.Denom, addr, need, feeCap.Denom), have.Cmp(need) < 0, nil
 	}
 }
+
+// V1TaskLister lists the V1 tasks the chain names a verifier for
+// (chainclient.KeeperABCIClient.V1VerifierTasks, CHAINFIX1 G2).
+type V1TaskLister interface {
+	V1VerifierTasks(ctx context.Context, verifier string) ([]*taskv1.V1VerifierTaskEntryV1, error)
+}
+
+// V1VoteReader reads a seat's vote row (CHAINFIX1 G3).
+type V1VoteReader interface {
+	V1PanelVote(ctx context.Context, taskID []byte, verifier string) (*taskv1.V1PanelVoteState, bool, error)
+}
+
+// V1BillingInputsReader reads a task's billed input tokens and W (CHAINFIX1
+// G5, G6).
+type V1BillingInputsReader interface {
+	V1TaskBillingInputs(ctx context.Context, taskID []byte) (*taskv1.QueryV1TaskBillingInputsResponse, error)
+}
+
+var (
+	_ v1verify.SeatLister       = V1VerifyChain{}
+	_ v1verify.SeatCommitReader = V1VerifyChain{}
+)
+
+// InFlightSeats implements v1verify.SeatLister; a Keeper client without the
+// query lists nothing.
+func (c V1VerifyChain) InFlightSeats(ctx context.Context, verifier string) ([]v1verify.SeatRef, error) {
+	l, ok := c.Keeper.(V1TaskLister)
+	if !ok {
+		return nil, nil
+	}
+	tasks, err := l.V1VerifierTasks(ctx, verifier)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]v1verify.SeatRef, 0, len(tasks))
+	for _, t := range tasks {
+		if len(t.GetTaskId()) != 32 {
+			continue
+		}
+		out = append(out, v1verify.SeatRef{TaskID: hex.EncodeToString(t.GetTaskId()), Reference: t.GetIsReference()})
+	}
+	return out, nil
+}
+
+// SeatCommit implements v1verify.SeatCommitReader: the commit the chain
+// holds on this seat's vote row; a Keeper client without the query reads
+// none.
+func (c V1VerifyChain) SeatCommit(ctx context.Context, taskID [32]byte, verifier string) ([]byte, bool, error) {
+	r, ok := c.Keeper.(V1VoteReader)
+	if !ok {
+		return nil, false, nil
+	}
+	vote, found, err := r.V1PanelVote(ctx, taskID[:], verifier)
+	if err != nil || !found || len(vote.GetCommitHash()) != 32 {
+		return nil, false, err
+	}
+	return bytes.Clone(vote.GetCommitHash()), true, nil
+}
+
+// BilledInputTokens is the order's attested input token count when the
+// chain recorded one.
+func (c V1VerifyChain) BilledInputTokens(ctx context.Context, taskID [32]byte) (uint64, bool, error) {
+	r, ok := c.Keeper.(V1BillingInputsReader)
+	if !ok {
+		return 0, false, nil
+	}
+	in, err := r.V1TaskBillingInputs(ctx, taskID[:])
+	if err != nil {
+		return 0, false, err
+	}
+	return in.GetInputTokenCount(), in.GetInputTokenCountKnown(), nil
+}
+
+// WorkUnits is the order's W.
+func (c V1VerifyChain) WorkUnits(ctx context.Context, taskID [32]byte) (uint64, error) {
+	r, ok := c.Keeper.(V1BillingInputsReader)
+	if !ok {
+		return 0, errors.New("this Keeper client cannot read the order's W")
+	}
+	in, err := r.V1TaskBillingInputs(ctx, taskID[:])
+	if err != nil {
+		return 0, err
+	}
+	if in.GetWorkUnits() == 0 {
+		return 0, errors.New("the chain states no W for the task")
+	}
+	return in.GetWorkUnits(), nil
+}
+
+// ServesWorkUnits reports whether this Keeper client reads the order's W.
+func (c V1VerifyChain) ServesWorkUnits() bool {
+	_, ok := c.Keeper.(V1BillingInputsReader)
+	return ok
+}
+
+// V1WithdrawSupport sends MsgWithdrawModelSupport under this node's service
+// address (CHAINFIX1 K): a V1 Verifier withdraws support for a model it
+// cannot judge (package C round 3 R1). The chain takes it from the operator
+// or its current Cortex service address; a withdrawal already applied is a
+// no-op.
+func V1WithdrawSupport(rt *Runtime, operator string) func(ctx context.Context, modelID string) error {
+	return func(ctx context.Context, modelID string) error {
+		tx, addr := rt.WorkloadSubmitter()
+		if tx == nil || addr == "" {
+			return builderclient.Retryable(errors.New("workload is not active: no service address to submit as"))
+		}
+		model, err := hex.DecodeString(modelID)
+		if err != nil || len(model) != 32 {
+			return fmt.Errorf("model id %q is not 32-byte hex", modelID)
+		}
+		payload, err := txclient.MarshalDispatchMessage(txclient.MsgWithdrawModelSupport,
+			&hubv1.MsgWithdrawModelSupport{SubmitterAddress: addr, OperatorAddress: operator, ModelId: model})
+		if err != nil {
+			return err
+		}
+		obs, err := tx.Submit(ctx, txclient.Request{TaskID: "model-support-withdraw:" + operator + ":" + modelID, Kind: txclient.MsgWithdrawModelSupport,
+			Payload: payload, FeeCap: rt.TxFeeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_SUPPORT_WITHDRAW_V1", []byte(operator), model)})
+		if err != nil {
+			return err
+		}
+		if !obs.Accepted || obs.Rejected {
+			return fmt.Errorf("the chain refused the support withdrawal: %s", obs.RejectReason)
+		}
+		return nil
+	}
+}

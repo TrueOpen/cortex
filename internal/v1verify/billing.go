@@ -29,13 +29,13 @@ import (
 //     recomputes the attested billing digest the chain's SUSPECTED_MISMATCH
 //     names.
 //
-// Only the count checks are the material contradicting itself (MISMATCH, a
-// hard reject once agreed). A rendering of input.bin that differs from the
-// Worker's input ids, and a disagreement found by the fourth check, are sent
-// to the reference group (DIGEST_CLUE_REFER_ARB): the rendering depends on the
-// chat template and engine, which are not yet proven deterministic (a template
-// that reads the clock renders differently by date: round 2, N4), and the
-// delivered text is not bound by the receipt, so neither convicts on its own.
+// Only the count checks are the material contradicting itself (MISMATCH).
+// A rendering of input.bin that differs from the Worker's input ids is
+// InputDisagrees: TextComputer reports it WORKER_EVIDENCE_INVALID and the
+// reference group concludes HARD_REJECT on it (round 5 ruling 1; the template
+// is pinned by the manifest and a clock-reading one is not judgeable, so the
+// rendering is deterministic). A disagreement found by the fourth check never
+// convicts: the delivered text is not bound by the receipt.
 type TextBilling struct {
 	Tokenizer modelservice.OrderInputTokenizer
 	// Spec is the billing template spec of a model profile (the files the
@@ -158,14 +158,19 @@ func (b TextBilling) Check(ctx context.Context, in TextBillingInput) (TextBillin
 }
 
 // Verdict maps the check onto billing_check_verdict against the chain's
-// attestation (dispatch.EvaluateV1VerifierBillingCheck for the cases it
-// covers).
+// attestation (CHAINFIX1 F, the digest clue):
+//   - MISMATCH only when the material itself proves the billing inflated;
+//   - on a SUSPECTED_MISMATCH task: PASSED when this node recomputes the Task
+//     Builder's attested digest (dispatch.EvaluateV1VerifierBillingCheck),
+//     otherwise DIGEST_CLUE_REFER_ARB -- the Builder's digest is not
+//     reproduced, which the reference group confirms;
+//   - on any other task PASSED: the chain takes a clue only on a
+//     SUSPECTED_MISMATCH task, and a disagreement found only against
+//     unbound bytes (the delivered text, this node's rendering of input.bin)
+//     never convicts. It stays in Reason.
 func (res TextBillingResult) Verdict(f Facts) (uint32, error) {
 	if !res.SelfConsistent {
 		return dispatch.BillingCheckVerdictMismatch, nil
-	}
-	if res.InputDisagrees {
-		return dispatch.BillingCheckVerdictDigestClueReferArb, nil
 	}
 	class, onChain := uint32(0), []byte(nil)
 	if b := f.Billing; b != nil {
@@ -173,18 +178,31 @@ func (res TextBillingResult) Verdict(f Facts) (uint32, error) {
 	}
 	if class == dispatch.BillingAnomalySuspectedMismatch {
 		if !res.ContentDisagrees {
-			// The Task Builder suspected a mismatch this node does not find:
-			// the reference group decides.
 			return dispatch.BillingCheckVerdictDigestClueReferArb, nil
 		}
 		return dispatch.EvaluateV1VerifierBillingCheck(class, onChain, true, res.RecomputedDigest)
 	}
-	if res.ContentDisagrees {
-		// Found here only, against a delivered text the receipt does not
-		// bind: never a conviction on this node's word.
-		return dispatch.BillingCheckVerdictDigestClueReferArb, nil
+	return dispatch.BillingCheckVerdictPassed, nil
+}
+
+// DigestMismatchConfirmed reports, on a SUSPECTED_MISMATCH task, that this
+// node does not reproduce the Task Builder's attested digest.
+func (res TextBillingResult) DigestMismatchConfirmed(f Facts) bool {
+	v, err := res.Verdict(f)
+	return err == nil && res.SelfConsistent && v == dispatch.BillingCheckVerdictDigestClueReferArb
+}
+
+// DigestClue is the reference verdict's finding about a digest clue
+// (CHAINFIX1 F): stated explicitly on every SUSPECTED_MISMATCH task this node
+// recomputed (confirmed or refuted), none elsewhere.
+func (res TextBillingResult) DigestClue(f Facts) uint8 {
+	if f.Billing == nil || uint32(f.Billing.GetBillingAnomalyClass()) != dispatch.BillingAnomalySuspectedMismatch {
+		return DigestClueNone
 	}
-	return dispatch.EvaluateV1VerifierBillingCheck(class, onChain, true, nil)
+	if res.DigestMismatchConfirmed(f) {
+		return DigestClueConfirmed
+	}
+	return DigestClueRefuted
 }
 
 func equalIDs(a, b []uint32) bool {

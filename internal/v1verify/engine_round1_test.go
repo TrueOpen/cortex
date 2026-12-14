@@ -474,3 +474,64 @@ func TestFullyDownloadedMaterialReportsOnlyContentMismatch(t *testing.T) {
 		t.Fatalf("a check this node cannot make is its own fault: reports=%v", g.tx.reports)
 	}
 }
+
+// CHAINFIX1 F: a reference verdict never gives a clue; a clue this node would
+// give as a seat becomes PASSED with digest_mismatch_confirmed.
+func TestReferenceVerdictTurnsAClueIntoAConfirmation(t *testing.T) {
+	f := newFixture(t)
+	f.engine = f.newEngine(Config{Reference: true})
+	f.compute.sample.BillingCheckVerdict = 3
+	f.compute.sample.DigestClue = DigestClueConfirmed
+	f.chain.set(func(c *fakeChain) {
+		c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+		c.view.Panel.ReferenceArbDeadlineHeight = 250
+		c.view.ReferenceVerifiers = []string{f.me}
+	})
+	if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if len(f.tx.refs) != 1 || f.tx.refs[0].GetBillingCheckVerdict() != taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED ||
+		!f.tx.refs[0].GetDigestMismatchConfirmed() {
+		t.Fatalf("reference verdict %+v", f.tx.refs)
+	}
+}
+
+// Round 5 ruling 1: a seat reports input ids that are not input.bin as
+// WORKER_EVIDENCE_INVALID; the reference group re-renders and concludes
+// HARD_REJECT when it finds the same, PASS when the rendering matches.
+func TestInputNotRenderedGoesToTheReferenceGroup(t *testing.T) {
+	notRendered := fmt.Errorf("%w (another prompt)", ErrInputNotRendered)
+	seat := newFixture(t)
+	seat.compute.err = notRendered
+	seat.track()
+	seat.step()
+	if len(seat.tx.reports) != 1 || seat.tx.reports[0] != ReasonWorkerEvidenceInvalid || len(seat.tx.commits) != 0 {
+		t.Fatalf("seat: reports=%v commits=%d", seat.tx.reports, len(seat.tx.commits))
+	}
+	toReference := func(f *fixture) {
+		f.engine = f.newEngine(Config{Reference: true})
+		f.chain.set(func(c *fakeChain) {
+			c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+			c.view.Panel.ReferenceArbDeadlineHeight = 250
+			c.view.ReferenceVerifiers = []string{f.me}
+		})
+		if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confirm := newFixture(t)
+	toReference(confirm)
+	confirm.compute.err = notRendered
+	confirm.step()
+	if len(confirm.tx.refs) != 1 || confirm.tx.refs[0].GetBillingCheckVerdict() != taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_MISMATCH ||
+		len(confirm.tx.reports) != 0 {
+		t.Fatalf("reference confirms: refs=%+v reports=%v", confirm.tx.refs, confirm.tx.reports)
+	}
+	clear := newFixture(t)
+	toReference(clear)
+	clear.step()
+	if len(clear.tx.refs) != 1 || clear.tx.refs[0].GetBillingCheckVerdict() != taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED {
+		t.Fatalf("reference does not confirm: %+v", clear.tx.refs)
+	}
+}

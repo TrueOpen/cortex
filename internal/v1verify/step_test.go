@@ -169,8 +169,8 @@ func TestBillingVerdictRules(t *testing.T) {
 	}
 	f.Billing = &taskv1.QueryTaskBillingAttestationResponse{BillingAnomalyClass: taskv1.BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_SUSPECTED_MISMATCH,
 		AttestedBillingDigest: bytes.Repeat([]byte{1}, 32)}
-	if v, err := BillingVerdict(f, 10, true, nil); err != nil || v != 3 {
-		t.Fatalf("a suspected mismatch this node cannot recompute goes to the reference group: %d %v", v, err)
+	if v, err := BillingVerdict(f, 10, true, nil); err != nil || v != 1 {
+		t.Fatalf("a suspected mismatch this node cannot recompute gives no clue (CHAINFIX1 F): %d %v", v, err)
 	}
 	f.Billing.BillingAnomalyClass = taskv1.BillingAnomalyClassV1_BILLING_ANOMALY_CLASS_V1_RULE_UNCOVERED
 	if v, _ := BillingVerdict(f, 10, true, nil); v != 1 {
@@ -207,6 +207,10 @@ func TestStepPositionsMatchTheWireVectors(t *testing.T) {
 		}
 	}
 	if _, err := StepSeed(&taskv1.V1AuditMaterialViewV1{Panel: &taskv1.V1PanelAssignmentState{}}); !errors.Is(err, ErrStepSeedUnavailable) {
-		t.Fatal("bindings without step_seed read as unavailable")
+		t.Fatal("a panel without step_seed reads as unavailable")
+	}
+	seed := bytes.Repeat([]byte{9}, 32)
+	if got, err := StepSeed(&taskv1.V1AuditMaterialViewV1{Panel: &taskv1.V1PanelAssignmentState{StepSeed: seed}}); err != nil || !bytes.Equal(got, seed) {
+		t.Fatalf("the panel's step_seed (CHAINFIX1 A): %x %v", got, err)
 	}
 }

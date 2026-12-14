@@ -9,7 +9,7 @@ import (
 
 // Round 2 N3: the profiles this node cannot judge.
 func TestJudgeable(t *testing.T) {
-	full := Ability{StepSeed: true, OrderWorkUnits: true, Tokenizer: true, BillingSpec: true, BillingQuery: true}
+	full := Ability{StepSeed: true, OrderWorkUnits: true, Tokenizer: true, BillingSpec: true, BillingQuery: true, TemplateChecked: true}
 	text := chainclient.CurrentProfileSnapshot{ModelID: "m", RuntimeClass: chainclient.RuntimeClassCausalLMPrefillLogprobs, TaskTypes: []string{"TASK_TYPE_CHAT"}}
 	image := chainclient.CurrentProfileSnapshot{ModelID: "m", RuntimeClass: chainclient.RuntimeClassDiffusionStepSample, TaskTypes: []string{"TASK_TYPE_IMAGE_GENERATION"}}
 	speech := chainclient.CurrentProfileSnapshot{ModelID: "m", RuntimeClass: chainclient.RuntimeClassDiffusionStepSample, TaskTypes: []string{"TASK_TYPE_SPEECH_GENERATION"}}
@@ -27,6 +27,8 @@ func TestJudgeable(t *testing.T) {
 		{"text without a tokenizer", text, without(func(a *Ability) { a.Tokenizer = false }), false},
 		{"text without a billing spec (N7)", text, without(func(a *Ability) { a.BillingSpec = false }), false},
 		{"text without the billing query", text, without(func(a *Ability) { a.BillingQuery = false }), false},
+		{"text whose chat template was not read", text, without(func(a *Ability) { a.TemplateChecked = false }), false},
+		{"text whose chat template reads the clock", text, without(func(a *Ability) { a.TemplateReadsClock = true }), false},
 		{"image with step_seed", image, full, true},
 		{"image without step_seed", image, without(func(a *Ability) { a.StepSeed = false }), false},
 		{"speech without W", speech, without(func(a *Ability) { a.OrderWorkUnits = false }), false},
@@ -39,7 +41,7 @@ func TestJudgeable(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 	}
-	if StepSeedServed() {
-		t.Fatal("today's bindings carry no step_seed: step-sampled profiles must not be judgeable yet")
+	if !StepSeedServed() {
+		t.Fatal("the CHAINFIX1 bindings carry step_seed")
 	}
 }

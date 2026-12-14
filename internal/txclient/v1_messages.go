@@ -21,7 +21,15 @@ const (
 	MsgSetVerifierCapacity     Kind = "/hub.v1.MsgSetVerifierCapacity"
 	MsgSetVerifierServicePause Kind = "/hub.v1.MsgSetVerifierServicePause"
 	MsgReactivateVerifier      Kind = "/hub.v1.MsgReactivateVerifier"
+	// MsgWithdrawModelSupport is signed by the operator or its current
+	// Cortex service address (CHAINFIX1 K): a V1 Verifier withdraws support
+	// for a model it cannot judge (package C round 3 R1).
+	MsgWithdrawModelSupport Kind = "/hub.v1.MsgWithdrawModelSupport"
 )
+
+// V1ServiceMsgKinds are the Msgs a V1 Verifier submits under its service
+// address besides PhaseOneMsgKinds.
+var V1ServiceMsgKinds = []Kind{MsgWithdrawModelSupport}
 
 // V1OperatorMsgKinds are the operator Msgs a remote signer must register
 // besides PhaseOneMsgKinds for a V1 Verifier.
@@ -37,6 +45,7 @@ func init() {
 	dispatchKinds[MsgSetVerifierCapacity] = func() proto.Message { return &hubv1.MsgSetVerifierCapacity{} }
 	dispatchKinds[MsgSetVerifierServicePause] = func() proto.Message { return &hubv1.MsgSetVerifierServicePause{} }
 	dispatchKinds[MsgReactivateVerifier] = func() proto.Message { return &hubv1.MsgReactivateVerifier{} }
+	dispatchKinds[MsgWithdrawModelSupport] = func() proto.Message { return &hubv1.MsgWithdrawModelSupport{} }
 }
 
 // validateV1Message checks the V1 Msgs; ok is false for any other message.
@@ -76,6 +85,11 @@ func validateV1Message(msg proto.Message) (bool, error) {
 	case *hubv1.MsgReactivateVerifier:
 		if m.GetOperatorAddress() == "" {
 			return true, fmt.Errorf("verifier reactivation needs operator_address")
+		}
+		return true, nil
+	case *hubv1.MsgWithdrawModelSupport:
+		if m.GetSubmitterAddress() == "" || m.GetOperatorAddress() == "" || len(m.GetModelId()) != 32 {
+			return true, fmt.Errorf("model support withdrawal needs submitter_address, operator_address and a 32-byte model_id")
 		}
 		return true, nil
 	}

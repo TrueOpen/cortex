@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync/atomic"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/diagnostics"
@@ -29,6 +31,10 @@ type V1Judge struct {
 	BillingSpec func(modelID string, version uint32) bool
 	// OrderWorkUnits: this node can read an order's W.
 	OrderWorkUnits bool
+	// ChatTemplate returns the chat template text this node's engine renders
+	// the profile's input with (the manifest-pinned file, or the operator's
+	// override for an engine started with its own template).
+	ChatTemplate func(ctx context.Context, profile chainclient.CurrentModelProfileSnapshot) (string, error)
 }
 
 // billingQuery is nil when the chain serves the billing attestation query
@@ -55,6 +61,11 @@ func (j V1Judge) Profile(ctx context.Context, modelID string, version uint32) er
 		BillingSpec: j.BillingSpec != nil && j.BillingSpec(modelID, version)}
 	if snap.Profile.RuntimeClass == chainclient.RuntimeClassCausalLMPrefillLogprobs {
 		a.BillingQuery = j.billingQuery(ctx) == nil
+		if j.ChatTemplate != nil {
+			if text, err := j.ChatTemplate(ctx, snap); err == nil {
+				a.TemplateChecked, a.TemplateReadsClock = true, dispatch.ChatTemplateTimeDependent(text)
+			}
+		}
 	}
 	return v1verify.Judgeable(snap.Profile, a)
 }

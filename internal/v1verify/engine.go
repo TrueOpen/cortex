@@ -675,10 +675,13 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	defer func() { <-e.sem }()
 	sample, err := e.compute.Compute(ctx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
 	if err != nil {
-		if errors.Is(err, ErrWorkerEvidenceForged) && stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {
+		if (errors.Is(err, ErrWorkerEvidenceForged) || errors.Is(err, ErrInputNotRendered)) &&
+			stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {
 			// The reference group judges: evidence provably forged by the
-			// Worker's own signed commitments is a hard reject, submitted
-			// as the reference verdict (LEAD_DECISIONS 第 3 条).
+			// Worker's own signed commitments (LEAD_DECISIONS 第 3 条), or
+			// input ids that are not input.bin as the pinned template renders
+			// it (round 5 ruling 1), is a hard reject, submitted as the
+			// reference verdict.
 			s := HardRejectSample(view)
 			rec.Sample, rec.Stage = &s, StageComputed
 			e.log.Warn("reference Verifier: forged Worker evidence, concluding HARD_REJECT", "task", rec.TaskID, "error", err)
@@ -1169,10 +1172,17 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 		}
 	}
 	s := rec.Sample
+	// A reference verdict decides: it never gives a clue (the chain refuses
+	// verdict 3 from the reference group). A clue this node would give as a
+	// seat becomes PASSED with digest_mismatch_confirmed (CHAINFIX1 F).
+	verdict := s.BillingCheckVerdict
+	if verdict == nodewire.BillingCheckVerdictDigestClueReferArb {
+		verdict = nodewire.BillingCheckVerdictPassed
+	}
 	msg := &taskv1.MsgSubmitReferenceVerdict{TaskId: bytes.Clone(id[:]), ReferenceOperator: e.cfg.Operator,
 		MetricSummary: MetricSummaryProto(s.MetricSummary), StepPrimaryMetricsFp_1E6: slices.Clone(s.PrimaryMetrics),
-		IsolatedPositionBreach: s.IsolatedPositionBreach, BillingCheckVerdict: taskv1.BillingCheckVerdictV1(s.BillingCheckVerdict),
-		VerifiedBillingUnits: s.VerifiedBillingUnits}
+		IsolatedPositionBreach: s.IsolatedPositionBreach, BillingCheckVerdict: taskv1.BillingCheckVerdictV1(verdict),
+		VerifiedBillingUnits: s.VerifiedBillingUnits, DigestMismatchConfirmed: s.DigestClue == DigestClueConfirmed}
 	out, err := e.tx.SubmitReferenceVerdict(ctx, msg, deadline)
 	if err != nil {
 		return fmt.Errorf("reference verdict: %w", err)
