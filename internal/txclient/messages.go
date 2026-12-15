@@ -1305,7 +1305,11 @@ func ValidateModelProfileProjection(profile ModelProfileProjectionMessage) error
 	if verification.VerificationProfileID == 0 || verification.VerificationMode != "VERIFICATION_MODE_SINGLE_SAMPLE" || verification.TokenScope != "TOKEN_SCOPE_ALL_GENERATED_OUTPUT_TOKENS" || verification.Metrics.NumericScale != "NUMERIC_SCALE_FP_1E6" {
 		return fmt.Errorf("model profile verification identity, mode, token scope, and scale are required")
 	}
-	if verification.JudgmentFunctionVersion != "PREFILL_GENERATED_TOKEN_METRICS_V1" || verification.CanonicalEncodingVersion != "CANONICAL_OUTPUT_TEXT_V1" || verification.MetricAggregateProofVersion != "PREFILL_METRIC_AGGREGATE_PROOF_V1" {
+	// The judgment and aggregation selectors come in pairs: the V1 pair or
+	// the anomaly-budget pair (I8; node shared.IsTextVerificationVersions).
+	v1Pair := verification.JudgmentFunctionVersion == "PREFILL_GENERATED_TOKEN_METRICS_V1" && verification.MetricAggregateProofVersion == "PREFILL_METRIC_AGGREGATE_PROOF_V1"
+	budgetPair := verification.JudgmentFunctionVersion == "PREFILL_GENERATED_TOKEN_METRICS_ANOMALY_BUDGET_V1" && verification.MetricAggregateProofVersion == "PREFILL_METRIC_AGGREGATE_PROOF_ANOMALY_BUDGET_V1"
+	if !(v1Pair || budgetPair) || verification.CanonicalEncodingVersion != "CANONICAL_OUTPUT_TEXT_V1" {
 		return fmt.Errorf("unsupported model profile verification wire identifiers")
 	}
 	if verification.EvidenceSchema.SchemaVersion != 1 || len(verification.EvidenceSchema.RequiredInferEvidence) == 0 {

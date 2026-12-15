@@ -25,7 +25,7 @@ var v1pcSums = map[string]string{
 	"task/v1_material_text_evidence_v1.json": "d1a9705d1751477b3f65e0bb54e65d545ee9a5dc301de4a91039384d98954d94",
 	"task/v1_chat_template_render_v1.json":   "c47351a245c44a58cec61b2c3130c73f4fd7265e50c404a932798b68395b7af2",
 	// I7: V1 logprob judge (anomaly budget, V1 panel summary, verdicts).
-	"task/v1_logprob_judge_v1.json": "e9d6cb85d1187ac2f834860a7193388484e6064f429697fac8b1a347b9c3ace2",
+	"task/v1_logprob_judge_v1.json": "f1190ff73b2b30a3e6e7f5522ec3a6001d4975d6f9f44767e42655274c84fe10",
 }
 
 // V1PCFile returns exact V1 Verifier fixture bytes after checking them

@@ -192,13 +192,20 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if err != nil {
 		return Sample{}, err
 	}
-	samples, err := metric.CompareLeavesV3(binding.Spec, binding.RequiredTopK, workerLeaves, verifierLeaves)
+	// The locked profile's aggregation decides the summary (I8, audit M1): the
+	// anomaly-budget aggregation (capped mean, tails within the budget) with
+	// its stricter comparison, in which a position the Worker filled and this
+	// Verifier did not is this node's failure, never a missing position the
+	// Worker answers for (audit H1); otherwise SummaryV3, as before.
+	compare, build := metric.CompareLeavesV3, metric.BuildV3
+	if binding.IsAnomalyBudget() {
+		compare, build = metric.CompareLeavesV1PanelV3, metric.BuildV1PanelV3
+	}
+	samples, err := compare(binding.Spec, binding.RequiredTopK, workerLeaves, verifierLeaves)
 	if err != nil {
 		return Sample{}, fmt.Errorf("compare value trees: %w", err)
 	}
-	// I7: a V1 panel summarizes with the anomaly budget (capped mean, tails
-	// without the t(n) largest values), which JudgeV1Sample expects.
-	material, err := metric.BuildV1PanelV3(binding, verifierRoot, samples)
+	material, err := build(binding, verifierRoot, samples)
 	if err != nil {
 		return Sample{}, fmt.Errorf("derive metric material: %w", err)
 	}

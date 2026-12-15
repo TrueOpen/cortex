@@ -85,6 +85,27 @@ func CompareLeavesV3(spec Spec, requiredTopK uint32, worker, verifier []nodewire
 	return samples, nil
 }
 
+// CompareLeavesV1PanelV3 is CompareLeavesV3 for a task aggregated under
+// AggregateProofVersionAnomalyBudgetV1 (I8, audit H1). There a missing
+// position spends the Worker's anomaly budget and, past it, hard-rejects the
+// Worker, so a position the Worker filled with a finite value and this
+// Verifier did not (its own value missing or non-finite) must never be counted
+// as missing: it is this Verifier's execution failure,
+// ErrVerifierValuesUnavailable, and no sample is committed (v1verify treats it
+// as a local fault: no reveal, an alarm). CompareLeavesV3 alone refuses only
+// when no position at all is comparable.
+func CompareLeavesV1PanelV3(spec Spec, requiredTopK uint32, worker, verifier []nodewire.PositionValueV1) ([]SampleV3, error) {
+	if len(worker) == len(verifier) {
+		for i := range worker {
+			w, v := worker[i], verifier[i]
+			if !w.Missing && w.Finite && (v.Missing || !v.Finite) {
+				return nil, fmt.Errorf("%w (position %d: the Worker's value is finite, this Verifier's is not)", ErrVerifierValuesUnavailable, i)
+			}
+		}
+	}
+	return CompareLeavesV3(spec, requiredTopK, worker, verifier)
+}
+
 // ErrVerifierValuesUnavailable is an empty comparison set caused by the
 // Verifier's own missing or non-finite values. The verification stops without
 // a commit; it counts as a verifier miss, never against the Worker.
@@ -100,9 +121,10 @@ func BuildV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3) 
 	return buildV3(binding, verifierValueRoot, samples, SummaryV3)
 }
 
-// BuildV1PanelV3 is BuildV3 for a V1 panel sample: the same leaves and root,
-// the summary of SummaryV1PanelV3 (I7: capped mean, tails within the anomaly
-// budget).
+// BuildV1PanelV3 is BuildV3 for a V1 panel sample of a task aggregated under
+// AggregateProofVersionAnomalyBudgetV1: the same leaves and root, the summary
+// of SummaryV1PanelV3 (capped mean, tails within the anomaly budget). A task
+// aggregated under AggregateProofVersionV1 uses BuildV3.
 func BuildV1PanelV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3) (Material, error) {
 	return buildV3(binding, verifierValueRoot, samples, SummaryV1PanelV3)
 }
