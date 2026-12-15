@@ -128,8 +128,14 @@ func TestDispatchGateFollowsTheRecord(t *testing.T) {
 func TestWorkerMaterialIsScopedPerTicket(t *testing.T) {
 	ctx := context.Background()
 	a := newTestDocumentWorkerPersistence()
-	b := *a
-	b.evidenceRef = nil
+	// b shares a's task and stores but not its mutex or evidence index.
+	b := &evidenceWorkerPersistence{
+		taskHash: a.taskHash,
+		task:     a.task,
+		evidence: a.evidence,
+		store:    a.store,
+		persist:  a.persist,
+	}
 	a.evidenceKey = codec.Hash(layout.DispatchEvidenceScope(layout.StoredHash(a.taskHash), layout.StoredHash{1}))
 	b.evidenceKey = codec.Hash(layout.DispatchEvidenceScope(layout.StoredHash(a.taskHash), layout.StoredHash{2}))
 	input := []byte("verified input")
