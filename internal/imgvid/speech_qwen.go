@@ -505,10 +505,191 @@ func speechUnitWeight(r rune) int {
 // SpeechInputUnits is the length of a parsed input in units by its entry's form: code points of phonemes, or the
 // weighted length of text.
 func SpeechInputUnits(form string, input SpeechInput) uint64 {
-	if isQwenForm(form) {
+	if isQwenForm(form) || isMM7SpeechForm(form) {
 		return SpeechTextUnits(input.Text)
 	}
 	return SpeechUnits(input.Phonemes)
+}
+
+func (s SpeechEntry) effectiveSpeedMilliBounds() (int64, int64) {
+	if s.SpeedMilliMin != 0 || s.SpeedMilliMax != 0 {
+		return s.SpeedMilliMin, s.SpeedMilliMax
+	}
+	if s.SpeedMin != 0 || s.SpeedMax != 0 {
+		return int64(math.Round(s.SpeedMin * 1000.0)), int64(math.Round(s.SpeedMax * 1000.0))
+	}
+	return 1000, 1000
+}
+
+func (s *SpeechEntry) validateMM7TTS() error {
+	if s.Units != "" && s.Units != SpeechUnitsWeighted {
+		return fmt.Errorf("an %s entry registers units %q, want %q", s.Input, s.Units, SpeechUnitsWeighted)
+	}
+	if len(s.Voices) == 0 || !distinctNonEmpty(s.Voices) {
+		return fmt.Errorf("an %s entry registers distinct non-empty voices", s.Input)
+	}
+	if s.Alphabet != "" {
+		return fmt.Errorf("an %s entry registers no alphabet", s.Input)
+	}
+	if s.VoicePromptPolicy != "" || s.SpkEmbDim != 0 || s.CodebookSize != 0 || len(s.RefFrames) != 0 {
+		return fmt.Errorf("an %s entry registers no voice_prompt shape or policy", s.Input)
+	}
+	if len(s.Languages) > 0 && !distinctNonEmpty(s.Languages) {
+		return fmt.Errorf("an %s entry registers distinct non-empty languages", s.Input)
+	}
+	if s.SpeedMilliMin != 0 || s.SpeedMilliMax != 0 || s.SpeedMin != 0 || s.SpeedMax != 0 {
+		lo, hi := s.effectiveSpeedMilliBounds()
+		if lo < 250 || hi < lo || hi > 4000 {
+			return fmt.Errorf("an %s entry speed_milli range [%d, %d] must satisfy 250 <= min <= max <= 4000", s.Input, lo, hi)
+		}
+	}
+	return nil
+}
+
+// ParseMM7TTSSpeechInput parses an explicit mm7-tts-v1 speech order input (R3-9 H-5).
+// Required fields: "text", "voice", "speed_milli", "seed" (plus "language" when the
+// entry registers languages). Optional field: "instruct" ONLY when instruct_max_units > 0.
+// Any field the entry cannot honour (phonemes, voice_prompt, unsupported language/instruct,
+// empty voice, out-of-range speed_milli) is refused at CheckInput without silent defaults.
+func ParseMM7TTSSpeechInput(raw []byte, speech SpeechEntry) (SpeechInput, error) {
+	if !utf8.Valid(raw) {
+		return SpeechInput{}, &InputError{ReasonInvalidUTF8}
+	}
+	if jsonTooDeep(raw) {
+		return SpeechInput{}, &InputError{ReasonNotJSON}
+	}
+	if err := oneJSONObject(raw); err != nil {
+		return SpeechInput{}, err
+	}
+	if duplicateAtAnyDepth(raw) {
+		return SpeechInput{}, &InputError{ReasonDuplicateKey}
+	}
+	members, err := objectMembers(raw)
+	if err != nil {
+		return SpeechInput{}, err
+	}
+	required := []string{"text", "voice", "speed_milli", "seed"}
+	if len(speech.Languages) > 0 {
+		required = []string{"text", "language", "voice", "speed_milli", "seed"}
+	}
+	var optional []string
+	if speech.InstructMax > 0 {
+		optional = []string{"instruct"}
+	}
+	for name := range members {
+		if !slicesContains(required, name) && !slicesContains(optional, name) {
+			return SpeechInput{}, &InputError{ReasonUnknownKey}
+		}
+	}
+	for _, name := range required {
+		if _, ok := members[name]; !ok {
+			return SpeechInput{}, &InputError{ReasonMissingKey}
+		}
+	}
+	present := presentIn(members, append(append([]string{}, required...), optional...))
+	for _, name := range present {
+		if name == "speed_milli" {
+			if !looksLikeInteger(members[name]) {
+				return SpeechInput{}, &InputError{ReasonWrongType}
+			}
+			continue
+		}
+		if !isJSONString(members[name]) {
+			return SpeechInput{}, &InputError{ReasonWrongType}
+		}
+	}
+	for _, name := range present {
+		if name == "speed_milli" {
+			continue
+		}
+		if !escapesArePaired(members[name]) {
+			return SpeechInput{}, &InputError{ReasonInvalidUTF8}
+		}
+	}
+	texts := map[string]string{}
+	for _, name := range present {
+		if name == "speed_milli" {
+			continue
+		}
+		var v string
+		if err := json.Unmarshal(members[name], &v); err != nil {
+			return SpeechInput{}, &InputError{ReasonWrongType}
+		}
+		texts[name] = v
+	}
+	if texts["text"] == "" || strings.TrimSpace(texts["text"]) == "" {
+		return SpeechInput{}, &InputError{ReasonTextEmpty}
+	}
+	if texts["voice"] == "" {
+		return SpeechInput{}, &InputError{ReasonVoiceEmpty}
+	}
+	if instruct, ok := texts["instruct"]; ok && instruct == "" {
+		return SpeechInput{}, &InputError{ReasonInstructEmpty}
+	}
+	seed := texts["seed"]
+	if !seedText.MatchString(seed) {
+		return SpeechInput{}, &InputError{ReasonSeedFormat}
+	}
+	seedVal, err := strconv.ParseUint(seed, 10, 64)
+	if err != nil || seedVal >= 1<<63 {
+		return SpeechInput{}, &InputError{ReasonSeedRange}
+	}
+	speedMilli, err := strconv.ParseInt(string(bytes.TrimSpace(members["speed_milli"])), 10, 64)
+	minSpeed, maxSpeed := speech.effectiveSpeedMilliBounds()
+	if err != nil || speedMilli < minSpeed || speedMilli > maxSpeed {
+		return SpeechInput{}, &InputError{ReasonSpeedRange}
+	}
+	prose := []string{texts["text"]}
+	if instruct, ok := texts["instruct"]; ok {
+		prose = append(prose, instruct)
+	}
+	for _, t := range prose {
+		if hasControlCharacter(t) {
+			return SpeechInput{}, &InputError{ReasonControlCharacter}
+		}
+	}
+	formName := speech.Input
+	if !isMM7SpeechForm(formName) {
+		formName = SpeechInputMM7TTS
+	}
+	out := SpeechInput{
+		Form:       formName,
+		Text:       texts["text"],
+		Language:   texts["language"],
+		Voice:      texts["voice"],
+		SpeedMilli: speedMilli,
+		Seed:       seedVal,
+	}
+	if instruct, ok := texts["instruct"]; ok {
+		out.Instruct = &instruct
+	}
+	return out, nil
+}
+
+func checkMM7TTSInput(speech SpeechEntry, input SpeechInput) error {
+	if len(speech.Languages) > 0 {
+		if !slicesContains(speech.Languages, input.Language) {
+			return &RequestError{ReasonLanguageNotRegistered}
+		}
+	} else if input.Language != "" {
+		return &InputError{ReasonUnknownKey}
+	}
+	if !slicesContains(speech.Voices, input.Voice) {
+		return &RequestError{ReasonVoiceNotRegistered}
+	}
+	if input.Instruct != nil {
+		if speech.InstructMax == 0 {
+			return &InputError{ReasonUnknownKey}
+		}
+		if SpeechTextUnits(*input.Instruct) > speech.InstructMax {
+			return &RequestError{ReasonInstructTooLong}
+		}
+	}
+	minSpeed, maxSpeed := speech.effectiveSpeedMilliBounds()
+	if input.SpeedMilli < minSpeed || input.SpeedMilli > maxSpeed {
+		return &InputError{ReasonSpeedRange}
+	}
+	return nil
 }
 
 // checkQwenInput applies the registry rules of a text-form input (§4), in order: language, voice (qwen-custom),
@@ -673,9 +854,10 @@ type qwenRequestJSON struct {
 	MaxUnits          uint64           `json:"max_units"`
 	RequestID         string           `json:"request_id"`
 	Text              string           `json:"text"`
-	Language          string           `json:"language"`
+	Language          string           `json:"language,omitempty"`
 	Voice             string           `json:"voice,omitempty"`
 	Instruct          *string          `json:"instruct,omitempty"`
+	SpeedMilli        int64            `json:"speed_milli,omitempty"`
 	VoicePrompt       *voicePromptJSON `json:"voice_prompt,omitempty"`
 	VoicePromptSHA256 string           `json:"voice_prompt_sha256,omitempty"`
 	Seed              uint64           `json:"seed"`
@@ -684,7 +866,7 @@ type qwenRequestJSON struct {
 func (r Request) marshalQwen() ([]byte, error) {
 	s := r.Speech
 	out := qwenRequestJSON{Model: r.Model, MaxUnits: s.MaxUnits, RequestID: r.RequestID, Text: s.Text, Language: s.Language,
-		Voice: s.Voice, Instruct: s.Instruct, Seed: r.Seed}
+		Voice: s.Voice, Instruct: s.Instruct, SpeedMilli: s.SpeedMilli, Seed: r.Seed}
 	if s.VoicePromptSHA256 != "" {
 		out.VoicePromptSHA256 = s.VoicePromptSHA256
 	} else if s.VoicePrompt != nil {
@@ -701,9 +883,11 @@ func unmarshalQwenRequest(raw []byte) (Request, error) {
 	}
 	speech := &SpeechRequest{
 		MaxUnits: q.MaxUnits, Text: q.Text, Language: q.Language, Voice: q.Voice,
-		Instruct: q.Instruct, VoicePromptSHA256: q.VoicePromptSHA256,
+		Instruct: q.Instruct, SpeedMilli: q.SpeedMilli, VoicePromptSHA256: q.VoicePromptSHA256,
 	}
 	switch {
+	case q.SpeedMilli > 0:
+		speech.Form = SpeechInputMM7TTS
 	case q.VoicePrompt != nil:
 		speech.Form = SpeechInputQwenClone
 		p := q.VoicePrompt

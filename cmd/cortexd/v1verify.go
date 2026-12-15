@@ -87,12 +87,17 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	} else if step != nil {
 		router.Step = *step
 	}
+	blockIntervalMS := cfg.Verifier.Audit.BlockIntervalMS
+	if blockIntervalMS == 0 {
+		blockIntervalMS = cfg.Diffusion.BlockIntervalMS
+	}
 	records := v1verify.NewRecords(rt.Store, func(err error) bool { return errors.Is(err, store.ErrNotFound) })
 	engine, err := v1verify.New(v1verify.Config{ChainID: cfg.ChainID, Operator: operator, Reference: v.Reference,
 		MaxConcurrent: v.MaxConcurrent, MaxDownloads: v.MaxDownloads, MaxDownloadsPerHolder: v.MaxDownloadsPerHolder, FetchRetry: v.FetchRetry, ReportAfterBlocks: v.ReportAfterBlocks,
 		ReportMarginBlocks: v.ReportMarginBlocks, RevealWarnBlocks: v.RevealWarnBlocks, MaxBundleBytes: v.MaxBundleBytes,
 		PollEvery: time.Duration(v.PollIntervalMS) * time.Millisecond, ReconcileEvery: time.Duration(v.ReconcileIntervalMS) * time.Millisecond,
-		PollerCursor: rt.KeeperCursorHeight, LowBalance: lowBalance(rt, keeper)},
+		BlockInterval: time.Duration(blockIntervalMS) * time.Millisecond,
+		PollerCursor:  rt.KeeperCursorHeight, LowBalance: lowBalance(rt, keeper)},
 		chain, fetcher, router, daemon.V1VerifyIdentity{Keeper: keeper, Operator: operator, Sign: rt.DispatchSigner()}, tx, records, slog.Default())
 	if err != nil {
 		return nil, err

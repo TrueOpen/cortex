@@ -105,6 +105,51 @@ func DeriveSample(beaconHex, requestID string, steps uint64) ([2]uint64, error) 
 	return SampleFromRaw(positions, steps)
 }
 
+// FaceStepSampleDomain is the hash domain separating per-face sub-step derivation
+// in two-stage FaceDetailer image models (M14, M15) from main-stage step sampling.
+const FaceStepSampleDomain = "TRUEOPEN_V1_FACE_STEP_SAMPLE_V1"
+
+// FaceStepPositions derives the two raw uint64 values for one refined face
+// (imageIdx, faceIdx) from the task's drawn positions [p0, p1] and 32-byte taskID:
+//
+//	d = SHA-256("TRUEOPEN_V1_FACE_STEP_SAMPLE_V1" || u64_be(p0) || u64_be(p1) || task_id_32 || u32_be(image_idx) || u32_be(face_idx))
+//	positions = [u64_be(d[0:8]), u64_be(d[8:16])]
+func FaceStepPositions(positions [2]uint64, taskID [32]byte, imageIdx, faceIdx uint32) [2]uint64 {
+	h := sha256.New()
+	h.Write([]byte(FaceStepSampleDomain))
+	var posBuf [16]byte
+	binary.BigEndian.PutUint64(posBuf[0:8], positions[0])
+	binary.BigEndian.PutUint64(posBuf[8:16], positions[1])
+	h.Write(posBuf[:])
+	h.Write(taskID[:])
+	var idxBuf [8]byte
+	binary.BigEndian.PutUint32(idxBuf[0:4], imageIdx)
+	binary.BigEndian.PutUint32(idxBuf[4:8], faceIdx)
+	h.Write(idxBuf[:])
+	sum := h.Sum(nil)
+	return [2]uint64{
+		binary.BigEndian.Uint64(sum[0:8]),
+		binary.BigEndian.Uint64(sum[8:16]),
+	}
+}
+
+// SampleFaceSteps maps FaceStepPositions onto [0 .. faceEffectiveSteps-1] via
+// SampleFromRaw (returning []uint64{0} when faceEffectiveSteps == 1).
+func SampleFaceSteps(positions [2]uint64, taskID [32]byte, imageIdx, faceIdx uint32, faceEffectiveSteps uint64) ([]uint64, error) {
+	if faceEffectiveSteps == 0 {
+		return nil, errors.New("face_effective_steps must be positive")
+	}
+	raw := FaceStepPositions(positions, taskID, imageIdx, faceIdx)
+	if faceEffectiveSteps == 1 {
+		return []uint64{0}, nil
+	}
+	sampled, err := SampleFromRaw(raw, faceEffectiveSteps)
+	if err != nil {
+		return nil, err
+	}
+	return []uint64{sampled[0], sampled[1]}, nil
+}
+
 // ClassifyVerdict maps a vote and kind of `ivc verify` to the panel verdict it reveals as (§7). A PASS carries a
 // null kind in the checker's output, which decodes to the empty string.
 func ClassifyVerdict(vote, kind string) (Outcome, error) {

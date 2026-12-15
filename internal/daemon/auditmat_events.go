@@ -167,11 +167,9 @@ func (p *AuditMaterialPlane) ObserveEvent(ctx context.Context, event chainclient
 		}); err != nil {
 			p.log.Error("audit material: keep the sampled task", "task", hex.EncodeToString(id[:]), "error", err)
 		}
-		if p.cfg.Diffusion != nil {
-			if pinErr := p.cfg.Diffusion.PinMM7Stage(ctx, hex.EncodeToString(id[:])); pinErr != nil {
-				p.log.Debug("audit material: pin sampled mm7 stage", "task", hex.EncodeToString(id[:]), "error", pinErr)
-			}
-		}
+		// R3-13 M-5: Never make synchronous loopback HTTP calls on the Keeper
+		// chain-event poller path; generation already sends x-trueopen-ivc-pin: 1,
+		// and p.drive ensures any fallback pin asynchronously on the plane's loop.
 		p.enqueue(id, builder)
 		return nil
 	}
@@ -257,6 +255,9 @@ func (p *AuditMaterialPlane) drive(ctx context.Context) {
 	for _, task := range p.watch.active() {
 		if ctx.Err() != nil {
 			return
+		}
+		if p.cfg.Diffusion != nil {
+			p.cfg.Diffusion.EnsureSampledMM7Pinned(ctx, hex.EncodeToString(task.TaskID[:]))
 		}
 		status := p.advance(ctx, task)
 		p.watch.settle(task.TaskID, status)

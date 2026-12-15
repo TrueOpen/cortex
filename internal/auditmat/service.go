@@ -97,6 +97,16 @@ type MaterialSource interface {
 	Bundle(ctx context.Context, task TaskRef) (auditmaterial.Bundle, error)
 }
 
+// SealedMaterialSource is optionally implemented by a MaterialSource that
+// releases external staged material (such as MM7 two-phase /dev/shm commitments
+// on a local worker) once the bundle has been durably encrypted and sealed into
+// the RAM-only KeyStore. If PreparePhase fails before sealing, OnMaterialSealed
+// is not called so subsequent retries can still read the unconsumed stage.
+type SealedMaterialSource interface {
+	MaterialSource
+	OnMaterialSealed(ctx context.Context, task TaskRef)
+}
+
 // destroy drops every key, envelope and receipt of a task.
 func (s *Service) destroy(taskID [32]byte) error { return s.cfg.Keys.Destroy(taskID) }
 
@@ -502,6 +512,9 @@ func (s *Service) material(ctx context.Context, task TaskRef, phaseKey string) (
 				"task", fmt.Sprintf("%x", task.TaskID), "error", err)
 		}
 		return fp, auditmaterial.Key{}, nil, err
+	}
+	if sealed, ok := s.source.(SealedMaterialSource); ok {
+		sealed.OnMaterialSealed(ctx, task)
 	}
 	return fp, key, envelope, nil
 }

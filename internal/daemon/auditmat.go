@@ -105,6 +105,16 @@ type auditMaterialSource struct {
 	diffusion *DiffusionWorker
 }
 
+// OnMaterialSealed implements auditmat.SealedMaterialSource: once the encrypted
+// bundle is sealed in the RAM-only KeyStore (where re-uploads read directly from
+// RetainedMaterial), explicitly confirm and DELETE the staged MM7 commitment and
+// .pin lock on the local llm-multimodal-worker (R2 A7 two-phase stage IPC).
+func (s auditMaterialSource) OnMaterialSealed(ctx context.Context, task auditmat.TaskRef) {
+	if s.diffusion != nil {
+		s.diffusion.OnV1AuditMaterialSealed(ctx, hex.EncodeToString(task.TaskID[:]))
+	}
+}
+
 // Evidence file names inside the bundle: per Worker bundle kind (token,
 // value), "evidence-<kind>.manifest" holds the canonical manifest bytes and
 // "evidence-<kind>-<artifact_id>" each artifact, in manifest order. The

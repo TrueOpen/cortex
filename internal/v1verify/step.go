@@ -25,10 +25,11 @@ import (
 // REJECT, so a model's step_slot_thresholds with pass_max below 1_000_000 and
 // hard_reject_min at most 1_000_000 judge it.
 
-// StepPositionsDomain prefixes the plain SHA-256 that draws this Verifier's two
-// raw step positions from the task's draw seed (wire
-// docs/V1_AUDIT_MATERIAL.md "Step-sampled recompute"). The seed is unknown
-// when the Worker generates, and each Verifier draws its own positions.
+// StepPositionsDomain ("TRUEOPEN_V1_STEP_SAMPLE_POSITIONS_V1") prefixes the
+// plain SHA-256 that draws the task's two raw step positions from the panel's
+// step_seed (recorded on chain at the first material lock) and task_id, with no
+// verifier address in the preimage, so every Verifier of the task checks the
+// same positions (wire docs/V1_AUDIT_MATERIAL.md "Step-sampled recompute").
 const StepPositionsDomain = dispatch.DomainV1StepSamplePositionsV1
 
 // StepSlotReject and StepSlotPass are the slot values of one position.

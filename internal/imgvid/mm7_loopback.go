@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"net"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +28,7 @@ import (
 )
 
 // Loopback HTTP headers and stage IPC endpoints shared between cortexd and
-// local llm-multimodal-worker (MM7 V1.4 §0.3, §1.1 & M-05).
+// local llm-multimodal-worker (MM7 V1.4 §0.3, §1.1, R2 A7 & R3-7..R3-13).
 const (
 	HeaderMM7OrderID          = "x-trueopen-ivc-order-id"
 	HeaderMM7Seed             = "x-trueopen-ivc-seed"
@@ -33,18 +36,30 @@ const (
 	HeaderMM7Capture          = "x-trueopen-ivc-capture"
 	HeaderMM7Consume          = "x-trueopen-ivc-consume"
 	HeaderMM7Pin              = "x-trueopen-ivc-pin"
+	HeaderMM7InputB64         = "x-trueopen-ivc-input-b64"
 	HeaderMM7CommitmentSHA256 = "x-trueopen-ivc-commitment-sha256"
+	HeaderMM7CommitmentBytes  = "x-trueopen-ivc-commitment-bytes"
 
 	MM7StageRoutePrefix            = "/internal/ivc/stage"
+	MM7ReadyzPath                  = "/internal/ivc/readyz"
+	MM7SchemaIVOv1                 = "trueopen.mm7.ivo.v1"
+	MM7SchemaAVOv1                 = "trueopen.mm7.avo.v1"
+	MM7SchemaMultiPNGv1            = "trueopen.mm7.multi_png.v1"
 	MinMM7LoopbackSecretLen        = 16
+	MaxMM7BatchImages              = 16
+	MaxMM7HeaderInputBytes         = 16 << 10
+	MaxMM7StageReadBytes           = 64 << 20
+	MM7DefaultFetchTimeout         = 10 * time.Second
 	MM7DeferredOpeningSizeEstimate = 4096
 
-	leafTypeMM7Commitment = 0x01
+	// leafTypeMM7Commitment is the distinct RFC 6962 leaf type byte registered in
+	// TAG_REGISTRY.md for MM7 deferred commitment leaves (R3-13 M-2, distinct from
+	// DEN=0x01, XIN=0x02, FRAMES=0x03, FILE=0x04).
+	leafTypeMM7Commitment = 0x05
 )
 
 var (
-	mm7OrderIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,96}$`)
-	mm7LoraIDPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	mm7LoraIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 	// ErrMM7UntrustedEndpoint refuses any non-loopback / non-whitelisted upstream URL
 	// before an HTTP request is built or a shared secret is attached.
@@ -56,10 +71,12 @@ var (
 	ErrMM7SecretInvalid = errors.New("mm7 loopback shared secret must be at least 16 characters")
 )
 
-// ValidateMM7OrderID checks the canonical order ID rule enforced by llm-multimodal-worker.
+// ValidateMM7OrderID checks the canonical 64-lowercase-hex order ID rule
+// enforced by cortexd and llm-multimodal-worker (R3-13 L-1: rejects ".", "..",
+// uppercase hex, and any non-64-hex string).
 func ValidateMM7OrderID(orderID string) error {
-	if !mm7OrderIDPattern.MatchString(orderID) {
-		return fmt.Errorf("mm7 order_id %q must match ^[A-Za-z0-9._-]{1,96}$", orderID)
+	if len(orderID) != RequestIDSize || !isLowerHex(orderID) {
+		return fmt.Errorf("mm7 order_id %q must match ^[0-9a-f]{64}$", orderID)
 	}
 	return nil
 }
@@ -182,6 +199,9 @@ func LoadMM7LoraCatalog(path string) (*MM7LoraCatalog, error) {
 		if seenIDs[id] {
 			return nil, fmt.Errorf("mm7 lora catalog %q duplicates lora_id %q", cleanPath, id)
 		}
+		if prev, dup := bySHA[sha]; dup {
+			return nil, fmt.Errorf("mm7 lora catalog %q duplicates sha256 %s across lora_id %q and %q", cleanPath, sha, prev.LoraID, id)
+		}
 		seenIDs[id] = true
 		entry.LoraID = id
 		entry.SHA256 = sha
@@ -190,18 +210,64 @@ func LoadMM7LoraCatalog(path string) (*MM7LoraCatalog, error) {
 	return &MM7LoraCatalog{LoraRoot: root, bySHA256: bySHA}, nil
 }
 
-// ResolveLoraID returns the whitelisted lora_id for sha256Hex, or sha256Hex itself
-// (which satisfies ^[a-z0-9][a-z0-9._-]{0,63}$) when no catalog or mapping is present.
+// ResolveLoraID returns the whitelisted lora_id for sha256Hex from the catalog.
+// Under R3-13 M-8, a nil catalog never falls back to sending raw sha256Hex as lora_id.
 func (c *MM7LoraCatalog) ResolveLoraID(sha256Hex string) (string, bool) {
-	norm := strings.ToLower(strings.TrimSpace(sha256Hex))
 	if c == nil {
-		return norm, true
+		return "", false
 	}
+	norm := strings.ToLower(strings.TrimSpace(sha256Hex))
 	entry, ok := c.bySHA256[norm]
 	if !ok {
 		return "", false
 	}
 	return entry.LoraID, true
+}
+
+// ValidateOrderLora enforces whitelist membership, compatible_models, and max_weight
+// against the local MM7 LoRA catalog (R3-11 & R3-13 M-8). It returns ("") on pass
+// or a deterministic refusal reason string when the order LoRA cannot be honoured.
+func (c *MM7LoraCatalog) ValidateOrderLora(sha256Hex string, scaleMilli int64, modelNames ...string) (MM7LoraCatalogEntry, string) {
+	if c == nil {
+		return MM7LoraCatalogEntry{}, "lora_catalog_required"
+	}
+	entry, ok := c.Lookup(sha256Hex)
+	if !ok {
+		return MM7LoraCatalogEntry{}, "lora_not_whitelisted"
+	}
+	if len(entry.CompatibleModels) > 0 {
+		var candidateModels []string
+		for _, m := range modelNames {
+			if trimmed := strings.TrimSpace(m); trimmed != "" {
+				candidateModels = append(candidateModels, trimmed)
+			}
+		}
+		if len(candidateModels) > 0 {
+			compatible := false
+			for _, allowed := range entry.CompatibleModels {
+				allowedTrim := strings.TrimSpace(allowed)
+				for _, cand := range candidateModels {
+					if allowedTrim == cand {
+						compatible = true
+						break
+					}
+				}
+				if compatible {
+					break
+				}
+			}
+			if !compatible {
+				return MM7LoraCatalogEntry{}, "lora_model_incompatible"
+			}
+		}
+	}
+	if entry.MaxWeight > 0 {
+		maxScaleMilli := int64(math.Round(entry.MaxWeight * 1000.0))
+		if scaleMilli <= 0 || scaleMilli > maxScaleMilli {
+			return MM7LoraCatalogEntry{}, "lora_weight_exceeds_max"
+		}
+	}
+	return entry, ""
 }
 
 // Lookup returns the catalog entry for sha256Hex when registered.
@@ -285,10 +351,11 @@ func LocalDirLoraSource(dir string) (LoraSource, bool) {
 
 // MM7LoopbackClient talks to a local llm-multimodal-worker FastAPI process over
 // strict loopback HTTP, injecting x-trueopen-ivc-* headers with consume=defer
-// during generation and driving post-lottery /internal/ivc/stage/{order_id}
-// pin, consume-on-read GET, and unselected DELETE IPC.
+// during generation and driving post-lottery two-phase /internal/ivc/stage/{order_id}
+// pin (POST), non-destructive idempotent read (GET), and explicit confirm/destroy (DELETE) IPC.
 type MM7LoopbackClient struct {
 	BaseURL         string
+	ModelBaseURLs   map[string]string
 	Secret          string
 	BearerToken     string
 	AllowedCIDRs    string
@@ -300,7 +367,52 @@ type MM7LoopbackClient struct {
 	MaxOpeningBytes int64
 }
 
-// ValidateConfig checks the loopback URL and shared secret length before any request runs.
+// ForModel returns a shallow copy of c routed to the per-model service URL when
+// any non-empty model name in names matches ModelBaseURLs, or c itself otherwise (R3-12 M-1).
+func (c *MM7LoopbackClient) ForModel(names ...string) *MM7LoopbackClient {
+	if c == nil || len(c.ModelBaseURLs) == 0 {
+		return c
+	}
+	for _, name := range names {
+		key := strings.TrimSpace(name)
+		if key == "" {
+			continue
+		}
+		if mapped := strings.TrimSpace(c.ModelBaseURLs[key]); mapped != "" {
+			clone := *c
+			clone.BaseURL = mapped
+			clone.ModelBaseURLs = nil
+			return &clone
+		}
+	}
+	return c
+}
+
+// AllBaseURLs returns the deduplicated sorted list of BaseURL and every mapped URL
+// in ModelBaseURLs so readiness probes verify all configured MM7 worker processes.
+func (c *MM7LoopbackClient) AllBaseURLs() []string {
+	if c == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var urls []string
+	add := func(raw string) {
+		clean := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if clean != "" && !seen[clean] {
+			seen[clean] = true
+			urls = append(urls, clean)
+		}
+	}
+	add(c.BaseURL)
+	for _, u := range c.ModelBaseURLs {
+		add(u)
+	}
+	sort.Strings(urls)
+	return urls
+}
+
+// ValidateConfig checks BaseURL, every entry in ModelBaseURLs, and the shared secret
+// length before any request runs.
 func (c *MM7LoopbackClient) ValidateConfig() (*url.URL, []*net.IPNet, string, error) {
 	if c == nil {
 		return nil, nil, "", errors.New("mm7 loopback client is nil")
@@ -308,6 +420,14 @@ func (c *MM7LoopbackClient) ValidateConfig() (*url.URL, []*net.IPNet, string, er
 	parsed, nets, err := ValidateMM7LoopbackURL(c.BaseURL, c.AllowedCIDRs)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	for modelKey, rawURL := range c.ModelBaseURLs {
+		if strings.TrimSpace(modelKey) == "" {
+			return nil, nil, "", errors.New("mm7 model_service_urls contains an empty model key")
+		}
+		if _, _, mErr := ValidateMM7LoopbackURL(rawURL, c.AllowedCIDRs); mErr != nil {
+			return nil, nil, "", fmt.Errorf("mm7 model_service_urls[%q]: %w", modelKey, mErr)
+		}
 	}
 	secret := strings.TrimSpace(c.Secret)
 	if len(secret) < MinMM7LoopbackSecretLen {
@@ -363,6 +483,18 @@ func (c *MM7LoopbackClient) doRequest(
 	attachSecret bool,
 	attachBearer bool,
 ) ([]byte, http.Header, int, error) {
+	return c.doRequestWithContentType(ctx, method, path, "application/json", headers, body, limit, attachSecret, attachBearer)
+}
+
+func (c *MM7LoopbackClient) doRequestWithContentType(
+	ctx context.Context,
+	method, path, contentType string,
+	headers map[string]string,
+	body []byte,
+	limit int64,
+	attachSecret bool,
+	attachBearer bool,
+) ([]byte, http.Header, int, error) {
 	base, nets, secret, err := c.ValidateConfig()
 	if err != nil {
 		return nil, nil, 0, err
@@ -375,8 +507,8 @@ func (c *MM7LoopbackClient) doRequest(
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if attachSecret {
 		req.Header.Set(HeaderMM7Token, secret)
@@ -442,26 +574,108 @@ func extractMM7ErrorMessage(raw []byte) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// Healthz probes GET /healthz on llm-multimodal-worker.
+// Healthz probes GET /healthz across BaseURL and any mapped ModelBaseURLs.
 func (c *MM7LoopbackClient) Healthz(ctx context.Context) error {
-	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, 5*time.Second))
-	defer cancel()
-	body, _, _, err := c.doRequest(reqCtx, http.MethodGet, "/healthz", nil, nil, maxServiceJSONBytes, false, true)
-	if err != nil {
+	if _, _, _, err := c.ValidateConfig(); err != nil {
 		return err
 	}
-	var snap struct {
-		Status string `json:"status"`
-		Hung   bool   `json:"hung"`
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal(body, &snap); err != nil {
-		return fmt.Errorf("decode mm7 /healthz: %w", err)
-	}
-	if snap.Hung || (snap.Status != "" && snap.Status != "ok") {
-		return fmt.Errorf("mm7 worker unhealthy: status=%q hung=%v reason=%q", snap.Status, snap.Hung, snap.Reason)
+	for _, baseURL := range c.AllBaseURLs() {
+		sub := *c
+		sub.BaseURL = baseURL
+		sub.ModelBaseURLs = nil
+		reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
+		body, _, _, err := sub.doRequest(reqCtx, http.MethodGet, "/healthz", nil, nil, maxServiceJSONBytes, false, true)
+		cancel()
+		if err != nil {
+			return err
+		}
+		var snap struct {
+			Status string `json:"status"`
+			Hung   bool   `json:"hung"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(body, &snap); err != nil {
+			return fmt.Errorf("decode mm7 /healthz (%s): %w", baseURL, err)
+		}
+		if snap.Hung || (snap.Status != "" && snap.Status != "ok") {
+			return fmt.Errorf("mm7 worker unhealthy (%s): status=%q hung=%v reason=%q", baseURL, snap.Status, snap.Hung, snap.Reason)
+		}
 	}
 	return nil
+}
+
+// MM7ReadyzStatus reports the authenticated readiness and served model set across
+// all configured MM7 worker URLs (R3-12 H-8 & M-1).
+type MM7ReadyzStatus struct {
+	OK     bool
+	Models map[string]bool
+	ByURL  map[string]map[string]bool
+}
+
+// Readyz probes GET /internal/ivc/readyz with x-trueopen-ivc-token attached on
+// BaseURL and every URL in ModelBaseURLs (R3-12 H-8 & M-1). If the loopback secret
+// or source CIDR is misconfigured (e.g. Docker bridge without secret/CIDR), the
+// worker returns 401/403 and Readyz fails closed before any order is accepted.
+func (c *MM7LoopbackClient) Readyz(ctx context.Context) (MM7ReadyzStatus, error) {
+	if _, _, _, err := c.ValidateConfig(); err != nil {
+		return MM7ReadyzStatus{}, err
+	}
+	out := MM7ReadyzStatus{
+		OK:     true,
+		Models: map[string]bool{},
+		ByURL:  map[string]map[string]bool{},
+	}
+	for _, baseURL := range c.AllBaseURLs() {
+		sub := *c
+		sub.BaseURL = baseURL
+		sub.ModelBaseURLs = nil
+		reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
+		body, _, _, err := sub.doRequest(reqCtx, http.MethodGet, MM7ReadyzPath, nil, nil, maxServiceJSONBytes, true, true)
+		cancel()
+		if err != nil {
+			return MM7ReadyzStatus{}, err
+		}
+		var snap struct {
+			OK     *bool             `json:"ok"`
+			Status string            `json:"status"`
+			Hung   bool              `json:"hung"`
+			Reason string            `json:"reason"`
+			Models []json.RawMessage `json:"models"`
+		}
+		if err := json.Unmarshal(body, &snap); err != nil {
+			return MM7ReadyzStatus{}, fmt.Errorf("decode mm7 %s (%s): %w", MM7ReadyzPath, baseURL, err)
+		}
+		isOK := !snap.Hung && ((snap.OK != nil && *snap.OK) || (snap.OK == nil && snap.Status == "ok"))
+		if !isOK {
+			return MM7ReadyzStatus{}, fmt.Errorf("mm7 worker %s not ready: ok=%v status=%q hung=%v reason=%q", baseURL, snap.OK != nil && *snap.OK, snap.Status, snap.Hung, snap.Reason)
+		}
+		perURL := map[string]bool{}
+		for _, item := range snap.Models {
+			var asStr string
+			if json.Unmarshal(item, &asStr) == nil {
+				if trimmed := strings.TrimSpace(asStr); trimmed != "" {
+					out.Models[trimmed] = true
+					perURL[trimmed] = true
+				}
+				continue
+			}
+			var asObj struct {
+				ID    string `json:"id"`
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(item, &asObj) == nil {
+				if id := strings.TrimSpace(asObj.ID); id != "" {
+					out.Models[id] = true
+					perURL[id] = true
+				} else if m := strings.TrimSpace(asObj.Model); m != "" {
+					out.Models[m] = true
+					perURL[m] = true
+				}
+			}
+		}
+		out.ByURL[baseURL] = perURL
+	}
+	return out, nil
 }
 
 type mm7LoraItemJSON struct {
@@ -478,6 +692,7 @@ type mm7ImageRequestJSON struct {
 	Width          uint64            `json:"width"`
 	Height         uint64            `json:"height"`
 	Steps          uint64            `json:"steps"`
+	GuidanceScale  float64           `json:"guidance_scale"`
 	Seed           int64             `json:"seed"`
 	ResponseFormat string            `json:"response_format"`
 	FaceDetailer   bool              `json:"face_detailer,omitempty"`
@@ -493,12 +708,102 @@ type mm7SpeechRequestJSON struct {
 	Voice          string  `json:"voice"`
 	ResponseFormat string  `json:"response_format"`
 	Speed          float64 `json:"speed"`
+	Language       string  `json:"language,omitempty"`
+	Instruct       *string `json:"instruct,omitempty"`
+}
+
+type mm7MultiPNGEnvelope struct {
+	ImagesB64 []string `json:"images_b64"`
+	N         int      `json:"n"`
+	Schema    string   `json:"schema"`
+}
+
+// PackMM7MultiPNG encodes n >= 1 delivered PNG images into the canonical output.bin
+// wire payload: raw PNG bytes when n == 1, or sorted-key compact JSON
+// `{"images_b64":[...],"n":n,"schema":"trueopen.mm7.multi_png.v1"}\n` when n > 1.
+func PackMM7MultiPNG(pngs [][]byte) ([]byte, error) {
+	if len(pngs) == 0 || len(pngs) > MaxMM7BatchImages {
+		return nil, fmt.Errorf("mm7 image batch count %d out of bounds (1..%d)", len(pngs), MaxMM7BatchImages)
+	}
+	for i, img := range pngs {
+		if len(img) == 0 || !bytes.HasPrefix(img, pngSignature) {
+			return nil, fmt.Errorf("mm7 image[%d] is not a valid PNG", i)
+		}
+	}
+	if len(pngs) == 1 {
+		return bytes.Clone(pngs[0]), nil
+	}
+	b64s := make([]string, len(pngs))
+	for i, img := range pngs {
+		b64s[i] = base64.StdEncoding.EncodeToString(img)
+	}
+	raw, err := json.Marshal(mm7MultiPNGEnvelope{
+		ImagesB64: b64s,
+		N:         len(pngs),
+		Schema:    MM7SchemaMultiPNGv1,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal mm7 multi_png envelope: %w", err)
+	}
+	canonical, err := CanonicalJSON(raw)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize mm7 multi_png envelope: %w", err)
+	}
+	return append(canonical, '\n'), nil
+}
+
+// UnpackMM7MultiPNG unpacks an output.bin payload into n >= 1 raw PNG byte slices,
+// reading raw PNG bytes when wantN == 1 (or when wantN <= 0 and raw starts with
+// the PNG signature) and trueopen.mm7.multi_png.v1 JSON when n > 1.
+func UnpackMM7MultiPNG(raw []byte, wantN int) ([][]byte, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("empty delivered image payload")
+	}
+	if wantN == 1 || (wantN <= 0 && bytes.HasPrefix(raw, pngSignature)) {
+		if !bytes.HasPrefix(raw, pngSignature) {
+			return nil, errors.New("delivered single-image payload is not a PNG")
+		}
+		return [][]byte{bytes.Clone(raw)}, nil
+	}
+	var env mm7MultiPNGEnvelope
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		return nil, fmt.Errorf("decode mm7 multi_png JSON: %w", err)
+	}
+	if env.Schema != MM7SchemaMultiPNGv1 {
+		return nil, fmt.Errorf("unexpected multi_png schema %q, want %q", env.Schema, MM7SchemaMultiPNGv1)
+	}
+	if env.N <= 1 || env.N > MaxMM7BatchImages {
+		return nil, fmt.Errorf("multi_png n=%d out of bounds (2..%d)", env.N, MaxMM7BatchImages)
+	}
+	if wantN > 0 && env.N != wantN {
+		return nil, fmt.Errorf("multi_png n=%d != expected %d", env.N, wantN)
+	}
+	if len(env.ImagesB64) != env.N {
+		return nil, fmt.Errorf("multi_png carries %d images_b64 entries for n=%d", len(env.ImagesB64), env.N)
+	}
+	out := make([][]byte, env.N)
+	for i, b64 := range env.ImagesB64 {
+		if b64 == "" {
+			return nil, fmt.Errorf("multi_png images_b64[%d] is empty", i)
+		}
+		img, err := base64.StdEncoding.Strict().DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("decode multi_png images_b64[%d]: %w", i, err)
+		}
+		if !bytes.HasPrefix(img, pngSignature) {
+			return nil, fmt.Errorf("multi_png images_b64[%d] is not a PNG", i)
+		}
+		out[i] = img
+	}
+	return out, nil
 }
 
 // Generate forwards a V1-auditable image or TTS speech order to local
-// llm-multimodal-worker with x-trueopen-ivc-* headers (consume=defer), extracts
-// x-trueopen-ivc-commitment-sha256, and binds the staged commitment digest and
-// delivered media file into the RFC 6962 AnchorRoot and OutputFilePath.
+// llm-multimodal-worker without additional raw input bytes. Callers holding the
+// signed raw order input bytes should prefer GenerateWithInput so the worker
+// stages input + output + opening together on host tmpfs (R3-7).
 func (c *MM7LoopbackClient) Generate(
 	ctx context.Context,
 	registry Registry,
@@ -506,11 +811,25 @@ func (c *MM7LoopbackClient) Generate(
 	taskType TaskType,
 	timeout time.Duration,
 ) (Generated, error) {
+	return c.GenerateWithInput(ctx, registry, request, nil, taskType, timeout)
+}
+
+// GenerateWithInput forwards a V1-auditable image or TTS speech order to local
+// llm-multimodal-worker with x-trueopen-ivc-* headers (consume=defer, pin=1,
+// plus x-trueopen-ivc-input-b64 or PUT /internal/ivc/stage/{order_id}/input),
+// reads back the staged commitment non-destructively to obtain its real byte
+// size and self-check its base JSON structure before any receipt is signed
+// (R3-13 M-3), and builds the RFC 6962 AnchorRoot and OutputFilePath.
+func (c *MM7LoopbackClient) GenerateWithInput(
+	ctx context.Context,
+	registry Registry,
+	request Request,
+	rawInput []byte,
+	taskType TaskType,
+	timeout time.Duration,
+) (Generated, error) {
 	if err := ValidateMM7OrderID(request.RequestID); err != nil {
 		return Generated{}, err
-	}
-	if !isLowerHex(request.RequestID) || len(request.RequestID) != RequestIDSize {
-		return Generated{}, fmt.Errorf("request_id must be %d lowercase hex characters", RequestIDSize)
 	}
 	entry, err := registry.Entry(request.Model)
 	if err != nil {
@@ -533,39 +852,93 @@ func (c *MM7LoopbackClient) Generate(
 	if workerModel == "" {
 		workerModel = request.Model
 	}
+	target := c.ForModel(request.Model, workerModel)
+	if _, _, _, err := target.ValidateConfig(); err != nil {
+		return Generated{}, err
+	}
+
 	ivcHeaders := map[string]string{
 		HeaderMM7OrderID: request.RequestID,
 		HeaderMM7Seed:    strconv.FormatUint(request.Seed, 10),
 		HeaderMM7Capture: "1",
 		HeaderMM7Consume: "defer",
+		HeaderMM7Pin:     "1",
 	}
-	maxBytes := orDefault64(c.MaxFileBytes, DefaultMaxFileBytes)
+	needsPostStageInputPut := false
+	if len(rawInput) > 0 {
+		if len(rawInput) <= MaxMM7HeaderInputBytes {
+			ivcHeaders[HeaderMM7InputB64] = base64.StdEncoding.EncodeToString(rawInput)
+		} else {
+			if pErr := target.PutStageInput(reqCtx, request.RequestID, rawInput); pErr != nil {
+				var svcErr *ServiceError
+				if errors.As(pErr, &svcErr) && svcErr.Status == http.StatusNotFound {
+					needsPostStageInputPut = true
+				} else {
+					return Generated{}, pErr
+				}
+			}
+		}
+	}
+	maxBytes := orDefault64(target.MaxFileBytes, DefaultMaxFileBytes)
 
 	var (
-		file          []byte
-		respHeaders   http.Header
+		file        []byte
+		respHeaders http.Header
 	)
 	switch taskType {
 	case ImageGeneration:
+		wantN := 1
+		if request.N > 1 {
+			wantN = int(request.N)
+		} else if entry.N > 1 {
+			wantN = entry.N
+		}
+		if wantN < 1 || wantN > MaxMM7BatchImages {
+			return Generated{}, fmt.Errorf("mm7 image count n=%d out of supported bounds (1..%d)", wantN, MaxMM7BatchImages)
+		}
+		guidanceScale := request.Guidance
+		if guidanceScale <= 0 {
+			if entry.OrderInput != nil && entry.OrderInput.GuidanceMilliMin > 0 {
+				guidanceScale = float64(entry.OrderInput.GuidanceMilliMin) / 1000.0
+			} else if entry.GuidanceMilliMin > 0 {
+				guidanceScale = float64(entry.GuidanceMilliMin) / 1000.0
+			} else {
+				return Generated{}, &InputError{Reason: ReasonGuidanceRange}
+			}
+		}
 		endpoint := "/images/generations"
+		strength := entry.Strength
+		if strength == nil && entry.StrengthMilli > 0 {
+			s := float64(entry.StrengthMilli) / 1000.0
+			strength = &s
+		}
 		payload := mm7ImageRequestJSON{
 			Model:          workerModel,
 			Prompt:         request.Prompt,
-			N:              1,
+			N:              wantN,
 			Width:          request.Width,
 			Height:         request.Height,
 			Steps:          request.Steps,
+			GuidanceScale:  guidanceScale,
 			Seed:           int64(request.Seed & 0x7FFFFFFFFFFFFFFF),
 			ResponseFormat: "b64_json",
 			FaceDetailer:   entry.FaceDetailer,
-			Strength:       entry.Strength,
+			Strength:       strength,
 		}
 		if request.NegativePrompt != "" {
 			neg := request.NegativePrompt
 			payload.NegativePrompt = &neg
 		}
 		if len(request.ReferenceImages) > 2 {
-			return Generated{}, &ServiceError{Path: "/images/edits", Status: http.StatusBadRequest, Message: "at most 2 reference images (image + mask) are supported"}
+			return Generated{}, &RequestError{Reason: ReasonReferenceCount}
+		}
+		if entry.OrderInput != nil && len(entry.OrderInput.ReferenceRoles) > 0 {
+			if len(request.ReferenceImages) > len(entry.OrderInput.ReferenceRoles) {
+				return Generated{}, &RequestError{Reason: ReasonReferenceCount}
+			}
+			if len(request.ReferenceImages) == 2 && entry.OrderInput.ReferenceRoles[1] != "mask" {
+				return Generated{}, &RequestError{Reason: ReasonReferenceCount}
+			}
 		}
 		if len(request.ReferenceImages) >= 1 {
 			endpoint = "/images/edits"
@@ -577,12 +950,12 @@ func (c *MM7LoopbackClient) Generate(
 		if len(request.Loras) > 0 {
 			payload.Loras = make([]mm7LoraItemJSON, 0, len(request.Loras))
 			for _, l := range request.Loras {
-				loraID, ok := c.LoraCatalog.ResolveLoraID(l.SHA256)
-				if !ok {
-					return Generated{}, &ServiceError{Path: endpoint, Status: http.StatusConflict, Message: ServiceLoraUnavailable}
+				catEntry, reason := target.LoraCatalog.ValidateOrderLora(l.SHA256, l.ScaleMilli, workerModel, request.Model)
+				if reason != "" {
+					return Generated{}, &RequestError{Reason: reason}
 				}
 				payload.Loras = append(payload.Loras, mm7LoraItemJSON{
-					LoraID: loraID,
+					LoraID: catEntry.LoraID,
 					SHA256: l.SHA256,
 					Weight: float64(l.ScaleMilli) / 1000.0,
 				})
@@ -592,58 +965,87 @@ func (c *MM7LoopbackClient) Generate(
 		if mErr != nil {
 			return Generated{}, fmt.Errorf("encode mm7 image request: %w", mErr)
 		}
-		// JSON base64 response is ~4/3 of raw PNG bytes plus JSON wrapper.
-		body, hdr, _, dErr := c.doRequest(reqCtx, http.MethodPost, endpoint, ivcHeaders, encoded, maxBytes*2+4096, true, true)
+		// JSON base64 response is ~4/3 of raw PNG bytes per image plus JSON wrapper.
+		respLimit := maxBytes*int64(wantN)*2 + 4096
+		body, hdr, _, dErr := target.doRequest(reqCtx, http.MethodPost, endpoint, ivcHeaders, encoded, respLimit, true, true)
 		if dErr != nil {
 			return Generated{}, dErr
 		}
 		respHeaders = hdr
-		var imgResp struct {
-			Data []struct {
-				B64JSON string `json:"b64_json"`
-			} `json:"data"`
+		parsedFile, pErr := unpackMM7ImageResponseBody(body, wantN, maxBytes)
+		if pErr != nil {
+			return Generated{}, pErr
 		}
-		if err := json.Unmarshal(body, &imgResp); err != nil {
-			return Generated{}, fmt.Errorf("decode mm7 image response JSON: %w", err)
-		}
-		if len(imgResp.Data) != 1 || imgResp.Data[0].B64JSON == "" {
-			return Generated{}, fmt.Errorf("mm7 image response returned %d items, want 1 non-empty b64_json", len(imgResp.Data))
-		}
-		decoded, bErr := base64.StdEncoding.DecodeString(imgResp.Data[0].B64JSON)
-		if bErr != nil {
-			return Generated{}, fmt.Errorf("decode mm7 image b64_json: %w", bErr)
-		}
-		if int64(len(decoded)) > maxBytes || len(decoded) == 0 {
-			return Generated{}, fmt.Errorf("mm7 image decoded size %d out of bounds (1..%d)", len(decoded), maxBytes)
-		}
-		if !bytes.HasPrefix(decoded, pngSignature) {
-			return Generated{}, errors.New("mm7 worker delivered non-PNG image bytes for an on-chain image order")
-		}
-		file = decoded
+		file = parsedFile
 
 	case SpeechGeneration:
 		if request.Speech == nil || entry.Speech == nil {
 			return Generated{}, errors.New("mm7 speech request carries no speech parameters")
 		}
-		inputText := request.Speech.Text
-		if inputText == "" {
-			inputText = request.Speech.Phonemes
+		if request.Speech.Phonemes != "" || request.Speech.Form == "" {
+			return Generated{}, &InputError{Reason: ReasonUnknownKey}
 		}
-		voice := request.Speech.Voice
+		if request.Speech.VoicePrompt != nil || request.Speech.VoicePromptSHA256 != "" {
+			return Generated{}, &InputError{Reason: ReasonUnknownKey}
+		}
+		inputText := request.Speech.Text
+		if inputText == "" || strings.TrimSpace(inputText) == "" {
+			return Generated{}, &InputError{Reason: ReasonTextEmpty}
+		}
+		voice := strings.TrimSpace(request.Speech.Voice)
 		if voice == "" {
-			voice = "default"
+			return Generated{}, &InputError{Reason: ReasonVoiceEmpty}
+		}
+		if len(entry.Speech.Voices) > 0 && !slicesContains(entry.Speech.Voices, voice) {
+			return Generated{}, &RequestError{Reason: ReasonVoiceNotRegistered}
+		}
+		if request.Speech.Language != "" {
+			if len(entry.Speech.Languages) == 0 {
+				return Generated{}, &InputError{Reason: ReasonUnknownKey}
+			}
+			if !slicesContains(entry.Speech.Languages, request.Speech.Language) {
+				return Generated{}, &RequestError{Reason: ReasonLanguageNotRegistered}
+			}
+		} else if len(entry.Speech.Languages) > 0 {
+			return Generated{}, &InputError{Reason: ReasonMissingKey}
+		}
+		if request.Speech.Instruct != nil {
+			if entry.Speech.InstructMax == 0 {
+				return Generated{}, &InputError{Reason: ReasonUnknownKey}
+			}
+			if *request.Speech.Instruct == "" {
+				return Generated{}, &InputError{Reason: ReasonInstructEmpty}
+			}
+			if SpeechTextUnits(*request.Speech.Instruct) > entry.Speech.InstructMax {
+				return Generated{}, &RequestError{Reason: ReasonInstructTooLong}
+			}
+		}
+		speed := 1.0
+		if request.Speech.SpeedMilli > 0 {
+			minSpeed, maxSpeed := entry.Speech.SpeedMilliMin, entry.Speech.SpeedMilliMax
+			if minSpeed == 0 && maxSpeed == 0 {
+				minSpeed, maxSpeed = 250, 4000
+			}
+			if request.Speech.SpeedMilli < minSpeed || request.Speech.SpeedMilli > maxSpeed {
+				return Generated{}, &InputError{Reason: ReasonSpeedRange}
+			}
+			speed = float64(request.Speech.SpeedMilli) / 1000.0
+		} else if entry.Speech.Input == SpeechInputMM7TTS {
+			return Generated{}, &InputError{Reason: ReasonSpeedRange}
 		}
 		encoded, mErr := json.Marshal(mm7SpeechRequestJSON{
 			Model:          workerModel,
 			Input:          inputText,
 			Voice:          voice,
 			ResponseFormat: "wav",
-			Speed:          1.0,
+			Speed:          speed,
+			Language:       request.Speech.Language,
+			Instruct:       request.Speech.Instruct,
 		})
 		if mErr != nil {
 			return Generated{}, fmt.Errorf("encode mm7 speech request: %w", mErr)
 		}
-		body, hdr, _, dErr := c.doRequest(reqCtx, http.MethodPost, "/audio/speech", ivcHeaders, encoded, maxBytes, true, true)
+		body, hdr, _, dErr := target.doRequest(reqCtx, http.MethodPost, "/audio/speech", ivcHeaders, encoded, maxBytes, true, true)
 		if dErr != nil {
 			return Generated{}, dErr
 		}
@@ -662,11 +1064,44 @@ func (c *MM7LoopbackClient) Generate(
 		return Generated{}, fmt.Errorf("mm7 loopback worker does not serve task type %s", taskType)
 	}
 
+	if needsPostStageInputPut {
+		if pErr := target.PutStageInput(reqCtx, request.RequestID, rawInput); pErr != nil {
+			return Generated{}, pErr
+		}
+	}
+
 	commitHex := strings.ToLower(strings.TrimSpace(respHeaders.Get(HeaderMM7CommitmentSHA256)))
 	commitmentSHA256, err := hash32(commitHex)
 	if err != nil {
 		return Generated{}, fmt.Errorf("mm7 worker missing valid %s header: %w", HeaderMM7CommitmentSHA256, err)
 	}
+	var declaredHeaderBytes uint64
+	if bytesHdr := strings.TrimSpace(respHeaders.Get(HeaderMM7CommitmentBytes)); bytesHdr != "" {
+		parsedBytes, pErr := strconv.ParseUint(bytesHdr, 10, 64)
+		maxOpening := uint64(target.stageReadLimit())
+		if pErr != nil || parsedBytes == 0 || parsedBytes > maxOpening {
+			return Generated{}, fmt.Errorf("mm7 worker invalid %s header %q", HeaderMM7CommitmentBytes, bytesHdr)
+		}
+		declaredHeaderBytes = parsedBytes
+	}
+
+	// R3-13 M-3: Non-destructively read the staged commitment before signing any
+	// receipt so OpeningSizeBytes is always the real byte length (never a 4096
+	// placeholder) and the base opening JSON structure is self-checked first.
+	stagedOpening, rErr := target.ReadStage(reqCtx, request.RequestID, commitmentSHA256)
+	if rErr != nil {
+		return Generated{}, fmt.Errorf("mm7 pre-sign stage read check failed: %w", rErr)
+	}
+	openingSizeBytes := uint64(len(stagedOpening))
+	if declaredHeaderBytes != 0 && openingSizeBytes != declaredHeaderBytes {
+		clear(stagedOpening)
+		return Generated{}, fmt.Errorf("mm7 staged commitment length %d != %s header %d", openingSizeBytes, HeaderMM7CommitmentBytes, declaredHeaderBytes)
+	}
+	if sErr := validateMM7OpeningBeforeSign(stagedOpening, taskType, request.RequestID, workerModel, request.Model, request.Seed); sErr != nil {
+		clear(stagedOpening)
+		return Generated{}, fmt.Errorf("mm7 pre-sign opening structure check failed: %w", sErr)
+	}
+	clear(stagedOpening)
 
 	anchorRoot, filePath, _, err := MM7AnchorTree(entry, request, file, commitmentSHA256)
 	if err != nil {
@@ -680,8 +1115,96 @@ func (c *MM7LoopbackClient) Generate(
 		MediaType:        mediaType,
 		FilePath:         filePath,
 		OpeningHash:      commitmentSHA256,
-		OpeningSizeBytes: MM7DeferredOpeningSizeEstimate,
+		OpeningSizeBytes: openingSizeBytes,
 	}, nil
+}
+
+func unpackMM7ImageResponseBody(body []byte, wantN int, maxBytes int64) ([]byte, error) {
+	var imgResp struct {
+		Data []struct {
+			B64JSON string `json:"b64_json"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &imgResp); err != nil {
+		return nil, fmt.Errorf("decode mm7 image response JSON: %w", err)
+	}
+	if wantN > 0 && len(imgResp.Data) != wantN {
+		return nil, fmt.Errorf("mm7 image response returned %d items, want %d non-empty b64_json", len(imgResp.Data), wantN)
+	}
+	if len(imgResp.Data) == 0 || len(imgResp.Data) > MaxMM7BatchImages {
+		return nil, fmt.Errorf("mm7 image response returned %d items", len(imgResp.Data))
+	}
+	pngs := make([][]byte, len(imgResp.Data))
+	for i, item := range imgResp.Data {
+		if item.B64JSON == "" {
+			return nil, fmt.Errorf("mm7 image response item[%d] carries empty b64_json", i)
+		}
+		decoded, bErr := base64.StdEncoding.DecodeString(item.B64JSON)
+		if bErr != nil {
+			return nil, fmt.Errorf("decode mm7 image[%d] b64_json: %w", i, bErr)
+		}
+		if int64(len(decoded)) > maxBytes || len(decoded) == 0 {
+			return nil, fmt.Errorf("mm7 image[%d] decoded size %d out of bounds (1..%d)", i, len(decoded), maxBytes)
+		}
+		if !bytes.HasPrefix(decoded, pngSignature) {
+			return nil, errors.New("mm7 worker delivered non-PNG image bytes for an on-chain image order")
+		}
+		pngs[i] = decoded
+	}
+	packedFile, pErr := PackMM7MultiPNG(pngs)
+	if pErr != nil {
+		return nil, pErr
+	}
+	if int64(len(packedFile)) > maxBytes {
+		return nil, fmt.Errorf("mm7 packed image delivery size %d exceeds max %d", len(packedFile), maxBytes)
+	}
+	return packedFile, nil
+}
+
+func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, workerModel, entryName string, seed uint64) error {
+	var hdr struct {
+		Schema     string          `json:"schema"`
+		OrderID    string          `json:"order_id"`
+		ModelID    string          `json:"model_id"`
+		Seed       *uint64         `json:"seed"`
+		Meta       json.RawMessage `json:"meta"`
+		SampleRate uint64          `json:"sample_rate"`
+		MerkleRoot string          `json:"merkle_root"`
+	}
+	if err := json.Unmarshal(raw, &hdr); err != nil {
+		return fmt.Errorf("invalid opening JSON: %w", err)
+	}
+	if hdr.OrderID != orderID {
+		return fmt.Errorf("opening order_id %q != expected %q", hdr.OrderID, orderID)
+	}
+	if strings.TrimSpace(hdr.ModelID) == "" || (hdr.ModelID != workerModel && hdr.ModelID != entryName) {
+		return fmt.Errorf("opening model_id %q != expected %q", hdr.ModelID, workerModel)
+	}
+	maskedSeed := seed & 0x7FFFFFFFFFFFFFFF
+	if hdr.Seed == nil || (*hdr.Seed != seed && *hdr.Seed != maskedSeed) {
+		return fmt.Errorf("opening seed missing or does not match order seed %d", seed)
+	}
+	switch taskType {
+	case ImageGeneration:
+		if hdr.Schema != MM7SchemaIVOv1 {
+			return fmt.Errorf("image opening schema %q != %q", hdr.Schema, MM7SchemaIVOv1)
+		}
+		trimmedMeta := bytes.TrimSpace(hdr.Meta)
+		if len(trimmedMeta) < 2 || trimmedMeta[0] != '{' {
+			return errors.New("image opening meta must be a JSON object")
+		}
+	case SpeechGeneration:
+		if hdr.Schema != MM7SchemaAVOv1 {
+			return fmt.Errorf("speech opening schema %q != %q", hdr.Schema, MM7SchemaAVOv1)
+		}
+		if hdr.SampleRate == 0 {
+			return errors.New("speech opening sample_rate must be positive")
+		}
+		if len(hdr.MerkleRoot) != RequestIDSize || !isLowerHex(hdr.MerkleRoot) {
+			return fmt.Errorf("speech opening merkle_root %q must be 64 lowercase hex", hdr.MerkleRoot)
+		}
+	}
+	return nil
 }
 
 // canonicalizeMM7StreamingWAV normalizes llm-multimodal-worker's streaming WAV header
@@ -722,14 +1245,36 @@ func canonicalizeMM7StreamingWAV(raw []byte, channels, sampleRate uint64) []byte
 	return out
 }
 
+func (c *MM7LoopbackClient) stageReadLimit() int64 {
+	if c != nil && c.MaxOpeningBytes > 0 && c.MaxOpeningBytes <= MaxMM7StageReadBytes {
+		return c.MaxOpeningBytes
+	}
+	return MaxMM7StageReadBytes
+}
+
+// PutStageInput calls PUT /internal/ivc/stage/{order_id}/input on llm-multimodal-worker
+// to stage raw order_input bytes exceeding the 16 KiB HTTP header threshold (R3-7).
+func (c *MM7LoopbackClient) PutStageInput(ctx context.Context, orderID string, rawInput []byte) error {
+	if err := ValidateMM7OrderID(orderID); err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
+	defer cancel()
+	path := MM7StageRoutePrefix + "/" + orderID + "/input"
+	sum := sha256.Sum256(rawInput)
+	hdrs := map[string]string{"x-trueopen-ivc-input-sha256": hex.EncodeToString(sum[:])}
+	_, _, _, err := c.doRequestWithContentType(reqCtx, http.MethodPut, path, "application/octet-stream", hdrs, rawInput, maxServiceJSONBytes, true, false)
+	return err
+}
+
 // PinStage calls POST /internal/ivc/stage/{order_id}/pin on llm-multimodal-worker
-// so the 300s background TTL sweeper never evicts a sampled task's staged commitment
+// so the background TTL sweeper never evicts a sampled task's staged commitment
 // during the V1 upload / re-upload window.
 func (c *MM7LoopbackClient) PinStage(ctx context.Context, orderID string) error {
 	if err := ValidateMM7OrderID(orderID); err != nil {
 		return err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, DefaultFetchTimeout))
+	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
 	defer cancel()
 	path := MM7StageRoutePrefix + "/" + orderID + "/pin"
 	body, _, _, err := c.doRequest(reqCtx, http.MethodPost, path, nil, nil, maxServiceJSONBytes, true, false)
@@ -749,17 +1294,19 @@ func (c *MM7LoopbackClient) PinStage(ctx context.Context, orderID string) error 
 	return nil
 }
 
-// ConsumeStage calls GET /internal/ivc/stage/{order_id} on llm-multimodal-worker
-// (which atomically reads and unlinks the staged commitment and .pin lock) and
-// verifies both x-trueopen-ivc-commitment-sha256 and SHA-256(body) == expectedSHA256.
-func (c *MM7LoopbackClient) ConsumeStage(ctx context.Context, orderID string, expectedSHA256 [32]byte) ([]byte, error) {
+// ReadStage calls GET /internal/ivc/stage/{order_id} on llm-multimodal-worker.
+// Under the two-phase stage IPC contract (R2 A7 & R3-7), GET is non-destructive and
+// idempotent, bounded to MaxMM7StageReadBytes (64 MiB, R3-13 L-4) and
+// MM7DefaultFetchTimeout (10s, R3-13 M-5). Both x-trueopen-ivc-commitment-sha256
+// and SHA-256(body) == expectedSHA256 are verified.
+func (c *MM7LoopbackClient) ReadStage(ctx context.Context, orderID string, expectedSHA256 [32]byte) ([]byte, error) {
 	if err := ValidateMM7OrderID(orderID); err != nil {
 		return nil, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, DefaultFetchTimeout))
+	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
 	defer cancel()
 	path := MM7StageRoutePrefix + "/" + orderID
-	limit := orDefault64(c.MaxOpeningBytes, MaxOpeningBytes)
+	limit := c.stageReadLimit()
 	body, hdr, _, err := c.doRequest(reqCtx, http.MethodGet, path, nil, nil, limit, true, false)
 	if err != nil {
 		return nil, err
@@ -773,20 +1320,129 @@ func (c *MM7LoopbackClient) ConsumeStage(ctx context.Context, orderID string, ex
 			return nil, fmt.Errorf("mm7 stage header %s=%q does not match expected %x", HeaderMM7CommitmentSHA256, hdrHex, expectedSHA256)
 		}
 	}
+	if bytesHdr := strings.TrimSpace(hdr.Get(HeaderMM7CommitmentBytes)); bytesHdr != "" {
+		hdrBytes, bErr := strconv.ParseUint(bytesHdr, 10, 64)
+		if bErr != nil || hdrBytes != uint64(len(body)) {
+			return nil, fmt.Errorf("mm7 stage header %s=%q does not match body length %d", HeaderMM7CommitmentBytes, bytesHdr, len(body))
+		}
+	}
 	if got := sha256.Sum256(body); got != expectedSHA256 {
 		return nil, fmt.Errorf("mm7 staged commitment body hashes to %x, expected %x", got, expectedSHA256)
 	}
 	return body, nil
 }
 
+// ReadStageBundle calls GET /internal/ivc/stage/{order_id}/bundle on
+// llm-multimodal-worker to recover (input, output, opening) from the worker's
+// host-tmpfs stage after a cortexd restart or bounded RAM cache eviction (R3-7).
+// Every returned buffer is verified against the task record's committed SHA-256.
+func (c *MM7LoopbackClient) ReadStageBundle(
+	ctx context.Context,
+	orderID string,
+	entry Entry,
+	wantInputHash, wantOutputHash, wantOpeningHash [32]byte,
+) (input, output, opening []byte, err error) {
+	if err := ValidateMM7OrderID(orderID); err != nil {
+		return nil, nil, nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
+	defer cancel()
+	path := MM7StageRoutePrefix + "/" + orderID + "/bundle"
+	// Base64 JSON envelope over input + output + opening, bounded to 3x MaxMM7StageReadBytes.
+	limit := c.stageReadLimit() * 3
+	body, _, _, err := c.doRequest(reqCtx, http.MethodGet, path, nil, nil, limit, true, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var env struct {
+		OrderID    string `json:"order_id"`
+		InputB64   string `json:"input_b64"`
+		OutputB64  string `json:"output_b64"`
+		OpeningB64 string `json:"opening_b64"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, nil, nil, fmt.Errorf("decode mm7 stage bundle JSON: %w", err)
+	}
+	if env.OrderID != "" && env.OrderID != orderID {
+		return nil, nil, nil, fmt.Errorf("mm7 stage bundle order_id %q != expected %q", env.OrderID, orderID)
+	}
+	if env.InputB64 == "" || env.OutputB64 == "" || env.OpeningB64 == "" {
+		return nil, nil, nil, errors.New("mm7 stage bundle missing input_b64, output_b64, or opening_b64")
+	}
+	input, err = base64.StdEncoding.DecodeString(env.InputB64)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("decode mm7 stage bundle input_b64: %w", err)
+	}
+	output, err = base64.StdEncoding.DecodeString(env.OutputB64)
+	if err != nil {
+		clear(input)
+		return nil, nil, nil, fmt.Errorf("decode mm7 stage bundle output_b64: %w", err)
+	}
+	opening, err = base64.StdEncoding.DecodeString(env.OpeningB64)
+	if err != nil {
+		clear(input)
+		clear(output)
+		return nil, nil, nil, fmt.Errorf("decode mm7 stage bundle opening_b64: %w", err)
+	}
+	if int64(len(opening)) > c.stageReadLimit() || len(opening) == 0 {
+		clear(input)
+		clear(output)
+		clear(opening)
+		return nil, nil, nil, fmt.Errorf("mm7 stage bundle opening size %d out of bounds", len(opening))
+	}
+	// Normalize output representation if the worker staged raw HTTP response bytes
+	// (e.g. streaming RIFF WAV header or OpenAI data[].b64_json JSON) before hash check.
+	if sha256.Sum256(output) != wantOutputHash {
+		if entry.IsSpeech() && entry.Speech != nil && bytes.HasPrefix(output, []byte("RIFF")) {
+			cand := canonicalizeMM7StreamingWAV(output, entry.Speech.Channels, entry.Speech.SampleRate)
+			if sha256.Sum256(cand) == wantOutputHash {
+				output = cand
+			}
+		} else if !entry.IsSpeech() && len(output) > 0 && output[0] == '{' {
+			maxFile := orDefault64(c.MaxFileBytes, DefaultMaxFileBytes)
+			if unpacked, uErr := unpackMM7ImageResponseBody(output, 0, maxFile); uErr == nil && sha256.Sum256(unpacked) == wantOutputHash {
+				output = unpacked
+			}
+		}
+	}
+	if got := sha256.Sum256(input); got != wantInputHash {
+		clear(input)
+		clear(output)
+		clear(opening)
+		return nil, nil, nil, fmt.Errorf("mm7 stage bundle input hashes to %x, expected %x", got, wantInputHash)
+	}
+	if got := sha256.Sum256(output); got != wantOutputHash {
+		clear(input)
+		clear(output)
+		clear(opening)
+		return nil, nil, nil, fmt.Errorf("mm7 stage bundle output hashes to %x, expected %x", got, wantOutputHash)
+	}
+	if got := sha256.Sum256(opening); got != wantOpeningHash {
+		clear(input)
+		clear(output)
+		clear(opening)
+		return nil, nil, nil, fmt.Errorf("mm7 stage bundle opening hashes to %x, expected %x", got, wantOpeningHash)
+	}
+	return input, output, opening, nil
+}
+
+// ConsumeStage reads the staged commitment via non-destructive GET (ReadStage).
+// Explicit deletion of the staged commitment and .pin lock on llm-multimodal-worker
+// is performed separately via DestroyStage (DELETE /internal/ivc/stage/{order_id})
+// on unsampled draw, audit conclusion, or record TTL expiry (R3-7).
+func (c *MM7LoopbackClient) ConsumeStage(ctx context.Context, orderID string, expectedSHA256 [32]byte) ([]byte, error) {
+	return c.ReadStage(ctx, orderID, expectedSHA256)
+}
+
 // DestroyStage calls DELETE /internal/ivc/stage/{order_id} on llm-multimodal-worker
-// to destroy unselected staged commitments immediately after an unsampled V1 draw.
-// A 404 response is treated as idempotent success (destroyed=false, err=nil).
+// to explicitly confirm and unlink the staged bundle and its .pin lock (on
+// unsampled V1 draw, audit conclusion, or record TTL expiry, R3-7). A 404 response
+// is treated as idempotent success (destroyed=false, err=nil).
 func (c *MM7LoopbackClient) DestroyStage(ctx context.Context, orderID string) (bool, error) {
 	if err := ValidateMM7OrderID(orderID); err != nil {
 		return false, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, DefaultFetchTimeout))
+	reqCtx, cancel := context.WithTimeout(ctx, orDefault(c.FetchTimeout, MM7DefaultFetchTimeout))
 	defer cancel()
 	path := MM7StageRoutePrefix + "/" + orderID
 	body, _, status, err := c.doRequest(reqCtx, http.MethodDelete, path, nil, nil, maxServiceJSONBytes, true, false)

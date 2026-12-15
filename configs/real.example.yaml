@@ -422,3 +422,28 @@ health:
 #   # use by another process).
 #   # Absolute path; empty means profiles whose orders name LoRAs are not offered.
 #   lora_dir: /var/lib/cortex/loras
+#   # MM7 local llm-multimodal-worker loopback mode (V1 image M13..M15 and speech
+#   # M16..M19). Authenticated readiness probes GET /internal/ivc/readyz with
+#   # x-trueopen-ivc-token, pins staged bundles (input + output + opening on an
+#   # explicit-size host tmpfs mount) at generation, and deletes via explicit
+#   # DELETE on unsampled draw, audit conclusion, or record TTL expiry.
+#   mm7_loopback: false
+#   mm7_loopback_secret_file: /run/secrets/trueopen_ivc_loopback_secret # 0600, >= 16 chars
+#   mm7_bearer_token_file: /run/secrets/worker_api_bearer_token         # optional 0600 file
+#   mm7_allowed_cidrs: ""                                               # e.g. "172.28.0.1/32" for isolated Docker bridge
+#   mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml            # required for MM7 LoRA profiles
+#   mm7_model_service_urls:                                             # optional per-model worker port map
+#     flux-dev-fp8: http://127.0.0.1:8001
+#     illustrious-xl-v1: http://127.0.0.1:8002
+#     sdxl-inpaint-controlnet: http://127.0.0.1:8003
+#     piper-zh-cn-huayan: http://127.0.0.1:8010
+#     fish-speech-1.5: http://127.0.0.1:8020
+#     f5-tts-v1: http://127.0.0.1:8020
+#     cosyvoice2-0.5b: http://127.0.0.1:8020
+#
+# V1 Verifier path (package C; tx.gas_limit must be >= 1000000 when enabled).
+# v1_verify:
+#   enabled: false
+#   local_lora_dir: /var/lib/cortex/whitelisted-loras
+#   local_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+#   local_voice_ref_dir: /var/lib/cortex/voice-refs

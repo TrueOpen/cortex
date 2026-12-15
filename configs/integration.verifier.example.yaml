@@ -84,3 +84,9 @@ dispatch:
     challenge_margin_blocks: 5
 health:
   bind: 127.0.0.1:8083
+# Optional V1 Verifier MM7 local whitelist paths:
+# v1_verify:
+#   enabled: true
+#   local_lora_dir: /tmp/cortex-integration/whitelisted-loras
+#   local_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+#   local_voice_ref_dir: /tmp/cortex-integration/voice-refs

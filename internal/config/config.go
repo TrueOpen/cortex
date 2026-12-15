@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -231,7 +232,76 @@ type DiffusionConfig struct {
 	MM7AllowedCIDRs string `yaml:"mm7_allowed_cidrs"`
 	// MM7LoraCatalogPath is an optional absolute path to lora_catalog.yaml mapping
 	// LoRA SHA-256 digests to whitelisted lora_id values and local .safetensors files.
+	// Required in MM7 mode before any profile whose orders carry LoRAs is offered (R3-13 M-8).
 	MM7LoraCatalogPath string `yaml:"mm7_lora_catalog_path"`
+	// MM7ModelServiceURLs optionally maps registry entry names or worker_model IDs
+	// (e.g. "flux-dev-fp8", "piper-zh-cn-huayan", "fish-speech-1.5") to dedicated
+	// local worker loopback URLs (e.g. ports 8001..8003, 8010, 8020), falling back
+	// to ServiceURL for unmapped models (R3-12 M-1).
+	MM7ModelServiceURLs MM7ModelURLMap `yaml:"mm7_model_service_urls"`
+}
+
+// MM7ModelURLMap stores a canonically sorted JSON map[string]string inside a
+// comparable string type so DiffusionConfig stays == comparable while accepting
+// a standard YAML mapping (`mm7_model_service_urls: {model: url}`).
+type MM7ModelURLMap string
+
+// NewMM7ModelURLMap encodes a model-to-URL map into a canonical MM7ModelURLMap.
+func NewMM7ModelURLMap(m map[string]string) MM7ModelURLMap {
+	if len(m) == 0 {
+		return ""
+	}
+	clean := make(map[string]string, len(m))
+	for k, v := range m {
+		clean[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return MM7ModelURLMap(raw)
+}
+
+func (m *MM7ModelURLMap) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || (value.Kind == yaml.ScalarNode && strings.TrimSpace(value.Value) == "") {
+		*m = ""
+		return nil
+	}
+	var decoded map[string]string
+	if err := value.Decode(&decoded); err != nil {
+		return fmt.Errorf("mm7_model_service_urls must be a mapping of model name to loopback URL: %w", err)
+	}
+	if len(decoded) == 0 {
+		*m = ""
+		return nil
+	}
+	raw, err := json.Marshal(decoded)
+	if err != nil {
+		return err
+	}
+	*m = MM7ModelURLMap(raw)
+	return nil
+}
+
+func (m MM7ModelURLMap) MarshalYAML() (any, error) {
+	entries, err := m.Entries()
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// Entries decodes the configured model-to-URL mapping (nil when unset).
+func (m MM7ModelURLMap) Entries() (map[string]string, error) {
+	trimmed := strings.TrimSpace(string(m))
+	if trimmed == "" {
+		return nil, nil
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil, fmt.Errorf("decode mm7_model_service_urls: %w", err)
+	}
+	return out, nil
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -290,9 +360,29 @@ func (c DiffusionConfig) Validate() error {
 			return fmt.Errorf("diffusion.%s must be an http or https address, got %q", name, value)
 		}
 	}
+	modelURLs, err := c.MM7ModelServiceURLs.Entries()
+	if err != nil {
+		return fmt.Errorf("diffusion.mm7_model_service_urls: %w", err)
+	}
+	if !c.MM7Loopback && len(modelURLs) > 0 {
+		return fmt.Errorf("diffusion.mm7_model_service_urls requires diffusion.mm7_loopback")
+	}
 	if c.MM7Loopback {
 		if _, _, err := imgvid.ValidateMM7LoopbackURL(c.ServiceURL, c.MM7AllowedCIDRs); err != nil {
 			return fmt.Errorf("diffusion.service_url: %w", err)
+		}
+		keys := make([]string, 0, len(modelURLs))
+		for k := range modelURLs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("diffusion.mm7_model_service_urls must not contain an empty model key")
+			}
+			if _, _, err := imgvid.ValidateMM7LoopbackURL(modelURLs[k], c.MM7AllowedCIDRs); err != nil {
+				return fmt.Errorf("diffusion.mm7_model_service_urls[%q]: %w", k, err)
+			}
 		}
 	}
 	return nil

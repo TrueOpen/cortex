@@ -299,4 +299,22 @@ func TestDiffusionMM7LoopbackValidation(t *testing.T) {
 	if _, err := LoadFileWithOverrides(validWithDiffusion(t, dockerBridge), nil); err != nil {
 		t.Fatalf("mm7_allowed_cidrs Docker bridge IP refused: %v", err)
 	}
+
+	// Per-model loopback URL mapping (R3-12 M-1) keeps DiffusionConfig comparable and rejects untrusted URLs.
+	withModelURLs := mm7Block + "  mm7_model_service_urls:\n    flux-dev-fp8: http://127.0.0.1:8001\n    piper-zh-cn-huayan: http://127.0.0.1:8010\n"
+	cfgMapped, err := LoadFileWithOverrides(validWithDiffusion(t, withModelURLs), nil)
+	if err != nil {
+		t.Fatalf("valid mm7_model_service_urls: %v", err)
+	}
+	if cfgMapped.Diffusion == (DiffusionConfig{}) {
+		t.Fatal("expected non-zero comparable DiffusionConfig")
+	}
+	entries, err := cfgMapped.Diffusion.MM7ModelServiceURLs.Entries()
+	if err != nil || entries["flux-dev-fp8"] != "http://127.0.0.1:8001" || entries["piper-zh-cn-huayan"] != "http://127.0.0.1:8010" {
+		t.Fatalf("unexpected mm7_model_service_urls entries: %v err=%v", entries, err)
+	}
+	badModelURLs := mm7Block + "  mm7_model_service_urls:\n    flux-dev-fp8: http://203.0.113.99:8001\n"
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, badModelURLs), nil); err == nil {
+		t.Fatal("expected non-loopback mm7_model_service_urls entry to fail validation")
+	}
 }

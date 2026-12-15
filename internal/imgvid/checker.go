@@ -65,6 +65,10 @@ const DeadlineEnv = "CORTEX_CHECKER_DEADLINE_UNIX"
 // task-isolated decrypted MediaCAS spool directory.
 const CASDirEnv = "TRUEOPEN_CAS_DIR"
 
+// VoiceRefDirEnv is the environment variable pointing MM7 speech verifiers at
+// the local preset voice reference directory.
+const VoiceRefDirEnv = "TRUEOPEN_VOICE_REF_DIR"
+
 type checkerEnvKey struct{}
 
 func withCheckerEnv(ctx context.Context, kv ...string) context.Context {

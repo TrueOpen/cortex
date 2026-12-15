@@ -21,8 +21,18 @@ import (
 // KindSpeech is the `kind` of a speech registry entry (§2).
 const KindSpeech = "speech"
 
-// SpeechInputPhonemes is the only input form a speech entry may register (§2).
+// SpeechInputPhonemes is the phoneme input form a speech entry may register (§2).
 const SpeechInputPhonemes = "phonemes"
+
+// SpeechInputMM7TTS and SpeechInputMM7Speech are the explicit MM7 V1 TTS order-input forms for M16..M19 (R3-9 H-5).
+const (
+	SpeechInputMM7TTS    = "mm7-tts-v1"
+	SpeechInputMM7Speech = "mm7-speech-v1"
+)
+
+func isMM7SpeechForm(form string) bool {
+	return form == SpeechInputMM7TTS || form == SpeechInputMM7Speech
+}
 
 // MediaTypeWAV is the media type a speech order's delivered file is uploaded with (§5).
 const MediaTypeWAV = "audio/wav"
@@ -37,13 +47,18 @@ type SpeechEntry struct {
 	Alphabet     string   `json:"alphabet"`
 
 	// The members of the text input forms (§2): the length unit, the languages an order may name, the longest
-	// instruction, and for qwen-clone the voice profile's shape and bounds. Lengths are in weighted units.
-	Units           string   `json:"units"`
-	Languages       []string `json:"languages"`
-	InstructMax     uint64   `json:"instruct_max_units"`
-	SpkEmbDim       uint64   `json:"spk_emb_dim"`
-	SpkEmbAbsMax    *uint64  `json:"spk_emb_abs_max"`
-	CodebookSize    uint64   `json:"codebook_size"`
+	// instruction, optional MM7 speed bounds (milli-units, e.g. 1000 = 1.0x), and for qwen-clone the voice
+	// profile's shape and bounds. Lengths are in weighted units.
+	Units             string   `json:"units"`
+	Languages         []string `json:"languages"`
+	InstructMax       uint64   `json:"instruct_max_units"`
+	SpeedMilliMin     int64    `json:"speed_milli_min,omitempty"`
+	SpeedMilliMax     int64    `json:"speed_milli_max,omitempty"`
+	SpeedMin          float64  `json:"speed_min,omitempty"`
+	SpeedMax          float64  `json:"speed_max,omitempty"`
+	SpkEmbDim         uint64   `json:"spk_emb_dim"`
+	SpkEmbAbsMax      *uint64  `json:"spk_emb_abs_max"`
+	CodebookSize      uint64   `json:"codebook_size"`
 	RefFrames         []uint64 `json:"ref_frames"`
 	RefTextMaxUnits   uint64   `json:"ref_text_max_units"`
 	VoicePromptPolicy string   `json:"voice_prompt_policy,omitempty"`
@@ -53,7 +68,7 @@ func (s *SpeechEntry) validate() error {
 	switch {
 	case s == nil:
 		return errors.New("a speech entry registers no speech block")
-	case s.Input != SpeechInputPhonemes && !isQwenForm(s.Input) && s.Input != SpeechInputTranscribeV1:
+	case s.Input != SpeechInputPhonemes && !isQwenForm(s.Input) && !isMM7SpeechForm(s.Input) && s.Input != SpeechInputTranscribeV1:
 		return fmt.Errorf("speech input form %q is not supported", s.Input)
 	case s.SampleRate == 0 || s.SampleRate > 1<<31 || s.Channels == 0 || s.Channels > 255 || s.ChunkSamples == 0:
 		return errors.New("speech sample_rate, channels and chunk_samples must be positive")
@@ -62,6 +77,8 @@ func (s *SpeechEntry) validate() error {
 			return errors.New("speech-transcribe-v1 registers neither voices nor alphabet")
 		}
 		return nil
+	case isMM7SpeechForm(s.Input):
+		return s.validateMM7TTS()
 	case isQwenForm(s.Input):
 		return s.validateQwen()
 	case len(s.Voices) == 0 || s.Alphabet == "":
@@ -81,6 +98,7 @@ func (s *SpeechEntry) validate() error {
 const (
 	ReasonPhonemesEmpty = "phonemes_empty"
 	ReasonVoiceEmpty    = "voice_empty"
+	ReasonSpeedRange    = "speed_range"
 )
 
 // The refusals of a speech request that need the registry (§4), after the two every order shares.
@@ -101,6 +119,7 @@ type SpeechInput struct {
 	Text              string
 	Language          string
 	Instruct          *string
+	SpeedMilli        int64
 	VoicePrompt       *VoicePrompt
 	VoicePromptSHA256 string `json:"voice_prompt_sha256,omitempty"`
 }
@@ -199,7 +218,11 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 	if (input.Form == "") != (form == SpeechInputPhonemes) || (input.Form != "" && input.Form != form) {
 		return Request{}, fmt.Errorf("a %q input does not match the entry's input form %q", input.Form, form)
 	}
-	if isQwenForm(form) {
+	if isMM7SpeechForm(form) {
+		if err := checkMM7TTSInput(*entry.Speech, input); err != nil {
+			return Request{}, err
+		}
+	} else if isQwenForm(form) {
 		if err := checkQwenInput(*entry.Speech, input); err != nil {
 			return Request{}, err
 		}
@@ -228,10 +251,10 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 		return Request{}, fmt.Errorf("task ID must be %d hex characters, got %q", RequestIDSize, taskID)
 	}
 	speech := &SpeechRequest{MaxUnits: spec.MaxUnits, Phonemes: input.Phonemes, Voice: input.Voice}
-	if isQwenForm(form) {
+	if isQwenForm(form) || isMM7SpeechForm(form) {
 		speech = &SpeechRequest{MaxUnits: spec.MaxUnits, Form: form, Text: input.Text, Language: input.Language,
-			Voice: input.Voice, Instruct: input.Instruct, VoicePrompt: input.VoicePrompt,
-			VoicePromptSHA256: input.VoicePromptSHA256}
+			Voice: input.Voice, Instruct: input.Instruct, SpeedMilli: input.SpeedMilli,
+			VoicePrompt: input.VoicePrompt, VoicePromptSHA256: input.VoicePromptSHA256}
 	}
 	return Request{Model: name, RequestID: requestID, Seed: input.Seed, Speech: speech}, nil
 }
@@ -241,8 +264,16 @@ func AssembleSpeechRequest(registry Registry, registrationHash string, workUnits
 // (work_units_not_registered) before the input is read; an entry of another kind reads the input by the phonemes
 // form and is refused for its kind.
 func BuildSpeechRequest(registry Registry, registrationHash string, workUnits uint64, taskType TaskType, taskID string, input []byte) (Request, error) {
-	if _, err := registry.EntryForRegistration(registrationHash); err != nil {
+	name, err := registry.EntryForRegistration(registrationHash)
+	if err != nil {
 		return Request{}, &RequestError{ReasonWorkUnitsNotRegistered}
+	}
+	if entry, eErr := registry.Entry(name); eErr == nil && entry.IsSpeech() && entry.Speech != nil && isMM7SpeechForm(entry.Speech.Input) {
+		parsed, pErr := ParseMM7TTSSpeechInput(input, *entry.Speech)
+		if pErr != nil {
+			return Request{}, pErr
+		}
+		return AssembleSpeechRequest(registry, registrationHash, workUnits, taskType, taskID, parsed)
 	}
 	form, policy := speechInputFormAndPolicy(registry, registrationHash)
 	parsed, err := ParseSpeechInputFormWithPolicy(input, form, policy)
@@ -315,6 +346,7 @@ type SpeechRequest struct {
 	Text              string
 	Language          string
 	Instruct          *string
+	SpeedMilli        int64
 	VoicePrompt       *VoicePrompt
 	VoicePromptSHA256 string `json:"voice_prompt_sha256,omitempty"`
 }
@@ -334,6 +366,7 @@ type diffusionRequestJSON struct {
 	Height         uint64  `json:"height"`
 	Frames         *uint64 `json:"frames"`
 	Steps          uint64  `json:"steps"`
+	N              uint64  `json:"n,omitempty"`
 	RequestID      string  `json:"request_id"`
 	Prompt         string  `json:"prompt"`
 	NegativePrompt string  `json:"negative_prompt"`
@@ -361,6 +394,9 @@ func (r Request) MarshalJSON() ([]byte, error) {
 	}
 	d := diffusionRequestJSON{Model: r.Model, Width: r.Width, Height: r.Height, Frames: r.Frames, Steps: r.Steps,
 		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: r.NegativePrompt, Seed: r.Seed, Guidance: r.Guidance}
+	if r.N > 1 {
+		d.N = r.N
+	}
 	if r.ReferenceImages != nil {
 		refs := r.ReferenceImages
 		d.ReferenceImages = &refs
@@ -407,7 +443,7 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return err
 	}
-	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, RequestID: d.RequestID,
+	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, N: d.N, RequestID: d.RequestID,
 		Prompt: d.Prompt, NegativePrompt: d.NegativePrompt, Seed: d.Seed, Guidance: d.Guidance}
 	if d.ReferenceImages != nil {
 		r.ReferenceImages = *d.ReferenceImages
@@ -538,7 +574,30 @@ func (e Entry) FileRoot(request Request, file []byte, path [][32]byte) (root [32
 // whole model frames (samples_per_frame) and at most the frame cap of the request's spec (max_frames). The Task
 // Builder refuses any other file, so a Worker checks it before it signs a receipt. Other entries pass.
 func (e Entry) CheckSpeechSampleCount(request Request, sampleFrames uint64) error {
-	if !e.IsSpeech() || e.Speech == nil || !isQwenForm(e.Speech.Input) {
+	if !e.IsSpeech() || e.Speech == nil {
+		return nil
+	}
+	if isMM7SpeechForm(e.Speech.Input) {
+		if request.Speech == nil {
+			return errors.New("a speech entry's request carries no speech members")
+		}
+		if e.SamplesPerFrame == 0 {
+			return nil
+		}
+		var spec *Spec
+		for i := range e.Specs {
+			if e.Specs[i].MaxUnits == request.Speech.MaxUnits {
+				spec = &e.Specs[i]
+				break
+			}
+		}
+		if spec != nil && spec.MaxFrames > 0 && (sampleFrames%e.SamplesPerFrame != 0 || sampleFrames/e.SamplesPerFrame > spec.MaxFrames) {
+			return fmt.Errorf("a WAV of %d sample frames is not whole frames of %d within the cap of %d frames",
+				sampleFrames, e.SamplesPerFrame, spec.MaxFrames)
+		}
+		return nil
+	}
+	if !isQwenForm(e.Speech.Input) {
 		return nil
 	}
 	if request.Speech == nil {

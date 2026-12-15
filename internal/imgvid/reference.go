@@ -24,10 +24,11 @@ const RefInputForm = "imgvid-ref-v1"
 
 // OrderInputSpec is an entry's order_input block.
 type OrderInputSpec struct {
-	Form             string `json:"form"`
-	GuidanceMilliMin int64  `json:"guidance_milli_min"`
-	GuidanceMilliMax int64  `json:"guidance_milli_max"`
-	NegativePrompt   string `json:"negative_prompt"`
+	Form             string   `json:"form"`
+	GuidanceMilliMin int64    `json:"guidance_milli_min"`
+	GuidanceMilliMax int64    `json:"guidance_milli_max"`
+	NegativePrompt   string   `json:"negative_prompt"`
+	ReferenceRoles   []string `json:"reference_roles,omitempty"`
 	Reference        struct {
 		Format   string `json:"format"`
 		Width    uint32 `json:"width"`
@@ -48,6 +49,11 @@ func (o *OrderInputSpec) validate() error {
 	}
 	if o.NegativePrompt != "empty" && o.NegativePrompt != "any" {
 		return fmt.Errorf("order_input.negative_prompt %q is not supported", o.NegativePrompt)
+	}
+	if len(o.ReferenceRoles) > 0 {
+		if len(o.ReferenceRoles) > 2 || o.ReferenceRoles[0] != "image" || (len(o.ReferenceRoles) == 2 && o.ReferenceRoles[1] != "mask") {
+			return fmt.Errorf("order_input.reference_roles %v must be [\"image\"] or [\"image\", \"mask\"]", o.ReferenceRoles)
+		}
 	}
 	if o.Reference.Format != "png-rgb8" || o.Reference.Width == 0 || o.Reference.Height == 0 || o.Reference.MaxBytes <= 0 {
 		return errors.New("order_input.reference is malformed")
@@ -347,6 +353,9 @@ func AssembleRefRequest(registry Registry, registrationHash string, workUnits ui
 		return Request{}, err
 	}
 	if uint64(len(input.ReferenceImages)) != spec.References {
+		return Request{}, &RequestError{ReasonReferenceCount}
+	}
+	if entry.OrderInput != nil && len(entry.OrderInput.ReferenceRoles) > 0 && len(input.ReferenceImages) > len(entry.OrderInput.ReferenceRoles) {
 		return Request{}, &RequestError{ReasonReferenceCount}
 	}
 	request.ReferenceImages = append([]string{}, input.ReferenceImages...)

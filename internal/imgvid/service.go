@@ -131,16 +131,21 @@ func (e *ServiceError) Error() string {
 	return fmt.Sprintf("ivc service %s answered %d: %s", e.Path, e.Status, e.Message)
 }
 
-// Temporary reports whether asking again may succeed: a 5xx, or the 409
+// Temporary reports whether asking again may succeed: a 5xx, the 409
 // lora_unavailable of a generate call whose LoRA file the service does not
-// find in its directory yet (wire ANCHOR_DIFFUSION_LORA_V1 section 5.3).
+// find in its directory yet (wire ANCHOR_DIFFUSION_LORA_V1 section 5.3), or
+// the MM7 loopback 409 duplicate_ivc_order_id before a receipt is signed (R3-8).
 func (e *ServiceError) Temporary() bool {
-	return e.Status >= 500 || (e.Status == http.StatusConflict && e.Message == ServiceLoraUnavailable)
+	return e.Status >= 500 || (e.Status == http.StatusConflict && (e.Message == ServiceLoraUnavailable || strings.HasPrefix(e.Message, ServiceDuplicateOrderID)))
 }
 
 // ServiceLoraUnavailable is the service's error for a request whose LoRA file
 // is not in its LoRA directory.
 const ServiceLoraUnavailable = "lora_unavailable"
+
+// ServiceDuplicateOrderID is the MM7 loopback worker's 409 error code when a
+// staged order_id already exists with differing request parameters (R3-8).
+const ServiceDuplicateOrderID = "duplicate_ivc_order_id"
 
 // IsLoraUnavailable reports whether err is the service's 409 lora_unavailable: a
 // LoRA file the request names is not in the service's LoRA directory.

@@ -85,3 +85,17 @@ dispatch:
     challenge_margin_blocks: 5
 health:
   bind: 127.0.0.1:8082
+# Optional MM7 local multimodal worker loopback block:
+# diffusion:
+#   service_url: http://127.0.0.1:8001
+#   registry_path: /etc/cortex/ivc/registry.json
+#   registry_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+#   state_dir: /tmp/cortex-integration/diffusion-state
+#   mm7_loopback: true
+#   mm7_loopback_secret_file: /tmp/cortex-integration/ivc_loopback.secret
+#   mm7_bearer_token_file: /tmp/cortex-integration/worker_bearer.token
+#   mm7_allowed_cidrs: ""
+#   mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+#   mm7_model_service_urls:
+#     flux-dev-fp8: http://127.0.0.1:8001
+#     piper-zh-cn-huayan: http://127.0.0.1:8010

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,11 @@ type Config struct {
 	MaxBundleBytes     uint64
 	PollEvery          time.Duration
 	ReconcileEvery     time.Duration
+	// BlockInterval converts the blocks left to a seat's commit or verdict
+	// deadline (less ReportMarginBlocks) into a wall-clock context deadline for
+	// step checkers (populating CORTEX_CHECKER_DEADLINE_UNIX, R3-13 M-10).
+	// Zero uses DefaultBlockInterval (1s).
+	BlockInterval time.Duration
 	// ClosedRetentionBlocks keeps a closed record for diagnostics.
 	ClosedRetentionBlocks uint64
 	// MaxDownloads bounds the downloads running at once, and
@@ -734,7 +740,14 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		return fmt.Errorf("%w: no recompute slot before the deadline", ErrLocalFault)
 	}
 	defer func() { <-e.sem }()
-	sample, err := e.compute.Compute(ctx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
+	nowHeight := height
+	if h, herr := e.chain.Height(ctx); herr == nil && h > nowHeight {
+		nowHeight = h
+	}
+	computeLimit := attemptLimit(nowHeight, deadline, e.cfg.ReportMarginBlocks)
+	computeCtx, computeCancel := e.computeDeadlineContext(ctx, nowHeight, computeLimit)
+	sample, err := e.compute.Compute(computeCtx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
+	computeCancel()
 	if err != nil {
 		if (errors.Is(err, ErrWorkerEvidenceForged) || errors.Is(err, ErrInputNotRendered)) &&
 			stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {
@@ -780,6 +793,43 @@ func attemptLimit(height, deadline, margin uint64) uint64 {
 }
 
 const minAttemptBlocks = 3
+
+// DefaultBlockInterval is the block time assumed when Config.BlockInterval is
+// unset, converting a seat's remaining blocks (seat deadline minus
+// ReportMarginBlocks) into a wall-clock context deadline for external checkers.
+const DefaultBlockInterval = time.Second
+
+func (e *Engine) blockInterval() time.Duration {
+	if e.cfg.BlockInterval > 0 {
+		return e.cfg.BlockInterval
+	}
+	return DefaultBlockInterval
+}
+
+// computeDeadlineContext bounds e.compute.Compute by both the chain height
+// limit (seat deadline minus ReportMarginBlocks) and the corresponding
+// wall-clock deadline so external step checkers always receive
+// CORTEX_CHECKER_DEADLINE_UNIX (R3-13 M-10).
+func (e *Engine) computeDeadlineContext(ctx context.Context, currentHeight, limit uint64) (context.Context, context.CancelFunc) {
+	heightCtx, heightCancel := e.untilHeight(ctx, limit)
+	if limit == 0 {
+		return heightCtx, heightCancel
+	}
+	blocksLeft := uint64(1)
+	if limit > currentHeight {
+		blocksLeft = limit - currentHeight
+	}
+	interval := e.blockInterval()
+	budget := time.Duration(math.MaxInt64)
+	if interval > 0 && blocksLeft <= uint64(math.MaxInt64/int64(interval)) {
+		budget = max(time.Duration(blocksLeft)*interval, time.Second)
+	}
+	deadlineCtx, deadlineCancel := context.WithTimeout(heightCtx, budget)
+	return deadlineCtx, func() {
+		deadlineCancel()
+		heightCancel()
+	}
+}
 
 // LocalRetryBlocks spaces the tries of a task after this node's own failure
 // (a recompute or check it could not make): each try downloads the material

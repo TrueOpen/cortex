@@ -310,6 +310,8 @@ type Entry struct {
 	WorkerModel      string   `json:"worker_model,omitempty"`
 	FaceDetailer     bool     `json:"face_detailer,omitempty"`
 	Strength         *float64 `json:"strength,omitempty"`
+	StrengthMilli    uint64   `json:"strength_milli,omitempty"`
+	N                int      `json:"n,omitempty"`
 	Profile          string   `json:"profile,omitempty"`
 	CFGRule          string `json:"cfg_rule,omitempty"`
 	BLat             uint64 `json:"b_lat,omitempty"`
@@ -347,6 +349,7 @@ type Spec struct {
 	Frames    *uint64 `json:"frames"`
 	Steps     uint64  `json:"steps"`
 	BatchCap  uint64  `json:"batch_cap"`
+	N         uint64  `json:"n,omitempty"`
 	WorkUnits *uint64 `json:"work_units"`
 	// MaxUnits is the input length tier of a speech spec, which has no width, height, frames or steps.
 	MaxUnits uint64 `json:"max_units"`
@@ -434,6 +437,13 @@ func (r Registry) Entry(name string) (Entry, error) {
 		if err := entry.OrderInput.validate(); err != nil {
 			return Entry{}, fmt.Errorf("entry %q: %w", name, err)
 		}
+		if len(entry.OrderInput.ReferenceRoles) > 0 {
+			for _, spec := range entry.Specs {
+				if spec.WorkUnits != nil && spec.References > uint64(len(entry.OrderInput.ReferenceRoles)) {
+					return Entry{}, fmt.Errorf("entry %q: spec of W=%d registers %d references, exceeding reference_roles %v", name, *spec.WorkUnits, spec.References, entry.OrderInput.ReferenceRoles)
+				}
+			}
+		}
 	}
 	return entry, nil
 }
@@ -501,6 +511,7 @@ type Request struct {
 	Height         uint64
 	Frames         *uint64
 	Steps          uint64
+	N              uint64
 	RequestID      string
 	Prompt         string
 	NegativePrompt string
@@ -536,8 +547,12 @@ func AssembleRequest(registry Registry, registrationHash string, workUnits uint6
 	if !isLowerHex(requestID) || len(requestID) != RequestIDSize {
 		return Request{}, fmt.Errorf("task ID must be %d hex characters, got %q", RequestIDSize, taskID)
 	}
+	n := spec.N
+	if n == 0 && entry.N > 1 {
+		n = uint64(entry.N)
+	}
 	return Request{
-		Model: name, Width: spec.Width, Height: spec.Height, Frames: spec.Frames, Steps: spec.Steps,
+		Model: name, Width: spec.Width, Height: spec.Height, Frames: spec.Frames, Steps: spec.Steps, N: n,
 		RequestID: requestID, Prompt: input.Prompt, NegativePrompt: input.NegativePrompt, Seed: input.Seed,
 		// guidance_milli / 1000 as an IEEE 754 binary64 number.
 		Guidance: float64(input.GuidanceMilli) / 1000,

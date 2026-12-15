@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -55,8 +56,13 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		if cErr != nil {
 			return nil, cErr
 		}
+		modelURLs, mErr := d.MM7ModelServiceURLs.Entries()
+		if mErr != nil {
+			return nil, fmt.Errorf("diffusion.mm7_model_service_urls: %w", mErr)
+		}
 		mm7Loopback = &imgvid.MM7LoopbackClient{
 			BaseURL:         d.ServiceURL,
+			ModelBaseURLs:   modelURLs,
 			Secret:          secret,
 			BearerToken:     bearer,
 			AllowedCIDRs:    d.MM7AllowedCIDRs,
@@ -71,8 +77,10 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	}
 	// LoRA files are fetched from the task's Task Builders' stores, then the
 	// configured dispatch Builders, over the same pinned TLS as task data.
+	// In MM7 loopback mode, Builder LoRA fetches are skipped and only the local
+	// whitelisted lora_catalog.yaml is used (R3-13 M-8).
 	var loraSources func(context.Context, string, string, uint32) ([]imgvid.LoraSource, error)
-	if rt.BuilderEndpoints != nil {
+	if !d.MM7Loopback && rt.BuilderEndpoints != nil {
 		stores := daemon.BuilderLoraStores{Endpoints: rt.BuilderEndpoints, Selected: rt.SelectedTaskBuilders, Extra: cfg.Dispatch.Builders,
 			Transport: builderclient.TaskDataTransport{
 				AllowInsecureEndpoint: cfg.Nexus.AllowInsecureDescriptor, DowngradeEndpointTLS: cfg.Nexus.DowngradeDescriptorTLS}}
@@ -112,10 +120,10 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if mm7Loopback != nil {
-		if err := mm7Loopback.Healthz(ctx); err != nil {
-			slog.Warn("the local mm7 worker does not answer yet", "service_url", d.ServiceURL, "error", err)
+		if err := worker.Probe(ctx); err != nil {
+			slog.Warn("the local mm7 worker failed authenticated readiness probe", "service_url", d.ServiceURL, "error", err)
 		} else {
-			slog.Info("local mm7 worker ready", "service_url", d.ServiceURL)
+			slog.Info("local mm7 worker passed authenticated readiness probe", "service_url", d.ServiceURL)
 		}
 	} else if health, err := service.Health(ctx); err != nil {
 		slog.Warn("the ivc worker service does not answer yet", "service_url", d.ServiceURL, "error", err)
@@ -126,21 +134,34 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 }
 
 // readLoopbackSecret reads a secret from an owner-only (0600 or stricter) regular
-// file when path is set, otherwise from the first non-empty fallback environment variable.
+// file (inspecting the open file descriptor to eliminate check-then-read TOCTOU, L-5)
+// when path is set, otherwise from the first non-empty fallback environment variable.
 func readLoopbackSecret(path string, envNames ...string) (string, error) {
 	cleanPath := strings.TrimSpace(path)
 	if cleanPath != "" {
-		info, err := os.Lstat(cleanPath)
+		linfo, err := os.Lstat(cleanPath)
 		if err != nil {
 			return "", err
 		}
-		if !info.Mode().IsRegular() {
+		if !linfo.Mode().IsRegular() {
 			return "", fmt.Errorf("%q must be a regular file", cleanPath)
 		}
-		if info.Mode().Perm()&0o077 != 0 {
+		f, err := os.Open(cleanPath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		finfo, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+			return "", fmt.Errorf("%q must be a regular file without symlink swap", cleanPath)
+		}
+		if finfo.Mode().Perm()&0o077 != 0 {
 			return "", fmt.Errorf("%q must not be readable by group or others (0600 or stricter)", cleanPath)
 		}
-		raw, err := os.ReadFile(cleanPath)
+		raw, err := io.ReadAll(io.LimitReader(f, 4096))
 		if err != nil {
 			return "", err
 		}

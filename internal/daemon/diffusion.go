@@ -95,9 +95,16 @@ type DiffusionWorker struct {
 	// a delivered task's material size (C4 N5).
 	materialRoom atomic.Pointer[AuditMaterialRoom]
 
-	// mm7Mu guards mm7Cache, the RAM-only ZDR artifact cache for MM7 loopback tasks.
-	mm7Mu    sync.Mutex
-	mm7Cache map[string]*mm7TaskArtifacts
+	// mm7Mu guards mm7Cache (bounded single-copy RAM cache), mm7KnownTasks
+	// (on-disk task record index rebuilt on restart), and mm7Ready (latest
+	// authenticated /internal/ivc/readyz snapshot).
+	mm7Mu          sync.Mutex
+	mm7Cache       map[string]*mm7TaskArtifacts
+	mm7CacheOrder  []string
+	mm7CacheBytes  int64
+	mm7KnownTasks  map[string]string
+	mm7Ready       imgvid.MM7ReadyzStatus
+	mm7ReadyProbed bool
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -174,8 +181,12 @@ type DiffusionWorkerConfig struct {
 	// (max_chunks * chunk_seconds) before/during ASR decode and attaches
 	// measured_audio_duration_ms to DiffusionDelivery. Off (false) by default.
 	EnforceASRPaidDurationCap bool
-	Now                       func() time.Time
-	Logger                    *slog.Logger
+	// MM7CacheMaxEntries and MM7CacheMaxBytes optionally override the bounded
+	// single-copy MM7 RAM cache limits (defaults: 64 tasks, 256 MiB, R3-13 M-4).
+	MM7CacheMaxEntries int
+	MM7CacheMaxBytes   int64
+	Now                func() time.Time
+	Logger             *slog.Logger
 }
 
 // ErrASRPaidDurationCapExceeded marks an ASR input whose audio duration exceeds the
@@ -340,12 +351,14 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		activeLoRARefs:  map[string]int{},
 		privateCASLoRAs: map[string]privateCASLoRAState{},
 		mm7Cache:        map[string]*mm7TaskArtifacts{},
+		mm7KnownTasks:   map[string]string{},
 	}
 	if strings.TrimSpace(cfg.LoraDir) != "" {
 		// R3-CX-06: Sweep any leftover .cas-stream-*.tmp files left by an interrupted download.
 		sweepStaleLoRAStreamTemps(cfg.LoraDir, w.log)
 	}
 	w.reconcilePrivateCASLoRAsOnStartup()
+	w.reconcileMM7TasksOnStartup()
 	if cfg.MediaCAS != nil && cfg.MediaCAS.HasEndpoints() {
 		spoolBase := w.casSpoolBaseDir()
 		casSpool := cfg.MediaCAS.SpoolDir()
@@ -444,7 +457,10 @@ func (d *DiffusionWorker) ServesProfile(profile chainclient.CurrentProfileSnapsh
 	if err != nil {
 		return err
 	}
-	if entry.OrderInput != nil && entry.OrderInput.Lora != nil && strings.TrimSpace(d.cfg.LoraDir) == "" && !d.hasMM7LoraCatalog() {
+	if d.isMM7Loopback() {
+		return d.servesMM7Profile(profile, name, entry)
+	}
+	if entry.OrderInput != nil && entry.OrderInput.Lora != nil && strings.TrimSpace(d.cfg.LoraDir) == "" {
 		return errors.New("the profile's orders name LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
 	}
 	if profileRequiresMediaCAS(profile, entry) {
@@ -731,8 +747,14 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	if err != nil {
 		return worker.DiffusionDelivery{}, fmt.Errorf("the order has no full request: %w", err)
 	}
-	if len(request.Loras) > 0 && strings.TrimSpace(g.d.cfg.LoraDir) == "" && !g.d.hasMM7LoraCatalog() {
-		return worker.DiffusionDelivery{}, errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
+	if len(request.Loras) > 0 {
+		if g.d.isMM7Loopback() {
+			if !g.d.hasMM7LoraCatalog() {
+				return worker.DiffusionDelivery{}, errors.New("the MM7 order names LoRA files and diffusion.mm7_lora_catalog_path is not configured")
+			}
+		} else if strings.TrimSpace(g.d.cfg.LoraDir) == "" {
+			return worker.DiffusionDelivery{}, errors.New("the order names LoRA files and this node has no LoRA directory (diffusion.lora_dir)")
+		}
 	}
 	var recorded uint64
 	if task.InferDeadlineRecorded {
@@ -807,14 +829,15 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	}
 	if len(request.Loras) > 0 && !privateLoRAStaged {
 		if g.d.isMM7Loopback() {
+			// R3-13 M-8: Require the local MM7 LoRA catalog (checking compatible_models
+			// and max_weight) and skip the Task Builder LoRA fetch completely.
 			if err := g.d.checkMM7CatalogLoras(request); err != nil {
 				return worker.DiffusionDelivery{}, err
 			}
-			if strings.TrimSpace(g.d.cfg.LoraDir) == "" && g.d.hasMM7LoraCatalog() {
-				privateLoRAStaged = true
-			} else {
-				_ = g.d.stageMM7CatalogLorasIfNeeded(ctx, request)
+			if err := g.d.stageMM7CatalogLorasIfNeeded(ctx, request); err != nil {
+				return worker.DiffusionDelivery{}, err
 			}
+			privateLoRAStaged = true
 		}
 	}
 	if len(request.Loras) > 0 && !privateLoRAStaged {
@@ -1996,6 +2019,9 @@ func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskReco
 // endpoint, fetching the opening from the service to the state directory once
 // and checking both files against what the chain will check them against.
 func (d *DiffusionWorker) ensureServed(ctx context.Context, record diffusionTaskRecord) error {
+	if record.MM7Loopback || d.isMM7Loopback() || d.cfg.Service == nil {
+		return errors.New("mm7 loopback worker serves V1 audit material bundles only and does not serve legacy anchor-audit openings")
+	}
 	if d.files.Registered(record.TaskID) {
 		return nil
 	}
@@ -2152,6 +2178,7 @@ func (d *DiffusionWorker) forget(record diffusionTaskRecord, why string) error {
 func (d *DiffusionWorker) forgetWithContext(ctx context.Context, record diffusionTaskRecord, why string) error {
 	if record.MM7Loopback || d.isMM7Loopback() {
 		d.DestroyMM7Stage(ctx, record.TaskID, why)
+		d.evictMM7Cache(record.TaskID)
 	}
 	d.files.Forget(record.TaskID)
 	if err := os.Remove(filepath.Join(d.cfg.StateDir, "openings", record.TaskID+".ivo")); err != nil && !errors.Is(err, os.ErrNotExist) {
