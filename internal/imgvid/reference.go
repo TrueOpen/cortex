@@ -20,16 +20,23 @@ import (
 // of base64 PNGs of one registered size. The request carries the strings unchanged; the checker decodes them.
 
 // RefInputForm is the only order input form besides the base four-member input.
-const RefInputForm = "imgvid-ref-v1"
+const (
+	RefInputForm      = "imgvid-ref-v1"
+	RefFormatPNGRGB8  = "png-rgb8"
+	RefFormatImage10M = "image-10mb"
+)
 
 // OrderInputSpec is an entry's order_input block.
 type OrderInputSpec struct {
-	Form             string   `json:"form"`
-	GuidanceMilliMin int64    `json:"guidance_milli_min"`
-	GuidanceMilliMax int64    `json:"guidance_milli_max"`
-	NegativePrompt   string   `json:"negative_prompt"`
-	ReferenceRoles   []string `json:"reference_roles,omitempty"`
-	Reference        struct {
+	Form                    string   `json:"form"`
+	GuidanceMilliMin        int64    `json:"guidance_milli_min"`
+	GuidanceMilliMax        int64    `json:"guidance_milli_max"`
+	NegativePrompt          string   `json:"negative_prompt"`
+	AllowNullNegativePrompt bool     `json:"allow_null_negative_prompt,omitempty"`
+	AllowStrengthMilli      bool     `json:"allow_strength_milli,omitempty"`
+	DefaultStrengthMilli    uint64   `json:"default_strength_milli,omitempty"`
+	ReferenceRoles          []string `json:"reference_roles,omitempty"`
+	Reference               struct {
 		Format   string `json:"format"`
 		Width    uint32 `json:"width"`
 		Height   uint32 `json:"height"`
@@ -40,6 +47,17 @@ type OrderInputSpec struct {
 	Lora *LoraSpec `json:"lora"`
 }
 
+func (o *OrderInputSpec) isP1Mode() bool {
+	if o == nil {
+		return false
+	}
+	return o.AllowNullNegativePrompt || o.AllowStrengthMilli || o.NegativePrompt == "nullable" || o.Reference.Format == RefFormatImage10M
+}
+
+func (o *OrderInputSpec) allowsNullNegativePrompt() bool {
+	return o != nil && (o.AllowNullNegativePrompt || o.NegativePrompt == "nullable")
+}
+
 func (o *OrderInputSpec) validate() error {
 	if o.Form != RefInputForm {
 		return fmt.Errorf("order_input.form %q is not supported", o.Form)
@@ -47,15 +65,30 @@ func (o *OrderInputSpec) validate() error {
 	if o.GuidanceMilliMin <= 0 || o.GuidanceMilliMax < o.GuidanceMilliMin {
 		return errors.New("order_input guidance range is malformed")
 	}
-	if o.NegativePrompt != "empty" && o.NegativePrompt != "any" {
+	if o.NegativePrompt != "empty" && o.NegativePrompt != "any" && o.NegativePrompt != "nullable" {
 		return fmt.Errorf("order_input.negative_prompt %q is not supported", o.NegativePrompt)
 	}
+	if o.DefaultStrengthMilli > 1000 {
+		return fmt.Errorf("order_input.default_strength_milli %d out of (0, 1000]", o.DefaultStrengthMilli)
+	}
 	if len(o.ReferenceRoles) > 0 {
+		if o.isP1Mode() && len(o.ReferenceRoles) > 1 {
+			return errors.New("P1 order_input refuses mask reference_roles")
+		}
 		if len(o.ReferenceRoles) > 2 || o.ReferenceRoles[0] != "image" || (len(o.ReferenceRoles) == 2 && o.ReferenceRoles[1] != "mask") {
 			return fmt.Errorf("order_input.reference_roles %v must be [\"image\"] or [\"image\", \"mask\"]", o.ReferenceRoles)
 		}
 	}
-	if o.Reference.Format != "png-rgb8" || o.Reference.Width == 0 || o.Reference.Height == 0 || o.Reference.MaxBytes <= 0 {
+	switch o.Reference.Format {
+	case RefFormatPNGRGB8:
+		if o.Reference.Width == 0 || o.Reference.Height == 0 || o.Reference.MaxBytes <= 0 {
+			return errors.New("order_input.reference is malformed")
+		}
+	case RefFormatImage10M:
+		if o.Reference.MaxBytes < 0 {
+			return errors.New("order_input.reference.max_bytes must be non-negative")
+		}
+	default:
 		return errors.New("order_input.reference is malformed")
 	}
 	if o.Lora != nil {
@@ -115,7 +148,15 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 	if err != nil {
 		return RefInput{}, err
 	}
+	if spec.isP1Mode() {
+		if _, hasMask := members["mask"]; hasMask {
+			return RefInput{}, &InputError{ReasonMaskNotSupported}
+		}
+	}
 	for name := range members {
+		if spec.AllowStrengthMilli && name == "strength_milli" {
+			continue
+		}
 		if !slicesContains(keys, name) {
 			return RefInput{}, &InputError{ReasonUnknownKey}
 		}
@@ -127,14 +168,27 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 	}
 	var input RefInput
 	var seed string
-	texts := map[string]*string{"prompt": &input.Prompt, "negative_prompt": &input.NegativePrompt, "seed": &seed}
-	for _, name := range []string{"prompt", "negative_prompt", "seed"} {
-		if !isJSONString(members[name]) || json.Unmarshal(members[name], texts[name]) != nil {
-			return RefInput{}, &InputError{ReasonWrongType}
-		}
+	if !isJSONString(members["prompt"]) || json.Unmarshal(members["prompt"], &input.Prompt) != nil {
+		return RefInput{}, &InputError{ReasonWrongType}
+	}
+	negRaw := bytes.TrimSpace(members["negative_prompt"])
+	if spec.allowsNullNegativePrompt() && bytes.Equal(negRaw, []byte("null")) {
+		input.NegativePrompt = ""
+		input.NegativePromptNil = true
+	} else if isJSONString(members["negative_prompt"]) && json.Unmarshal(members["negative_prompt"], &input.NegativePrompt) == nil {
+		input.NegativePromptNil = false
+	} else {
+		return RefInput{}, &InputError{ReasonWrongType}
+	}
+	if !isJSONString(members["seed"]) || json.Unmarshal(members["seed"], &seed) != nil {
+		return RefInput{}, &InputError{ReasonWrongType}
 	}
 	guidance := members["guidance_milli"]
 	if !looksLikeInteger(guidance) {
+		return RefInput{}, &InputError{ReasonWrongType}
+	}
+	rawStrength, hasStrength := members["strength_milli"]
+	if hasStrength && !looksLikeInteger(rawStrength) {
 		return RefInput{}, &InputError{ReasonWrongType}
 	}
 	refsRaw := bytes.TrimSpace(members["reference_images"])
@@ -151,16 +205,15 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 		input.ReferenceImages = append(input.ReferenceImages, s)
 	}
 	var loras []loraElement
+	allowDefaultLoraScale := spec.Lora != nil && (spec.Lora.AllowDefaultScale || spec.isP1Mode())
 	if spec.Lora != nil {
 		var ok bool
-		if loras, ok = parseLoraElements(members["loras"]); !ok {
+		if loras, ok = parseLoraElementsWithOptions(members["loras"], allowDefaultLoraScale); !ok {
 			return RefInput{}, &InputError{ReasonWrongType}
 		}
 	}
-	for _, name := range []string{"prompt", "negative_prompt", "seed"} {
-		if !escapesArePaired(members[name]) {
-			return RefInput{}, &InputError{ReasonInvalidUTF8}
-		}
+	if !escapesArePaired(members["prompt"]) || (!input.NegativePromptNil && !escapesArePaired(members["negative_prompt"])) || !escapesArePaired(members["seed"]) {
+		return RefInput{}, &InputError{ReasonInvalidUTF8}
 	}
 	if input.Prompt == "" {
 		return RefInput{}, &InputError{ReasonPromptEmpty}
@@ -178,8 +231,21 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 		return RefInput{}, &InputError{ReasonGuidanceRange}
 	}
 	input.GuidanceMilli = milli
-	if spec.NegativePrompt == "empty" && input.NegativePrompt != "" {
+	if spec.NegativePrompt == "empty" && (input.NegativePromptNil || input.NegativePrompt != "") {
 		return RefInput{}, &InputError{ReasonNegativePromptNotEmpty}
+	}
+	if spec.isP1Mode() && len(input.ReferenceImages) > 1 {
+		return RefInput{}, &InputError{ReasonMaskNotSupported}
+	}
+	if hasStrength {
+		if len(input.ReferenceImages) == 0 {
+			return RefInput{}, &InputError{ReasonStrengthForbidden}
+		}
+		sm, sErr := strconv.ParseInt(string(bytes.TrimSpace(rawStrength)), 10, 64)
+		if sErr != nil || sm <= 0 || sm > 1000 {
+			return RefInput{}, &InputError{ReasonStrengthRange}
+		}
+		input.StrengthMilli = uint64(sm)
 	}
 	for _, s := range input.ReferenceImages {
 		if err := checkReference(s, spec); err != nil {
@@ -187,7 +253,7 @@ func ParseRefInput(raw []byte, spec *OrderInputSpec) (RefInput, error) {
 		}
 	}
 	if spec.Lora != nil {
-		if input.Loras, err = checkLoras(loras, spec.Lora); err != nil {
+		if input.Loras, err = checkLorasWithOptions(loras, spec.Lora, allowDefaultLoraScale); err != nil {
 			return RefInput{}, err
 		}
 	}
@@ -209,6 +275,12 @@ func checkReference(s string, spec *OrderInputSpec) error {
 	b, err := base64.StdEncoding.Strict().DecodeString(s)
 	if err != nil || base64.StdEncoding.EncodeToString(b) != s {
 		return &InputError{ReasonReferenceEncoding}
+	}
+	if spec.Reference.Format == RefFormatImage10M {
+		if CheckReferenceImage10MB(b, spec.Reference.Width, spec.Reference.Height, spec.Reference.MaxBytes) != nil {
+			return &InputError{ReasonReferencePNG}
+		}
+		return nil
 	}
 	if CheckReferencePNG(b, spec.Reference.Width, spec.Reference.Height, spec.Reference.MaxBytes) != nil {
 		return &InputError{ReasonReferencePNG}
@@ -359,12 +431,29 @@ func AssembleRefRequest(registry Registry, registrationHash string, workUnits ui
 		return Request{}, &RequestError{ReasonReferenceCount}
 	}
 	request.ReferenceImages = append([]string{}, input.ReferenceImages...)
+	if len(input.ReferenceImages) == 1 {
+		switch {
+		case input.StrengthMilli > 0:
+			request.StrengthMilli = input.StrengthMilli
+		case entry.StrengthMilli > 0:
+			request.StrengthMilli = entry.StrengthMilli
+		case entry.OrderInput != nil && entry.OrderInput.DefaultStrengthMilli > 0:
+			request.StrengthMilli = entry.OrderInput.DefaultStrengthMilli
+		case entry.OrderInput != nil && entry.OrderInput.AllowStrengthMilli:
+			request.StrengthMilli = DefaultP1StrengthMilli
+		}
+	} else if len(input.ReferenceImages) == 0 && input.StrengthMilli > 0 {
+		return Request{}, &InputError{ReasonStrengthForbidden}
+	}
 	if entry.OrderInput != nil && entry.OrderInput.Lora != nil {
 		// wire ANCHOR_DIFFUSION_LORA_V1 section 4: after the reference count, the LoRA count must be the spec's.
 		if uint64(len(input.Loras)) != spec.Loras {
 			return Request{}, &RequestError{ReasonLoraCount}
 		}
 		request.Loras = append([]LoraRef{}, input.Loras...)
+	}
+	if _, effDenoise, effErr := EffectiveDenoiseSteps(entry, request); effErr != nil || effDenoise < 2 {
+		return Request{}, &RequestError{ReasonEffectiveStepsTooFew}
 	}
 	return request, nil
 }

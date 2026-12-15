@@ -235,15 +235,18 @@ func (c *Checker) FilePath(ctx context.Context, commitment Commitment, file []by
 // the member could not fetch is left empty, which the checker reads as
 // ABSTAIN/opening_unavailable rather than as a Worker failure.
 type VerifyTask struct {
-	Request        Request  `json:"request"`
-	Root           string   `json:"root"`
-	Opening        string   `json:"opening,omitempty"`
-	OpeningSHA     string   `json:"opening_sha,omitempty"`
-	Delivered      string   `json:"delivered,omitempty"`
-	ReceiptFileSHA string   `json:"receipt_file_sha,omitempty"`
-	Steps          []uint64 `json:"steps"`
-	Positions      []uint64 `json:"positions,omitempty"`
-	Label          string   `json:"label,omitempty"`
+	Request        Request   `json:"request"`
+	Root           string    `json:"root"`
+	InputFile      string    `json:"input_file,omitempty"`
+	InputSHA       string    `json:"input_sha,omitempty"`
+	OrderLoras     []LoraRef `json:"order_loras"`
+	Opening        string    `json:"opening,omitempty"`
+	OpeningSHA     string    `json:"opening_sha,omitempty"`
+	Delivered      string    `json:"delivered,omitempty"`
+	ReceiptFileSHA string    `json:"receipt_file_sha,omitempty"`
+	Steps          []uint64  `json:"steps"`
+	Positions      []uint64  `json:"positions,omitempty"`
+	Label          string    `json:"label,omitempty"`
 	// LoraDir is the member's directory holding every LoRA file the request
 	// names as <sha256>.safetensors, each already checked against its name
 	// (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4); empty for a request without
@@ -277,6 +280,13 @@ type VerifyResult struct {
 // start-up, before it looks at any task, and the node must stop raising its
 // hand for the model rather than treat it as a verdict.
 func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (VerifyResult, error) {
+	if task.OrderLoras == nil {
+		if len(task.Request.Loras) > 0 {
+			task.OrderLoras = append([]LoraRef{}, task.Request.Loras...)
+		} else {
+			task.OrderLoras = []LoraRef{}
+		}
+	}
 	if task.CASDir != "" {
 		ctx = withCheckerEnv(ctx, CASDirEnv+"="+task.CASDir)
 	}

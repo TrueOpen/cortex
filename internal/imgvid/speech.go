@@ -369,9 +369,10 @@ type diffusionRequestJSON struct {
 	N              uint64  `json:"n,omitempty"`
 	RequestID      string  `json:"request_id"`
 	Prompt         string  `json:"prompt"`
-	NegativePrompt string  `json:"negative_prompt"`
+	NegativePrompt *string `json:"negative_prompt"`
 	Seed           uint64  `json:"seed"`
 	Guidance       float64 `json:"guidance"`
+	StrengthMilli  uint64  `json:"strength_milli,omitempty"`
 	// ReferenceImages is written only for a request of an order_input entry.
 	ReferenceImages *[]string `json:"reference_images,omitempty"`
 	// Loras is written only for a request of an entry with an order_input.lora block, so every other request is
@@ -392,8 +393,14 @@ func (r Request) MarshalJSON() ([]byte, error) {
 		return json.Marshal(speechRequestJSON{Model: r.Model, MaxUnits: r.Speech.MaxUnits, RequestID: r.RequestID,
 			Phonemes: r.Speech.Phonemes, Voice: r.Speech.Voice, Seed: r.Seed})
 	}
+	var negPtr *string
+	if !r.NegativePromptNil {
+		neg := r.NegativePrompt
+		negPtr = &neg
+	}
 	d := diffusionRequestJSON{Model: r.Model, Width: r.Width, Height: r.Height, Frames: r.Frames, Steps: r.Steps,
-		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: r.NegativePrompt, Seed: r.Seed, Guidance: r.Guidance}
+		RequestID: r.RequestID, Prompt: r.Prompt, NegativePrompt: negPtr, Seed: r.Seed, Guidance: r.Guidance,
+		StrengthMilli: r.StrengthMilli}
 	if r.N > 1 {
 		d.N = r.N
 	}
@@ -444,7 +451,12 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, N: d.N, RequestID: d.RequestID,
-		Prompt: d.Prompt, NegativePrompt: d.NegativePrompt, Seed: d.Seed, Guidance: d.Guidance}
+		Prompt: d.Prompt, Seed: d.Seed, Guidance: d.Guidance, StrengthMilli: d.StrengthMilli}
+	if d.NegativePrompt == nil {
+		r.NegativePromptNil = true
+	} else {
+		r.NegativePrompt = *d.NegativePrompt
+	}
 	if d.ReferenceImages != nil {
 		r.ReferenceImages = *d.ReferenceImages
 	}

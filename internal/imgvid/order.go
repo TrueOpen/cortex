@@ -66,10 +66,12 @@ const (
 
 // Input is one parsed order input.
 type Input struct {
-	Prompt         string
-	NegativePrompt string
-	Seed           uint64
-	GuidanceMilli  int64
+	Prompt            string
+	NegativePrompt    string
+	NegativePromptNil bool
+	Seed              uint64
+	GuidanceMilli     int64
+	StrengthMilli     uint64
 }
 
 var (
@@ -309,9 +311,11 @@ type Entry struct {
 	Engine           string   `json:"engine,omitempty"`
 	WorkerModel      string   `json:"worker_model,omitempty"`
 	FaceDetailer     bool     `json:"face_detailer,omitempty"`
-	Strength         *float64 `json:"strength,omitempty"`
-	StrengthMilli    uint64   `json:"strength_milli,omitempty"`
-	N                int      `json:"n,omitempty"`
+	Strength              *float64 `json:"strength,omitempty"`
+	StrengthMilli         uint64   `json:"strength_milli,omitempty"`
+	MaxSteps              uint64   `json:"max_steps,omitempty"`
+	DefaultNegativePrompt string   `json:"default_negative_prompt,omitempty"`
+	N                     int      `json:"n,omitempty"`
 	Profile          string   `json:"profile,omitempty"`
 	CFGRule          string `json:"cfg_rule,omitempty"`
 	BLat             uint64 `json:"b_lat,omitempty"`
@@ -484,6 +488,9 @@ func (e Entry) SpecForWorkUnits(workUnits uint64, taskType TaskType) (Spec, erro
 		return Spec{}, &RequestError{ReasonSpecTaskTypeMismatch}
 	}
 	if hits[0].Steps < 2 {
+		if e.OrderInput != nil && e.OrderInput.isP1Mode() {
+			return Spec{}, &RequestError{ReasonEffectiveStepsTooFew}
+		}
 		return Spec{}, fmt.Errorf("spec of W=%d registers %d steps, the contract requires at least 2", workUnits, hits[0].Steps)
 	}
 	return hits[0], nil
@@ -506,18 +513,20 @@ const (
 // A speech request (wire ANCHOR_SPEECH_GENERATION_V1 §4) has Speech set and carries model, max_units, request_id,
 // phonemes, voice and seed instead; MarshalJSON writes the shape of the request's kind.
 type Request struct {
-	Model          string
-	Width          uint64
-	Height         uint64
-	Frames         *uint64
-	Steps          uint64
-	N              uint64
-	RequestID      string
-	Prompt         string
-	NegativePrompt string
-	Seed           uint64
-	Guidance       float64
-	Speech         *SpeechRequest
+	Model             string
+	Width             uint64
+	Height            uint64
+	Frames            *uint64
+	Steps             uint64
+	N                 uint64
+	RequestID         string
+	Prompt            string
+	NegativePrompt    string
+	NegativePromptNil bool
+	Seed              uint64
+	Guidance          float64
+	StrengthMilli     uint64
+	Speech            *SpeechRequest
 	Transcribe     *TranscribeRequest
 	// ReferenceImages are the input's base64 reference images, in order; non-nil exactly for an entry with an
 	// order_input block (the request then carries the member, also when it is empty).
@@ -553,9 +562,11 @@ func AssembleRequest(registry Registry, registrationHash string, workUnits uint6
 	}
 	return Request{
 		Model: name, Width: spec.Width, Height: spec.Height, Frames: spec.Frames, Steps: spec.Steps, N: n,
-		RequestID: requestID, Prompt: input.Prompt, NegativePrompt: input.NegativePrompt, Seed: input.Seed,
+		RequestID: requestID, Prompt: input.Prompt, NegativePrompt: input.NegativePrompt,
+		NegativePromptNil: input.NegativePromptNil, Seed: input.Seed,
 		// guidance_milli / 1000 as an IEEE 754 binary64 number.
-		Guidance: float64(input.GuidanceMilli) / 1000,
+		Guidance:      float64(input.GuidanceMilli) / 1000,
+		StrengthMilli: input.StrengthMilli,
 	}, nil
 }
 

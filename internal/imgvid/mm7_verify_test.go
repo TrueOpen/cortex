@@ -271,6 +271,25 @@ func VerifyMM7Task(ctx context.Context, registry Registry, model string, task Ve
 	// Note: per R2 A4 / R3-1.7, hardware_class mismatch in the miner's opening is NEVER
 	// judged as HARD_REJECT against the miner.
 
+	var inputSHAOpt [][32]byte
+	if strings.TrimSpace(task.InputFile) != "" {
+		inRaw, iErr := os.ReadFile(task.InputFile)
+		if iErr != nil {
+			return abstainRes("opening_unavailable", "read input file: "+iErr.Error()), nil
+		}
+		inSum := sha256.Sum256(inRaw)
+		if task.InputSHA != "" && hex.EncodeToString(inSum[:]) != strings.ToLower(task.InputSHA) {
+			return abstainRes("opening_unavailable", "input file hash mismatch"), nil
+		}
+		inputSHAOpt = append(inputSHAOpt, inSum)
+	} else if strings.TrimSpace(task.InputSHA) != "" {
+		inSum, hErr := hash32(strings.ToLower(strings.TrimSpace(task.InputSHA)))
+		if hErr != nil {
+			return reject("opening", "invalid task input_sha hex", nil), nil
+		}
+		inputSHAOpt = append(inputSHAOpt, inSum)
+	}
+
 	var delivered []byte
 	if strings.TrimSpace(task.Delivered) != "" {
 		delivered, err = os.ReadFile(task.Delivered)
@@ -281,7 +300,7 @@ func VerifyMM7Task(ctx context.Context, registry Registry, model string, task Ve
 		if task.ReceiptFileSHA != "" && hex.EncodeToString(delivSum[:]) != strings.ToLower(task.ReceiptFileSHA) {
 			return reject("file", "delivered file hash does not match receipt_file_sha", nil), nil
 		}
-		if err := VerifyMM7AnchorRoot(entry, task.Request, delivered, openingRaw, wantRoot); err != nil {
+		if err := VerifyMM7AnchorRoot(entry, task.Request, delivered, openingRaw, wantRoot, inputSHAOpt...); err != nil {
 			return reject("opening", err.Error(), nil), nil
 		}
 	}
@@ -378,8 +397,12 @@ func VerifyMM7Task(ctx context.Context, registry Registry, model string, task Ve
 	if opening.Schema != MM7SchemaIVOv1 {
 		return reject("opening", fmt.Sprintf("image task requires %s, got %q", MM7SchemaIVOv1, opening.Schema), nil), nil
 	}
-	// R3-4 F1: strict order_loras (task.Request.Loras) vs opening.Loras equality on (sha256, scale_milli).
-	if err := mm7EqualOrderLoras(task.Request.Loras, opening.Loras); err != nil {
+	// R3-4 F1 & D-10: strict order_loras vs opening.Loras equality on (sha256, scale_milli).
+	wantOrderLoras := task.Request.Loras
+	if task.OrderLoras != nil {
+		wantOrderLoras = task.OrderLoras
+	}
+	if err := mm7EqualOrderLoras(wantOrderLoras, opening.Loras); err != nil {
 		return reject("opening", err.Error(), nil), nil
 	}
 

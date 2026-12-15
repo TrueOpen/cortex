@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,7 +45,36 @@ const (
 	// AlarmMM7VerifierLoraMissing is emitted on level=ERROR whenever a whitelisted
 	// MM7 LoRA is missing or corrupt on a Verifier (R3-11 H-7: local error, no vote).
 	AlarmMM7VerifierLoraMissing = "mm7_verifier_lora_missing"
+
+	mm7PendingDeletesFilename = "mm7_pending_deletes.json"
+	mm7DeleteRetryMin         = 2 * time.Second
+	mm7DeleteRetryMax         = 60 * time.Second
 )
+
+// MM7PendingDeleteEntry persists one queued or failed stage DELETE across
+// worker outages and cortexd restarts (D-9).
+type MM7PendingDeleteEntry struct {
+	OrderID       string `json:"order_id"`
+	Model         string `json:"model"`
+	EnqueuedUnix  int64  `json:"enqueued_unix"`
+	Attempts      int    `json:"attempts"`
+	NextRetryUnix int64  `json:"next_retry_unix"`
+}
+
+func mm7DeleteBackoff(attempts int) time.Duration {
+	if attempts <= 1 {
+		return mm7DeleteRetryMin
+	}
+	shift := attempts - 1
+	if shift > 6 {
+		shift = 6
+	}
+	d := mm7DeleteRetryMin << shift
+	if d > mm7DeleteRetryMax {
+		return mm7DeleteRetryMax
+	}
+	return d
+}
 
 // v1AuditMaterialChainReader is implemented by Keeper clients that serve the V1
 // audit material view (QueryV1AuditMaterial), letting DiffusionWorker detect
@@ -131,6 +162,7 @@ func (d *DiffusionWorker) reconcileMM7TasksOnStartup() {
 	if !d.isMM7Loopback() {
 		return
 	}
+	d.loadMM7PendingDeletesOnStartup()
 	records, err := d.tasks.list()
 	if err != nil {
 		d.log.Warn("failed to scan diffusion task records on MM7 startup", "error", err)
@@ -148,6 +180,93 @@ func (d *DiffusionWorker) reconcileMM7TasksOnStartup() {
 	if recovered > 0 {
 		d.log.Info("rebuilt in-flight MM7 task index from on-disk records", "recovered_tasks", recovered)
 	}
+}
+
+func (d *DiffusionWorker) mm7PendingDeletesPath() string {
+	return filepath.Join(d.cfg.StateDir, mm7PendingDeletesFilename)
+}
+
+func (d *DiffusionWorker) loadMM7PendingDeletesOnStartup() {
+	if d == nil || strings.TrimSpace(d.cfg.StateDir) == "" {
+		return
+	}
+	raw, err := os.ReadFile(d.mm7PendingDeletesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		d.log.Warn("failed to read mm7_pending_deletes.json on startup", "error", err)
+		return
+	}
+	var entries []MM7PendingDeleteEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		d.log.Warn("failed to parse mm7_pending_deletes.json on startup", "error", err)
+		return
+	}
+	d.mm7DeleteMu.Lock()
+	for _, e := range entries {
+		norm := strings.ToLower(strings.TrimSpace(e.OrderID))
+		if imgvid.ValidateMM7OrderID(norm) == nil {
+			e.OrderID = norm
+			d.mm7PendingDeletes[norm] = e
+		}
+	}
+	count := len(d.mm7PendingDeletes)
+	d.mm7DeleteMu.Unlock()
+	if count > 0 {
+		d.log.Info("reloaded pending MM7 stage deletes from disk", "pending_deletes", count)
+	}
+}
+
+func (d *DiffusionWorker) persistMM7PendingDeletesLocked() error {
+	if d == nil || strings.TrimSpace(d.cfg.StateDir) == "" {
+		return nil
+	}
+	entries := make([]MM7PendingDeleteEntry, 0, len(d.mm7PendingDeletes))
+	for _, e := range d.mm7PendingDeletes {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].OrderID < entries[j].OrderID })
+	raw, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(d.mm7PendingDeletesPath(), append(raw, '\n'))
+}
+
+// PendingMM7Deletes returns a sorted snapshot of currently persisted pending stage deletes.
+func (d *DiffusionWorker) PendingMM7Deletes() []MM7PendingDeleteEntry {
+	if d == nil {
+		return nil
+	}
+	d.mm7DeleteMu.Lock()
+	defer d.mm7DeleteMu.Unlock()
+	entries := make([]MM7PendingDeleteEntry, 0, len(d.mm7PendingDeletes))
+	for _, e := range d.mm7PendingDeletes {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].OrderID < entries[j].OrderID })
+	return entries
+}
+
+func (d *DiffusionWorker) mm7ModelForTask(taskID string) string {
+	if d == nil {
+		return ""
+	}
+	d.mm7Mu.Lock()
+	modelName := d.mm7KnownTasks[taskID]
+	if modelName == "" {
+		if art, ok := d.mm7Cache[taskID]; ok {
+			modelName = art.model
+		}
+	}
+	d.mm7Mu.Unlock()
+	if modelName == "" {
+		if rec, err := d.tasks.get(taskID); err == nil {
+			modelName = rec.Model
+		}
+	}
+	return modelName
 }
 
 func (d *DiffusionWorker) mm7ClientForModel(entryName string) *imgvid.MM7LoopbackClient {
@@ -256,12 +375,23 @@ func (d *DiffusionWorker) probeMM7Readyz(ctx context.Context) error {
 	return nil
 }
 
-// servesMM7Profile enforces R3-12 (H-8, M-1) and R3-13 (M-6, M-8) on ServesProfile:
+// VerifyOperatorEnvClassOnChain verifies via task.v1.Query/OperatorEnvClass (zero
+// new chain RPCs or proto fields, E-8) that operatorAddress has declared
+// wantEnvClassID on chain and that modelID allows it.
+func VerifyOperatorEnvClassOnChain(ctx context.Context, reader chainclient.OperatorEnvClassReader, operatorAddress string, modelID []byte, wantEnvClassID string) error {
+	return chainclient.VerifyOperatorEnvClassOnChain(ctx, reader, operatorAddress, modelID, wantEnvClassID)
+}
+
+// servesMM7Profile enforces R3-12 (H-8, M-1), R3-13 (M-6, M-8), and R4 (D-9, E-1, E-5, E-7, E-8) on ServesProfile:
 //   - refuses non-V1 profiles (video, ivc4, speech transcription, MediaCAS, or
 //     a chain whose v1_protocol_enabled flag is explicitly false);
 //   - requires mm7_lora_catalog_path for any profile whose orders carry LoRAs;
-//   - requires an authenticated /internal/ivc/readyz pass and verifies that the
-//     mapped worker URL actually serves this entry's worker_model.
+//   - requires an authenticated /internal/ivc/readyz pass with non-empty models,
+//     worker_model membership, recompute_backend == "production_gpu" (unless
+//     AllowTestRecomputeBackend is set in unit tests), matching guidance_milli_by_model
+//     (7000 on P1), lora_whitelist_sha256s covering the catalog, and
+//     accepting_ivc_orders != false (backpressure on verify backlog / tmpfs space);
+//   - verifies OperatorEnvClass on chain when Chain implements OperatorEnvClassReader.
 func (d *DiffusionWorker) servesMM7Profile(profile chainclient.CurrentProfileSnapshot, name string, entry imgvid.Entry) error {
 	if err := diffusionAuditMaterialSupported(entry); err != nil {
 		return fmt.Errorf("mm7 loopback worker refuses non-V1 profile %q: %w", name, err)
@@ -313,9 +443,68 @@ func (d *DiffusionWorker) servesMM7Profile(profile chainclient.CurrentProfileSna
 	if !ready.OK {
 		return fmt.Errorf("local mm7 worker %s has not passed authenticated %s readiness", targetURL, imgvid.MM7ReadyzPath)
 	}
-	if perURL, ok := ready.ByURL[targetURL]; ok && len(perURL) > 0 {
-		if !perURL[workerModel] && !perURL[name] {
-			return fmt.Errorf("local mm7 worker %s does not serve model %q (entry %q)", targetURL, workerModel, name)
+	urlStatus, hasURL := ready.URLDetails[targetURL]
+	if !hasURL {
+		perURL := ready.ByURL[targetURL]
+		urlStatus = imgvid.MM7URLReadyz{
+			OK:                 len(perURL) > 0,
+			Models:             perURL,
+			AcceptingIVCOrders: true,
+		}
+	}
+	if len(urlStatus.Models) == 0 {
+		return fmt.Errorf("local mm7 worker %s reported empty readyz.models", targetURL)
+	}
+	if !urlStatus.Models[workerModel] && !urlStatus.Models[name] {
+		return fmt.Errorf("local mm7 worker %s does not serve model %q (entry %q)", targetURL, workerModel, name)
+	}
+	if !urlStatus.AcceptingIVCOrders {
+		return fmt.Errorf("local mm7 worker %s paused new IVC orders (accepting_ivc_orders=false, reason=%q)", targetURL, urlStatus.BackpressureReason)
+	}
+	if !targetClient.AllowTestRecomputeBackend {
+		if urlStatus.RecomputeBackend != "production_gpu" {
+			return fmt.Errorf("local mm7 worker %s recompute_backend %q != \"production_gpu\"", targetURL, urlStatus.RecomputeBackend)
+		}
+	} else if urlStatus.RecomputeBackend != "" && urlStatus.RecomputeBackend != "production_gpu" && urlStatus.RecomputeBackend != "deterministic_z64" && urlStatus.RecomputeBackend != "test" {
+		return fmt.Errorf("local mm7 worker %s unsupported recompute_backend %q", targetURL, urlStatus.RecomputeBackend)
+	}
+	if !entry.IsSpeech() {
+		wantGuidance := int64(7000)
+		if entry.OrderInput != nil && entry.OrderInput.GuidanceMilliMin > 0 && entry.OrderInput.GuidanceMilliMin == entry.OrderInput.GuidanceMilliMax {
+			wantGuidance = entry.OrderInput.GuidanceMilliMin
+		} else if entry.GuidanceMilliMin > 0 && entry.GuidanceMilliMin == entry.GuidanceMilliMax {
+			wantGuidance = int64(entry.GuidanceMilliMin)
+		}
+		if !targetClient.AllowTestRecomputeBackend || len(urlStatus.GuidanceMilliByModel) > 0 {
+			gotG, okG := urlStatus.GuidanceMilliByModel[workerModel]
+			if !okG {
+				gotG, okG = urlStatus.GuidanceMilliByModel[name]
+			}
+			if !okG || gotG != wantGuidance {
+				return fmt.Errorf("local mm7 worker %s guidance_milli_by_model[%q]=%d (present=%v), want %d", targetURL, workerModel, gotG, okG, wantGuidance)
+			}
+		}
+	}
+	if d.hasMM7LoraCatalog() && (!targetClient.AllowTestRecomputeBackend || urlStatus.HasLoraWhitelist) {
+		if !urlStatus.HasLoraWhitelist {
+			return fmt.Errorf("local mm7 worker %s readyz omitted lora_whitelist_sha256s", targetURL)
+		}
+		for _, sha := range d.cfg.MM7Loopback.LoraCatalog.SHA256sForModel(workerModel, name) {
+			if !urlStatus.LoraWhitelistSHA256s[sha] {
+				return fmt.Errorf("local mm7 worker %s lora_whitelist_sha256s does not cover catalog LoRA %s", targetURL, sha)
+			}
+		}
+	}
+	if envReader, ok := d.cfg.Chain.(chainclient.OperatorEnvClassReader); ok {
+		if op := strings.TrimSpace(d.cfg.Operator); op != "" && strings.TrimSpace(profile.ModelID) != "" {
+			if modelIDBytes, mErr := decodeHexHash32(profile.ModelID); mErr == nil {
+				probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				vErr := VerifyOperatorEnvClassOnChain(probeCtx, envReader, op, modelIDBytes[:], d.cfg.Registry.EnvClassID)
+				cancel()
+				if vErr != nil {
+					return fmt.Errorf("mm7 operator env_class on-chain check failed: %w", vErr)
+				}
+			}
 		}
 	}
 	return nil
@@ -410,7 +599,7 @@ func (g diffusionGenerator) generateMM7Loopback(
 		if err1 == nil && err2 == nil && err3 == nil && recInHash == inputHash {
 			if _, outBytes, openBytes, bErr := client.ReadStageBundle(ctx, request.RequestID, entry, recInHash, recOutHash, recOpenHash); bErr == nil {
 				auditmaterial.ZeroBytes(openBytes)
-				root, filePath, _, tErr := imgvid.MM7AnchorTree(entry, request, outBytes, recOpenHash)
+				root, filePath, _, tErr := imgvid.MM7AnchorTree(entry, request, outBytes, recOpenHash, recInHash)
 				if tErr == nil && hex.EncodeToString(root[:]) == existingRec.Root {
 					mediaType, _ := imgvid.MediaTypeFor(kind)
 					var measuredAudioMS uint64
@@ -693,15 +882,16 @@ func (d *DiffusionWorker) OnV1AuditMaterialSealed(_ context.Context, taskID stri
 	d.evictMM7Cache(taskID)
 }
 
-// DestroyMM7Stage explicitly deletes the staged bundle and .pin lock on the
-// local llm-multimodal-worker (DELETE /internal/ivc/stage/{order_id}) — called
-// ONLY on unsampled draw, audit conclusion, or record TTL expiry (R3-7) — and
-// zero-wipes any local RAM cache entry for taskID.
+// DestroyMM7Stage persists {order_id, model, enqueued_unix, attempts, next_retry_unix}
+// atomically to mm7_pending_deletes.json BEFORE calling DELETE /internal/ivc/stage/{order_id}
+// (D-9), removes the pending entry ONLY on HTTP 200 or 404, and retries failed DELETEs
+// in the background with exponential backoff (2s..60s) across worker outages and cortexd restarts.
 func (d *DiffusionWorker) DestroyMM7Stage(ctx context.Context, taskID, why string) {
 	if d == nil {
 		return
 	}
 	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(taskID), "0x"))
+	modelName := d.mm7ModelForTask(norm)
 	alreadyDestroyed := false
 	d.mm7Mu.Lock()
 	if art, ok := d.mm7Cache[norm]; ok {
@@ -711,19 +901,78 @@ func (d *DiffusionWorker) DestroyMM7Stage(ctx context.Context, taskID, why strin
 	}
 	d.mm7Mu.Unlock()
 
-	if !d.isMM7Loopback() || alreadyDestroyed {
+	if !d.isMM7Loopback() {
 		return
 	}
 	if err := imgvid.ValidateMM7OrderID(norm); err != nil {
 		return
 	}
-	client := d.mm7ClientForTask(norm)
-	destroyed, err := client.DestroyStage(ctx, norm)
-	if err != nil {
-		d.log.Warn("MM7 stage DELETE failed; will retry on conclusion",
-			"task_id", norm, "why", why, "error", err)
+
+	d.mm7DeleteMu.Lock()
+	_, pending := d.mm7PendingDeletes[norm]
+	if alreadyDestroyed && !pending {
+		d.mm7DeleteMu.Unlock()
 		return
 	}
+	nowUnix := d.cfg.Now().UTC().Unix()
+	cur, exists := d.mm7PendingDeletes[norm]
+	if !exists {
+		cur = MM7PendingDeleteEntry{
+			OrderID:       norm,
+			Model:         modelName,
+			EnqueuedUnix:  nowUnix,
+			Attempts:      0,
+			NextRetryUnix: nowUnix,
+		}
+		d.mm7PendingDeletes[norm] = cur
+		if pErr := d.persistMM7PendingDeletesLocked(); pErr != nil {
+			d.log.Warn("failed to persist mm7_pending_deletes.json before stage DELETE",
+				"task_id", norm, "error", pErr)
+		}
+	} else if cur.Model == "" && modelName != "" {
+		cur.Model = modelName
+		d.mm7PendingDeletes[norm] = cur
+		_ = d.persistMM7PendingDeletesLocked()
+	}
+	d.mm7DeleteMu.Unlock()
+
+	d.attemptPendingMM7Delete(ctx, norm, cur.Model, why)
+}
+
+func (d *DiffusionWorker) attemptPendingMM7Delete(ctx context.Context, norm, modelName, why string) {
+	var client *imgvid.MM7LoopbackClient
+	if modelName != "" {
+		client = d.mm7ClientForModel(modelName)
+	} else {
+		client = d.mm7ClientForTask(norm)
+	}
+	if client == nil {
+		return
+	}
+	destroyed, err := client.DestroyStage(ctx, norm)
+	now := d.cfg.Now().UTC()
+	if err != nil {
+		d.mm7DeleteMu.Lock()
+		if entry, ok := d.mm7PendingDeletes[norm]; ok {
+			entry.Attempts++
+			backoff := mm7DeleteBackoff(entry.Attempts)
+			entry.NextRetryUnix = now.Add(backoff).Unix()
+			d.mm7PendingDeletes[norm] = entry
+			_ = d.persistMM7PendingDeletesLocked()
+			d.mm7DeleteMu.Unlock()
+			d.log.Warn("MM7 stage DELETE failed; persisted for exponential backoff retry",
+				"task_id", norm, "why", why, "attempts", entry.Attempts, "backoff", backoff, "error", err)
+			return
+		}
+		d.mm7DeleteMu.Unlock()
+		return
+	}
+
+	d.mm7DeleteMu.Lock()
+	delete(d.mm7PendingDeletes, norm)
+	_ = d.persistMM7PendingDeletesLocked()
+	d.mm7DeleteMu.Unlock()
+
 	d.mm7Mu.Lock()
 	if cur, ok := d.mm7Cache[norm]; ok {
 		cur.stageDestroyed = true
@@ -732,6 +981,48 @@ func (d *DiffusionWorker) DestroyMM7Stage(ctx context.Context, taskID, why strin
 	d.mm7Mu.Unlock()
 	d.log.Info("confirmed and deleted MM7 staged commitment",
 		"task_id", norm, "destroyed", destroyed, "why", why)
+}
+
+// RetryPendingMM7Deletes retries all persisted pending stage DELETEs whose
+// NextRetryUnix <= now, clearing each entry on HTTP 200 or 404.
+func (d *DiffusionWorker) RetryPendingMM7Deletes(ctx context.Context) {
+	if !d.isMM7Loopback() {
+		return
+	}
+	nowUnix := d.cfg.Now().UTC().Unix()
+	var due []MM7PendingDeleteEntry
+	d.mm7DeleteMu.Lock()
+	for _, entry := range d.mm7PendingDeletes {
+		if nowUnix >= entry.NextRetryUnix {
+			due = append(due, entry)
+		}
+	}
+	d.mm7DeleteMu.Unlock()
+	sort.Slice(due, func(i, j int) bool { return due[i].OrderID < due[j].OrderID })
+	for _, entry := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		d.attemptPendingMM7Delete(ctx, entry.OrderID, entry.Model, "pending_delete_retry")
+	}
+}
+
+func (d *DiffusionWorker) runMM7PendingDeleteLoop(ctx context.Context) {
+	d.RetryPendingMM7Deletes(ctx)
+	interval := mm7DeleteRetryMin
+	if d.cfg.PollEvery > 0 && d.cfg.PollEvery < interval {
+		interval = d.cfg.PollEvery
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.RetryPendingMM7Deletes(ctx)
+		}
+	}
 }
 
 func (d *DiffusionWorker) evictMM7Cache(taskID string) {
@@ -850,6 +1141,16 @@ func (m localWhitelistedLoraMaterial) Delivered(ctx context.Context) ([]byte, er
 		return nil, errors.New("no inner material source")
 	}
 	return m.inner.Delivered(ctx)
+}
+
+func (m localWhitelistedLoraMaterial) ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error) {
+	if m.catalog != nil {
+		return m.catalog.ResolveLoraScaleMilli(sha256Hex, scaleMilli)
+	}
+	if scaleMilli > 0 {
+		return scaleMilli, nil
+	}
+	return 1000, nil
 }
 
 func (m localWhitelistedLoraMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64, dir string) error {

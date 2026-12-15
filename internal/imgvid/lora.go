@@ -33,12 +33,13 @@ const LoraFileFormat = "safetensors-lora-v1"
 // LoraSpec is an entry's order_input.lora block. Only the members Cortex acts on are read; the rest (apply, rank,
 // dtypes, component, targets) are part of the entry's bytes, and so of its model id, and are the checker's.
 type LoraSpec struct {
-	Form          string `json:"form"`
-	MaxLoras      uint64 `json:"max_loras"`
-	ScaleMilliMin int64  `json:"scale_milli_min"`
-	ScaleMilliMax int64  `json:"scale_milli_max"`
-	Apply         string `json:"apply"`
-	File          struct {
+	Form              string `json:"form"`
+	MaxLoras          uint64 `json:"max_loras"`
+	ScaleMilliMin     int64  `json:"scale_milli_min"`
+	ScaleMilliMax     int64  `json:"scale_milli_max"`
+	AllowDefaultScale bool   `json:"allow_default_scale,omitempty"`
+	Apply             string `json:"apply"`
+	File              struct {
 		Format   string `json:"format"`
 		MaxBytes int64  `json:"max_bytes"`
 	} `json:"file"`
@@ -85,13 +86,18 @@ var loraInputKeys = []string{"prompt", "negative_prompt", "seed", "guidance_mill
 
 // loraElement is one element as typed: the hash string and the scale's integer text, which may lie beyond 64 bits.
 type loraElement struct {
-	sha256 string
-	scale  string
+	sha256       string
+	scale        string
+	scaleOmitted bool
 }
 
 // parseLoraElements applies the wrong_type rule to the loras member: an array (null is not one) of objects with
 // exactly the members sha256, a string, and scale_milli, a JSON integer, no member twice.
 func parseLoraElements(raw json.RawMessage) ([]loraElement, bool) {
+	return parseLoraElementsWithOptions(raw, false)
+}
+
+func parseLoraElementsWithOptions(raw json.RawMessage, allowDefaultScale bool) ([]loraElement, bool) {
 	text := bytes.TrimSpace(raw)
 	var items []json.RawMessage
 	if len(text) == 0 || text[0] != '[' || json.Unmarshal(text, &items) != nil {
@@ -104,19 +110,34 @@ func parseLoraElements(raw json.RawMessage) ([]loraElement, bool) {
 			return nil, false
 		}
 		members, err := objectMembers(item) // refuses a member named twice
-		if err != nil || len(members) != 2 {
+		if err != nil {
 			return nil, false
 		}
+		for k := range members {
+			if k != "sha256" && k != "scale_milli" {
+				return nil, false
+			}
+		}
 		hash, okHash := members["sha256"]
-		scale, okScale := members["scale_milli"]
-		if !okHash || !okScale {
+		if !okHash {
 			return nil, false
 		}
 		var element loraElement
-		if !isJSONString(hash) || json.Unmarshal(hash, &element.sha256) != nil || !looksLikeInteger(scale) {
+		if !isJSONString(hash) || json.Unmarshal(hash, &element.sha256) != nil {
 			return nil, false
 		}
-		element.scale = string(bytes.TrimSpace(scale))
+		scale, okScale := members["scale_milli"]
+		if !okScale || (allowDefaultScale && bytes.Equal(bytes.TrimSpace(scale), []byte("null"))) {
+			if !allowDefaultScale {
+				return nil, false
+			}
+			element.scaleOmitted = true
+		} else {
+			if !looksLikeInteger(scale) {
+				return nil, false
+			}
+			element.scale = string(bytes.TrimSpace(scale))
+		}
 		out = append(out, element)
 	}
 	return out, true
@@ -125,6 +146,10 @@ func parseLoraElements(raw json.RawMessage) ([]loraElement, bool) {
 // checkLoras applies the rules after the reference images, each over the whole array: hash format, scale range
 // (an integer beyond 64 bits is out of range), duplicate, count.
 func checkLoras(elements []loraElement, spec *LoraSpec) ([]LoraRef, error) {
+	return checkLorasWithOptions(elements, spec, false)
+}
+
+func checkLorasWithOptions(elements []loraElement, spec *LoraSpec, allowDefaultScale bool) ([]LoraRef, error) {
 	for _, element := range elements {
 		if !IsLoraHash(element.sha256) {
 			return nil, &InputError{ReasonLoraHashFormat}
@@ -132,6 +157,10 @@ func checkLoras(elements []loraElement, spec *LoraSpec) ([]LoraRef, error) {
 	}
 	out := make([]LoraRef, 0, len(elements))
 	for _, element := range elements {
+		if allowDefaultScale && element.scaleOmitted {
+			out = append(out, LoraRef{SHA256: element.sha256, ScaleMilli: 0})
+			continue
+		}
 		scale, err := strconv.ParseInt(element.scale, 10, 64)
 		if err != nil || scale < spec.ScaleMilliMin || scale > spec.ScaleMilliMax {
 			return nil, &InputError{ReasonLoraScaleRange}

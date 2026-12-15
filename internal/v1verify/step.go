@@ -132,6 +132,17 @@ func (m bundleMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regis
 	return c.PrepareTaskCAS(ctx, taskID, registry, request)
 }
 
+// ResolveLoraScaleMilli implements imgvid.LoraScaleResolver when m.extra supports it.
+func (m bundleMaterial) ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error) {
+	if r, ok := m.extra.(imgvid.LoraScaleResolver); ok {
+		return r.ResolveLoraScaleMilli(sha256Hex, scaleMilli)
+	}
+	if scaleMilli > 0 {
+		return scaleMilli, nil
+	}
+	return 1000, nil
+}
+
 func imgvidTaskType(t sharedv1.TaskType) (imgvid.TaskType, error) {
 	switch t {
 	case sharedv1.TaskType_TASK_TYPE_IMAGE_GENERATION:

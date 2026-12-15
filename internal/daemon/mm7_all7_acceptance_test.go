@@ -1405,7 +1405,8 @@ func TestMM7All7ModelsCheckerToResidentServiceAcceptance(t *testing.T) {
 				t.Fatalf("%s BuildRequest: %v", tc.mKey, err)
 			}
 			opSum := sha256.Sum256(openingBytes)
-			anchorRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, deliveredBytes, opSum)
+			inSum := sha256.Sum256(tc.orderInput)
+			anchorRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, deliveredBytes, opSum, inSum)
 			if err != nil {
 				t.Fatalf("%s MM7AnchorTree: %v", tc.mKey, err)
 			}
@@ -1464,7 +1465,7 @@ func TestMM7All7ModelsCheckerToResidentServiceAcceptance(t *testing.T) {
 					t.Fatal(err)
 				}
 				mmOpSum := sha256.Sum256(mmOp)
-				mmRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, mmDeliv, mmOpSum)
+				mmRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, mmDeliv, mmOpSum, inSum)
 				if err != nil {
 					t.Fatalf("%s MM7AnchorTree (lora mismatch): %v", tc.mKey, err)
 				}
@@ -1822,7 +1823,11 @@ func runMM7All7Real4090BundleAcceptance(t *testing.T, bundleRoot string) {
 
 			opSum := sha256.Sum256(opBytes)
 			delivSum := sha256.Sum256(delivBytes)
-			anchorRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, delivBytes, opSum)
+			var rawInOpt [][32]byte
+			if len(rawOrderInput) > 0 {
+				rawInOpt = append(rawInOpt, sha256.Sum256(rawOrderInput))
+			}
+			anchorRoot, _, _, err := imgvid.MM7AnchorTree(entryObj, req, delivBytes, opSum, rawInOpt...)
 			if err != nil {
 				stopSvc()
 				t.Fatalf("%s (%s) MM7AnchorTree: %v", mSpec.mKey, orderHex, err)

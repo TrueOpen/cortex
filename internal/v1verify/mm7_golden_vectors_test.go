@@ -74,6 +74,7 @@ type mm7AnchorTreeGoldenVector struct {
 	DeliveredHex      string   `json:"delivered_hex"`
 	DeliveredSHA256   string   `json:"delivered_sha256"`
 	CommitmentSHA256  string   `json:"commitment_sha256"`
+	InputSHA256       string   `json:"input_sha256,omitempty"`
 	LeafCount         uint64   `json:"leaf_count"`
 	OutputFilePathHex []string `json:"output_file_path_hex"`
 	AnchorRootHex     string   `json:"anchor_root_hex"`
@@ -251,6 +252,8 @@ func buildMM7GoldenVectorDoc(t *testing.T) mm7GoldenVectorDoc {
 	reqIDHex := hex.EncodeToString(taskIDA[:])
 	openingBytes := []byte(`{"schema":"trueopen.mm7.ivo.v1","hook_version":"mm7-ivo-v2"}` + "\n")
 	commitSHA := sha256.Sum256(openingBytes)
+	rawOrderInput := []byte(`{"prompt":"golden order input","seed":42,"guidance_milli":7000,"negative_prompt":null}`)
+	inputSHA := sha256.Sum256(rawOrderInput)
 	png0 := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("mm7-golden-png-0")...)
 	png1 := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("mm7-golden-png-1")...)
 	multiPNG, err := imgvid.PackMM7MultiPNG([][]byte{png0, png1})
@@ -267,7 +270,7 @@ func buildMM7GoldenVectorDoc(t *testing.T) mm7GoldenVectorDoc {
 	addImageAnchor := func(name string, steps, calls uint64, file []byte) {
 		entry := imgvid.Entry{Kind: "image", CallsPerStep: calls}
 		req := imgvid.Request{Model: "flux-dev-fp8", RequestID: reqIDHex, Steps: steps, Width: 1024, Height: 1024}
-		root, path, leaves, aErr := imgvid.MM7AnchorTree(entry, req, file, commitSHA)
+		root, path, leaves, aErr := imgvid.MM7AnchorTree(entry, req, file, commitSHA, inputSHA)
 		if aErr != nil {
 			t.Fatal(aErr)
 		}
@@ -285,6 +288,7 @@ func buildMM7GoldenVectorDoc(t *testing.T) mm7GoldenVectorDoc {
 			DeliveredHex:      hex.EncodeToString(file),
 			DeliveredSHA256:   hex.EncodeToString(fileSum[:]),
 			CommitmentSHA256:  hex.EncodeToString(commitSHA[:]),
+			InputSHA256:       hex.EncodeToString(inputSHA[:]),
 			LeafCount:         leaves,
 			OutputFilePathHex: pathHex,
 			AnchorRootHex:     hex.EncodeToString(root[:]),
@@ -451,7 +455,17 @@ func TestMM7GoldenVectors(t *testing.T) {
 			entry = imgvid.Entry{Kind: "image", CallsPerStep: ac.CallsPerStep}
 			req = imgvid.Request{Model: "flux-dev-fp8", RequestID: ac.RequestID, Steps: ac.Steps}
 		}
-		gotRoot, _, gotLeaves, err := imgvid.MM7AnchorTree(entry, req, deliv, commit32)
+		var inOpt [][32]byte
+		if ac.InputSHA256 != "" {
+			inBytes, err := hex.DecodeString(ac.InputSHA256)
+			if err != nil || len(inBytes) != 32 {
+				t.Fatalf("%s: invalid input_sha256", ac.Name)
+			}
+			var in32 [32]byte
+			copy(in32[:], inBytes)
+			inOpt = append(inOpt, in32)
+		}
+		gotRoot, _, gotLeaves, err := imgvid.MM7AnchorTree(entry, req, deliv, commit32, inOpt...)
 		if err != nil || gotRoot != wantRoot32 || gotLeaves != ac.LeafCount {
 			t.Fatalf("%s: MM7AnchorTree mismatch", ac.Name)
 		}

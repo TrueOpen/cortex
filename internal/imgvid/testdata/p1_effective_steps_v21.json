@@ -1,0 +1,304 @@
+{
+  "version": "p1-effective-steps-v2.1",
+  "cases": [
+    {
+      "name": "txt2img_24",
+      "mode": "txt2img",
+      "requested_steps": 24,
+      "strength_milli": null,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "effective_scheduler_steps": 24,
+      "effective_denoise_steps": 24,
+      "t_start": 0,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        12
+      ]
+    },
+    {
+      "name": "txt2img_2_min_accepted",
+      "mode": "txt2img",
+      "requested_steps": 2,
+      "strength_milli": null,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "effective_scheduler_steps": 2,
+      "effective_denoise_steps": 2,
+      "t_start": 0,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "txt2img_1_rejected",
+      "mode": "txt2img",
+      "requested_steps": 1,
+      "strength_milli": null,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "effective_scheduler_steps": 1,
+      "effective_denoise_steps": 1,
+      "t_start": 0,
+      "accepted": false,
+      "sampled_steps": null
+    },
+    {
+      "name": "txt2img_50_max",
+      "mode": "txt2img",
+      "requested_steps": 50,
+      "strength_milli": null,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "effective_scheduler_steps": 50,
+      "effective_denoise_steps": 50,
+      "t_start": 0,
+      "accepted": true,
+      "sampled_steps": [
+        20,
+        45
+      ]
+    },
+    {
+      "name": "img2img_24_default_750",
+      "mode": "img2img",
+      "requested_steps": 24,
+      "strength_milli": null,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 750,
+      "effective_scheduler_steps": 24,
+      "effective_denoise_steps": 18,
+      "t_start": 6,
+      "accepted": true,
+      "sampled_steps": [
+        6,
+        9
+      ]
+    },
+    {
+      "name": "img2img_24_strength_500",
+      "mode": "img2img",
+      "requested_steps": 24,
+      "strength_milli": 500,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 500,
+      "effective_scheduler_steps": 24,
+      "effective_denoise_steps": 12,
+      "t_start": 12,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        6
+      ]
+    },
+    {
+      "name": "img2img_24_strength_750",
+      "mode": "img2img",
+      "requested_steps": 24,
+      "strength_milli": 750,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 750,
+      "effective_scheduler_steps": 24,
+      "effective_denoise_steps": 18,
+      "t_start": 6,
+      "accepted": true,
+      "sampled_steps": [
+        6,
+        9
+      ]
+    },
+    {
+      "name": "img2img_24_strength_900",
+      "mode": "img2img",
+      "requested_steps": 24,
+      "strength_milli": 900,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 900,
+      "effective_scheduler_steps": 24,
+      "effective_denoise_steps": 21,
+      "t_start": 3,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        15
+      ]
+    },
+    {
+      "name": "img2img_25_strength_750",
+      "mode": "img2img",
+      "requested_steps": 25,
+      "strength_milli": 750,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 750,
+      "effective_scheduler_steps": 25,
+      "effective_denoise_steps": 18,
+      "t_start": 7,
+      "accepted": true,
+      "sampled_steps": [
+        6,
+        9
+      ]
+    },
+    {
+      "name": "img2img_50_strength_900",
+      "mode": "img2img",
+      "requested_steps": 50,
+      "strength_milli": 900,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 900,
+      "effective_scheduler_steps": 50,
+      "effective_denoise_steps": 45,
+      "t_start": 5,
+      "accepted": true,
+      "sampled_steps": [
+        6,
+        26
+      ]
+    },
+    {
+      "name": "img2img_4_strength_500_s2_accepted",
+      "mode": "img2img",
+      "requested_steps": 4,
+      "strength_milli": 500,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 500,
+      "effective_scheduler_steps": 4,
+      "effective_denoise_steps": 2,
+      "t_start": 2,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "img2img_3_strength_500_s1_rejected",
+      "mode": "img2img",
+      "requested_steps": 3,
+      "strength_milli": 500,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 500,
+      "effective_scheduler_steps": 3,
+      "effective_denoise_steps": 1,
+      "t_start": 2,
+      "accepted": false,
+      "sampled_steps": null
+    },
+    {
+      "name": "img2img_2_strength_500_s1_rejected",
+      "mode": "img2img",
+      "requested_steps": 2,
+      "strength_milli": 500,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 500,
+      "effective_scheduler_steps": 2,
+      "effective_denoise_steps": 1,
+      "t_start": 1,
+      "accepted": false,
+      "sampled_steps": null
+    },
+    {
+      "name": "img2img_2_strength_100_upscaled_to_10_s1_rejected",
+      "mode": "img2img",
+      "requested_steps": 2,
+      "strength_milli": 100,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 100,
+      "effective_scheduler_steps": 10,
+      "effective_denoise_steps": 1,
+      "t_start": 9,
+      "accepted": false,
+      "sampled_steps": null
+    },
+    {
+      "name": "img2img_10_strength_200_s2_accepted",
+      "mode": "img2img",
+      "requested_steps": 10,
+      "strength_milli": 200,
+      "default_strength_milli": 750,
+      "max_steps": 50,
+      "positions_u64": [
+        "1311768467463790320",
+        "18364758544493064720"
+      ],
+      "strength_milli_used": 200,
+      "effective_scheduler_steps": 10,
+      "effective_denoise_steps": 2,
+      "t_start": 8,
+      "accepted": true,
+      "sampled_steps": [
+        0,
+        1
+      ]
+    }
+  ]
+}

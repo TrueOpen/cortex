@@ -114,6 +114,12 @@ type CASMaterial interface {
 	PrepareTaskCAS(ctx context.Context, taskID string, registry Registry, request Request) (casDir string, loraDir string, release func() error, unavailable bool, err error)
 }
 
+// LoraScaleResolver optionally resolves omitted/defaulted LoRA weights (scale_milli == 0)
+// against the node's local whitelisted LoRA catalog using uint32(math.Round(default_weight * 1000)) (D-10).
+type LoraScaleResolver interface {
+	ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error)
+}
+
 // ErrOwnMaterial is Decide's refusal to vote when the checker cannot read the
 // files the member itself fetched and checked: the member's own failure.
 var ErrOwnMaterial = errors.New("the member's own material is unreadable")
@@ -203,6 +209,19 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	needsVoiceCAS := request.Speech != nil && request.Speech.VoicePromptSHA256 != ""
 	needsAudioCAS := request.Transcribe != nil && request.Transcribe.AudioSHA256 != ""
 	needsLoRA := len(request.Loras) > 0
+	if needsLoRA {
+		if resolver, ok := material.(LoraScaleResolver); ok {
+			resolved := make([]LoraRef, len(request.Loras))
+			for i, l := range request.Loras {
+				scale, rErr := resolver.ResolveLoraScaleMilli(l.SHA256, l.ScaleMilli)
+				if rErr != nil {
+					return Vote{}, rErr
+				}
+				resolved[i] = LoraRef{SHA256: l.SHA256, ScaleMilli: scale}
+			}
+			request.Loras = resolved
+		}
+	}
 	if needsVoiceCAS || needsAudioCAS || needsLoRA {
 		if casMat, ok := material.(CASMaterial); ok {
 			cDir, cLoraDir, releaseCAS, unavailable, err := casMat.PrepareTaskCAS(fetchCtx, task.TaskID, registry, request)
@@ -242,24 +261,43 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	}
 
 	// A speech or transcription checker does not map recorded positions to image/video denoising steps.
+	// Image/video diffusion maps positions against effective_denoise_steps (E-3).
 	steps := []uint64{}
+	effectiveDenoiseSteps := request.Steps
 	if request.Speech == nil && request.Transcribe == nil {
-		sampled, err := SampleFromRaw(task.Positions, request.Steps)
+		entry, eErr := registry.Entry(request.Model)
+		if eErr != nil {
+			return Vote{}, eErr
+		}
+		_, effSteps, effErr := EffectiveDenoiseSteps(entry, request)
+		if effErr != nil || effSteps < 2 {
+			return abstain(ReasonRequestInvalid)
+		}
+		effectiveDenoiseSteps = effSteps
+		sampled, err := SampleFromRaw(task.Positions, effectiveDenoiseSteps)
 		if err != nil {
 			return Vote{}, err
 		}
 		steps = []uint64{sampled[0], sampled[1]}
 	}
+	inputPath, err := store.Put(task.TaskID+".input.bin", input)
+	if err != nil {
+		return Vote{}, err
+	}
 	openingPath, err := store.Put(task.TaskID+".ivo", opening)
 	if err != nil {
 		return Vote{}, err
 	}
+	orderLoras := make([]LoraRef, len(request.Loras))
+	copy(orderLoras, request.Loras)
 	// The receipt's output_hash always goes to the checker: check 7 compares it
 	// with the file hash the opening commits, and a mismatch is a REJECT the
 	// Worker signed, whether or not any Task Builder serves the delivered file.
 	verifyTask := VerifyTask{
 		Request: request, Root: hex.EncodeToString(task.AnchorRoot[:]),
-		Opening: openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
+		InputFile: inputPath, InputSHA: hex.EncodeToString(task.InputHash[:]),
+		OrderLoras: orderLoras,
+		Opening:    openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
 		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
 		Steps:          steps, Positions: []uint64{task.Positions[0], task.Positions[1]},
 		Label: task.TaskID, LoraDir: loraDir, CASDir: casDir,
@@ -290,7 +328,7 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	if request.Speech != nil || request.Transcribe != nil {
 		return SpeechPanelVote(result, task.Positions)
 	}
-	return PanelVote(result, task.Positions, request.Steps)
+	return PanelVote(result, task.Positions, effectiveDenoiseSteps)
 }
 
 // fetchLoras obtains the request's LoRA files into the task's LoRA directory,

@@ -60,14 +60,27 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 		if mErr != nil {
 			return nil, fmt.Errorf("diffusion.mm7_model_service_urls: %w", mErr)
 		}
+		var mtlsCfg *imgvid.MM7MTLSConfig
+		if candidate := (&imgvid.MM7MTLSConfig{
+			CAFile:         d.MM7MTLSCAFile,
+			PubkeyHash:     d.MM7MTLSPubkeyHash,
+			ClientCertFile: d.MM7MTLSClientCertFile,
+			ClientKeyFile:  d.MM7MTLSClientKeyFile,
+			ServerName:     d.MM7MTLSServerName,
+		}); candidate.Enabled() {
+			mtlsCfg = candidate
+		}
 		mm7Loopback = &imgvid.MM7LoopbackClient{
-			BaseURL:         d.ServiceURL,
-			ModelBaseURLs:   modelURLs,
-			Secret:          secret,
-			BearerToken:     bearer,
-			AllowedCIDRs:    d.MM7AllowedCIDRs,
-			LoraCatalog:     loraCatalog,
-			GenerateTimeout: time.Duration(d.GenerateTimeoutMS) * time.Millisecond,
+			BaseURL:             d.ServiceURL,
+			ModelBaseURLs:       modelURLs,
+			Secret:              secret,
+			BearerToken:         bearer,
+			AllowedCIDRs:        d.MM7AllowedCIDRs,
+			MTLS:                mtlsCfg,
+			LoraCatalog:         loraCatalog,
+			GenerateTimeout:     time.Duration(d.GenerateTimeoutMS) * time.Millisecond,
+			MaxOpeningBytes:     d.MM7MaxOpeningBytes,
+			MaxStageBundleBytes: d.MM7MaxStageBundleBytes,
 		}
 		if _, _, _, vErr := mm7Loopback.ValidateConfig(); vErr != nil {
 			return nil, fmt.Errorf("diffusion mm7_loopback: %w", vErr)

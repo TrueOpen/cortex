@@ -239,6 +239,19 @@ type DiffusionConfig struct {
 	// local worker loopback URLs (e.g. ports 8001..8003, 8010, 8020), falling back
 	// to ServiceURL for unmapped models (R3-12 M-1).
 	MM7ModelServiceURLs MM7ModelURLMap `yaml:"mm7_model_service_urls"`
+	// MM7MTLSCAFile, MM7MTLSPubkeyHash, MM7MTLSClientCertFile, MM7MTLSClientKeyFile,
+	// and MM7MTLSServerName configure optional TLS 1.3 mutual authentication to the
+	// local llm-multimodal-worker loopback/bridge endpoint (D-9).
+	MM7MTLSCAFile         string `yaml:"mm7_mtls_ca_file"`
+	MM7MTLSPubkeyHash     string `yaml:"mm7_mtls_pubkey_hash"`
+	MM7MTLSClientCertFile string `yaml:"mm7_mtls_client_cert_file"`
+	MM7MTLSClientKeyFile  string `yaml:"mm7_mtls_client_key_file"`
+	MM7MTLSServerName     string `yaml:"mm7_mtls_server_name"`
+	// MM7MaxOpeningBytes and MM7MaxStageBundleBytes optionally override the stage
+	// opening (default 88 MiB for P1) and stage tar bundle (default 152 MiB for P1)
+	// read bounds (E-2).
+	MM7MaxOpeningBytes     int64 `yaml:"mm7_max_opening_bytes"`
+	MM7MaxStageBundleBytes int64 `yaml:"mm7_max_stage_bundle_bytes"`
 }
 
 // MM7ModelURLMap stores a canonically sorted JSON map[string]string inside a
@@ -338,13 +351,35 @@ func (c DiffusionConfig) Validate() error {
 		return fmt.Errorf("diffusion.registry_sha256 must be 64 hex characters")
 	}
 	for name, pathVal := range map[string]string{
-		"lora_dir":                 c.LoraDir,
-		"mm7_loopback_secret_file": c.MM7LoopbackSecretFile,
-		"mm7_bearer_token_file":    c.MM7BearerTokenFile,
-		"mm7_lora_catalog_path":    c.MM7LoraCatalogPath,
+		"lora_dir":                   c.LoraDir,
+		"mm7_loopback_secret_file":   c.MM7LoopbackSecretFile,
+		"mm7_bearer_token_file":      c.MM7BearerTokenFile,
+		"mm7_lora_catalog_path":      c.MM7LoraCatalogPath,
+		"mm7_mtls_ca_file":           c.MM7MTLSCAFile,
+		"mm7_mtls_client_cert_file":  c.MM7MTLSClientCertFile,
+		"mm7_mtls_client_key_file":   c.MM7MTLSClientKeyFile,
 	} {
 		if pathVal != "" && (strings.TrimSpace(pathVal) != pathVal || !filepath.IsAbs(pathVal)) {
 			return fmt.Errorf("diffusion.%s must be an absolute path, got %q", name, pathVal)
+		}
+	}
+	if c.MM7MaxOpeningBytes < 0 {
+		return fmt.Errorf("diffusion.mm7_max_opening_bytes must be non-negative, got %d", c.MM7MaxOpeningBytes)
+	}
+	if c.MM7MaxStageBundleBytes < 0 {
+		return fmt.Errorf("diffusion.mm7_max_stage_bundle_bytes must be non-negative, got %d", c.MM7MaxStageBundleBytes)
+	}
+	mtlsConfigured := strings.TrimSpace(c.MM7MTLSCAFile) != "" ||
+		strings.TrimSpace(c.MM7MTLSPubkeyHash) != "" ||
+		strings.TrimSpace(c.MM7MTLSClientCertFile) != "" ||
+		strings.TrimSpace(c.MM7MTLSClientKeyFile) != "" ||
+		strings.TrimSpace(c.MM7MTLSServerName) != ""
+	if mtlsConfigured {
+		if !c.MM7Loopback {
+			return fmt.Errorf("diffusion.mm7_mtls_* requires diffusion.mm7_loopback")
+		}
+		if strings.TrimSpace(c.MM7MTLSCAFile) == "" || strings.TrimSpace(c.MM7MTLSClientCertFile) == "" || strings.TrimSpace(c.MM7MTLSClientKeyFile) == "" {
+			return fmt.Errorf("diffusion mTLS requires mm7_mtls_ca_file, mm7_mtls_client_cert_file, and mm7_mtls_client_key_file")
 		}
 	}
 	if c.GenerateTimeoutWorkFactor < 0 || c.GenerateTimeoutWorkFactor > 1000 {

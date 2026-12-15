@@ -98,13 +98,15 @@ type DiffusionWorker struct {
 	// mm7Mu guards mm7Cache (bounded single-copy RAM cache), mm7KnownTasks
 	// (on-disk task record index rebuilt on restart), and mm7Ready (latest
 	// authenticated /internal/ivc/readyz snapshot).
-	mm7Mu          sync.Mutex
-	mm7Cache       map[string]*mm7TaskArtifacts
-	mm7CacheOrder  []string
-	mm7CacheBytes  int64
-	mm7KnownTasks  map[string]string
-	mm7Ready       imgvid.MM7ReadyzStatus
-	mm7ReadyProbed bool
+	mm7Mu             sync.Mutex
+	mm7Cache          map[string]*mm7TaskArtifacts
+	mm7CacheOrder     []string
+	mm7CacheBytes     int64
+	mm7KnownTasks     map[string]string
+	mm7Ready          imgvid.MM7ReadyzStatus
+	mm7ReadyProbed    bool
+	mm7DeleteMu       sync.Mutex
+	mm7PendingDeletes map[string]MM7PendingDeleteEntry
 }
 
 // DiffusionAuditChain is the chain read the opening watcher needs.
@@ -349,9 +351,10 @@ func NewDiffusionWorker(cfg DiffusionWorkerConfig) (*DiffusionWorker, error) {
 		clock:           blockClock{maxAge: diffusionClockMaxAge},
 		loraStageLocks:  map[string]*sync.Mutex{},
 		activeLoRARefs:  map[string]int{},
-		privateCASLoRAs: map[string]privateCASLoRAState{},
-		mm7Cache:        map[string]*mm7TaskArtifacts{},
-		mm7KnownTasks:   map[string]string{},
+		privateCASLoRAs:   map[string]privateCASLoRAState{},
+		mm7Cache:          map[string]*mm7TaskArtifacts{},
+		mm7KnownTasks:     map[string]string{},
+		mm7PendingDeletes: map[string]MM7PendingDeleteEntry{},
 	}
 	if strings.TrimSpace(cfg.LoraDir) != "" {
 		// R3-CX-06: Sweep any leftover .cas-stream-*.tmp files left by an interrupted download.
@@ -1927,6 +1930,16 @@ func (d *DiffusionWorker) ServeData(ctx context.Context, listen string) error {
 
 // Run watches the audits of the recorded tasks until ctx ends.
 func (d *DiffusionWorker) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	if d.isMM7Loopback() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runMM7PendingDeleteLoop(ctx)
+		}()
+	}
+	defer wg.Wait()
+
 	ticker := time.NewTicker(d.cfg.PollEvery)
 	defer ticker.Stop()
 	for {
@@ -1955,6 +1968,9 @@ func (d *DiffusionWorker) Step(ctx context.Context) error {
 		d.observeHeight(height)
 	}
 	d.SweepExpiredPrivateCASLoRAs(currentHeight)
+	if d.isMM7Loopback() {
+		d.RetryPendingMM7Deletes(ctx)
+	}
 	records, err := d.tasks.list()
 	if err != nil {
 		return err

@@ -305,6 +305,7 @@ func TestMM7TwoPhaseStagePrepareFailureRetryAndKeyStoreDelete(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(env)
 
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/"):
@@ -775,6 +776,7 @@ func TestMM7R37RestartTTLBoundaryDroppedGetContainerAlarmR38Retry409AndR311R312(
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
+				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(env)
 
 			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/"):
@@ -939,8 +941,9 @@ func TestMM7R37RestartTTLBoundaryDroppedGetContainerAlarmR38Retry409AndR311R312(
 				"flux-dev-fp8":       imgSrv.URL,
 				"piper-zh-cn-huayan": ttsSrv.URL,
 			},
-			Secret:      secret,
-			LoraCatalog: cat,
+			Secret:                    secret,
+			LoraCatalog:               cat,
+			AllowTestRecomputeBackend: true,
 		}
 		w, wErr := NewDiffusionWorker(DiffusionWorkerConfig{
 			MM7Loopback:        cl,
@@ -1366,16 +1369,9 @@ func locateMM7Worker(t *testing.T) (workerPy, workerSrc string) {
 
 	workerSrcCandidates := []string{
 		os.Getenv("MM7_WORKER_SRC"),
-		"/root/work/mm7_r3_rework_worker/src",
-		"/root/work/mm7_r3_rework_worker/v1-R3-worker/src",
-		"/root/work/mm7_r3_rework_cortex/ro-worker-src",
-		"/root/work/mm7_r3_worker/worker/src",
-		"/root/work/mm7_r3_worker/src",
 	}
 	workerPyCandidates := []string{
 		os.Getenv("MM7_WORKER_PYTHON"),
-		"/root/work/mm7_r3_rework_worker/venv/bin/python",
-		"/root/work/mm7_r3_worker/venv/bin/python",
 		"python3",
 	}
 	for _, s := range workerSrcCandidates {
@@ -1421,15 +1417,9 @@ func locateMM7WorkerAndIVC(t *testing.T) (workerPy, workerSrc, ivcPy, ivcRoot st
 
 	ivcRootCandidates := []string{
 		os.Getenv("MM7_IVC_ROOT"),
-		"/root/work/mm7_r3_rework_ivc/ivc",
-		"/root/work/mm7_r3_rework_ivc",
-		"/root/work/mm7_r3_rework_ivc/v1-R3-ivc",
-		"/root/work/mm7_r3_ivc",
 	}
 	ivcPyCandidates := []string{
 		os.Getenv("MM7_IVC_PYTHON"),
-		"/root/work/mm7_r3_rework_ivc/.venv/bin/python",
-		"/root/work/mm7_r3_ivc/.venv/bin/python",
 		workerPy,
 		"python3",
 	}
