@@ -55,7 +55,8 @@ func TestI4BroadcasterSignsAV1RevealWithTheSmallReserve(t *testing.T) {
 	if last.GasLimit < 123_108 {
 		t.Fatalf("gas %d below the largest V1 reveal measured 123108", last.GasLimit)
 	}
-	if want := (last.GasLimit*5 + 999) / 1000; last.Fee.Amount != want {
-		t.Fatalf("fee %d, want gas × 0.005 = %d", last.Fee.Amount, want)
+	// I6: a V1 reveal is a protocol transaction and carries no fee at 0.005.
+	if last.Fee.Amount != 0 {
+		t.Fatalf("fee %d, want none", last.Fee.Amount)
 	}
 }

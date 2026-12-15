@@ -25,11 +25,13 @@ func feeRequest(t *testing.T, kind Kind, capAmount uint64) Request {
 
 // D9 round-01 #6: the gas of a verify result is raised to its simulation (here 499,298); with
 // tx.gas_price set the fee follows it, so the node's minimum-gas-prices (mainnet 0.005uusdc) is met.
+// I6: a verify result is a V1 protocol transaction and carries no fee; an ordinary kind (model
+// support) shows the rule.
 func TestFeeFollowsTheSimulatedGas(t *testing.T) {
 	signer := &recordingSigner{address: "cortex1operator", signedTx: []byte("signed-tx")}
 	rpc := &simulatingRPC{scriptedRPC: &scriptedRPC{account: Account{Address: "cortex1operator", Sequence: 7},
 		results: []BroadcastResult{{Code: CodeOK, TxHash: "0xaccepted"}}}, used: 169_460}
-	if _, err := feeBroadcaster(rpc, signer, "0.005").Submit(context.Background(), feeRequest(t, MsgSubmitVerifyResult, 20000)); err != nil {
+	if _, err := feeBroadcaster(rpc, signer, "0.005").Submit(context.Background(), feeRequest(t, MsgDeclareModelSupport, 20000)); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
 	last := signer.requests[len(signer.requests)-1]
@@ -78,13 +80,14 @@ func TestInsufficientFeeIsSignedAgainWithTheRequiredFee(t *testing.T) {
 	}
 }
 
-// A required fee above the cap is not chased: the refusal stands.
+// A required fee above the cap is not chased: the refusal stands (an ordinary kind; a protocol
+// kind's first, zero-fee refusal is the I6 fallback).
 func TestInsufficientFeeAboveTheCapIsRejected(t *testing.T) {
 	signer := &recordingSigner{address: "cortex1operator", signedTx: []byte("signed-tx")}
 	rpc := &scriptedRPC{account: Account{Address: "cortex1operator", Sequence: 7}, results: []BroadcastResult{
 		{Code: CodeInsufficientFee, Log: "insufficient fees; got: 250uusdc required: 9000uusdc: insufficient fee"},
 	}}
-	obs, err := feeBroadcaster(rpc, signer, "0.001").Submit(context.Background(), feeRequest(t, MsgSubmitVerifyResult, 5000))
+	obs, err := feeBroadcaster(rpc, signer, "0.001").Submit(context.Background(), feeRequest(t, MsgDeclareModelSupport, 5000))
 	if err != nil || !obs.Rejected || len(rpc.broadcasts) != 1 {
 		t.Fatalf("Submit = %+v, %v (broadcasts %d); want one rejected broadcast", obs, err, len(rpc.broadcasts))
 	}

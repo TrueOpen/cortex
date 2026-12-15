@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -316,6 +317,10 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	gasLimit, gasSized := b.cfg.GasLimit, false
 	// feeFloor is the fee a node refused a lower one with (CodeInsufficientFee); 0 before.
 	var feeFloor uint64
+	// zeroFee: a V1 protocol transaction is first signed with no fee while the chain charges one
+	// (ProtocolFeeExempt); a node that refuses it for its fee turns this off for the remaining
+	// attempts, which pay gas × price as before.
+	zeroFee := ProtocolFeeExempt(req.Kind)
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Observation{}, err
@@ -345,7 +350,11 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			}
 		}
 		price := b.gasPrice(ctx, fee.Denom)
-		paid, err := b.feeFor(fee, gasLimit, feeFloor, price)
+		exemptAt := func(gas uint64) bool {
+			return zeroFee && price != nil && price.Sign() > 0 && gas <= ProtocolFeeExemptMaxGas
+		}
+		exempt := exemptAt(gasLimit)
+		paid, err := b.feeOrExempt(exempt, fee, gasLimit, feeFloor, price)
 		if err != nil {
 			return Observation{}, err
 		}
@@ -371,7 +380,8 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			if sized := b.sizeGas(ctx, req, signed, gasLimit); sized != gasLimit {
 				gasLimit, signReq.GasLimit = sized, sized
 				// The fee follows the gas (gas × price), within the fee cap.
-				if paid, err = b.feeFor(fee, gasLimit, feeFloor, price); err != nil {
+				exempt = exemptAt(gasLimit)
+				if paid, err = b.feeOrExempt(exempt, fee, gasLimit, feeFloor, price); err != nil {
 					return Observation{}, err
 				}
 				signReq.Fee = paid
@@ -416,6 +426,17 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		case retryableBroadcastCode(result.Code):
 			lastRejected = obs
 			sequence = 0
+			continue
+		case result.Code == CodeInsufficientFee && exempt:
+			// The chain did not exempt this zero-fee protocol transaction (this signer does not
+			// hold the role, it is past its per-block allowance, the gas is over the exempt cap,
+			// or the chain has no exemption). CheckTx refused it, so the sequence is unused: the
+			// next attempt pays gas × price, or what the node asked for, within the cap.
+			slog.Warn("zero-fee protocol transaction refused for its fee; signing it again with the fee",
+				"kind", string(req.Kind), "task_id", req.TaskID, "signer", address, "sequence", sequence, "log", result.Log)
+			zeroFee = false
+			b.raiseFee(fee, signReq.Fee, result.Log, &feeFloor)
+			lastRejected = obs
 			continue
 		case result.Code == CodeInsufficientFee && b.raiseFee(fee, signReq.Fee, result.Log, &feeFloor):
 			// The node's minimum-gas-prices is above tx.gas_price: signed again with the fee it
@@ -472,6 +493,15 @@ func (b *Broadcaster) gasPrice(ctx context.Context, denom string) *big.Rat {
 		}
 	}
 	return price
+}
+
+// feeOrExempt is no fee for a V1 protocol transaction the chain may exempt (exempt), otherwise
+// feeFor.
+func (b *Broadcaster) feeOrExempt(exempt bool, capFee Coin, gasLimit, floor uint64, price *big.Rat) (Coin, error) {
+	if exempt {
+		return Coin{Denom: capFee.Denom}, nil
+	}
+	return b.feeFor(capFee, gasLimit, floor, price)
 }
 
 // feeFor is the fee a transaction with gasLimit pays: gasLimit × price rounded up, 0 without a

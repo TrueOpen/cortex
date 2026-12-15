@@ -58,14 +58,23 @@ func TestI3ChainPriceZeroPaysNothing(t *testing.T) {
 
 // The fee is gas × the chain's price rounded up, read from the node; the cap only bounds it.
 func TestI3FeeIsGasTimesTheChainPrice(t *testing.T) {
+	// I6: a verify result now carries no fee (a V1 protocol transaction); model support pays.
 	signer, _, obs := pricedSubmit(t, MsgSubmitVerifyResult, 169_460, "0.0025", "", 1_000_000)
 	last := signer.requests[len(signer.requests)-1]
+	if last.Fee.Amount != 0 || obs.Fee.Amount != 0 {
+		t.Fatalf("verify result fee %d (observed %d), want none", last.Fee.Amount, obs.Fee.Amount)
+	}
+	if last.GasLimit != (169_460+200_000)*13/10+20_000 {
+		t.Fatalf("gas %d is not the simulated gas with margin and reserve", last.GasLimit)
+	}
+	signer, _, obs = pricedSubmit(t, MsgDeclareModelSupport, 169_460, "0.0025", "", 1_000_000)
+	last = signer.requests[len(signer.requests)-1]
 	want := (last.GasLimit*25 + 9999) / 10000
 	if last.Fee.Amount != want || obs.Fee.Amount != want {
 		t.Fatalf("fee %d (observed %d) for %d gas, want gas × 0.0025 = %d", last.Fee.Amount, obs.Fee.Amount, last.GasLimit, want)
 	}
-	if last.GasLimit != (169_460+200_000)*13/10+20_000 {
-		t.Fatalf("gas %d is not the simulated gas with margin and reserve", last.GasLimit)
+	if last.GasLimit != 169_460*13/10+20_000 {
+		t.Fatalf("gas %d is not the simulated gas with margin", last.GasLimit)
 	}
 }
 

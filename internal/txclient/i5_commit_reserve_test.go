@@ -52,8 +52,9 @@ func TestI5BroadcasterSignsAV1CommitWithTheSmallReserve(t *testing.T) {
 		if last.GasLimit != tc.want {
 			t.Fatalf("v1=%v commit gas = %d, want %d", tc.v1, last.GasLimit, tc.want)
 		}
-		if want := (last.GasLimit*5 + 999) / 1000; last.Fee.Amount != want {
-			t.Fatalf("fee %d, want gas x 0.005 = %d", last.Fee.Amount, want)
+		// I6: a commit is a protocol transaction and carries no fee at 0.005.
+		if last.Fee.Amount != 0 {
+			t.Fatalf("fee %d, want none", last.Fee.Amount)
 		}
 	}
 }
