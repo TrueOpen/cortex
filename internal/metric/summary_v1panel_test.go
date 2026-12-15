@@ -170,10 +170,14 @@ func TestV1LogprobAnomalyBudgetTable(t *testing.T) {
 			t.Fatalf("t(%d) = %d, the binomial search gives %d", n, got, want)
 		}
 	}
-	for _, n := range []uint64{256, 4096, 1 << 32, 1<<64 - 1} {
+	// floor(n * 2000 / 10000) = floor(n / 5), computed without overflow.
+	for _, n := range []uint64{256, 4096, 1 << 32} {
 		if got := v1LogprobAnomalyBudgetN(n); got != n*2000/10000 {
 			t.Fatalf("t(%d) = %d", n, got)
 		}
+	}
+	if got := v1LogprobAnomalyBudgetN(1<<64 - 1); got != (1<<64-1)/5 {
+		t.Fatalf("t(max) = %d", got)
 	}
 }
 
