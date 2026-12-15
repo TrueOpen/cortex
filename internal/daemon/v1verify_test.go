@@ -171,7 +171,7 @@ func TestV1TransactionsCarryTheFeeCap(t *testing.T) {
 	}
 	tx := V1VerifyTx{Runtime: rt, Reference: ref, ReferenceAddress: op}
 	out, err := tx.SubmitReferenceVerdict(context.Background(), &taskv1.MsgSubmitReferenceVerdict{TaskId: make([]byte, 32),
-		BillingCheckVerdict: taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED, MetricSummary: &taskv1.MetricSummaryV1{}}, 99)
+		BillingCheckVerdict: taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED, MetricSummary: &taskv1.MetricSummaryV1{}}, 99, nil)
 	if err != nil || !out.Accepted || len(ref.reqs) != 1 {
 		t.Fatalf("reference verdict: %v %+v", err, out)
 	}

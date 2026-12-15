@@ -171,12 +171,15 @@ func (fakeIdentity) SignDigest(_ context.Context, d codec.Hash) ([]byte, error) 
 // fakeTx records submissions and applies them to the fake chain like the
 // keeper would (replay of the same commit taken, a different one refused).
 type fakeTx struct {
-	mu        sync.Mutex
-	kv        *memKV
-	commits   []nodewire.VerifyCommitV1
-	results   []nodewire.ResultReceiptV3
-	reports   []uint32
-	refs      []*taskv1.MsgSubmitReferenceVerdict
+	mu      sync.Mutex
+	kv      *memKV
+	commits []nodewire.VerifyCommitV1
+	results []nodewire.ResultReceiptV3
+	reports []uint32
+	refs    []*taskv1.MsgSubmitReferenceVerdict
+	// beforeRef runs when a reference verdict reaches the transaction layer
+	// (I5: the chain moves while it waits for the signer's lock).
+	beforeRef func()
 	onChain   []byte
 	failNext  error
 	onCommit  func()
@@ -229,7 +232,15 @@ func (t *fakeTx) SubmitReport(_ context.Context, _ [32]byte, reason uint32, _ ui
 	t.reports = append(t.reports, reason)
 	return TxOutcome{Accepted: true}, nil
 }
-func (t *fakeTx) SubmitReferenceVerdict(_ context.Context, m *taskv1.MsgSubmitReferenceVerdict, _ uint64) (TxOutcome, error) {
+func (t *fakeTx) SubmitReferenceVerdict(ctx context.Context, m *taskv1.MsgSubmitReferenceVerdict, _ uint64, open ReferenceStillOpen) (TxOutcome, error) {
+	if t.beforeRef != nil {
+		t.beforeRef()
+	}
+	if open != nil {
+		if ok, err := open(ctx); err != nil || !ok {
+			return TxOutcome{Skipped: true}, err
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.refs = append(t.refs, m)

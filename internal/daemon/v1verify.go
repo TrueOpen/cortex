@@ -598,7 +598,7 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 }
 
 // SubmitReferenceVerdict implements v1verify.Tx.
-func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64) (v1verify.TxOutcome, error) {
+func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64, open v1verify.ReferenceStillOpen) (v1verify.TxOutcome, error) {
 	if t.Reference == nil || t.ReferenceAddress == "" {
 		return v1verify.TxOutcome{}, fmt.Errorf("this node has no reference operator key: it cannot submit a reference verdict")
 	}
@@ -609,6 +609,15 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 		return v1verify.TxOutcome{}, err
 	}
 	unlock := lockSerial(t.referenceSerial())
+	if open != nil {
+		// I5 item 2: the last check, under the signer's lock, right before
+		// signing (the verdict may have waited for this node's other
+		// transactions).
+		if ok, err := open(ctx); err != nil || !ok {
+			unlock()
+			return v1verify.TxOutcome{Skipped: true}, err
+		}
+	}
 	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
 		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
 	unlock()

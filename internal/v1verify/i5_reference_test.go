@@ -97,7 +97,7 @@ func TestI5ReferenceLaterTurnCoversAnAbsentFirst(t *testing.T) {
 	f := newFixture(t)
 	f.engine = f.newEngine(Config{Reference: true})
 	refs := i5RefsWhereMeIsSecond(t, f)
-	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 15, 10)
+	at := ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 40, 10)
 	if at != 113 {
 		t.Fatalf("second turn at %d", at)
 	}
@@ -153,7 +153,7 @@ func i5RefsWhereMeIsSecond(t *testing.T, f *fixture) []string {
 	t.Helper()
 	for b := byte(0x70); b < 0xF0; b++ {
 		refs := []string{f.me, addr(t, b)}
-		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 15, 10) > 110 {
+		if ReferenceSubmitHeight(refs, f.taskID, f.me, 110, 0, 250, 3, 40, 10) > 110 {
 			return refs
 		}
 	}
@@ -180,5 +180,32 @@ func TestI5ReferenceTurnsCountFromTheRequest(t *testing.T) {
 		if at := ReferenceSubmitHeight(refs, id, me, 230, 200, 650, 3, 8, 3); at != 230 && at != 233 && at != 236 {
 			t.Fatalf("late ready: %d", at)
 		}
+	}
+}
+
+// The verdict waits for the signer's lock behind this node's other
+// transactions; the task concluded meanwhile, so the last check (under the
+// lock, right before signing) sends nothing and closes the record.
+func TestI5ReferenceLastCheckUnderTheSignerLock(t *testing.T) {
+	f := newFixture(t)
+	f.engine = f.newEngine(Config{Reference: true})
+	f.chain.set(func(c *fakeChain) {
+		c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_REFERENCE
+		c.view.Panel.ReferenceArbDeadlineHeight = 250
+		c.view.ReferenceVerifiers = []string{f.me}
+	})
+	f.tx.beforeRef = func() {
+		f.chain.set(func(c *fakeChain) {
+			c.height = 131
+			c.view.Conclusion = taskv1.AuditConclusionV1_AUDIT_CONCLUSION_V1_PASS
+			c.view.Panel.Stage = taskv1.V1PanelStageV1_V1_PANEL_STAGE_V1_CLOSED
+		})
+	}
+	if err := f.engine.Track(context.Background(), f.taskHex, RoleReference, 110, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.step()
+	if r := f.record(); r.Stage != StageClosed || len(f.tx.refs) != 0 {
+		t.Fatalf("a verdict signed on a concluded task: stage %s refs %d", r.Stage, len(f.tx.refs))
 	}
 }

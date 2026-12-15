@@ -110,7 +110,15 @@ type Identity interface {
 type TxOutcome struct {
 	Accepted bool
 	Reason   string
+	// Skipped: nothing was sent, the caller's last check before signing
+	// (ReferenceStillOpen) said the transaction is no longer wanted.
+	Skipped bool
 }
+
+// ReferenceStillOpen is the last check of a reference verdict, made by the
+// transaction layer once it holds the signer's lock, right before signing:
+// false when the task is no longer with the reference group (I5 item 2).
+type ReferenceStillOpen func(ctx context.Context) (bool, error)
 
 // Tx submits this node's own transactions: commit, reveal and report under
 // its current service address, the reference verdict under the reference
@@ -119,7 +127,7 @@ type Tx interface {
 	SubmitCommit(ctx context.Context, commit nodewire.VerifyCommitV1, deadline uint64) (TxOutcome, error)
 	SubmitResult(ctx context.Context, receipt nodewire.ResultReceiptV3, deadline uint64) (TxOutcome, error)
 	SubmitReport(ctx context.Context, taskID [32]byte, reason uint32, deadline uint64) (TxOutcome, error)
-	SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64) (TxOutcome, error)
+	SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64, open ReferenceStillOpen) (TxOutcome, error)
 }
 
 // Report reasons (task.v1.DataUnavailableReasonV1).
@@ -184,11 +192,8 @@ type Engine struct {
 	inflight  map[string]bool
 	// taskLocks serialise the steps of one task.
 	taskLocks sync.Map
-	// refMu: this node's reference verdicts go out one at a time, each on a
-	// view read after the previous one was taken (I5 item 2).
-	refMu   sync.Mutex
-	stats   Stats
-	statsMu sync.Mutex
+	stats     Stats
+	statsMu   sync.Mutex
 	// stopped: the path was stopped (role lock switched away from VERIFIER);
 	// chain events are no longer taken.
 	stopped atomic.Bool
@@ -1274,20 +1279,6 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 	if height < e.referenceSubmitHeight(view, id, rec.ReferenceReadyHeight, deadline) {
 		return nil
 	}
-	// The verdicts of this node wait for one another (each Submit waits for
-	// inclusion), so the task is read once more when this one's turn to send
-	// has come: a verdict queued behind others must not go out on a task
-	// another reference Verifier concluded meanwhile.
-	e.refMu.Lock()
-	defer e.refMu.Unlock()
-	fresh, now, done, err := e.freshReferenceView(ctx, rec, id, height)
-	if err != nil || done {
-		return err
-	}
-	view, height = fresh, now
-	if deadline = view.GetPanel().GetReferenceArbDeadlineHeight(); deadline == 0 || height > deadline {
-		return nil
-	}
 	s := rec.Sample
 	// A reference verdict decides: it never gives a clue (the chain refuses
 	// verdict 3 from the reference group). A clue this node would give as a
@@ -1300,9 +1291,22 @@ func (e *Engine) stepReference(ctx context.Context, rec *Record, id [32]byte, vi
 		MetricSummary: MetricSummaryProto(s.MetricSummary), StepPrimaryMetricsFp_1E6: slices.Clone(s.PrimaryMetrics),
 		IsolatedPositionBreach: s.IsolatedPositionBreach, BillingCheckVerdict: taskv1.BillingCheckVerdictV1(verdict),
 		VerifiedBillingUnits: s.VerifiedBillingUnits, DigestMismatchFinding: digestFinding(s.DigestClue)}
-	out, err := e.tx.SubmitReferenceVerdict(ctx, msg, deadline)
+	// This node's transactions wait for one another (the transaction layer
+	// holds one lock per signing account and each Submit waits for
+	// inclusion), so the verdict can leave many blocks after this step's
+	// view: the task is read again once the lock is held, right before
+	// signing, and a verdict on a task another reference Verifier concluded
+	// meanwhile is not sent.
+	open := func(ctx context.Context) (bool, error) {
+		_, _, done, err := e.freshReferenceView(ctx, rec, id, height)
+		return !done && err == nil, err
+	}
+	out, err := e.tx.SubmitReferenceVerdict(ctx, msg, deadline, open)
 	if err != nil {
 		return fmt.Errorf("reference verdict: %w", err)
+	}
+	if out.Skipped {
+		return nil // freshReferenceView closed or saved the record
 	}
 	if !out.Accepted {
 		// Another reference Verifier may have concluded first; the next view
@@ -1354,7 +1358,7 @@ func (e *Engine) freshReferenceView(ctx context.Context, rec *Record, id [32]byt
 // the Verifier ahead to download and recompute.
 const (
 	DefaultReferenceStaggerBlocks = 3
-	DefaultReferenceTurnBlocks    = 15
+	DefaultReferenceTurnBlocks    = 40
 )
 
 func (e *Engine) referenceSubmitHeight(view *taskv1.V1AuditMaterialViewV1, id [32]byte, ready, deadline uint64) uint64 {
