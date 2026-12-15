@@ -22,6 +22,17 @@ config file, which is where a Kokoro model keeps its vocabulary). Its schema_has
 and one AUDIO/WAV output component. --selftest-speech builds a profile from a synthetic speech entry and checks
 those rules; wire publishes no speech profile vector, so framing stays pinned by --selftest alone.
 
+A ComfyUI entry (imgvid-check `ivcw`, e.g. Wan 2.2 I2V A14B: members `weights` {role: {file, bytes, sha256}} and
+`source` {repo, revision} instead of `files`, `repo`, `revision`) has no diffusers snapshot and no model_index.json.
+Its file list is the registered weight files (all WEIGHT_SHARD, paths relative to ComfyUI's models directory), its
+model_config_hash covers the entry's checker canonical JSON (the graph template, sampler and sparse-attention
+settings live there), and its tokenizer_hash is the bundle hash of an empty TOKENIZER list: the text encoder's
+tokenizer is ComfyUI code, pinned by env_class.comfyui_commit. --snapshot is optional for it and names ComfyUI's
+models directory (for --verify-files and parameter counts). --selftest-comfy checks these rules.
+
+Every entry is refused when it holds a floating-point number or a kind other than image, video or speech: cortex,
+nexus and the SDK refuse both, so the model id this tool writes would name an entry no other reader can use.
+
 Placeholders that must be finalized before a real registration (each prints a warning): schema_hash (the merged
 component schema hash has no published producer yet, as for text), manifest_uri on the first pass, and the
 economic values (prices, stake, resource tier, timeouts, registration fee) when left at their defaults.
@@ -85,6 +96,23 @@ def diffusion_role(path: str) -> str:
     return "OTHER_REQUIRED"   # scheduler config, shard index files, a text encoder's generation_config
 
 
+def float_paths(x: Any, where: str):
+    """Where an entry holds a floating-point number (the checker canonical JSON of cortex, nexus and the SDK has none)."""
+    if isinstance(x, float):
+        yield where
+    elif isinstance(x, dict):
+        for k, v in x.items():
+            yield from float_paths(v, f"{where}.{k}")
+    elif isinstance(x, list):
+        for i, v in enumerate(x):
+            yield from float_paths(v, f"{where}[{i}]")
+
+
+def is_comfy(sec: dict[str, Any]) -> bool:
+    """A ComfyUI entry (imgvid-check ivcw) names its weight files under `weights` and its source under `source`."""
+    return "weights" in sec and "files" not in sec
+
+
 def load_entry(registry_path: Path, entry: str) -> tuple[bytes, dict[str, Any], dict[str, Any], str]:
     raw = registry_path.read_bytes()
     reg = json.loads(raw)
@@ -94,6 +122,11 @@ def load_entry(registry_path: Path, entry: str) -> tuple[bytes, dict[str, Any], 
     if hashlib.sha256(checker_canonical(reg["env_class"])).hexdigest() != env_id:
         raise SystemExit("env_class_id is not the hash of env_class")
     sec = reg["models"][entry]
+    floats = list(float_paths(sec, entry))
+    if floats:
+        raise SystemExit(f"{floats[0]} is a floating-point number: cortex, nexus and the SDK refuse it in a registry entry")
+    if sec.get("kind") not in (None, "image", "video", "speech"):
+        raise SystemExit(f"entry kind {sec.get('kind')!r} is not image, video or speech")
     model_id = hashlib.sha256(checker_canonical([env_id, sec])).hexdigest()
     if reg["model_ids"].get(entry) != model_id:
         raise SystemExit("the registry's model_ids table does not match the recomputed model id")
@@ -184,34 +217,57 @@ def registration(manifest: dict, chain_id: str, proposer: str, manifest_uri: str
 def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
     warnings: list[str] = []
     raw, reg, sec, entry_model_id = load_entry(Path(args.registry), args.entry)
-    snap = Path(args.snapshot)
     speech = sec.get("kind") == "speech"
-    config_file = getattr(args, "config_file", "") or ("config.json" if speech else "model_index.json")
-    tokenizer_files = {t for t in (getattr(args, "tokenizer_file", None) or ([config_file] if speech else []))}
-    if not speech and (config_file != "model_index.json" or tokenizer_files):
-        raise SystemExit("--config-file and --tokenizer-file apply to a speech entry only")
-    for name in {config_file} | tokenizer_files:
-        if name not in sec["files"]:
-            raise SystemExit(f"{name}: not a file of the entry")
-    files = []
-    for rel, (size, sha) in sorted(sec["files"].items(), key=lambda kv: kv[0].encode()):
-        role = speech_role(rel, config_file, tokenizer_files) if speech else diffusion_role(rel)
-        files.append({"digest": "sha256:" + sha, "path": rel, "role": role, "size_bytes": size})
-    index_bytes = (snap / config_file).read_bytes()
-    if hashlib.sha256(index_bytes).hexdigest() != sec["files"][config_file][1]:
-        raise SystemExit(f"the snapshot's {config_file} is not the registered one")
-    if args.verify_files:
-        for f in files:
-            if bmp.sha256_file(snap / f["path"]) != f["digest"]:
-                raise SystemExit(f"{f['path']}: not the registered file")
+    comfy = is_comfy(sec)
+    snap = Path(args.snapshot) if args.snapshot else None
+    if comfy:
+        if speech or getattr(args, "config_file", "") or getattr(args, "tokenizer_file", None):
+            raise SystemExit("a ComfyUI entry is an image or video entry and takes no --config-file or --tokenizer-file")
+        files = [{"digest": "sha256:" + w["sha256"], "path": w["file"], "role": "WEIGHT_SHARD", "size_bytes": w["bytes"]}
+                 for w in sorted(sec["weights"].values(), key=lambda w: w["file"].encode())]
+        if len({f["path"] for f in files}) != len(files):
+            raise SystemExit("two weight roles of the entry name the same file")
+        if args.verify_files:
+            if snap is None:
+                raise SystemExit("--verify-files needs --snapshot (ComfyUI's models directory) for a ComfyUI entry")
+            for f in files:
+                if bmp.sha256_file(snap / f["path"]) != f["digest"]:
+                    raise SystemExit(f"{f['path']}: not the registered file")
+        repo, revision = sec["source"]["repo"], sec["source"]["revision"]
+        # the tokenizer is ComfyUI code (pinned by env_class.comfyui_commit): an empty TOKENIZER bundle
+        tokenizer_hash = bmp.h_v1("TRUEOPEN_MODEL_TOKENIZER_BUNDLE_V1", bmp.canonical_json_bytes([]))
+        # no model_index.json: the configuration is the entry itself (template, sampler, sparse attention, specs)
+        model_config_hash = bmp.h_v1("TRUEOPEN_MODEL_CONFIG_V1", checker_canonical(sec))
+    else:
+        if snap is None:
+            raise SystemExit("--snapshot is required for a diffusers or speech entry")
+        config_file = getattr(args, "config_file", "") or ("config.json" if speech else "model_index.json")
+        tokenizer_files = {t for t in (getattr(args, "tokenizer_file", None) or ([config_file] if speech else []))}
+        if not speech and (config_file != "model_index.json" or tokenizer_files):
+            raise SystemExit("--config-file and --tokenizer-file apply to a speech entry only")
+        for name in {config_file} | tokenizer_files:
+            if name not in sec["files"]:
+                raise SystemExit(f"{name}: not a file of the entry")
+        files = []
+        for rel, (size, sha) in sorted(sec["files"].items(), key=lambda kv: kv[0].encode()):
+            role = speech_role(rel, config_file, tokenizer_files) if speech else diffusion_role(rel)
+            files.append({"digest": "sha256:" + sha, "path": rel, "role": role, "size_bytes": size})
+        index_bytes = (snap / config_file).read_bytes()
+        if hashlib.sha256(index_bytes).hexdigest() != sec["files"][config_file][1]:
+            raise SystemExit(f"the snapshot's {config_file} is not the registered one")
+        if args.verify_files:
+            for f in files:
+                if bmp.sha256_file(snap / f["path"]) != f["digest"]:
+                    raise SystemExit(f"{f['path']}: not the registered file")
+        repo, revision = sec["repo"], sec["revision"]
+        tok = sorted(({k: f[k] for k in ("digest", "path", "role", "size_bytes")} for f in files if f["role"] == "TOKENIZER"),
+                     key=lambda f: f["path"].encode())
+        if not tok:
+            raise SystemExit("no TOKENIZER files in the entry")
+        tokenizer_hash = bmp.h_v1("TRUEOPEN_MODEL_TOKENIZER_BUNDLE_V1", bmp.canonical_json_bytes(tok))
+        model_config_hash = bmp.h_v1("TRUEOPEN_MODEL_CONFIG_V1", index_bytes)
     file_manifest_hash = bmp.h_v1("TRUEOPEN_MODEL_FILE_MANIFEST_V1", bmp.canonical_json_bytes(files))
     weight_digest, _ = bmp.weight_bundle_hash(files)
-    tok = sorted(({k: f[k] for k in ("digest", "path", "role", "size_bytes")} for f in files if f["role"] == "TOKENIZER"),
-                 key=lambda f: f["path"].encode())
-    if not tok:
-        raise SystemExit("no TOKENIZER files in the entry")
-    tokenizer_hash = bmp.h_v1("TRUEOPEN_MODEL_TOKENIZER_BUNDLE_V1", bmp.canonical_json_bytes(tok))
-    model_config_hash = bmp.h_v1("TRUEOPEN_MODEL_CONFIG_V1", index_bytes)
 
     open_specs = [s for s in sec["specs"] if s.get("work_units") is not None]
     if not open_specs:
@@ -235,7 +291,7 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
     registration_hash = "0x" + entry_model_id
     vp, thresholds, batch = verification_blocks(registration_hash, args.max_opening_bytes)
 
-    model_id = bmp.compute_model_id(args.chain_id, "HUGGINGFACE", sec["repo"], args.proposer_address) \
+    model_id = bmp.compute_model_id(args.chain_id, "HUGGINGFACE", repo, args.proposer_address) \
         if hasattr(bmp, "compute_model_id") else None
     if isinstance(model_id, tuple):
         model_id = model_id[0]
@@ -250,13 +306,16 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         warnings.append("manifest_uri is empty: host manifest.canonical.json, then run again with its URI")
 
     params = 0
-    try:
-        params = sum(bmp.tensor_count_from_safetensors(snap / f["path"]) for f in files
-                     if f["role"] == "WEIGHT_SHARD" and f["path"].endswith(".safetensors"))
-    except Exception as e:  # parameter counts are display only
-        warnings.append(f"parameter count not computed: {e}")
-    dtype = sec.get("dtype", "bf16")
-    bits = 32 if speech and dtype.lower() in ("fp32", "float32") else 16
+    if snap is None:
+        warnings.append("parameter count not computed: no --snapshot (ComfyUI models directory)")
+    else:
+        try:
+            params = sum(bmp.tensor_count_from_safetensors(snap / f["path"]) for f in files
+                         if f["role"] == "WEIGHT_SHARD" and f["path"].endswith(".safetensors"))
+        except Exception as e:  # parameter counts are display only
+            warnings.append(f"parameter count not computed: {e}")
+    dtype = sec.get("dtype", "fp8_scaled" if comfy else "bf16")
+    bits = 32 if speech and dtype.lower() in ("fp32", "float32") else 8 if "fp8" in dtype.lower() else 16
     manifest = {
         "artifacts": {"file_manifest_hash": file_manifest_hash, "files": files, "model_config_hash": model_config_hash,
                       "model_weight_digest": weight_digest, "tokenizer_hash": tokenizer_hash},
@@ -277,10 +336,10 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         "profile_spec": {"challenge_open_window_blocks": args.challenge_open_window_blocks, "generation_type": "SAMPLED",
                          "min_stake": {"amount": args.min_stake_amount, "denom": args.denom}, "require_encrypted": False,
                          "resource_tier": args.resource_tier, "schema_hash": schema_hash, "task_types": task_types},
-        "runtime_requirements": {"recommended_engine": "ivc", "recommended_engine_version": args.engine_version,
+        "runtime_requirements": {"recommended_engine": "ivcw" if comfy else "ivc", "recommended_engine_version": args.engine_version,
                                  "required_capabilities": REQUIRED_CAPABILITIES, "required_top_k": 0, "runtime_class": RUNTIME_CLASS},
-        "source": {"provider": "HUGGINGFACE", "repo_id": sec["repo"], "repo_type": "model", "resolver_version": "HF_RESOLVER_V1",
-                   "revision": sec["revision"], "source_uri": f"hf://{sec['repo']}@{sec['revision']}"},
+        "source": {"provider": "HUGGINGFACE", "repo_id": repo, "repo_type": "model", "resolver_version": "HF_RESOLVER_V1",
+                   "revision": revision, "source_uri": f"hf://{repo}@{revision}"},
         "timeout_bootstrap_profile": {"bootstrap_valid_until_epoch": args.bootstrap_valid_until_epoch,
                                       "commit_timeout_bootstrap_blocks": args.commit_timeout_bootstrap_blocks,
                                       "infer_timeout_bootstrap_blocks": args.infer_timeout_bootstrap_blocks,
@@ -375,13 +434,92 @@ def selftest_speech() -> int:
     return 0 if ok else 1
 
 
+def selftest_comfy() -> int:
+    """Build a profile from a synthetic ComfyUI video entry (ivcw form) and check the rules of that branch."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        models = Path(tmp) / "models"
+        contents = {"diffusion_models/high.safetensors": b"high", "diffusion_models/low.safetensors": b"low",
+                    "text_encoders/umt5.safetensors": b"te", "vae/vae.safetensors": b"vae"}
+        for rel, data in contents.items():
+            (models / rel).parent.mkdir(parents=True, exist_ok=True)
+            (models / rel).write_bytes(data)
+        roles = {"unet_high": "diffusion_models/high.safetensors", "unet_low": "diffusion_models/low.safetensors",
+                 "text_encoder": "text_encoders/umt5.safetensors", "vae": "vae/vae.safetensors"}
+        env = {"gpu": {"name": "test"}, "comfyui_commit": "0" * 40}
+        env_id = hashlib.sha256(checker_canonical(env)).hexdigest()
+        sec = {"kind": "video", "calls_per_step": 1, "pipeline": "wan22-i2v-a14b-comfyui-v1",
+               "source": {"repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "revision": "1" * 40},
+               "weights": {r: {"file": f, "bytes": len(contents[f]), "sha256": hashlib.sha256(contents[f]).hexdigest()}
+                           for r, f in roles.items()},
+               "file_check": {"min_psnr_db": 25, "bytes_reproducible": False},
+               "order_input": {"form": "imgvid-ref-v1", "guidance_milli_min": 1000, "guidance_milli_max": 1000, "negative_prompt": "empty",
+                               "reference": {"format": "png-rgb8", "width": 832, "height": 480, "max_bytes": 2900000}},
+               "specs": [{"width": 832, "height": 480, "frames": 81, "fps": 16, "steps": 4, "batch_cap": 1, "references": 1, "loras": 0,
+                          "work_units": 2493},
+                         {"width": 832, "height": 480, "frames": 81, "fps": 16, "steps": 6, "batch_cap": 1, "references": 1, "loras": 0,
+                          "work_units": 3428}]}
+
+        def write(entry: dict, name: str) -> str:
+            reg = {"format": "ivc-registry-1", "env_class": env, "env_class_id": env_id, "models": {"wan": entry},
+                   "model_ids": {"wan": hashlib.sha256(checker_canonical([env_id, entry])).hexdigest()}}
+            (Path(tmp) / name).write_bytes(json.dumps(reg).encode())
+            return str(Path(tmp) / name)
+
+        args = argparse.Namespace(registry=write(sec, "registry.json"), entry="wan", snapshot=str(models), verify_files=True,
+                                  chain_id="trueopen-test-1", proposer_address="trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
+                                  schema_hash="", manifest_uri="", registry_uri="https://example.com/registry.json", display_name="",
+                                  license_ref="", engine_version="imgvid-check", max_opening_bytes=52428800, profile_version=1,
+                                  previous_profile_version=0, config_file="", tokenizer_file=None, **DEFAULTS)
+        manifest, summary, _ = build(args)
+        art = manifest["artifacts"]
+        ok = manifest["profile_spec"]["task_types"] == ["VIDEO_GENERATION"]
+        ok &= manifest["model_config_summary"]["modality"] == ["VIDEO"]
+        ok &= [f["path"] for f in art["files"]] == sorted(contents) and {f["role"] for f in art["files"]} == {"WEIGHT_SHARD"}
+        ok &= art["tokenizer_hash"] == bmp.h_v1("TRUEOPEN_MODEL_TOKENIZER_BUNDLE_V1", bmp.canonical_json_bytes([]))
+        ok &= art["model_config_hash"] == bmp.h_v1("TRUEOPEN_MODEL_CONFIG_V1", checker_canonical(sec))
+        ok &= manifest["source"]["repo_id"] == sec["source"]["repo"] and manifest["source"]["revision"] == sec["source"]["revision"]
+        mid = bmp.compute_model_id(args.chain_id, "HUGGINGFACE", sec["source"]["repo"], args.proposer_address)
+        ok &= manifest["identity"]["model_id"] == (mid[0] if isinstance(mid, tuple) else mid)
+        reg_hash = "0x" + hashlib.sha256(checker_canonical([env_id, sec])).hexdigest()
+        ok &= manifest["ivc_registry"]["model_id"] == reg_hash
+        ok &= manifest["verification_profile"]["evidence_schema"]["required_infer_evidence"][0]["registration_hash"] == reg_hash
+        ok &= manifest["model_config_summary"]["quantization"] == {"bits": 8, "method": "FP8_SCALED"}
+        ok &= summary["max_work_units"] == 3428
+        # without a models directory the profile is the same (parameter counts are display only)
+        args2 = argparse.Namespace(**vars(args)); args2.snapshot = None; args2.verify_files = False
+        m2, _, _ = build(args2)
+        m2["model_config_summary"]["active_params"] = m2["model_config_summary"]["total_params"] = manifest["model_config_summary"]["total_params"]
+        ok &= bmp.canonical_json_bytes(m2) == bmp.canonical_json_bytes(manifest)
+        # refused: a float anywhere in the entry, a kind no reader takes, a file that is not the registered one
+        bad_float = json.loads(json.dumps(sec)); bad_float["file_check"]["min_psnr_db"] = 25.0
+        bad_kind = dict(sec, kind="video-comfy")
+        for bad in (bad_float, bad_kind):
+            a = argparse.Namespace(**vars(args)); a.registry = write(bad, "bad.json")
+            try:
+                build(a)
+                ok = False
+            except SystemExit:
+                pass
+        (models / "vae/vae.safetensors").write_bytes(b"other")
+        try:
+            build(args)
+            ok = False
+        except SystemExit:
+            pass
+    print("comfy selftest", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--selftest", metavar="WIRE_VECTOR", help="check framing against wire testdata/v1/hub/model_profile_diffusion_v1.json")
     ap.add_argument("--selftest-speech", action="store_true", help="build a profile from a synthetic speech entry and check the speech rules")
+    ap.add_argument("--selftest-comfy", action="store_true", help="build a profile from a synthetic ComfyUI video entry and check its rules")
     ap.add_argument("--config-file", default="", help="speech entry: the model config file (default config.json)")
     ap.add_argument("--tokenizer-file", action="append", help="speech entry: the vocabulary file(s) hashed into tokenizer_hash (default: the config file)")
-    ap.add_argument("--registry"); ap.add_argument("--entry"); ap.add_argument("--snapshot", help="local HF snapshot of the entry's repo@revision")
+    ap.add_argument("--registry"); ap.add_argument("--entry")
+    ap.add_argument("--snapshot", help="local HF snapshot of the entry's repo@revision; for a ComfyUI entry (optional): ComfyUI's models directory")
     ap.add_argument("--registry-uri", default=""); ap.add_argument("--manifest-uri", default="")
     ap.add_argument("--chain-id"); ap.add_argument("--proposer-address")
     ap.add_argument("--profile-version", type=int, default=1); ap.add_argument("--previous-profile-version", type=int, default=0)
@@ -398,7 +536,9 @@ def main() -> int:
         return selftest(Path(a.selftest))
     if a.selftest_speech:
         return selftest_speech()
-    for need in ("registry", "entry", "snapshot", "chain_id", "proposer_address", "max_opening_bytes", "output_dir"):
+    if a.selftest_comfy:
+        return selftest_comfy()
+    for need in ("registry", "entry", "chain_id", "proposer_address", "max_opening_bytes", "output_dir"):
         if getattr(a, need) in (None, ""):
             ap.error(f"--{need.replace('_', '-')} is required")
     manifest, summary, warnings = build(a)

@@ -224,3 +224,33 @@ a speech order is small; `--max-opening-bytes` of 1048576 is ample.
 ```bash
 ./tools/modelprofilebuilder/build_diffusion_profile.py --selftest-speech
 ```
+
+A ComfyUI entry (imgvid-check `ivcw`, e.g. Wan 2.2 I2V A14B on the RTX PRO 6000
+Server) names its weights under `weights` (`{role: {file, bytes, sha256}}`,
+paths relative to ComfyUI's `models/`) and its source under `source`
+(`{repo, revision}`); it has no diffusers snapshot. The profile lists those
+files as `WEIGHT_SHARD`, `model_config_hash` covers the entry's checker
+canonical JSON, and `tokenizer_hash` is the bundle hash of an empty
+TOKENIZER list (the text encoder's tokenizer is ComfyUI code, pinned by
+`env_class.comfyui_commit`). `--snapshot` is optional and names ComfyUI's
+`models/` directory (for `--verify-files` and parameter counts). The opening
+of a 480p 6-step Wan 2.2 order is about 50.3 MB.
+
+```bash
+./tools/modelprofilebuilder/build_diffusion_profile.py --selftest-comfy
+
+./tools/modelprofilebuilder/build_diffusion_profile.py \
+  --registry registry-pro6000s-wan/registry.json --entry wan22-i2v-a14b \
+  --chain-id <chain-id> --proposer-address trueopen1... \
+  --registry-uri https://.../registry.json \
+  --max-opening-bytes 52428800 --registration-fee-amount 1000000 \
+  --manifest-uri "" --output-dir out/wan22-i2v-a14b
+```
+
+Every entry is refused when it holds a floating-point number or a `kind`
+other than `image`, `video` or `speech`: cortex, nexus and the SDK refuse
+both, so the model id would name an entry no other reader can use. The chain
+refuses a `registration_fee` other than the hub's
+`treasury.model_profile_registration_fee` (1,000,000 uusdc by default), so the
+default `--registration-fee-amount 0` must be overridden for a real
+registration.
