@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	connectrpc.com/connect v1.18.1
-	github.com/TrueOpen/wire v0.6.4-0.20261213162818-159b73f23772
+	github.com/TrueOpen/wire v0.7.0
 	github.com/cockroachdb/pebble/v2 v2.1.6
 	github.com/cosmos/btcutil v1.0.5
 	github.com/cosmos/gogoproto v1.4.12
@@ -57,7 +57,3 @@ require (
 	golang.org/x/text v0.38.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240318140521-94a12d6c2237 // indirect
 )
-
-// local sibling unified off-chain wire checkout (integ/v1-offchain: C5 + C4 + C6/D5).
-// Pin a tagged wire release before merge and delete this line.
-replace github.com/TrueOpen/wire => ../v1-I2-wire
