@@ -97,6 +97,18 @@ var ErrVerifierValuesUnavailable = errors.New(
 // value root; the summary is derived from the same samples by SummaryV3, so
 // root and summary describe the same data.
 func BuildV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3) (Material, error) {
+	return buildV3(binding, verifierValueRoot, samples, SummaryV3)
+}
+
+// BuildV1PanelV3 is BuildV3 for a V1 panel sample: the same leaves and root,
+// the summary of SummaryV1PanelV3 (I7: capped mean, tails within the anomaly
+// budget).
+func BuildV1PanelV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3) (Material, error) {
+	return buildV3(binding, verifierValueRoot, samples, SummaryV1PanelV3)
+}
+
+func buildV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3,
+	summarize func(Spec, uint32, []SampleV3) (nodewire.MetricSummaryV1, error)) (Material, error) {
 	if err := binding.validate(); err != nil {
 		return Material{}, err
 	}
@@ -122,7 +134,7 @@ func BuildV3(binding Binding, verifierValueRoot codec.Hash, samples []SampleV3) 
 	if err != nil {
 		return Material{}, err
 	}
-	summary, err := SummaryV3(binding.Spec, binding.RequiredTopK, samples)
+	summary, err := summarize(binding.Spec, binding.RequiredTopK, samples)
 	if err != nil {
 		return Material{}, err
 	}

@@ -196,7 +196,9 @@ func (c TextComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if err != nil {
 		return Sample{}, fmt.Errorf("compare value trees: %w", err)
 	}
-	material, err := metric.BuildV3(binding, verifierRoot, samples)
+	// I7: a V1 panel summarizes with the anomaly budget (capped mean, tails
+	// without the t(n) largest values), which JudgeV1Sample expects.
+	material, err := metric.BuildV1PanelV3(binding, verifierRoot, samples)
 	if err != nil {
 		return Sample{}, fmt.Errorf("derive metric material: %w", err)
 	}
