@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
+
+	"github.com/TrueOpen/wire/dispatch"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -50,6 +53,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			return err
 		}
 		defer d.unlock()
+		if in := d.usableInlineInput(offer, so.GetOrder()); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resumeCurrent(ctx, enq, ticket)
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -63,14 +70,42 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		defer d.unlock()
 		return d.drop(ctx, builder, ticket, fmt.Errorf("accept_deadline_ms %d leaves no time to answer (C4)", t.GetAcceptDeadlineMs()))
 	}
+	evalStart := d.cfg.Now()
 	ev, dropErr, err := d.evaluateOffer(ctx, builder, t, so)
+	if err == nil && dropErr != nil {
+		ev, dropErr, err = d.evaluateAtEpochStart(ctx, builder, t, so, deadline, ev, dropErr)
+	}
 	if err != nil {
 		return err
+	}
+	if d.cfg.Logger.Enabled(ctx, slog.LevelDebug) {
+		d.cfg.Logger.Debug("dispatch offer evaluated", "ticket", ticket.String(), "task_hash", hex.EncodeToString(t.GetTaskHash()),
+			"eval_ms", d.cfg.Now().Sub(evalStart).Milliseconds(), "warm", d.warmHeight() != 0 && ev.height == d.warmHeight(),
+			"left_ms", deadline.Sub(d.cfg.Now()).Milliseconds())
 	}
 	if err := d.lock(ctx); err != nil {
 		return err
 	}
 	defer d.unlock()
+	// The answer's local writes (W1 offer, supersede, lease, signed answer,
+	// outbox entry) are committed without a WAL sync each and made durable by
+	// one sync right before the answer can leave the process: before an accept
+	// is flushed onto the stream (flushDurable) and, for everything else the
+	// session sends after this Handler returns, here at return -- before the
+	// work lock is released, so neither the sweep nor a redelivery acts on a
+	// record that is not durable yet. A crash before that sync leaves a prefix
+	// of these writes, i.e. a state the per-write syncs could also have left;
+	// see store.WithDeferredSync. Only the writes of this Handler and of what it
+	// calls synchronously are deferred; the diffusion input check keeps its own
+	// synced writes, and the runner is woken only after a sync
+	// (StartDispatchedInfer).
+	base := ctx
+	ctx = store.WithDeferredSync(ctx)
+	defer func() {
+		if err := d.cfg.Store.SyncWAL(base); err != nil {
+			d.cfg.Logger.Error("dispatch offer: WAL sync before release failed", "ticket", ticket.String(), "err", err)
+		}
+	}()
 	if dropErr != nil {
 		return d.drop(ctx, builder, ticket, dropErr)
 	}
@@ -80,6 +115,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 	switch rec, err = layout.GetDispatchRecord(ctx, d.cfg.Store, ticket); {
 	case err == nil && rec.State != layout.DispatchOffered:
+		if in := d.usableInlineInput(offer, so.GetOrder()); len(in) > 0 && dispatch.VerifyInlineOfferInput(in, rec.InputSizeBytes, rec.InputHash[:]) == nil {
+			d.putInlineInput(ticket, in)
+			defer d.dropInlineInput(ticket)
+		}
 		return d.resume(ctx, enq, rec) // answered or revoked while we read
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
@@ -108,6 +147,21 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, ev.verdict)
+	}
+	inline := d.usableInlineInput(offer, so.GetOrder())
+	if ev.diffusion != "" {
+		inline = nil // an image, video or speech order: its input is read and checked as before
+	}
+	if len(inline) > 0 {
+		// Inline input is checked against the ticket's and the order's
+		// input_hash and input_size_bytes before an earlier round is replaced
+		// or a slot taken; a mismatch is refused INVALID_TICKET and never
+		// reaches the engine.
+		if err := dispatch.VerifyInlineOfferInput(inline, rec.InputSizeBytes, rec.InputHash[:]); err != nil {
+			v := refuse(reasonInvalid, classInlineInputMismatch, "%v", err)
+			v.builderSide = true
+			return d.reject(ctx, enq, rec, t, ev.nonce, v)
+		}
 	}
 	// W3: only a round that passed every check replaces an older one, and
 	// before capacity is judged (M2).
@@ -159,14 +213,66 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	// C4 N5: room for the order's audit material, should it be sampled, is
+	// held in the key directory from the accept. Without room the order is
+	// refused NO_CAPACITY; it is never taken and then found without room.
+	if d.cfg.AuditMaterial && d.cfg.MaterialRoom != nil {
+		tokens := so.GetOrder().GetGenerationParams().GetMaxOutputTokens()
+		if tokens == 0 {
+			// R2: an order without max_tokens may run to the longest output
+			// this node or the chain admits.
+			tokens = max(d.cfg.MaxOutputTokens, ev.params.MaxPrerecordOutputTokens)
+		}
+		bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, ev.diffusion != "")
+		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
+		if rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires); rerr != nil {
+			// The lease goes back, and the audit slot with it.
+			if err := d.releaseLease(ctx, ticket); err != nil {
+				return err
+			}
+			return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classMaterialRoom, "%v", rerr))
+		}
+	}
+	if len(inline) > 0 {
+		d.putInlineInput(ticket, inline)
+		defer d.dropInlineInput(ticket)
+		return d.accept(ctx, enq, rec, t, ev.nonce)
+	}
 	if ev.diffusion != "" {
 		// The input is read and checked first; the answer follows the check
-		// (offerInputCheck), the lease held meanwhile.
-		if started, err := d.startOfferInputCheck(ctx, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
+		// (offerInputCheck), the lease held meanwhile. It runs on its own and
+		// keeps synced writes: the deferred writes so far are synced first.
+		if err := d.cfg.Store.SyncWAL(base); err != nil {
+			return builderclient.Retryable(fmt.Errorf("sync dispatch writes: %w", err))
+		}
+		if started, err := d.startOfferInputCheck(base, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
 			return err
 		}
 	}
 	return d.accept(ctx, enq, rec, t, ev.nonce)
+}
+
+// usableInlineInput is the offer's inline_input when this node uses it: inline
+// input is on (InlineInputMaxBytes > 0), the bytes are within that bound, and
+// the order is a text order (wire dispatch.InlineInputTaskType). Otherwise it
+// is nil and the offer is handled as one without inline input: the input is
+// read from the Builder after the accept. A Builder that sends inline input
+// this node did not declare, above what it declared or for another kind of
+// order breaks the contract; not using the bytes costs this node nothing
+// (the frame was within the one frame bound either way), where a reject
+// would count against it.
+func (d *Dispatcher) usableInlineInput(offer *nexusv1.DispatchOfferV1, o *taskv1.TaskOrderV3) []byte {
+	inline := offer.GetInlineInput()
+	if len(inline) == 0 {
+		return nil
+	}
+	limit := d.cfg.InlineInputMaxBytes
+	if limit == 0 || uint64(len(inline)) > limit || !dispatch.InlineInputTaskType(uint32(o.GetTaskType())) {
+		d.cfg.Logger.Warn("inline offer input not used: it is off here, above this node's bound, or not a text order; the input is read after the accept",
+			"inline_bytes", len(inline), "inline_input_max_bytes", limit, "task_type", uint32(o.GetTaskType()))
+		return nil
+	}
+	return inline
 }
 
 // closeHandraiseBeforeAdmissionReject is CD §5.1 "a capacity change re-signs
@@ -211,6 +317,40 @@ type offerEval struct {
 	// diffusion is the registration_hash of an image, video or speech
 	// order's profile: its input is read and checked before the accept.
 	diffusion string
+}
+
+// epochStartPoll is how often evaluateAtEpochStart reads the committed height again.
+const epochStartPoll = 50 * time.Millisecond
+
+// evaluateAtEpochStart gives an offer dropped for its VRF epoch one more evaluation when the
+// order's earliest_submit_height is above the height it was evaluated at: the first block of a new
+// epoch carries the epoch-start beacon, a Builder dispatches an order once its head is one block
+// below earliest_submit_height, and this node's committed height is cached, so an order whose
+// earliest_submit_height opens an epoch was dropped ("verified epoch-start beacon is unavailable")
+// although the block was on chain or about to be (D9 item 6; OFF P0 §5: the gateway resent the
+// order on another session, +650 ms first token). The committed height is read afresh until it
+// reaches earliest_submit_height, within what the accept window leaves (AcceptSignMargin kept for
+// signing); otherwise the first answer stands.
+func (d *Dispatcher) evaluateAtEpochStart(ctx context.Context, builder string, t *taskv1.DispatchTicketV1, so *taskv1.SignedOrderV2,
+	deadline time.Time, ev offerEval, dropErr error) (offerEval, error, error) {
+	esh := so.GetOrder().GetEarliestSubmitHeight()
+	if !errors.Is(dropErr, dispatchwire.ErrTicketEpoch) || esh <= ev.height || esh > ev.height+2 {
+		return ev, dropErr, nil
+	}
+	for {
+		height, err := d.chain.CommittedHeight(chainclient.WithMinCommittedHeight(ctx, esh))
+		if err == nil {
+			return d.evaluateOfferAt(ctx, builder, t, so, height)
+		}
+		if !chainclient.IsRetryable(err) || !d.cfg.Now().Add(d.cfg.AcceptSignMargin+epochStartPoll).Before(deadline) {
+			return ev, dropErr, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ev, dropErr, nil
+		case <-time.After(epochStartPoll):
+		}
+	}
 }
 
 // evaluateOffer runs check 1, the rotation stop (issue #83) and checks 2–7
@@ -526,6 +666,7 @@ func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layou
 }
 
 func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, t *taskv1.DispatchTicketV1, nonce uint64, v *verdict) error {
+	d.liab.unstage(rec.TicketHash) // a reservation for a refused offer goes back (D9)
 	if deadline := d.acceptDeadline(rec); !d.cfg.Now().Before(deadline) {
 		return d.drop(ctx, rec.Builder, rec.TicketHash, fmt.Errorf("%s, but the accept deadline passed; nothing is signed%s", v.detail, d.answerTiming(rec.TicketHash, deadline)))
 	}
@@ -611,10 +752,17 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 	if err != nil {
 		return err
 	}
+	need := d.liab.stagedNeed(rec.TicketHash)
 	stored, err := layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 		r.State, r.Accept, r.AcceptDigest = layout.DispatchAccepted, raw, layout.StoredHash(digest)
+		if need != nil {
+			r.LiabilityNeed = need.String()
+		}
 		return nil
 	})
+	if err == nil {
+		d.liab.accepted(rec.TicketHash, d.cfg.Now())
+	}
 	if errors.Is(err, layout.ErrConflict) {
 		if rerr := d.releaseLease(ctx, rec.TicketHash); rerr != nil {
 			return rerr
@@ -673,6 +821,14 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 			}
 			return enqueueErr("accept", err)
 		}
+		if d.hasInlineInput(rec.TicketHash) {
+			// The accept of an inline offer goes onto the stream now, ahead of
+			// the writes below and of the input commit: the Builder's accept
+			// window is running, and nothing local is worth a late accept.
+			if err := d.flushDurable(ctx, enq, rec.TicketHash, seq); err != nil {
+				return err
+			}
+		}
 		if rec, err = layout.UpdateDispatch(ctx, d.cfg.Store, rec.TicketHash, func(r *layout.DispatchRecord) error {
 			r.AcceptSeq, r.AcceptEnqueuing = seq, false
 			return nil
@@ -681,20 +837,87 @@ func (d *Dispatcher) sendAccept(ctx context.Context, enq DispatchEnqueuer, rec l
 		}
 	}
 	if rec.InputRequestSeq == 0 {
-		if input := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
-			// The offer-stage read already brought the input, checked
-			// against input_hash: no second transfer.
-			err := d.commitVerifiedInput(ctx, rec, input)
-			if err == nil {
+		if d.inputCommitInFlight(rec.TicketHash) {
+			return nil // its inline input is being committed (commitInlineInputAsync)
+		}
+		if input, inline := d.takeOfferInput(rec.TicketHash); input != nil && !rec.InputCommitted {
+			// The offer-stage read, or the offer itself, already brought the
+			// input, checked against input_hash: no second transfer. Input
+			// that came inline starts the inference only once the accept is on
+			// the stream and its deadline has not passed (acceptOnTheWire):
+			// otherwise this node would compute an order whose Builder never
+			// took the accept.
+			if inline && d.cfg.AsyncInlineInputCommit && d.acceptOnTheWire(ctx, enq, rec, deadline) {
+				d.commitInlineInputAsync(enq, rec, input)
 				return nil
 			}
-			d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", rec.TicketHash.String(), "err", err)
+			if !inline || (!d.cfg.AsyncInlineInputCommit && d.acceptOnTheWire(ctx, enq, rec, deadline)) {
+				// The input commit's Pebble writes (the input's evidence index,
+				// the assignment, InputCommitted) are deferred too; the input's
+				// files keep their own fsyncs. StartDispatchedInfer syncs the WAL
+				// before it wakes the runner, so the inference never starts from
+				// a record that is not durable, and the Handler's exit sync covers
+				// InputCommitted.
+				err := d.commitVerifiedInput(ctx, rec, input)
+				if err == nil {
+					return nil
+				}
+				d.cfg.Logger.Warn("input read before the accept not committed; requesting it", "ticket", rec.TicketHash.String(), "err", err)
+			}
 		}
 		// W5: the first input request rides right behind the accept and
 		// expires with it, so it never goes out without the accept.
 		return d.requestInput(ctx, enq, rec, deadline)
 	}
 	return nil
+}
+
+// flushDurable makes this Handler's deferred writes durable (one WAL sync) and
+// then writes the outbox up to seq onto the stream. Nothing may reach the
+// stream before the sync: the accept it carries is only answerable after a
+// crash if its record survived.
+func (d *Dispatcher) flushDurable(ctx context.Context, enq DispatchEnqueuer, ticket layout.StoredHash, seq uint64) error {
+	if err := d.cfg.Store.SyncWAL(ctx); err != nil {
+		return builderclient.Retryable(fmt.Errorf("sync dispatch writes before sending: %w", err))
+	}
+	written := enq.Flush(ctx, seq)
+	if d.cfg.Logger.Enabled(ctx, slog.LevelDebug) {
+		d.mu.Lock()
+		received, deadline := d.received[ticket], d.deadline[ticket]
+		d.mu.Unlock()
+		now := d.cfg.Now()
+		d.cfg.Logger.Debug("dispatch accept flushed", "ticket", ticket.String(), "written", written,
+			"since_received_ms", now.Sub(received).Milliseconds(), "left_ms", deadline.Sub(now).Milliseconds())
+	}
+	return nil
+}
+
+// acceptOnTheWire reports whether the inference of an inline offer may start
+// from the input it carried: the stored accept was written to the Builder's
+// stream by this process (Flush) and the accept deadline has not passed. It
+// is false when there is no binding, the accept expired before it could be
+// written, or the write took the node past the deadline; the caller then
+// starts nothing and asks for the input like an offer without inline input,
+// which the Builder serves only if it took the accept. A Builder that
+// received the accept too late answers it with a revoke (HandleRevoke), which
+// stops an inference started here and returns the lease.
+func (d *Dispatcher) acceptOnTheWire(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, deadline time.Time) bool {
+	if err := d.cfg.Store.SyncWAL(ctx); err != nil {
+		d.cfg.Logger.Warn("inline input not used: the dispatch writes could not be synced before the accept is sent",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String(), "err", err)
+		return false
+	}
+	if !enq.Flush(ctx, rec.AcceptSeq) {
+		d.cfg.Logger.Info("inline input not used: the accept is not on the stream; the input is requested after it",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String())
+		return false
+	}
+	if !d.cfg.Now().Before(deadline) {
+		d.cfg.Logger.Info("inline input not used: the accept deadline passed while the accept was being sent",
+			"builder", rec.Builder, "ticket", rec.TicketHash.String())
+		return false
+	}
+	return true
 }
 
 // requestInput signs and enqueues a DispatchInputRequestV1 bound to the

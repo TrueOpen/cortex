@@ -132,6 +132,24 @@ dispatch:
 	}
 }
 
+// Inline offer input is off unless the operator sets a bound; the recommended
+// one and the protocol ceiling are valid.
+func TestDispatchInlineInputBoundDefaultsToOff(t *testing.T) {
+	var d DispatchConfig
+	if err := yaml.Unmarshal([]byte("max_input_bytes: 8192\n"), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.InlineInputMaxBytes != 0 {
+		t.Fatalf("inline_input_max_bytes defaults to %d, want 0 (off)", d.InlineInputMaxBytes)
+	}
+	if err := yaml.Unmarshal([]byte("inline_input_max_bytes: 262144\n"), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.InlineInputMaxBytes != 262144 {
+		t.Fatalf("inline_input_max_bytes = %d", d.InlineInputMaxBytes)
+	}
+}
+
 // The two local order limits are read from the dispatch section.
 func TestDispatchLocalOrderLimitsAreRead(t *testing.T) {
 	var d DispatchConfig

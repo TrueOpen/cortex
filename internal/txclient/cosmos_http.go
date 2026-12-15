@@ -35,6 +35,8 @@ type CosmosHTTPConfig struct {
 type CosmosHTTPClient struct {
 	endpoint string
 	http     *http.Client
+	// gasPrice caches the node's minimum-gas-prices (ChainGasPrice).
+	gasPrice minGasPriceCache
 }
 
 func NewCosmosHTTPClient(cfg CosmosHTTPConfig) *CosmosHTTPClient {
@@ -97,6 +99,42 @@ func (c *CosmosHTTPClient) BroadcastTx(ctx context.Context, txRaw []byte) (Broad
 		return BroadcastResult{}, fmt.Errorf("BroadcastTx response transaction hash mismatch")
 	}
 	return BroadcastResult{Code: response.TxResponse.Code, TxHash: response.TxResponse.TxHash, Log: response.TxResponse.RawLog}, nil
+}
+
+// Simulate implements GasSimulator: the gas the signed transaction would use on the node's
+// current state (POST /cosmos/tx/v1beta1/simulate). A refused simulation is an error.
+func (c *CosmosHTTPClient) Simulate(ctx context.Context, txRaw []byte) (uint64, error) {
+	if len(txRaw) == 0 {
+		return 0, fmt.Errorf("signed TxRaw bytes are required")
+	}
+	request := struct {
+		TxBytes string `json:"tx_bytes"`
+	}{TxBytes: base64.StdEncoding.EncodeToString(txRaw)}
+	var response struct {
+		GasInfo struct {
+			GasUsed string `json:"gas_used"`
+		} `json:"gas_info"`
+	}
+	if err := c.post(ctx, "/cosmos/tx/v1beta1/simulate", request, &response); err != nil {
+		return 0, err
+	}
+	used, err := parseJSONUint64(response.GasInfo.GasUsed)
+	if err != nil {
+		return 0, fmt.Errorf("Cosmos simulate gas_used: %w", err)
+	}
+	return used, nil
+}
+
+// MinGasPrices implements MinGasPriceReader: the node's minimum-gas-prices (GET
+// /cosmos/base/node/v1beta1/config), e.g. "0.005uusdc"; empty when the node sets none.
+func (c *CosmosHTTPClient) MinGasPrices(ctx context.Context) (string, error) {
+	var response struct {
+		MinimumGasPrice string `json:"minimum_gas_price"`
+	}
+	if err := c.get(ctx, "/cosmos/base/node/v1beta1/config", &response); err != nil {
+		return "", err
+	}
+	return response.MinimumGasPrice, nil
 }
 
 func (c *CosmosHTTPClient) Tx(ctx context.Context, txHash string) (InclusionResult, error) {

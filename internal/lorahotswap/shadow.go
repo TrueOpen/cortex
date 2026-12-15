@@ -1,14 +1,12 @@
 package lorahotswap
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,10 +26,6 @@ const (
 	MaxHotSwapBudget = 15 * time.Millisecond
 
 	DomainCleanBaseModelMerkleV1 = "TRUEOPEN_CLEAN_BASE_WEIGHTS_V1"
-
-	DefaultRuntimeShadowLayerQKV   = "diffusion.dit.blocks.0.attn.qkv"
-	DefaultRuntimeShadowLayerMLP   = "diffusion.dit.blocks.0.mlp.fc1"
-	DefaultRuntimeShadowLayerBytes = 4096
 )
 
 // ShadowState represents the state machine of CleanBaseWeightShadow.
@@ -156,7 +150,6 @@ type CleanBaseWeightShadow struct {
 	modelID         string
 	cleanMerkleRoot [32]byte
 	sortedNames     []string
-	leaseCh         chan struct{}
 
 	mu                   sync.Mutex
 	state                ShadowState
@@ -210,134 +203,14 @@ func NewCleanBaseWeightShadow(modelID string, baseLayers map[string]BaseLayerTen
 	var root [32]byte
 	copy(root[:], dispatch.MerkleRootV1(DomainCleanBaseModelMerkleV1, merkleLeaves))
 
-	leaseCh := make(chan struct{}, 1)
-	leaseCh <- struct{}{}
 	return &CleanBaseWeightShadow{
 		modelID:         modelID,
 		cleanMerkleRoot: root,
 		sortedNames:     names,
-		leaseCh:         leaseCh,
 		state:           StateCleanReady,
 		layers:          tracked,
 		touchedOrder:    make([]*trackedBaseLayer, 0, len(tracked)),
 	}, nil
-}
-
-// NewDefaultRuntimeShadow builds a production non-nil CleanBaseWeightShadow with
-// deterministic clean BF16 base layer buffers for modelID, ensuring Runtime.LoRAShadow
-// is always active even before external GPU engine weight pointers are registered.
-func NewDefaultRuntimeShadow(modelID string) (*CleanBaseWeightShadow, error) {
-	modelID = strings.TrimSpace(modelID)
-	if modelID == "" {
-		modelID = "adr0047-default-base-model"
-	}
-	buildCleanBF16 := func(layerName string) []byte {
-		buf := make([]byte, DefaultRuntimeShadowLayerBytes)
-		for chunk := 0; chunk*32 < len(buf); chunk++ {
-			var idx [4]byte
-			binary.BigEndian.PutUint32(idx[:], uint32(chunk))
-			seed := dispatch.HashFields("TRUEOPEN_DEFAULT_CLEAN_BASE_V1", []byte(modelID), []byte(layerName), idx[:])
-			for j := 0; j < 32 && chunk*32+j+1 < len(buf); j += 2 {
-				// Construct finite bf16 values in [-0.5, 0.5] so delta fusion never overflows to NaN/Inf.
-				mant := int16(binary.LittleEndian.Uint16(seed[j:j+2])&0x03FF) - 512
-				val := Float32ToBF16RoundNearestEven(float32(mant) / 1024.0)
-				binary.LittleEndian.PutUint16(buf[chunk*32+j:chunk*32+j+2], val)
-			}
-		}
-		return buf
-	}
-	layers := map[string]BaseLayerTensor{
-		DefaultRuntimeShadowLayerQKV: {Dtype: DtypeBF16, ActiveWeights: buildCleanBF16(DefaultRuntimeShadowLayerQKV)},
-		DefaultRuntimeShadowLayerMLP: {Dtype: DtypeBF16, ActiveWeights: buildCleanBF16(DefaultRuntimeShadowLayerMLP)},
-	}
-	return NewCleanBaseWeightShadow(modelID, layers)
-}
-
-// DeriveDeltasFromLoRAPayload projects a verified LoRA adapter payload onto the shadow's
-// tracked base layer shape so MountLoRA / SwitchLoRA exercises real in-place delta fusion
-// and UnmountLoRA verifies 0-ulp bit-exact base weight restoration.
-func (s *CleanBaseWeightShadow) DeriveDeltasFromLoRAPayload(loraPlain []byte, scale float32) ([]LoRALayerDelta, error) {
-	if s == nil {
-		return nil, errors.New("lorahotswap: nil CleanBaseWeightShadow")
-	}
-	if len(loraPlain) == 0 {
-		return nil, errors.New("lorahotswap: empty LoRA payload")
-	}
-	s.mu.Lock()
-	if len(s.sortedNames) == 0 {
-		s.mu.Unlock()
-		return nil, errors.New("lorahotswap: shadow has no tracked base layers")
-	}
-	targetName := s.sortedNames[0]
-	targetLayer := s.layers[targetName]
-	targetLen := len(targetLayer.activeBuf)
-	targetDtype := targetLayer.dtype
-	s.mu.Unlock()
-
-	if scale == 0 {
-		scale = 1.0
-	}
-	payloadSum := sha256.Sum256(loraPlain)
-	deltaBuf := make([]byte, targetLen)
-	switch targetDtype {
-	case DtypeBF16:
-		for off := 0; off+1 < targetLen; off += 2 {
-			b := int16(loraPlain[off%len(loraPlain)]^payloadSum[(off/2)%32]) - 128
-			bf := Float32ToBF16RoundNearestEven(float32(b) / 2048.0)
-			binary.LittleEndian.PutUint16(deltaBuf[off:off+2], bf)
-		}
-	case DtypeFP32:
-		for off := 0; off+3 < targetLen; off += 4 {
-			b := int16(loraPlain[off%len(loraPlain)]^payloadSum[(off/4)%32]) - 128
-			f := math.Float32bits(float32(b) / 2048.0)
-			binary.LittleEndian.PutUint32(deltaBuf[off:off+4], f)
-		}
-	default:
-		return nil, fmt.Errorf("lorahotswap: unsupported target layer dtype %d", targetDtype)
-	}
-	return []LoRALayerDelta{{
-		LayerName:  targetName,
-		Scale:      scale,
-		DeltaBytes: deltaBuf,
-	}}, nil
-}
-
-// AcquireLoRALease serializes LoRA mounting on this shadow instance across concurrent goroutines,
-// fuses deltas onto ActiveWeights, wipes deltas immediately, and returns an idempotent release
-// closure that unmounts the LoRA and verifies 0-ulp clean base-weight restoration.
-func (s *CleanBaseWeightShadow) AcquireLoRALease(ctx context.Context, adapterID string, deltas []LoRALayerDelta) (func() error, error) {
-	if s == nil {
-		for i := range deltas {
-			deltas[i].Zeroize()
-		}
-		return nil, errors.New("lorahotswap: nil CleanBaseWeightShadow")
-	}
-	select {
-	case <-s.leaseCh:
-	case <-ctx.Done():
-		for i := range deltas {
-			deltas[i].Zeroize()
-		}
-		return nil, ctx.Err()
-	}
-	_, err := s.SwitchLoRA(adapterID, deltas)
-	for i := range deltas {
-		deltas[i].Zeroize()
-	}
-	if err != nil {
-		s.leaseCh <- struct{}{}
-		return nil, err
-	}
-	var once sync.Once
-	var releaseErr error
-	release := func() error {
-		once.Do(func() {
-			_, releaseErr = s.UnmountLoRA()
-			s.leaseCh <- struct{}{}
-		})
-		return releaseErr
-	}
-	return release, nil
 }
 
 // Stats returns a snapshot of the state machine and golden base model Merkle root.

@@ -76,7 +76,15 @@ type Config struct {
 	// standing handraise uses it to sign a fresh handraise for every binding
 	// (CD §4.2.0 "流断开 … 并重发常驻举手").
 	OnBound func(builder string)
-	Logger  *slog.Logger
+	// InlineInputMaxBytes is the largest DispatchOfferV1.inline_input this
+	// node takes (dispatch.inline_input_max_bytes); 0 takes none. A positive
+	// value is declared to the Builder on every stream call
+	// (dispatch.InlineInputCapabilityHeader): a Builder sends inline input
+	// only to a Cortex that declared it, and never above the declared count.
+	// It does not change what a frame may weigh: an inline offer fits the
+	// one frame bound (dispatch.MaxMessageBytes) every frame has.
+	InlineInputMaxBytes uint64
+	Logger              *slog.Logger
 }
 
 // ErrInvalidOutgoing marks an Enqueue refusal of the message itself (wrong
@@ -114,6 +122,14 @@ type Session struct {
 	// forgotten is the highest sequence dropped from sent; at or below it the
 	// answer stays the conservative "maybe sent".
 	forgotten uint64
+	// written holds the sequences whose frame a stream Send took without an
+	// error in this process (Flush); it is forgotten with sent.
+	written map[uint64]time.Time
+
+	// curMu guards cur, the binding being served (nil between bindings), so
+	// Flush can send on it from a Handler or another goroutine.
+	curMu sync.Mutex
+	cur   *conn
 
 	stateMu sync.Mutex
 	state   SessionState
@@ -180,6 +196,9 @@ func New(cfg Config) (*Session, error) {
 	if cfg.HandlerTimeout <= 0 {
 		cfg.HandlerTimeout = window / 2
 	}
+	if cfg.InlineInputMaxBytes > dispatch.MaxInlineInputBytes {
+		return nil, fmt.Errorf("dispatchstream: InlineInputMaxBytes %d is above the protocol ceiling %d", cfg.InlineInputMaxBytes, dispatch.MaxInlineInputBytes)
+	}
 	if cfg.HandlerTimeout >= window {
 		return nil, fmt.Errorf("dispatchstream: HandlerTimeout %v must be below KeepaliveEvery*MaxMissed %v", cfg.HandlerTimeout, window)
 	}
@@ -216,6 +235,7 @@ func New(cfg Config) (*Session, error) {
 		kick:    make(chan struct{}, 1),
 		bootSeq: boot,
 		sent:    map[uint64]time.Time{},
+		written: map[uint64]time.Time{},
 	}, nil
 }
 
@@ -307,7 +327,9 @@ func (s *Session) Run(ctx context.Context) error {
 
 // conn is the per-binding state. Only serve's goroutine touches it, except
 // that the reader goroutine answers keepalives (answerKeepalive): ka is
-// guarded by kaMu, and every Send by sendMu.
+// guarded by kaMu, and every Send by sendMu. out, seqOf and sentSeq are
+// guarded by outMu: sendPending runs on serve's goroutine and, through Flush,
+// on a Handler's or the sweep's.
 type conn struct {
 	stream  *connect.BidiStreamForClient[rawFrame, rawFrame]
 	nonce   []byte
@@ -316,6 +338,7 @@ type conn struct {
 	kaMu    sync.Mutex
 	ka      keepalive
 	sendMu  sync.Mutex
+	outMu   sync.Mutex
 	seqOf   map[uint64]uint64 // outbound cursor -> outbox seq
 	sentSeq uint64            // highest outbox seq sent on this binding
 }
@@ -338,6 +361,13 @@ func (s *Session) serve(ctx context.Context) (progressed bool, err error) {
 		return false, err
 	}
 	c := &conn{stream: s.client.CallBidiStream(ctx), nonce: nonce, seqOf: map[uint64]uint64{}}
+	if declared := dispatch.FormatInlineInputCapability(s.cfg.InlineInputMaxBytes); declared != "" {
+		// Declared on the call, before the first Send writes the request
+		// headers. A Builder that does not know the header ignores it, and
+		// nothing strictly decoded changes, so the declaration is safe towards
+		// every Builder release.
+		c.stream.RequestHeader().Set(dispatch.InlineInputCapabilityHeader, declared)
+	}
 	// Buffered so the reader keeps receiving while the loop runs a Handler: a
 	// keepalive is answered by the reader (answerKeepalive) only once it has
 	// read it, and an unbuffered hand-off held the reader -- and every probe
@@ -387,6 +417,8 @@ func (s *Session) serve(ctx context.Context) (progressed bool, err error) {
 			}
 		}
 	}()
+	s.setCurrent(c)
+	defer s.setCurrent(nil)
 	if err := s.sendPending(ctx, c); err != nil {
 		return false, err
 	}
@@ -439,6 +471,13 @@ func (s *Session) serve(ctx context.Context) (progressed bool, err error) {
 			}
 			if err != nil {
 				return progressed, err
+			}
+			select {
+			case <-s.kick:
+				if err := s.sendPending(ctx, c); err != nil {
+					return progressed, err
+				}
+			default:
 			}
 		}
 	}
@@ -500,11 +539,64 @@ func (s *Session) forgetSent(before time.Time) {
 			s.forgotten = max(s.forgotten, seq)
 		}
 	}
+	for seq, at := range s.written {
+		if at.Before(before) {
+			delete(s.written, seq)
+		}
+	}
+}
+
+func (s *Session) setCurrent(c *conn) {
+	s.curMu.Lock()
+	s.cur = c
+	s.curMu.Unlock()
+}
+
+func (s *Session) markWritten(seq uint64) {
+	s.sentMu.Lock()
+	s.written[seq] = s.cfg.Now()
+	s.sentMu.Unlock()
+}
+
+// Flush sends now, on the binding being served, every retained message not
+// yet sent on it, and reports whether the message Enqueue returned seq for
+// was written to the stream by this process: its frame was handed to the
+// connection's Send, which returned without an error, before the message
+// expired. It is how a Handler puts an answer on the wire before it goes on
+// working, instead of leaving it to the loop after the Handler returns.
+//
+// False means it was not written now: there is no binding, the message had
+// expired, or the Send failed (the loop then drops the binding and the
+// message is replayed on the next one if it is still unexpired). True says the
+// transport took the bytes; it does not say the Builder received them in time.
+func (s *Session) Flush(ctx context.Context, seq uint64) bool {
+	s.curMu.Lock()
+	c := s.cur
+	s.curMu.Unlock()
+	if c != nil {
+		if err := s.sendPending(ctx, c); err != nil {
+			s.cfg.Logger.Warn("dispatch stream flush failed", "err", err)
+		}
+	}
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	_, ok := s.written[seq]
+	return ok
 }
 
 // sendPending sends, in order, every retained unexpired message not yet sent
 // on this binding. On a fresh binding that is the replay of everything unacked.
 func (s *Session) sendPending(ctx context.Context, c *conn) error {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	// Nothing leaves the process before it is durable: a writer that committed its outbox entry
+	// (or the record behind it) under store.WithDeferredSync is synced here, whichever goroutine
+	// sends. A no-op (no fsync) when no deferred write is pending.
+	if st := s.outbox.st; st != nil {
+		if err := st.SyncWAL(ctx); err != nil {
+			return fmt.Errorf("dispatchstream: sync before send: %w", err)
+		}
+	}
 	ps, err := s.outbox.replayable(ctx, s.cfg.Now().UnixMilli(), s.cfg.Height(), c.sentSeq)
 	if err != nil {
 		return err
@@ -537,6 +629,7 @@ func (s *Session) sendPending(ctx context.Context, c *conn) error {
 		}
 		c.seqOf[cursor] = p.Seq
 		c.sentSeq = p.Seq
+		s.markWritten(p.Seq)
 	}
 	return nil
 }
@@ -630,6 +723,8 @@ func (s *Session) handleFrame(ctx context.Context, c *conn, envelope []byte) (bu
 	cursor, label = frame.GetCursor(), variantName(v)
 	switch {
 	case v == variantAck:
+		c.outMu.Lock()
+		defer c.outMu.Unlock()
 		prev := c.out.acked
 		if err := c.out.ack(frame.GetAck().GetAckedCursor()); err != nil {
 			return false, err

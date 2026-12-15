@@ -217,16 +217,24 @@ func TestRevokedTicketIsNeverClaimed(t *testing.T) {
 }
 
 func TestClaimRefusedByTheChainIsNotRetried(t *testing.T) {
-	x, tx := claimHarness(t)
-	tx.setReject("failed to execute message; message index: 0: ERR_COMPENSATION_NOT_CLAIMABLE")
-	rec := x.committed(t)
-	x.atHeight(t, rec.ClaimFromHeight)
-	if got := x.record(t); got.State != layout.DispatchNotClaimable || !strings.Contains(got.StateReason, "ChainObservationConflict") {
-		t.Fatalf("record = %+v", got)
-	}
-	x.atHeight(t, rec.ClaimFromHeight+5)
-	if len(tx.requests()) != 1 {
-		t.Fatal("a refused claim is not resubmitted")
+	for _, reason := range []string{
+		"failed to execute message; message index: 0: ERR_COMPENSATION_NOT_CLAIMABLE",
+		// I4: what the chain actually returns (the reject code's enum name).
+		"failed to execute message; message index: 0: DISPATCH_REJECT_CODE_V1_COMPENSATION_NOT_CLAIMABLE: the Worker's own confirmed-cheat dispatch pause covered the record window",
+		"failed to execute message; message index: 0: DISPATCH_REJECT_CODE_V1_COMPENSATION_RECORD_PRUNED: record exclusion facts have been pruned",
+	} {
+		x, tx := claimHarness(t)
+		tx.setReject(reason)
+		rec := x.committed(t)
+		x.atHeight(t, rec.ClaimFromHeight)
+		if got := x.record(t); got.State != layout.DispatchNotClaimable || !strings.Contains(got.StateReason, "ChainObservationConflict") {
+			t.Fatalf("%s: record = %+v", reason, got)
+		}
+		x.atHeight(t, rec.ClaimFromHeight+5)
+		x.atHeight(t, rec.ClaimFromHeight+10)
+		if len(tx.requests()) != 1 {
+			t.Fatalf("%s: a refused claim is not resubmitted (%d submissions)", reason, len(tx.requests()))
+		}
 	}
 }
 

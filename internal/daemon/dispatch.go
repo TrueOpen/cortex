@@ -85,6 +85,9 @@ var _ DispatchHandraise = (*StandingHandraiser)(nil)
 type DispatchEnqueuer interface {
 	Enqueue(context.Context, dispatchstream.Outgoing) (uint64, error)
 	WasSent(seq uint64) bool
+	// Flush sends what is pending on the stream now and reports whether the
+	// message Enqueue returned seq for was written to it by this process.
+	Flush(ctx context.Context, seq uint64) bool
 }
 
 var _ DispatchEnqueuer = (*dispatchstream.Session)(nil)
@@ -201,10 +204,31 @@ type DispatcherConfig struct {
 	// Diffusion serves image and video profiles (nil: an offer for one is
 	// refused PROFILE_UNAVAILABLE).
 	Diffusion *DiffusionWorker
+	// AuditMaterial is the V1 audit material plane switch: on, an offer for
+	// a Profile whose audit material this node cannot build is refused
+	// PROFILE_UNAVAILABLE (C4 N3), and an accepted order holds room for its
+	// material in MaterialRoom (N5).
+	AuditMaterial bool
+	// MaterialRoom holds that room (nil: none held).
+	MaterialRoom MaterialRoom
+	// MaterialReservationGraceBlocks is how long past the order's expiry
+	// height the room is held: long enough for the receipt's draw.
+	MaterialReservationGraceBlocks uint64
 	// OfferInputCheckOff answers image, video and speech offers without the
 	// offer-stage input read (config dispatch.offer_input_check_off): their
 	// input is then first checked after the accept.
 	OfferInputCheckOff bool
+	// InlineInputMaxBytes is the largest DispatchOfferV1.inline_input this
+	// node uses (config dispatch.inline_input_max_bytes); 0 uses none. It is
+	// the bound the node's streams declare to their Builders. Inline input of
+	// an order that is not a text order, or above the bound, is not used: the
+	// input is then read after the accept, as before.
+	InlineInputMaxBytes uint64
+	// AsyncInlineInputCommit commits an inline offer's input on its own
+	// goroutine after the accept is on the stream (commitInlineInputAsync)
+	// instead of on the stream loop. The zero value keeps the input commit on
+	// the loop; dispatch.async_inline_input_commit (off by default) sets it.
+	AsyncInlineInputCommit bool
 	// OfferInputAnswerMargin is how much of the accept window, besides
 	// AcceptSignMargin, is kept for answering after the offer-stage input
 	// check: the check is given up (and the offer accepted as before) when
@@ -251,13 +275,26 @@ type Dispatcher struct {
 	claimTxWarned   bool
 	gcAt            uint64
 	gcCursor        layout.StoredHash
+	// liab holds the task liability of accepted tickets the chain has not recorded yet (D9).
+	liab *acceptedLiabilities
 
-	// offerMu guards offerChecks, the offer-stage input reads in flight by
-	// ticket (offerInputCheck); afterFunc runs a function after a delay and
+	// offerMu guards offerChecks (the offer-stage input reads in flight by
+	// ticket) and inlineInputs (verified inline_input payloads staged between
+	// HandleOffer and sendAccept, each at most InlineInputMaxBytes and dropped
+	// when HandleOffer returns); afterFunc runs a function after a delay and
 	// returns its stop (time.AfterFunc; tests replace it).
-	offerMu     sync.Mutex
-	offerChecks map[layout.StoredHash]*offerInputCheck
-	afterFunc   func(time.Duration, func()) func() bool
+	offerMu      sync.Mutex
+	offerChecks  map[layout.StoredHash]*offerInputCheck
+	inlineInputs map[layout.StoredHash][]byte
+	// inputCommits are the tickets whose inline input is being committed off
+	// the stream loop (commitInlineInputAsync), guarded by offerMu; the sweep
+	// and a redelivered offer leave them alone. inputCommitWG counts them.
+	inputCommits  map[layout.StoredHash]struct{}
+	inputCommitWG sync.WaitGroup
+	// beforeInputCommitLock, when set (tests), runs in commitInlineInputAsync
+	// after the input is published and before the work lock is taken.
+	beforeInputCommitLock func()
+	afterFunc             func(time.Duration, func()) func() bool
 }
 
 // NewDispatcher validates cfg and fills local defaults.
@@ -338,7 +375,13 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		profiles: profiles, deadline: map[layout.StoredHash]time.Time{}, received: map[layout.StoredHash]time.Time{},
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
 		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
-		afterFunc: func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
+		inlineInputs: map[layout.StoredHash][]byte{},
+		inputCommits: map[layout.StoredHash]struct{}{},
+		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
+		liab:         newAcceptedLiabilities(),
+	}
+	if err := d.recoverAcceptedLiabilities(ctx); err != nil {
+		return nil, fmt.Errorf("dispatcher: recover accepted liabilities: %w", err)
 	}
 	if err := d.recoverLeases(ctx); err != nil {
 		return nil, err
@@ -451,6 +494,7 @@ func (d *Dispatcher) forgetDeadline(ticket layout.StoredHash) {
 // holds the work lock: a lease a redelivery left behind goes back unless the
 // ticket is accepted (I1).
 func (d *Dispatcher) drop(ctx context.Context, builder string, ticket layout.StoredHash, err error) error {
+	d.liab.unstage(ticket) // a reservation for a dropped offer goes back (D9)
 	if !ticket.IsZero() {
 		if rerr := d.releaseIfNotAccepted(ctx, ticket); rerr != nil {
 			return rerr
@@ -517,6 +561,7 @@ func (d *Dispatcher) releaseWith(ctx context.Context, rec layout.DispatchRecord,
 }
 
 func (d *Dispatcher) releaseLease(ctx context.Context, ticket layout.StoredHash) error {
+	d.liab.release(ticket)
 	released, err := d.cfg.Leases.Release(ctx, ticket)
 	if err != nil {
 		return builderclient.Retryable(fmt.Errorf("release lease: %w", err))
@@ -600,6 +645,9 @@ func (d *Dispatcher) ReleaseTaskLease(ctx context.Context, taskID layout.StoredH
 			return err
 		}
 		released = released || dropped
+	}
+	if receipt {
+		d.narrowMaterialRoom(taskID, recs)
 	}
 	if !receipt {
 		// The task ended here without a signed receipt (the inference

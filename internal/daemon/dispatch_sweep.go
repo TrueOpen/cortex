@@ -28,6 +28,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
+			// Off-loop inline input commits (dispatch.async_inline_input_commit) finish before
+			// the dispatcher reports itself stopped, so they never run into a closed store.
+			d.waitInputCommitsFor(inlineInputCommitTimeout)
 			return ctx.Err()
 		case <-tick.C:
 		case <-d.wake:
@@ -89,8 +92,8 @@ func (d *Dispatcher) Sweep(ctx context.Context) error {
 	}
 	for _, e := range entries {
 		enq, ok := d.cfg.Builders[e.Builder]
-		if !ok {
-			continue
+		if !ok || d.inputCommitInFlight(e.TicketHash) {
+			continue // an inline input still being committed is not asked for again
 		}
 		maybeSent := e.State != layout.DispatchAccepted || (e.AcceptSeq != 0 && enq.WasSent(e.AcceptSeq)) || (e.AcceptSeq == 0 && e.AcceptEnqueuing)
 		live := now.Before(d.deadlineOf(e.TicketHash, e.AcceptDeadlineUnixMs))

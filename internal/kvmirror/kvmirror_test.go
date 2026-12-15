@@ -386,3 +386,26 @@ func TestSharedPrefixTenantIsolationAnd64GDNHotSnapshots(t *testing.T) {
 	cache.ReleaseGDNSnapshot(snap0.SnapshotKey)
 	cache.ReleaseGDNSnapshot(snap0Again.SnapshotKey)
 }
+
+func TestRejectedOversizedAdmitStreamDoesNotSetStickyAdmissionBrake(t *testing.T) {
+	ring, err := NewInFlightKVRing(InFlightKVRingConfig{
+		KVBytesPerToken: 64,
+		MaxTokens:       1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Close()
+
+	oversizedID := sha256.Sum256([]byte("oversized-rejected-stream"))
+	if err := ring.AdmitStream(oversizedID, 2048); !errors.Is(err, ErrInFlightKVAdmissionBrake) {
+		t.Fatalf("expected ErrInFlightKVAdmissionBrake on oversized request, got %v", err)
+	}
+	if ring.AdmissionBrakeActive() {
+		t.Fatal("CRITICAL C-S1: rejected oversized AdmitStream left a sticky permanent AdmissionBrake on an empty ring!")
+	}
+	normalID := sha256.Sum256([]byte("normal-admitted-stream"))
+	if err := ring.AdmitStream(normalID, 256); err != nil {
+		t.Fatalf("expected subsequent valid stream admitted cleanly, got %v", err)
+	}
+}

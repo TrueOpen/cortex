@@ -69,6 +69,12 @@ func buildMetricMaterial(binding metric.Binding, bound bool, verifierValueRoot c
 	if !bound {
 		return metric.Material{}, nil
 	}
+	if binding.IsAnomalyBudget() {
+		// I8: the anomaly-budget aggregation exists only for V1 panels
+		// (v1verify); the legacy round judge has no rule for its summary.
+		return metric.Material{}, fmt.Errorf("%w: metric_aggregate_proof_version %s is judged by V1 panels only, not by a legacy round",
+			metric.ErrProfileUnsupported, binding.MetricAggregateProofVersion)
+	}
 	samples, err := metric.CompareLeavesV3(binding.Spec, binding.RequiredTopK, worker, verifier)
 	if err != nil {
 		return metric.Material{}, fmt.Errorf("compare value trees: %w", err)

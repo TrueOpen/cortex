@@ -25,6 +25,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/evidence"
 	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/modelregistry"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -97,8 +98,9 @@ type daemonFlags struct {
 	chainID                      string
 	adminSocket                  string
 	modelEndpoint                string
-	modelTransport               string
-	modelMaxConcurrency          string
+	modelTransport                      string
+	modelMaxConcurrency                 string
+	modelIdleConnTimeoutMS              string
 	nodeRPC                      string
 	nodeREST                     string
 	keeperAPI                    string
@@ -115,8 +117,9 @@ type daemonFlags struct {
 	taskRetryDelay               string
 	taskMaxRetryAttempts         string
 	taskInputResolver            string
-	taskFixtureRoot              string
-	taskMaxOutputBytes           string
+	taskFixtureRoot                     string
+	taskMaxOutputBytes                  string
+	taskAsyncOutputFramePersistence     string
 	nexusIngress                 string
 	nexusAuthTokenFile           string
 	evidenceRoot                 string
@@ -143,6 +146,9 @@ type daemonFlags struct {
 	dispatchBuilders             string
 	anchorAdmissionFile          string
 	anchorAdmissionMaxAgeS       string
+	billingAttachTokenMetadata   bool
+	inlineOutputMaxBytes         string
+	asrEnforcePaidDurationCap    bool
 }
 
 func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
@@ -159,7 +165,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 			for flagName, key := range map[string]string{
 				"mode": "mode", "chain-id": "chain_id", "admin-socket": "admin_socket",
 				"model-endpoint": "model_endpoint", "model-transport": "model_transport",
-				"model-max-concurrency": "model_max_concurrency",
+				"model-max-concurrency":         "model_max_concurrency",
+				"model-idle-conn-timeout-ms":    "model_idle_conn_timeout_ms",
 				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
 				"keeper-read-behind-blocks":        "keeper_read_behind_blocks",
@@ -169,7 +176,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"task-max-retry-attempts": "task_max_retry_attempts",
 				"task-input-resolver":     "task_input_resolver",
 				"task-fixture-root":       "task_fixture_root",
-				"task-max-output-bytes":   "task_max_output_bytes",
+				"task-max-output-bytes":                   "task_max_output_bytes",
+				"task-async-output-frame-persistence":     "task_async_output_frame_persistence",
 				"nexus-ingress":           "nexus_ingress",
 				"nexus-auth-token-file":   "nexus_auth_token_file",
 				"evidence-root":           "evidence_root",
@@ -193,6 +201,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"dispatch-builders":               "dispatch_builders",
 				"anchor-admission-file":           "anchor_admission_file",
 				"anchor-admission-max-age-s":      "anchor_admission_max_age_s",
+				"billing-attach-token-metadata":   "billing_attach_token_metadata",
+				"inline-output-max-bytes":         "inline_output_max_bytes",
+				"asr-enforce-paid-duration-cap":   "asr_enforce_paid_duration_cap",
 			} {
 				if cmd.Flags().Changed(flagName) {
 					overrides[key] = cmd.Flags().Lookup(flagName).Value.String()
@@ -216,6 +227,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.modelEndpoint, "model-endpoint", "", "model service endpoint")
 	flags.StringVar(&values.modelTransport, "model-transport", "", "model transport: fake, local, or grpc")
 	flags.StringVar(&values.modelMaxConcurrency, "model-max-concurrency", "", "concurrent inference requests the model service can hold (required for transport local)")
+	flags.StringVar(&values.modelIdleConnTimeoutMS, "model-idle-conn-timeout-ms", "", "pooled HTTP idle keep-alive timeout to the local model engine in milliseconds (0 uses default 4000ms)")
 	flags.StringVar(&values.nodeRPC, "node-rpc", "", "CometBFT RPC endpoint")
 	flags.StringVar(&values.nodeREST, "node-rest", "", "Cosmos REST endpoint")
 	flags.StringVar(&values.keeperAPI, "keeper-api", "", "deprecated Keeper REST endpoint (ignored for reads)")
@@ -234,6 +246,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.taskInputResolver, "task-input-resolver", "", "task input resolver: fixture or nexus")
 	flags.StringVar(&values.taskFixtureRoot, "task-fixture-root", "", "fixture root for the fixture input resolver")
 	flags.StringVar(&values.taskMaxOutputBytes, "task-max-output-bytes", "", "bound on the Verifier output artifact fetch in bytes; 0 takes the built-in default")
+	flags.StringVar(&values.taskAsyncOutputFramePersistence, "task-async-output-frame-persistence", "", "enable asynchronous batched output frame persistence (default true; false reverts to synchronous per-frame persistence)")
 	flags.StringVar(&values.nexusIngress, "nexus-ingress", "", "Nexus ingress endpoint")
 	flags.StringVar(&values.nexusAuthTokenFile, "nexus-auth-token-file", "", "Nexus token file path")
 	flags.StringVar(&values.evidenceRoot, "evidence-root", "", "deprecated; use --artifacts-root")
@@ -260,6 +273,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.dispatchBuilders, "dispatch-builders", "", "comma-separated Builder operators to keep a standing handraise with (dispatch.builders)")
 	flags.StringVar(&values.anchorAdmissionFile, "anchor-admission-file", "", "anchor sidecar admission signal; while it refuses, is missing or stale, no task is taken under a Profile requiring WORKER_ANCHOR_OPENING (dispatch.anchor_admission.file)")
 	flags.StringVar(&values.anchorAdmissionMaxAgeS, "anchor-admission-max-age-s", "", "oldest anchor admission signal still trusted, in seconds; 0 takes the default of 45, three write periods of the anchor sidecar (dispatch.anchor_admission.max_age_s)")
+	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
+	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
+	flags.BoolVar(&values.asrEnforcePaidDurationCap, "asr-enforce-paid-duration-cap", false, "enforce paid duration budget cap on ASR inputs and attach measured_audio_duration_ms (diffusion.enforce_asr_paid_duration_cap)")
 	return cmd
 }
 
@@ -293,8 +309,8 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if cfg.Nexus.DowngradeDescriptorTLS {
 		slog.Info("SECURITY WARNING: " + daemon.UnsafeDescriptorTLSDowngradeMarker + ": a Builder endpoint published as https:// or grpcs:// is dialled in plaintext; task prompts and outputs travel in the clear until the Builder republishes its descriptor")
 	}
-	// Enforce ADR-0047 startup precision iron laws (EnforceLosslessBF16KVCache & ValidateHonestModelMapping)
-	// before booting any runtime or network service.
+	// Run local operator config sanity checks (CheckLocalBF16KVCacheConfig & ValidateLocalModelAliasConfigSanityCheck)
+	// before booting any runtime or network service so accidental YAML typos fail fast locally (C-S2).
 	if _, _, _, err := daemon.ValidateADR0047ModelStartup(cfg); err != nil {
 		return err
 	}
@@ -307,7 +323,11 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	dependencies := runtime.Dependencies
 	warnSignerCannotSubmitTx(cfg, runtime)
 
-	registry := newModelRegistry(cfg, runtime)
+	v1Judge, err := newV1Judge(cfg, runtime)
+	if err != nil {
+		return err
+	}
+	registry := newModelRegistry(cfg, runtime, v1Judge)
 	modelRegistryEnabled := registry != nil
 	diffusion, err := newDiffusionWorker(cfg, runtime)
 	if err != nil {
@@ -336,6 +356,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 		TaskQueueList:              taskQueueLister(runtime, taskManager),
 		TaskSettlement:             taskSettlementSubmitter(runtime),
 		ModelAvailable:             modelAvailabilityLister(cfg, runtime),
+		SupportGate:                v1Judge.supportGate(),
 	}))
 	if err := adminServer.Start(ctx); err != nil {
 		return err
@@ -350,6 +371,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	}
 	registerDispatchHealth(health, runtime)
 	registerDiffusionHealth(health, cfg)
+	registerProfileTokenizerHealth(health, cfg)
 	if err := health.Apply(dependencies.Diagnostics.Dependencies); err != nil {
 		return err
 	}
@@ -383,7 +405,7 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	}
 	// Appended here rather than inside runtimeRunners because it is the only
 	// runner that needs the model registry, which is built in this function.
-	if renewer := newSupportRenewer(cfg, runtime, registry); renewer != nil {
+	if renewer := newSupportRenewer(cfg, runtime, registry, v1Judge); renewer != nil {
 		runners = append(runners, renewer.Run)
 	}
 	auditRunner, err := newAuditDuty(cfg, runtime, auditHost())
@@ -398,6 +420,26 @@ func runDaemon(ctx context.Context, cfg config.Config) error {
 	if auditRunner != nil {
 		runners = append(runners, auditRunner.Run)
 	}
+	auditMaterial, err := newAuditMaterialPlane(cfg, runtime, diffusion)
+	if err != nil {
+		cleanupRuntime()
+		stopRuntime()
+		close(runtimeDone)
+		_ = adminServer.Close()
+		_ = server.Shutdown(context.Background())
+		return err
+	}
+	runners = append(runners, auditMaterialRunners(auditMaterial)...)
+	v1Verify, err := newV1Verify(cfg, runtime)
+	if err != nil {
+		cleanupRuntime()
+		stopRuntime()
+		close(runtimeDone)
+		_ = adminServer.Close()
+		_ = server.Shutdown(context.Background())
+		return err
+	}
+	runners = append(runners, v1VerifyRunners(v1Verify)...)
 	runners = append(runners, diffusionRunners(cfg, diffusion)...)
 	if len(runners) > 0 {
 		go func() {
@@ -490,6 +532,7 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 			p := c.State()
 			state.PanelDuties = &observability.PanelDutiesState{Open: p.Open, Max: p.Max, SkippedHandraises: p.SkippedHandraises}
 		}
+		state.ProfileTokenizers, state.VocabularyUnknownIDFallbacks, state.TokenizerWarmupRefusals = profileTokenizerMetrics(rt)
 		if rt.Store != nil && rt.Dispatch != nil {
 			answers, err := layout.DispatchAnswerCounts(ctx, rt.Store)
 			if err != nil {
@@ -511,6 +554,29 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		}
 		return state, nil
 	}
+}
+
+// profileTokenizerMetrics reads the tokenizer vocabulary state of every
+// configured text profile of a local model service.
+func profileTokenizerMetrics(rt *daemon.Runtime) ([]observability.ProfileTokenizerRow, *uint64, *uint64) {
+	if rt == nil {
+		return nil, nil, nil
+	}
+	local, ok := rt.Dependencies.Model.(*modelservice.LocalService)
+	if !ok || local == nil {
+		return nil, nil, nil
+	}
+	states := make([]string, len(modelservice.TokenizerStates))
+	for i, s := range modelservice.TokenizerStates {
+		states[i] = string(s)
+	}
+	var rows []observability.ProfileTokenizerRow
+	for _, status := range rt.ProfileTokenizerStatuses() {
+		rows = append(rows, observability.ProfileTokenizerRow{ModelID: status.ModelID, ProfileVersion: status.ProfileVersion,
+			State: string(status.State), States: states, LoadSeconds: status.LoadDuration.Seconds()})
+	}
+	fallbacks, refusals := local.VocabularyUnknownIDFallbacks(), local.TokenizerWarmupRefusals()
+	return rows, &fallbacks, &refusals
 }
 
 func newRuntimeHealth(cfg config.Config) *observability.Health {
@@ -792,6 +858,28 @@ func readinessObserver(health *observability.Health, readinessLog *observability
 		for _, status := range statuses {
 			_ = health.SetDependency(status.Name, status.Ready)
 		}
+		// A profile serving without its tokenizer vocabulary never holds the
+		// node down, so /readyz would not name it; the detail line does.
+		for _, status := range readiness.Tokenizers {
+			detail := ""
+			if !status.Ready {
+				detail = status.Error
+			}
+			_ = health.SetDetail(status.Name, detail)
+		}
+	}
+}
+
+// registerProfileTokenizerHealth adds one non-gating row per configured text
+// profile of a local model service (daemon.ProfileTokenizerDependencyName):
+// cortex_dependency_ready reports it, and /readyz prints why while it is not
+// ready.
+func registerProfileTokenizerHealth(health *observability.Health, cfg config.Config) {
+	if health == nil || !cfg.UsesRealDependencies() {
+		return
+	}
+	for _, ref := range daemon.ConfiguredTextProfiles(cfg) {
+		health.RegisterDependency(daemon.ProfileTokenizerDependencyName(ref.ModelID, ref.ProfileVersion), false)
 	}
 }
 
@@ -961,9 +1049,13 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		RetryDelay:           intervalFromMillis(cfg.TaskExecution.RetryDelayMS),
 		MaxRetryDelay:        intervalFromMillis(cfg.TaskExecution.MaxRetryDelayMS),
 		ChainStatus:          rt,
-		MaxRetryAttempts:     cfg.TaskExecution.MaxRetryAttempts,
-		MaxOutputBytes:       cfg.TaskExecution.MaxOutputBytes,
-		InputResolver:        rt.TaskInputResolver,
+		MaxRetryAttempts:           cfg.TaskExecution.MaxRetryAttempts,
+		MaxOutputBytes:             cfg.TaskExecution.MaxOutputBytes,
+		AsyncFramePersistence:      cfg.TaskExecution.AsyncOutputFramePersistence,
+		AttachBillingTokenMetadata: cfg.TaskExecution.AttachBillingTokenMetadata,
+		InlineOutputMaxBytes:       cfg.Diffusion.InlineOutputMaxBytes,
+		SegmentParsers:             rt.Dependencies.Manifests,
+		InputResolver:              rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
 		TaskDataAuth:         rt.TaskDataAuth,
 		ReceivingBuilder:     receivingBuilderProvider(rt),
@@ -1104,7 +1196,7 @@ func fakeChainHeight() (uint64, error) {
 	return fakeChainHeightValue, nil
 }
 
-func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Registry {
+func newModelRegistry(cfg config.Config, rt *daemon.Runtime, v1Judge v1JudgeHolder) *modelregistry.Registry {
 	registryConfig := modelregistry.RegistryConfig{
 		NowHeight:        unavailableChainHeight,
 		Treasury:         "trueopen1treasury",
@@ -1190,6 +1282,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime) *modelregistry.Regi
 			},
 			FeeCap:          modelregistryTxFeeCap(cfg),
 			SupportedModels: dailySupportModels(cfg),
+			Excluded:        v1Judge.excluded(dailySupportModels(cfg)),
 			Relay:           relay,
 			RelayServiceAddress: func() string {
 				address, _ := rt.WorkloadIdentity()
@@ -1256,7 +1349,7 @@ func (c registrySupportConfirmer) RenewDailySupport(ctx context.Context, modelID
 // Nil outside real mode, or without a registry or a Keeper that can read
 // identity: renewal submits a transaction against chain state, and there is
 // nothing meaningful to do with a fake one.
-func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelregistry.Registry) *daemon.SupportRenewer {
+func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelregistry.Registry, v1Judge v1JudgeHolder) *daemon.SupportRenewer {
 	if !cfg.UsesRealDependencies() || rt == nil || registry == nil {
 		return nil
 	}
@@ -1285,6 +1378,13 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 		OnFailure: func(modelID string, err error) {
 			slog.Error("daily model support renewal failed",
 				slog.String("model", modelID), slog.Any("error", err))
+		},
+		// A V1 Verifier neither renews nor keeps support for a model it
+		// cannot judge (package C round 3 R1).
+		Judge:    v1Judge.model(),
+		Withdraw: v1Judge.withdraw(cfg, rt),
+		OnWithdraw: func(modelID string, reason error) {
+			slog.Warn("withdrew model support: this V1 Verifier cannot judge the model", slog.String("model", modelID), slog.Any("reason", reason))
 		},
 	})
 }
@@ -1330,14 +1430,17 @@ func cortexdSelfTest(_ context.Context, manifest modelregistry.Manifest) (modelr
 		modelName = strings.TrimSpace(manifest.ModelID)
 	}
 	if served := strings.TrimSpace(manifest.Metadata["served_model_weights"]); served != "" {
-		if err := handraise.ValidateHonestModelMapping(modelName, served); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(modelName, served); err != nil {
 			return modelregistry.SelfTestResult{}, err
+		}
+		if warn := handraise.ModelAliasConfigWarning(modelName, served); warn != "" {
+			slog.Warn("model registry self-test config notice", "warning", warn)
 		}
 	}
 	quantSphere := strings.TrimSpace(manifest.Metadata["quant_sphere"])
 	kvDtype := strings.TrimSpace(manifest.Metadata["kv_cache_dtype"])
 	if handraise.IsLosslessTier(modelName, quantSphere) && (kvDtype != "" || manifest.Metadata["model_name"] != "" || quantSphere != "") {
-		if err := handraise.EnforceLosslessBF16KVCache(modelName, quantSphere, nil, kvDtype); err != nil {
+		if err := handraise.CheckLocalBF16KVCacheConfig(modelName, quantSphere, nil, kvDtype); err != nil {
 			return modelregistry.SelfTestResult{}, err
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ type LogRecord struct {
 func NewTextLogger(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
 		AddSource: true,
-		Level:     slog.LevelInfo,
+		Level:     levelFromEnv(),
 		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
 			if attr.Key != slog.SourceKey {
 				return attr
@@ -34,6 +35,21 @@ func NewTextLogger(w io.Writer) *slog.Logger {
 			return slog.Any(slog.SourceKey, &trimmed)
 		},
 	}))
+}
+
+// levelFromEnv is the minimum level: CORTEX_LOG_LEVEL (debug, info, warn or
+// error), info when unset or unrecognised. Debug adds the hot-path timing lines
+// (e.g. "dispatch accept flushed"); it is off by default.
+func levelFromEnv() slog.Level {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CORTEX_LOG_LEVEL"))) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	}
+	return slog.LevelInfo
 }
 
 // SetDefaultLogger installs the repository's source-aware default logger.

@@ -3,6 +3,8 @@ package handraise
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -10,15 +12,27 @@ import (
 )
 
 var (
-	ErrImplicitOrFP8KVCacheForbidden = errors.New("handraise: lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tier requires explicit --kv-cache-dtype bfloat16 (implicit/fp8 KV cache forbidden)")
-	ErrDishonestModelAlias           = errors.New("handraise: dishonest model aliasing detected (ADR-0047 iron rule 1)")
-	ErrTP2RequiresFP32AllGather      = errors.New("handraise: TP>1 lossless tier requires fp32 AllGather reduction")
+	ErrImplicitOrFP8KVCacheForbidden = errors.New("handraise: lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tier requires explicit --kv-cache-dtype bfloat16 in local config")
+	ErrDishonestModelAlias           = errors.New("handraise: local model alias configuration mismatch (lossless tier mapped to 4-bit or smaller parameter label)")
+	ErrTP2RequiresFP32AllGather      = errors.New("handraise: TP>1 lossless tier requires fp32 AllGather reduction in local config")
 	ErrProfileNotYetActiveAtHeight   = errors.New("handraise: ProfileVersion not yet active at current block height (< from_height)")
 	ErrProfileDeprecatedAtHeight     = errors.New("handraise: ProfileVersion deprecated at current block height")
 	ErrEnvClassMismatch              = errors.New("handraise: local env_class_id does not match required homogeneous profile env_class_id")
 	ErrCapabilityUnsupported         = errors.New("handraise: node lacks required quantization sphere or verification track capability")
 	ErrAdmissionBrakeEngaged         = errors.New("handraise: admission brake engaged (>=90% segment ring or InFlightKVRing backpressure)")
+	// ErrProfileTokenizerWarming is a WorkerProfileHold refusal: the profile's tokenizer
+	// vocabulary is still on its first load, so a Worker order taken now would be built from
+	// the engine's per-token bytes. It is transient, like the admission brake.
+	ErrProfileTokenizerWarming = errors.New("handraise: profile tokenizer vocabulary is still loading; no Worker orders for this profile until the load ends")
 )
+
+// WorkerProfileHold holds back Worker orders of one profile for a short local reason
+// (the first load of its tokenizer vocabulary). It applies to Worker handraises and
+// acceptances only (CanWorkerHandraiseOrAccept), never to Verifier duties, and returns an
+// error wrapping ErrProfileTokenizerWarming while it holds.
+type WorkerProfileHold interface {
+	WorkerProfileHold(modelID string, profileVersion uint32) error
+}
 
 // AdmissionBrakeSource reports whether local memory/spool backpressure forbids new work.
 type AdmissionBrakeSource interface {
@@ -53,7 +67,8 @@ type LocalNodeCapabilities struct {
 }
 
 // IsLosslessTier reports whether a model / quantization tier falls under ADR-0047's lossless
-// precision iron rule (*-FP8, W8A16, W8A8_E4M3_G128), which MUST lock --kv-cache-dtype bfloat16.
+// precision tier (*-FP8, W8A16, W8A8_E4M3_G128, BF16, FP16), whose local config sanity check
+// requires explicit --kv-cache-dtype bfloat16.
 func IsLosslessTier(modelName, quantSphere string) bool {
 	qs := strings.ToUpper(strings.TrimSpace(quantSphere))
 	switch qs {
@@ -72,25 +87,86 @@ func IsLosslessTier(modelName, quantSphere string) bool {
 	return false
 }
 
-// ValidateHonestModelMapping enforces ADR-0047 §1.2 Iron Rule 1:
-// forbids aliasing a lossless *-FP8 / W8A16 / W8A8 / BF16 / FP16 or larger parameter model
-// (e.g. 27B / 30B / 35B) to NVFP4/FP4/INT4 or a smaller parameter backend (e.g. 9B / 8B / 4B).
-func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
+var (
+	localParamBPattern  = regexp.MustCompile(`(?i)(?:^|[^0-9])([0-9]+(?:\.[0-9]+)?)b(?:[^a-z0-9]|$)`)
+	localFourBitWordPat = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(4bit|4-bit|w4a16|w4a8|q4)(?:[^a-z0-9]|$)`)
+)
+
+func extractLocalParamBillions(name string) float64 {
+	m := localParamBPattern.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func hasUnambiguous4BitToken(upper string) bool {
+	for _, tok := range []string{"NVFP4", "FP4", "INT4", "4BIT", "4-BIT", "W4A16", "W4A8", "NF4", "Q4_"} {
+		if strings.Contains(upper, tok) {
+			return true
+		}
+	}
+	return localFourBitWordPat.MatchString(upper)
+}
+
+func advertisesLosslessOr8BitFloat(upper string) bool {
+	return strings.Contains(upper, "FP8") ||
+		strings.Contains(upper, "W8A8") ||
+		strings.Contains(upper, "W8A16") ||
+		strings.Contains(upper, "BF16") ||
+		strings.Contains(upper, "FP16")
+}
+
+// ModelAliasConfigWarning returns an advisory warning message (not a startup-blocking error)
+// when advertisedModel names a lossless/FP8/BF16/FP16 tier and servedWeights contains ambiguous
+// quantization family tokens (such as GPTQ or AWQ without an explicit 4-bit marker, which may be
+// valid 8-bit checkpoints) (R2-CX-09).
+func ModelAliasConfigWarning(advertisedModel, servedWeights string) string {
+	advUpper := strings.ToUpper(strings.TrimSpace(advertisedModel))
+	srvUpper := strings.ToUpper(strings.TrimSpace(servedWeights))
+	if advUpper == "" || srvUpper == "" {
+		return ""
+	}
+	if advertisesLosslessOr8BitFloat(advUpper) && !hasUnambiguous4BitToken(srvUpper) {
+		if strings.Contains(srvUpper, "GPTQ") || strings.Contains(srvUpper, "AWQ") {
+			return fmt.Sprintf("local model alias config maps %q to %q (GPTQ/AWQ checkpoint; verify weights match the profile's registered precision)", advertisedModel, servedWeights)
+		}
+	}
+	return ""
+}
+
+// ValidateLocalModelAliasConfigSanityCheck is a local operator startup self-check (lint)
+// catching accidental model-name alias typos in local cortex YAML configuration (e.g. mapping a
+// local *-FP8 / W8A16 / W8A8 / BF16 / FP16 label to an unambiguous 4-bit label or smaller
+// parameter count) without blocking valid 8-bit GPTQ/AWQ checkpoints (C-S2, R2-CX-09).
+// NOTE: Self-reported YAML strings do NOT enforce honesty against a dishonest operator;
+// authoritative model verification relies exclusively on sampled audit commitments.
+func ValidateLocalModelAliasConfigSanityCheck(advertisedModel, servedWeights string) error {
 	adv := strings.TrimSpace(advertisedModel)
 	srv := strings.TrimSpace(servedWeights)
 	if adv == "" || srv == "" {
 		return nil
 	}
-	if err := dispatch.ValidateHonestModelMapping(adv, srv); err != nil {
-		return fmt.Errorf("%w: %v", ErrDishonestModelAlias, err)
-	}
 	advUpper := strings.ToUpper(adv)
 	srvUpper := strings.ToUpper(srv)
-	if (strings.Contains(advUpper, "-FP8") || strings.Contains(advUpper, "W8A8") || strings.Contains(advUpper, "W8A16")) &&
-		(strings.Contains(srvUpper, "NVFP4") || strings.Contains(srvUpper, "FP4") || strings.Contains(srvUpper, "INT4") || strings.Contains(srvUpper, "AWQ") || strings.Contains(srvUpper, "GPTQ")) {
-		return fmt.Errorf("%w: advertised lossless %q mapped to %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
+	if advertisesLosslessOr8BitFloat(advUpper) && !hasUnambiguous4BitToken(advUpper) && hasUnambiguous4BitToken(srvUpper) {
+		return fmt.Errorf("%w: advertised %q mapped to 4-bit checkpoint %q", ErrDishonestModelAlias, advertisedModel, servedWeights)
+	}
+	advB := extractLocalParamBillions(adv)
+	srvB := extractLocalParamBillions(srv)
+	if advB > 0 && srvB > 0 && srvB+1e-6 < advB {
+		return fmt.Errorf("%w: parameter count mismatch %q (%.1fB) -> %q (%.1fB)", ErrDishonestModelAlias, advertisedModel, advB, servedWeights, srvB)
 	}
 	return nil
+}
+
+// ValidateHonestModelMapping is a deprecated alias for ValidateLocalModelAliasConfigSanityCheck.
+func ValidateHonestModelMapping(advertisedModel, servedWeights string) error {
+	return ValidateLocalModelAliasConfigSanityCheck(advertisedModel, servedWeights)
 }
 
 // ParseEngineKVCacheDtype extracts --kv-cache-dtype from vLLM/engine CLI arguments.
@@ -123,11 +199,11 @@ func ParseEngineKVCacheDtype(launchArgs []string) (val string, explicit bool, co
 	return val, explicit, false
 }
 
-// EnforceLosslessBF16KVCache strictly verifies that any lossless *-FP8 / W8A16 / W8A8_E4M3_G128
-// profile explicitly locks `--kv-cache-dtype bfloat16` and reports `bfloat16` KV cache at runtime.
-// Implicit/omitted `--kv-cache-dtype` (auto -> fp8 on FP8 checkpoints) or any `fp8*` setting is
-// immediately rejected to prevent cross-layer attention drift and false slashing.
-func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
+// CheckLocalBF16KVCacheConfig is a local operator startup self-check verifying that local YAML
+// launch args / reported dtype explicitly lock `--kv-cache-dtype bfloat16` on lossless tiers so
+// an honest operator does not accidentally incur fp8-KV drift self-faults. It is NOT a remote
+// attestation of what a dishonest Worker's engine loaded (C-S2).
+func CheckLocalBF16KVCacheConfig(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
 	if !IsLosslessTier(modelName, quantSphere) {
 		return nil
 	}
@@ -151,12 +227,46 @@ func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []stri
 	return nil
 }
 
+// EnforceLosslessBF16KVCache is a compatibility alias for CheckLocalBF16KVCacheConfig.
+func EnforceLosslessBF16KVCache(modelName, quantSphere string, launchArgs []string, reportedKVCacheDtype string) error {
+	return CheckLocalBF16KVCacheConfig(modelName, quantSphere, launchArgs, reportedKVCacheDtype)
+}
+
 // NodeCapabilityGate enforces startup precision checks, ProfileVersion / from_height activation,
 // homogeneous env_class_id matching, verification track support, and AdmissionBrake backpressure.
 type NodeCapabilityGate struct {
-	mu      sync.RWMutex
-	caps    LocalNodeCapabilities
-	brakes  []AdmissionBrakeSource
+	mu     sync.RWMutex
+	caps   LocalNodeCapabilities
+	brakes []AdmissionBrakeSource
+	hold   WorkerProfileHold
+}
+
+// SetWorkerProfileHold installs the per-profile hold CanWorkerHandraiseOrAccept consults;
+// nil removes it.
+func (g *NodeCapabilityGate) SetWorkerProfileHold(hold WorkerProfileHold) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.hold = hold
+	g.mu.Unlock()
+}
+
+// CanWorkerHandraiseOrAccept is CanHandraiseOrAccept for a Worker handraise or order
+// acceptance: it also refuses while the WorkerProfileHold holds the profile back
+// (ErrProfileTokenizerWarming). Verifier duties use CanHandraiseOrAccept: a Verifier builds
+// no committed output, so a tokenizer still loading changes nothing for it.
+func (g *NodeCapabilityGate) CanWorkerHandraiseOrAccept(currentHeight uint64, spec ProfileSpec) error {
+	if err := g.CanHandraiseOrAccept(currentHeight, spec); err != nil || g == nil {
+		return err
+	}
+	g.mu.RLock()
+	hold := g.hold
+	g.mu.RUnlock()
+	if hold == nil {
+		return nil
+	}
+	return hold.WorkerProfileHold(spec.ModelID, spec.ProfileVersion)
 }
 
 // NewNodeCapabilityGate constructs a thread-safe capability and height gate.
@@ -191,6 +301,18 @@ func cloneNodeCapabilities(in LocalNodeCapabilities) LocalNodeCapabilities {
 	return out
 }
 
+// AddAdmissionBrake adds a backpressure source built after the gate (the V1
+// audit material key directory). While it reports active, CanHandraiseOrAccept
+// refuses with ErrAdmissionBrakeEngaged like the built-in brakes.
+func (g *NodeCapabilityGate) AddAdmissionBrake(b AdmissionBrakeSource) {
+	if g == nil || b == nil {
+		return
+	}
+	g.mu.Lock()
+	g.brakes = append(g.brakes, b)
+	g.mu.Unlock()
+}
+
 // Capabilities returns a deep copy of the gate's configured LocalNodeCapabilities.
 func (g *NodeCapabilityGate) Capabilities() LocalNodeCapabilities {
 	if g == nil {
@@ -201,8 +323,9 @@ func (g *NodeCapabilityGate) Capabilities() LocalNodeCapabilities {
 	return cloneNodeCapabilities(g.caps)
 }
 
-// ValidateStartup checks all configured profiles at daemon boot, refusing startup immediately
-// if any lossless tier implicitly enables fp8 KV cache, aliases dishonestly, or lacks TP=2 fp32 AllGather.
+// ValidateStartup runs local operator config sanity checks on all configured profiles at daemon boot,
+// failing fast if local YAML omits --kv-cache-dtype bfloat16 on lossless tiers, maps a lossless tier to
+// a 4-bit or smaller-parameter checkpoint, or omits TP>1 fp32 AllGather.
 func (g *NodeCapabilityGate) ValidateStartup(configuredProfiles []ProfileSpec) error {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -247,12 +370,12 @@ func (g *NodeCapabilityGate) CanHandraiseOrAccept(currentHeight uint64, spec Pro
 
 func (g *NodeCapabilityGate) checkStaticProfileLocked(spec ProfileSpec) error {
 	if served, ok := g.caps.ServedModelWeights[spec.ModelName]; ok {
-		if err := ValidateHonestModelMapping(spec.ModelName, served); err != nil {
+		if err := ValidateLocalModelAliasConfigSanityCheck(spec.ModelName, served); err != nil {
 			return err
 		}
 	}
 	if served, ok := g.caps.ServedModelWeights[spec.ModelID]; ok {
-		if err := ValidateHonestModelMapping(spec.ModelName, served); err != nil {
+		if err := ValidateLocalModelAliasConfigSanityCheck(spec.ModelName, served); err != nil {
 			return err
 		}
 	}
@@ -263,7 +386,7 @@ func (g *NodeCapabilityGate) checkStaticProfileLocked(spec ProfileSpec) error {
 		if effectiveName == "" {
 			effectiveName = "LOSSLESS-FP8"
 		}
-		if err := EnforceLosslessBF16KVCache(effectiveName, spec.QuantSphere, g.caps.EngineLaunchArgs, g.caps.KVCacheDtype); err != nil {
+		if err := CheckLocalBF16KVCacheConfig(effectiveName, spec.QuantSphere, g.caps.EngineLaunchArgs, g.caps.KVCacheDtype); err != nil {
 			return err
 		}
 		if g.caps.TPSize > 1 && !g.caps.FP32AllGatherReduction {

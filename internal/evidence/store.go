@@ -305,6 +305,210 @@ func (s *Store) Write(ctx context.Context, req WriteRequest) (Ref, error) {
 	return ref, nil
 }
 
+// WriteBatch publishes a slice of classEvidence task objects sharing one
+// TaskHash in a single batch: each new object is staged and fsynced, then the
+// formal directory is fsynced once and the metadata index is merged once for
+// the entire batch. Non-evidence classes or mixed TaskHashes fall back to
+// sequential Write calls so every single-object invariant still holds.
+func (s *Store) WriteBatch(ctx context.Context, reqs []WriteRequest) ([]Ref, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if len(reqs) == 1 {
+		ref, err := s.Write(ctx, reqs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []Ref{ref}, nil
+	}
+
+	taskHash := reqs[0].TaskHash
+	canBatch := taskHash != (codec.Hash{})
+	for _, req := range reqs {
+		if req.TaskHash != taskHash || classForKind(req.Kind) != classEvidence || strings.TrimSpace(req.Kind) == "" || (len(req.Data) == 0 && !req.AllowEmpty) {
+			canBatch = false
+			break
+		}
+	}
+	if !canBatch {
+		refs := make([]Ref, 0, len(reqs))
+		for _, req := range reqs {
+			ref, err := s.Write(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, ref)
+		}
+		return refs, nil
+	}
+
+	type preparedItem struct {
+		req       WriteRequest
+		digest    codec.Hash
+		digestHex string
+		size      int64
+		finalPath string
+		ref       Ref
+		artifact  layout.EvidenceArtifact
+	}
+	finalDir := filepath.Join(s.root, classRelDir(taskHash, classEvidence))
+	items := make([]preparedItem, len(reqs))
+	refs := make([]Ref, len(reqs))
+	for i, req := range reqs {
+		digest := codec.HashBytes(req.Data)
+		digestHex := hexDigest(digest[:])
+		size := int64(len(req.Data))
+		finalPath := filepath.Join(finalDir, digestHex)
+		if !isWithin(s.root, finalPath) {
+			return nil, ErrEvidenceEscape
+		}
+		ref := Ref{
+			Scheme:       "cortex-evidence",
+			Kind:         req.Kind,
+			DigestSHA256: digestHex,
+			SizeBytes:    size,
+			Path:         finalPath,
+		}
+		items[i] = preparedItem{
+			req:       req,
+			digest:    digest,
+			digestHex: digestHex,
+			size:      size,
+			finalPath: finalPath,
+			ref:       ref,
+			artifact:  layout.EvidenceArtifact{Kind: layout.ArtifactKind(req.Kind), Digest: layout.StoredHash(digest), Size: uint64(size)},
+		}
+		refs[i] = ref
+	}
+
+	unlock := s.lockPublication(taskHash, classEvidence)
+	defer unlock()
+
+	publishBatch := func() error {
+		taskDir := filepath.Join(s.root, taskRelDir(taskHash))
+		if err := s.ensureSafeDir(taskDir); err != nil {
+			return err
+		}
+		if err := s.ensureSafeDir(finalDir); err != nil {
+			return err
+		}
+		stagingDir := filepath.Join(s.root, stagingRelDir(taskHash, classEvidence))
+		stagingReady := false
+		renamed := false
+		placed := make(map[string]codec.Hash, len(items))
+		for _, item := range items {
+			if prev, dup := placed[item.digestHex]; dup && prev == item.digest {
+				continue
+			}
+			exists, err := existingSafeFile(item.finalPath, item.digest, item.size)
+			if err != nil {
+				return err
+			}
+			if exists {
+				placed[item.digestHex] = item.digest
+				continue
+			}
+			if !stagingReady {
+				if err := s.ensureSafeDir(stagingDir); err != nil {
+					return err
+				}
+				stagingReady = true
+			}
+			if err := writeStagedObject(stagingDir, item.digestHex, item.req.Data, item.digest, item.size); err != nil {
+				return err
+			}
+			if err := os.Rename(filepath.Join(stagingDir, item.digestHex), item.finalPath); err != nil {
+				return err
+			}
+			renamed = true
+			placed[item.digestHex] = item.digest
+		}
+		if renamed {
+			if err := fsyncDir(finalDir); err != nil {
+				return err
+			}
+		}
+		for _, item := range items {
+			if err := verifyFile(item.finalPath, item.digest, item.size); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if s.index == nil {
+		if err := publishBatch(); err != nil {
+			return nil, err
+		}
+		return refs, nil
+	}
+
+	err := s.index.WithArtifactLock(func() error {
+		if err := publishBatch(); err != nil {
+			return err
+		}
+		_, err := s.index.MergeEvidence(ctx, taskHash, func(existing layout.Evidence, exists bool) (layout.Evidence, error) {
+			metadata := existing
+			metadata.Artifacts = append([]layout.EvidenceArtifact(nil), metadata.Artifacts...)
+			if len(metadata.Artifacts) == 0 && metadata.Digest != (layout.StoredHash{}) {
+				metadata.Artifacts = append(metadata.Artifacts, layout.EvidenceArtifact{Digest: metadata.Digest, Size: metadata.Size})
+			}
+			for _, item := range items {
+				metadata.SessionID = firstNonEmptyEvidence(item.req.SessionID, metadata.SessionID)
+				metadata.TaskID = firstNonEmptyEvidence(item.req.TaskID, metadata.TaskID)
+				metadata.FinalityHeight = max(item.req.FinalityHeight, metadata.FinalityHeight)
+				metadata.CleanupHeight = max(item.req.CleanupHeight, metadata.CleanupHeight)
+				found := false
+				for _, existingArtifact := range metadata.Artifacts {
+					if string(existingArtifact.Kind) == item.req.Kind && codec.Hash(existingArtifact.Digest) == item.digest && existingArtifact.Size == uint64(item.size) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					metadata.Artifacts = append(metadata.Artifacts, item.artifact)
+				}
+			}
+			seen := make(map[string]struct{}, len(metadata.Artifacts))
+			for _, a := range metadata.Artifacts {
+				if _, ok := seen[string(a.Kind)]; ok {
+					return layout.Evidence{}, fmt.Errorf("%w: task %s kind %q is already bound to different content", ErrLocalArtifactConflict, hexDigest(taskHash[:]), a.Kind)
+				}
+				seen[string(a.Kind)] = struct{}{}
+			}
+			sort.Slice(metadata.Artifacts, func(i, j int) bool {
+				if metadata.Artifacts[i].Kind != metadata.Artifacts[j].Kind {
+					return metadata.Artifacts[i].Kind < metadata.Artifacts[j].Kind
+				}
+				return strings.Compare(hexDigest(metadata.Artifacts[i].Digest[:]), hexDigest(metadata.Artifacts[j].Digest[:])) < 0
+			})
+			metadata.Size = 0
+			parts := make([][]byte, 0, len(metadata.Artifacts)*3)
+			for _, item := range metadata.Artifacts {
+				metadata.Size += item.Size
+				parts = append(parts, []byte(item.Kind), item.Digest[:], codec.Uint64Bytes(item.Size))
+			}
+			if len(metadata.Artifacts) == 1 {
+				metadata.Digest = metadata.Artifacts[0].Digest
+			} else {
+				metadata.Digest = layout.StoredHash(codec.HashWithDomain("CORTEX_TASK_EVIDENCE_PACKAGE_V1", parts...))
+			}
+			return metadata, nil
+		})
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, ErrLocalArtifactConflict) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("persist evidence metadata: %w", err)
+	}
+	return refs, nil
+}
+
 // lockPublication serializes publication of one class of one task.
 func (s *Store) lockPublication(taskHash codec.Hash, class objectClass) func() {
 	key := hexDigest(taskHash[:]) + "/" + string(class)

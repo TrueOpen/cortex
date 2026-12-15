@@ -10,11 +10,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/TrueOpen/wire/dispatch"
 )
+
+type maxAudioDurationContextKey struct{}
+
+// WithMaxAudioDurationMS attaches an optional paid-budget audio decode/inference cap
+// (milliseconds) to ctx, forwarded to the local ivc_audio service via Trueopen-Max-Audio-Duration-Ms.
+func WithMaxAudioDurationMS(ctx context.Context, maxMS uint64) context.Context {
+	if maxMS == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, maxAudioDurationContextKey{}, maxMS)
+}
+
+func maxAudioDurationMSFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(maxAudioDurationContextKey{}).(uint64)
+	return v, ok && v > 0
+}
 
 // Service is a client of the long-running step checker service (`python -m
 // ivc.service --role worker`), which keeps the model loaded, batches the
@@ -67,7 +90,33 @@ const (
 	// maxServiceJSONBytes bounds a JSON answer; a commitment's audit path is
 	// at most 64 siblings, so this is generous.
 	maxServiceJSONBytes = 1 << 20
+
+	localIVCMaxIdleConns        = 128
+	localIVCMaxIdleConnsPerHost = 64
+	localIVCIdleConnTimeout     = 4 * time.Second
+	localIVCDialTimeout         = 10 * time.Second
+	localIVCKeepAlive           = 30 * time.Second
 )
+
+var defaultServiceHTTPClient = newDefaultServiceHTTPClient()
+
+func newDefaultServiceHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   localIVCDialTimeout,
+		KeepAlive: localIVCKeepAlive,
+	}
+	transport.DialContext = dialer.DialContext
+	transport.MaxIdleConns = localIVCMaxIdleConns
+	transport.MaxIdleConnsPerHost = localIVCMaxIdleConnsPerHost
+	transport.IdleConnTimeout = localIVCIdleConnTimeout
+	return &http.Client{Transport: transport}
+}
 
 // ServiceError is a non-200 answer of the service. A 4xx is the service
 // refusing what it was asked (an unregistered request, an input that does not
@@ -171,6 +220,13 @@ func (s *Service) GenerateWithTimeout(ctx context.Context, request Request, inpu
 // forwarded to local ivc_audio worker services when decrypted voice_prompt_sha256 / audio_sha256
 // payloads have been staged locally.
 func (s *Service) GenerateWithOptions(ctx context.Context, request Request, input []byte, casDir string, timeout time.Duration) (ServiceCommitment, error) {
+	return s.GenerateWithDirectories(ctx, request, input, casDir, "", timeout)
+}
+
+// GenerateWithDirectories forwards optional per-execution task-isolated `cas_dir` and `lora_dir`
+// paths to the local ivc / ivc4 / ivc_audio worker service so private MediaCAS assets never
+// enter a shared unleased directory.
+func (s *Service) GenerateWithDirectories(ctx context.Context, request Request, input []byte, casDir, loraDir string, timeout time.Duration) (ServiceCommitment, error) {
 	if timeout <= 0 {
 		timeout = orDefault(s.GenerateTimeout, DefaultGenerateTimeout)
 	}
@@ -184,7 +240,8 @@ func (s *Service) GenerateWithOptions(ctx context.Context, request Request, inpu
 		Request  Request `json:"request"`
 		InputHex string  `json:"input_hex"`
 		CASDir   string  `json:"cas_dir,omitempty"`
-	}{request, hex.EncodeToString(input), casDir})
+		LoraDir  string  `json:"lora_dir,omitempty"`
+	}{request, hex.EncodeToString(input), casDir, loraDir})
 	if err != nil {
 		return ServiceCommitment{}, fmt.Errorf("encode the generate request: %w", err)
 	}
@@ -335,9 +392,12 @@ func (s *Service) do(ctx context.Context, method, path string, body io.Reader, l
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	if maxMS, ok := maxAudioDurationMSFromContext(ctx); ok {
+		request.Header.Set(dispatch.MaxAudioDurationMSHeader, strconv.FormatUint(maxMS, 10))
+	}
 	client := s.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultServiceHTTPClient
 	}
 	response, err := client.Do(request)
 	if err != nil {

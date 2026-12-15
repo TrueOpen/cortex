@@ -248,7 +248,7 @@ start_one() {
 		CORTEX_ADMIN_SOCKET='$root/cortexd.sock' \
 		CORTEX_ARTIFACTS_ROOT='$root/data/evidence' \
 		CORTEX_STORE_PATH='$root/data/store' \
-		CORTEX_HEALTH_BIND='0.0.0.0:$health_port' \
+		CORTEX_HEALTH_BIND='127.0.0.1:$health_port' \
 		$overrides nohup '$CORTEX_REMOTE_ROOT/bin/cortexd' -config '$root/config.yaml' \
 			>>'$root/cortexd.log' 2>&1 &
 		echo \$! > '$root/cortexd.pid'

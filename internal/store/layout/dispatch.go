@@ -230,6 +230,10 @@ type DispatchRecord struct {
 	ClaimResolvedHeight    uint64 `json:"claim_resolved_height,omitempty"`
 	// FalseNotice: a REJECTED notice for a ticket the chain recorded (CD §8.6a).
 	FalseNotice bool `json:"false_notice,omitempty"`
+	// LiabilityNeed is the required task liability (decimal, bond units) this node reserved for
+	// the ticket when it accepted it (D9): a restart counts an accepted, unrecorded ticket against
+	// the bond again from it. Empty on records written before D9.
+	LiabilityNeed string `json:"liability_need,omitempty"`
 	// GCFromHeight anchors retention of a record without ClaimFromHeight (a
 	// revoke tombstone): the height the GC first saw it at. Write-once.
 	GCFromHeight uint64 `json:"gc_from_height,omitempty"`

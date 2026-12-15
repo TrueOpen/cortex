@@ -225,7 +225,9 @@ func validateCosmosTxRequest(req CosmosTxRequest) error {
 	if err := validateKey(req.KeyRef, req.ExpectedSignerAddress); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.ChainID) == "" || req.GasLimit == 0 || req.FeeAmount == 0 || !denom.Valid(req.FeeDenom) || strings.TrimSpace(req.FeePayer) == "" || strings.TrimSpace(req.FeePayer) != req.FeePayer {
+	// A fee of 0 is a valid fee: a chain whose minimum gas price is 0 asks for nothing, and the
+	// transaction then carries no fee coin (buildCosmosTx). I3 item 2.
+	if strings.TrimSpace(req.ChainID) == "" || req.GasLimit == 0 || !denom.Valid(req.FeeDenom) || strings.TrimSpace(req.FeePayer) == "" || strings.TrimSpace(req.FeePayer) != req.FeePayer {
 		return fmt.Errorf("Cosmos chain, gas, fee payer, and a valid fee denomination are required")
 	}
 	if len(req.Messages) == 0 {

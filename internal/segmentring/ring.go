@@ -111,9 +111,10 @@ type SegmentRingBuffer struct {
 	spillCond   *sync.Cond
 	slots       map[[32]byte]*segmentSlot
 	fifo        [][32]byte
-	usedRAM     uint64
-	usedNVMe    uint64
-	spillerBusy bool
+	usedRAM      uint64
+	usedNVMe     uint64
+	spillingNVMe uint64
+	spillerBusy  bool
 	closed      bool
 
 	totalSpilled  uint64
@@ -224,12 +225,16 @@ func (r *SegmentRingBuffer) Close() error {
 	}
 	r.closed = true
 	close(r.stopCh)
+	r.spillCond.Broadcast()
 	r.mu.Unlock()
 
 	r.wg.Wait()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for r.hasSpillingSlotLocked() {
+		r.spillCond.Wait()
+	}
 	for d, sl := range r.slots {
 		r.zeroizeAndDeleteSlotLocked(d, sl)
 	}
@@ -319,9 +324,19 @@ func (r *SegmentRingBuffer) CommitSegment(opening SegmentOpening, commitHeight u
 	}
 
 	// If RAM currently cannot fit ctSize, synchronously spill oldest unresolved RAM segments to NVMe
-	// (if NVMe spool has space). NEVER overwrite any unresolved slot!
+	// (if NVMe spool has space), or wait for an already in-flight spill to finish freeing RAM.
+	// NEVER overwrite any unresolved slot!
 	for r.usedRAM+ctSize > r.cfg.MaxRAMBytes {
+		if r.closed {
+			Zeroize(key[:])
+			Zeroize(ciphertext)
+			return [32]byte{}, ErrRingClosed
+		}
 		if !r.canSpillOneLocked() {
+			if r.hasSpillingSlotLocked() {
+				r.spillCond.Wait()
+				continue
+			}
 			Zeroize(key[:])
 			Zeroize(ciphertext)
 			r.updateWatermarksLocked()
@@ -332,6 +347,16 @@ func (r *SegmentRingBuffer) CommitSegment(opening SegmentOpening, commitHeight u
 			Zeroize(ciphertext)
 			return [32]byte{}, err
 		}
+	}
+	if r.closed {
+		Zeroize(key[:])
+		Zeroize(ciphertext)
+		return [32]byte{}, ErrRingClosed
+	}
+	if _, exists := r.slots[digest]; exists {
+		Zeroize(key[:])
+		Zeroize(ciphertext)
+		return [32]byte{}, ErrDuplicateSegment
 	}
 
 	// Check combined total capacity (MaxRAMBytes + MaxNVMeSpoolBytes) never overflows 100%.
@@ -578,6 +603,15 @@ func (r *SegmentRingBuffer) WaitSpillIdle(ctx context.Context) error {
 	}
 }
 
+func (r *SegmentRingBuffer) hasSpillingSlotLocked() bool {
+	for _, sl := range r.slots {
+		if sl.spilling {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *SegmentRingBuffer) shouldAsyncSpillLocked() bool {
 	if r.cfg.SpoolDir == "" || r.cfg.MaxNVMeSpoolBytes == 0 || r.closed {
 		return false
@@ -597,7 +631,7 @@ func (r *SegmentRingBuffer) canSpillOneLocked() bool {
 		if !ok || sl.spilledToNVMe || sl.spilling {
 			continue
 		}
-		if r.usedNVMe+sl.payloadBytes <= r.cfg.MaxNVMeSpoolBytes {
+		if r.usedNVMe+r.spillingNVMe+sl.payloadBytes <= r.cfg.MaxNVMeSpoolBytes {
 			return true
 		}
 	}
@@ -646,7 +680,7 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 		if !ok || sl.spilledToNVMe || sl.spilling {
 			continue
 		}
-		if r.usedNVMe+sl.payloadBytes <= r.cfg.MaxNVMeSpoolBytes {
+		if r.usedNVMe+r.spillingNVMe+sl.payloadBytes <= r.cfg.MaxNVMeSpoolBytes {
 			target = sl
 			break
 		}
@@ -656,6 +690,8 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 	}
 
 	target.spilling = true
+	reservedBytes := target.payloadBytes
+	r.spillingNVMe += reservedBytes
 	nonce := target.nonce
 	ctCopy := make([]byte, len(target.ciphertext))
 	copy(ctCopy, target.ciphertext)
@@ -668,12 +704,21 @@ func (r *SegmentRingBuffer) spillOldestOneLocked() error {
 	writeErr := writeEncryptedSpoolFile(tmpPath, finalPath, nonce[:], ctCopy)
 
 	r.mu.Lock()
+	defer r.spillCond.Broadcast()
 	target.spilling = false
-	r.spillCond.Broadcast()
+	if r.spillingNVMe >= reservedBytes {
+		r.spillingNVMe -= reservedBytes
+	} else {
+		r.spillingNVMe = 0
+	}
 
 	if writeErr != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("segmentring: spill to nvme %s: %w", finalPath, writeErr)
+	}
+	if _, stillPresent := r.slots[target.digest]; !stillPresent {
+		_ = os.Remove(finalPath)
+		return nil
 	}
 	// Deterministically wipe in-RAM ciphertext now that encrypted NVMe spool holds it.
 	Zeroize(target.ciphertext)

@@ -1,11 +1,16 @@
 package config
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadFileMinimalConfig(t *testing.T) {
@@ -358,6 +363,70 @@ func TestMaxOutputBytesIsDeploymentConfigurable(t *testing.T) {
 	}
 	if cfg.TaskExecution.MaxOutputBytes != 1048576 {
 		t.Fatalf("MaxOutputBytes = %d, want the override applied", cfg.TaskExecution.MaxOutputBytes)
+	}
+}
+
+func TestAsyncOutputFramePersistenceAndIdleConnTimeoutAreConfigurable(t *testing.T) {
+	cfg := defaults()
+	if !cfg.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("defaults() AsyncFramePersistenceEnabled = false, want true by default")
+	}
+	if (TaskExecutionConfig{}).AsyncFramePersistenceEnabled() != true {
+		t.Fatal("zero-value TaskExecutionConfig AsyncFramePersistenceEnabled = false, want true by default")
+	}
+	if cfg.ModelManagement.IdleConnTimeout() != 0 {
+		t.Fatalf("defaults() IdleConnTimeout = %s, want 0 (service default 4s)", cfg.ModelManagement.IdleConnTimeout())
+	}
+
+	path := writeConfig(t, `
+chain_id: trueopen-devnet-1
+admin:
+  uds_path: /tmp/cortexd.sock
+model_management:
+  transport: fake
+  idle_conn_timeout_ms: 3500
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+keeper:
+  api_url: http://127.0.0.1:1317
+task_execution:
+  input_resolver: fixture
+  fixture_root: /tmp/fixtures
+  async_output_frame_persistence: false
+nexus:
+  ingress_url: http://127.0.0.1:8080
+  auth_token_file: /tmp/nexus.token
+artifacts:
+  root: /tmp/cortex/artifacts
+store:
+  path: /tmp/cortex/cortex.kv
+signer:
+  uri: file:///tmp/cortex/signer.key
+`)
+	loaded, err := LoadFileWithOverrides(path, nil)
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides() error = %v", err)
+	}
+	if loaded.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("YAML async_output_frame_persistence: false did not disable async persistence")
+	}
+	if loaded.ModelManagement.IdleConnTimeout() != 3500*time.Millisecond {
+		t.Fatalf("YAML idle_conn_timeout_ms = %s, want 3.5s", loaded.ModelManagement.IdleConnTimeout())
+	}
+
+	overridden, err := LoadFileWithOverrides(path, map[string]string{
+		"task_async_output_frame_persistence": "true",
+		"model_idle_conn_timeout_ms":          "2500",
+	})
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides(overrides) error = %v", err)
+	}
+	if !overridden.TaskExecution.AsyncFramePersistenceEnabled() {
+		t.Fatal("override task_async_output_frame_persistence=true did not re-enable async persistence")
+	}
+	if overridden.ModelManagement.IdleConnTimeout() != 2500*time.Millisecond {
+		t.Fatalf("override model_idle_conn_timeout_ms = %s, want 2.5s", overridden.ModelManagement.IdleConnTimeout())
 	}
 }
 
@@ -1069,6 +1138,8 @@ func TestValidateRealModeRequiresStrictCosmosTransactionRuntime(t *testing.T) {
 	}{
 		{name: "REST endpoint", mutate: func(c *Config) { c.Node.RESTEndpoint = "" }, want: "node.rest_endpoint"},
 		{name: "gas limit", mutate: func(c *Config) { c.Tx.GasLimit = 0 }, want: "tx.gas_limit"},
+		{name: "gas price format", mutate: func(c *Config) { c.Tx.GasPrice = "0.005uusdc" }, want: "tx.gas_price"},
+		{name: "gas price above the fee cap", mutate: func(c *Config) { c.Tx.GasPrice, c.Tx.MaxFeeAmount = "1", c.Tx.GasLimit-1 }, want: "tx.max_fee_amount"},
 		{name: "unsupported signer scheme", mutate: func(c *Config) { c.Signer.URI = "kms://cortex/operator" }, want: "signer.uri must be an HTTP(S) URL"},
 		{name: "signer credentials in url", mutate: func(c *Config) { c.Signer.URI = "http://user:pw@signer:9080" }, want: "signer.uri must be an HTTP(S) URL"},
 		{name: "both password sources", mutate: func(c *Config) { c.Signer.PasswordEnv, c.Signer.PasswordFile = "A", "/b" }, want: "mutually exclusive"},
@@ -1779,5 +1850,52 @@ func TestKeeperReadBehindBlocksDefaultsToOneAndIsConfigurable(t *testing.T) {
 	}
 	if cfg.Keeper.ReadBehindBlocks != 0 {
 		t.Fatalf("read_behind_blocks = %d, want an explicit 0 to reach the tip", cfg.Keeper.ReadBehindBlocks)
+	}
+}
+
+func TestDeprecatedMediaCASCASKeyHexParsesWithWarningAndClearsField(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+	})
+
+	legacyKey := sha256.Sum256([]byte("legacy-unused-cas-key-" + t.Name()))
+	legacyHex := hex.EncodeToString(legacyKey[:])
+
+	path := writeConfig(t, fmt.Sprintf(`
+chain_id: trueopen-devnet-1
+admin:
+  uds_path: /tmp/cortexd.sock
+model_management:
+  endpoint: 127.0.0.1:9090
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+artifacts:
+  root: /tmp/cortex/evidence
+store:
+  path: /tmp/cortex/cortex.kv
+signer:
+  uri: file:///tmp/cortex/signer.key
+adr0047:
+  media_cas:
+    regional_cas_endpoint: https://cas.trueopen.example
+    cas_key_hex: %s
+`, legacyHex))
+
+	cfg, err := LoadFileWithOverrides(path, nil)
+	if err != nil {
+		t.Fatalf("LoadFileWithOverrides failed on legacy cas_key_hex: %v", err)
+	}
+	if cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex != "" {
+		t.Fatalf("expected DeprecatedCASKeyHex cleared in memory, got non-empty")
+	}
+	if cfg.ADR0047.MediaCAS.ServicePrivKeyHex != "" {
+		t.Fatalf("legacy cas_key_hex must never populate ServicePrivKeyHex")
+	}
+	if !strings.Contains(logBuf.String(), "adr0047.media_cas.cas_key_hex is deprecated and ignored") {
+		t.Fatalf("expected structured deprecation warning for cas_key_hex, logs=%q", logBuf.String())
 	}
 }

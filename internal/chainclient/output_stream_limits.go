@@ -2,7 +2,12 @@ package chainclient
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"strings"
+
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -64,7 +69,8 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 	}
 	params := response.GetParams()
 	evidence := params.GetEvidence()
-	if params.GetSchemaVersion() != 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
+	// The evidence group is framed alike in every Task params schema (1-3).
+	if params.GetSchemaVersion() < 1 || evidence.GetMaxOutputMmrLeaves() == 0 || evidence.GetMinOutputStreamFrameBytes() == 0 {
 		return OutputStreamLimitsSnapshot{}, fmt.Errorf("Keeper output stream limits require current Task params and positive leaf/frame limits")
 	}
 	return OutputStreamLimitsSnapshot{
@@ -72,4 +78,93 @@ func (c *KeeperABCIClient) readOutputStreamLimits(ctx context.Context) (OutputSt
 		MinOutputStreamFrameBytes: evidence.MinOutputStreamFrameBytes,
 		SnapshotHeight:            height,
 	}, nil
+}
+
+// TaskV1ProtocolReader reports whether one task runs under the V1 protocol. The chain decides
+// that from the parameters frozen when the task was accepted (TaskFrozenParams), not from the
+// current switch: a task accepted before V1 was switched on stays pre-V1 to its end (D5 round 3,
+// second revision).
+type TaskV1ProtocolReader interface {
+	TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error)
+}
+
+// verificationV1ProtocolEnabledField is VerificationParamsV1.v1_protocol_enabled. It is read
+// through the message's descriptor when the generated bindings declare it (bindings regenerated
+// from the V1 wire protos), and otherwise from the unknown fields the decoder kept (this node's
+// bindings, which predate the V1 fields). Reading only the unknown fields would read every task
+// as pre-V1 once the bindings declare the field: protobuf then decodes it into the declared
+// field and GetUnknown() no longer has it. The merge checklist keeps a line on it so the
+// fallback is dropped only together with the old bindings.
+const verificationV1ProtocolEnabledField = 44
+
+// taskParamsSchemaVersionV3 is the first task params schema that carries the V1 fields.
+const taskParamsSchemaVersionV3 = 3
+
+// TaskV1ProtocolEnabled reads the task's frozen parameters at the committed height and applies the
+// chain's rule: schema_version >= 3 and verification.v1_protocol_enabled.
+func (c *KeeperABCIClient) TaskV1ProtocolEnabled(ctx context.Context, taskID string) (bool, error) {
+	id, err := hex.DecodeString(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(taskID)), "0x"))
+	if err != nil || len(id) != 32 {
+		return false, fmt.Errorf("task id %q is not 32 bytes of hex", taskID)
+	}
+	height, err := c.CommittedHeight(ctx)
+	if err != nil {
+		return false, err
+	}
+	var response taskv1.QueryTaskFrozenParamsResponse
+	if err := c.query(ctx, taskQuery+"TaskFrozenParams", height, &taskv1.QueryTaskFrozenParamsRequest{TaskId: id}, &response); err != nil {
+		return false, err
+	}
+	return taskV1Enabled(response.GetParams()), nil
+}
+
+func taskV1Enabled(params *taskv1.TaskParamsV1) bool {
+	return params.GetSchemaVersion() >= taskParamsSchemaVersionV3 && v1ProtocolEnabledIn(params.GetVerification())
+}
+
+func v1ProtocolEnabledIn(verification *taskv1.VerificationParamsV1) bool {
+	if verification == nil {
+		return false
+	}
+	return v1ProtocolEnabledInMessage(verification.ProtoReflect())
+}
+
+// v1ProtocolEnabledInMessage reads v1_protocol_enabled from a VerificationParamsV1 decoded by any
+// generation of the bindings: the declared field when the descriptor has field 44, else field 44
+// among the unknown fields.
+func v1ProtocolEnabledInMessage(m protoreflect.Message) bool {
+	if m == nil || !m.IsValid() {
+		return false
+	}
+	if fd := m.Descriptor().Fields().ByNumber(verificationV1ProtocolEnabledField); fd != nil {
+		if fd.Kind() != protoreflect.BoolKind {
+			return false
+		}
+		return m.Get(fd).Bool()
+	}
+	// Bindings that predate the field: it is among the unknown fields.
+	raw := m.GetUnknown()
+	enabled := false
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return false
+		}
+		raw = raw[n:]
+		if num == verificationV1ProtocolEnabledField && typ == protowire.VarintType {
+			v, vn := protowire.ConsumeVarint(raw)
+			if vn < 0 {
+				return false
+			}
+			enabled = v != 0
+			raw = raw[vn:]
+			continue
+		}
+		skip := protowire.ConsumeFieldValue(num, typ, raw)
+		if skip < 0 {
+			return false
+		}
+		raw = raw[skip:]
+	}
+	return enabled
 }

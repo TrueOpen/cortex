@@ -9,11 +9,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -39,7 +43,43 @@ const (
 	defaultLocalMetricProofVersion      = "PREFILL_METRIC_AGGREGATE_PROOF_V1"
 	defaultLocalTokenScope              = "ALL_GENERATED_OUTPUT_TOKENS"
 	defaultLocalNumericScale            = "FP_1E6"
+
+	localEngineMinIdleConns        = 256
+	localEngineMinIdleConnsPerHost = 128
+	// DefaultEngineIdleConnTimeout stays strictly below uvicorn/vLLM's default
+	// 5 s keep-alive timeout (--timeout-keep-alive 5) so pooled connections are
+	// evicted locally before the engine closes them under an outgoing POST.
+	DefaultEngineIdleConnTimeout = 4 * time.Second
+	localEngineDialTimeout       = 10 * time.Second
+	localEngineKeepAlive         = 30 * time.Second
 )
+
+// newLocalEngineHTTPClient builds a pooled HTTP client for loopback engine
+// requests. A zero-config http.Client inherits http.DefaultTransport's
+// MaxIdleConnsPerHost=2, causing concurrent generation, health, metrics, and
+// detokenize requests to churn TCP connections under load.
+func newLocalEngineHTTPClient(maxConcurrency uint32, idleConnTimeout time.Duration) *http.Client {
+	if idleConnTimeout <= 0 {
+		idleConnTimeout = DefaultEngineIdleConnTimeout
+	}
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   localEngineDialTimeout,
+		KeepAlive: localEngineKeepAlive,
+	}
+	transport.DialContext = dialer.DialContext
+	idlePerHost := max(localEngineMinIdleConnsPerHost, int(maxConcurrency)*2)
+	transport.MaxIdleConnsPerHost = idlePerHost
+	transport.MaxIdleConns = max(localEngineMinIdleConns, idlePerHost)
+	transport.MaxConnsPerHost = 0
+	transport.IdleConnTimeout = idleConnTimeout
+	return &http.Client{Transport: transport}
+}
 
 // LocalService is an in-process model service that fulfils Infer/Verify by
 // calling a local vLLM OpenAI-compatible /v1/completions endpoint. Produced
@@ -65,6 +105,33 @@ type LocalService struct {
 	// proof that this engine reproduces every declared vector; see
 	// ensureDecodeVectorsPass.
 	decodeVectorsSource DecodeVectorsSource
+
+	// tokenizerSource supplies the tokenizer.json a chain-registered
+	// profile's manifest pins. When it yields one, the chat path builds the
+	// committed output and its streamed frames from that vocabulary's bytes
+	// for the generated ids instead of from the engine's per-token logprob
+	// bytes; see vocabularyFor.
+	tokenizerSource TokenizerSource
+	// vocabularies holds each manifest_hash's vocabulary load state, and
+	// profileTokenizers what each model_id@profile_version resolved to, both
+	// under vocabMu, which is never held across a load
+	// (tokenizer_load.go).
+	vocabMu           sync.Mutex
+	vocabularies      map[string]*vocabularyEntry
+	profileTokenizers map[string]*profileTokenizer
+	// vocabUnknownIDFallbacks counts outputs built from per-token bytes
+	// because a committed id was missing from a loaded vocabulary.
+	vocabUnknownIDFallbacks atomic.Uint64
+	// tokenizerWarmupRefusals counts Worker orders held back while a
+	// profile's first tokenizer load runs (ProfileTokenizerWarming).
+	tokenizerWarmupRefusals atomic.Uint64
+
+	// relaxedTailSelfCheck lets this node's own decode corroboration accept
+	// a committed output that differs from the decode only in a truncation
+	// tail (CommittedOutputMatchesDecode). Off, it requires the byte
+	// equality every Verifier before D5 required; see
+	// SetRelaxedTailSelfCheck.
+	relaxedTailSelfCheck bool
 
 	// inferStreamObserver, when set, receives the per-frame delta of each SSE
 	// chunk during a streaming Infer. It is a best-effort delivery hook (nil by
@@ -187,7 +254,7 @@ func NewLocalService(baseURL, serviceID string, maxConcurrency uint32, inferTime
 		apiKey:          defaultVLLMAPIKey,
 		serviceID:       serviceID,
 		maxConcurrency:  maxConcurrency,
-		http:            &http.Client{},
+		http:            newLocalEngineHTTPClient(maxConcurrency, DefaultEngineIdleConnTimeout),
 		artifacts:       make(map[string][]byte),
 		artifactAt:      make(map[string]time.Time),
 		models:          make(map[string]string),
@@ -195,6 +262,20 @@ func NewLocalService(baseURL, serviceID string, maxConcurrency uint32, inferTime
 		inferTimeout:    inferTimeout,
 		probeTimeout:    probeTimeout,
 		streamInference: true,
+	}
+}
+
+// SetIdleConnTimeout overrides the pooled HTTP transport's IdleConnTimeout.
+// Values <= 0 restore DefaultEngineIdleConnTimeout (4 s).
+func (s *LocalService) SetIdleConnTimeout(d time.Duration) {
+	if s == nil || s.http == nil {
+		return
+	}
+	if d <= 0 {
+		d = DefaultEngineIdleConnTimeout
+	}
+	if tr, ok := s.http.Transport.(*http.Transport); ok && tr != nil {
+		tr.IdleConnTimeout = d
 	}
 }
 
@@ -306,22 +387,23 @@ func (s *LocalService) inferObserver() InferStreamObserver {
 
 // InferStreamFrame is the incremental delta carried by one vLLM SSE chunk during
 // a streaming Infer, tagged with the originating request's identity so a consumer
-// can route it. Slice fields alias the accumulator and must not be retained past
-// the ObserveInferFrame call.
+// can route it. Logprobs are stripped here before any downstream delivery:
+// Cortex retains them locally for verification commitments (PositionValuesV1)
+// and never forwards them on the user-facing output stream. Slice fields alias
+// the accumulator and must not be retained past the ObserveInferFrame call.
 type InferStreamFrame struct {
 	RequestID string
 	JobID     string
 	TaskID    string
 	ModelID   string
 
-	// TextDelta is the text emitted by this chunk. TokenIDs / TokenLogprobs /
-	// TopLogprobs are the generated-token deltas of this chunk, positionally
-	// aligned. FinishReason is set only on the terminal chunk.
-	TextDelta     string
-	TokenIDs      []int
-	TokenLogprobs []float64
-	TopLogprobs   []TopLogprobRow
-	FinishReason  string
+	// TextDelta is the text emitted by this chunk (with logprobs stripped).
+	// TokenIDs are the generated-token deltas of this chunk, used locally to
+	// stamp cumulative_generated_tokens. FinishReason is set only on the
+	// terminal chunk.
+	TextDelta    string
+	TokenIDs     []int
+	FinishReason string
 	// Done is true on the final frame (the [DONE] sentinel or stream EOF).
 	Done bool
 }
@@ -1628,6 +1710,7 @@ func (s *LocalService) checkVLLMHealth(ctx context.Context) (*ServiceError, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, nil
 	}
 	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -1695,25 +1778,129 @@ func (s *LocalService) getJSON(ctx context.Context, path string, out any) error 
 	return nil
 }
 
+// staleIdleConnRetryWindow bounds how long after the request was handed to a
+// reused connection a failure may still be read as the keep-alive race (the
+// engine's idle reaper closed the connection while it sat in this pool).
+//
+// In that race the peer's FIN is already in the socket when the request is
+// written, or its RST comes back one round trip later: well under a
+// millisecond on loopback and a few milliseconds on a LAN, so the failure
+// surfaces almost at once. An engine that accepted the request and then
+// dropped the connection does so after doing some work, and for a streaming
+// generation it has sent headers or a first event long before a failure this
+// early. 50 ms sits an order of magnitude above the race's own latency, with
+// room for a scheduling stall on a loaded host, and far below the time any
+// generation needs before it produces its first byte or fails on its own.
+const staleIdleConnRetryWindow = 50 * time.Millisecond
+
+// isStaleReusedConnPostError reports whether a failed POST attempt looks like
+// the keep-alive race between this pool and the engine's idle connection
+// reaper: the connection was a reused one, not a single response byte arrived,
+// the error is a connection close or reset, and it surfaced within
+// staleIdleConnRetryWindow of the request being written (sinceWrite). None of
+// this proves the engine did not see the request -- it narrows the retry to the
+// window in which the race lives, and doPost further restricts it to streaming
+// generation requests.
+func isStaleReusedConnPostError(err error, reused, gotFirstRespByte bool, sinceWrite time.Duration) bool {
+	if err == nil || gotFirstRespByte || !reused {
+		return false
+	}
+	if sinceWrite < 0 || sinceWrite > staleIdleConnRetryWindow {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "server closed idle connection") ||
+		strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
+// postRetryPolicy says whether doPost may resend a request once after the
+// keep-alive race.
+type postRetryPolicy bool
+
+const (
+	// postNoRetry is every unary request: it has no response bytes until the
+	// engine is done computing, so "no response byte yet" says nothing about
+	// whether the engine is working on it, and a resend could run it twice.
+	postNoRetry postRetryPolicy = false
+	// postRetryStaleIdleConn is a streaming generation request.
+	postRetryStaleIdleConn postRetryPolicy = true
+)
+
 // doPost issues the JSON POST and returns the response on a 2xx. The caller owns
-// resp.Body and must close it. Transport failures and non-2xx statuses are mapped
-// to errors with the body drained and closed before returning: 429 and 5xx are
-// retryable, a request the service refused as invalid (400, 413, 422) is a
-// deterministic fault, anything else stays unclassified.
-func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http.Response, error) {
+// resp.Body and must close it. Under postRetryStaleIdleConn, a request that
+// fails on a reused connection with no response byte, within
+// staleIdleConnRetryWindow of being written, is resent once on a fresh
+// connection. Transport failures and
+// non-2xx statuses are mapped to errors with the body drained and closed before
+// returning: 429 and 5xx are retryable, a request the service refused as invalid
+// (400, 413, 422) is a deterministic fault, anything else stays unclassified.
+func (s *LocalService) doPost(ctx context.Context, path string, body any, retry postRetryPolicy) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("modelservice local: marshal request %s: %w", path, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("modelservice local: create request %s: %w", path, err)
+	newPostReq := func(reqCtx context.Context) (*http.Request, error) {
+		req, createErr := http.NewRequestWithContext(reqCtx, http.MethodPost, s.baseURL+path, bytes.NewReader(payload))
+		if createErr != nil {
+			return nil, fmt.Errorf("modelservice local: create request %s: %w", path, createErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if s.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+s.apiKey)
+		}
+		return req, nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+s.apiKey)
+
+	reqCtx := ctx
+	var reusedConn, gotFirstRespByte atomic.Bool
+	// writtenAt is when the request finished being written, or failed to be;
+	// gotConnAt stands in for it if the transport reported neither.
+	var gotConnAt, writtenAt atomic.Int64
+	if retry == postRetryStaleIdleConn {
+		reqCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				reusedConn.Store(info.Reused)
+				gotConnAt.Store(time.Now().UnixNano())
+			},
+			WroteRequest:         func(httptrace.WroteRequestInfo) { writtenAt.Store(time.Now().UnixNano()) },
+			GotFirstResponseByte: func() { gotFirstRespByte.Store(true) },
+		})
+	}
+	req, err := newPostReq(reqCtx)
+	if err != nil {
+		return nil, err
 	}
 	resp, err := s.http.Do(req)
+	if err != nil && retry == postRetryStaleIdleConn && ctx.Err() == nil {
+		failedAt := time.Now().UnixNano()
+		from := writtenAt.Load()
+		if from == 0 {
+			from = gotConnAt.Load()
+		}
+		sinceWrite := time.Duration(-1)
+		if from != 0 {
+			sinceWrite = time.Duration(failedAt - from)
+		}
+		if isStaleReusedConnPostError(err, reusedConn.Load(), gotFirstRespByte.Load(), sinceWrite) {
+			s.http.CloseIdleConnections()
+			retryReq, retryCreateErr := newPostReq(ctx)
+			if retryCreateErr != nil {
+				return nil, retryCreateErr
+			}
+			resp, err = s.http.Do(retryReq)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
@@ -1741,7 +1928,7 @@ func (s *LocalService) doPost(ctx context.Context, path string, body any) (*http
 }
 
 func (s *LocalService) post(ctx context.Context, path string, body any, out any) error {
-	resp, err := s.doPost(ctx, path, body)
+	resp, err := s.doPost(ctx, path, body, postNoRetry)
 	if err != nil {
 		return err
 	}
@@ -1759,7 +1946,7 @@ func (s *LocalService) post(ctx context.Context, path string, body any, out any)
 // stream (Content-Type is not text/event-stream -- a stub, or a vLLM that ignored
 // stream:true), it falls back to the plain JSON decode.
 func (s *LocalService) postStreamingCompletion(ctx context.Context, path string, body any, out *completionResponse, ident inferStreamIdentity, budget time.Time) error {
-	resp, err := s.doPost(ctx, path, body)
+	resp, err := s.doPost(ctx, path, body, postRetryStaleIdleConn)
 	if err != nil {
 		return err
 	}
@@ -1905,10 +2092,6 @@ func (s *LocalService) reassembleCompletionStream(ctx context.Context, r io.Read
 				TextDelta:    cc.Text,
 				TokenIDs:     cc.TokenIDs,
 				FinishReason: cc.FinishReason,
-			}
-			if cc.Logprobs != nil {
-				frame.TokenLogprobs = cc.Logprobs.TokenLogprobs
-				frame.TopLogprobs = cc.Logprobs.TopLogprobs
 			}
 			if err := observer.ObserveInferFrame(ctx, frame); err != nil {
 				// Best-effort: a failed downstream must not fail the committed

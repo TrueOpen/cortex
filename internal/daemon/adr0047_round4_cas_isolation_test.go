@@ -24,7 +24,6 @@ import (
 	"github.com/TrueOpen/cortex/internal/casclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -105,24 +104,22 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("round4-p1-r3-cortex-01-cas-dek"))
-
 	voicePlain := bytes.Repeat([]byte("BIOMETRIC-VOICE-PROMPT-BF16-NONZERO-"), 128)
-	voiceEnv, voiceSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindVoice, voicePlain)
+	voiceEnv, voiceSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindVoice, voicePlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
 
 	audioPlain := bytes.Repeat([]byte("RIFF-16KHZ-PCM-ASR-AUDIO-INPUT-NONZERO-"), 128)
-	audioEnv, audioSHA, err := casclient.SealPrivateCASBlobWithAlg(casclient.TVP1AlgAES256GCM, casKey, casclient.KindAudioIn, audioPlain)
+	audioEnv, audioSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindAudioIn, audioPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	audioSHAHex := hex.EncodeToString(audioSHA[:])
 
 	loraPlain := bytes.Repeat([]byte("PRIVATE-SAFETENSORS-LORA-ADAPTER-WEIGHTS-"), 128)
-	loraEnv, loraSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindLoRA, loraPlain)
+	loraEnv, loraSHA, err := casclient.SealTVP2Envelope(workerKey.PubKey(), casclient.KindLoRA, loraPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +245,6 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
 		SpoolDir:             configuredCASDir,
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
 		DefaultSignerPrivKey: workerKey,
 	})
 
@@ -313,6 +308,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 				Request  imgvid.Request `json:"request"`
 				InputHex string         `json:"input_hex"`
 				CASDir   string         `json:"cas_dir"`
+				LoraDir  string         `json:"lora_dir"`
 			}
 			raw, _ := io.ReadAll(r.Body)
 			if err := json.Unmarshal(raw, &body); err != nil {
@@ -386,11 +382,24 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 				})
 
 			case "flux-lora":
+				// R2-CX-03: Worker stages MediaCAS LoRAs directly into configuredLoraDir (mode 0644)
+				// so ivc3/service.py:237 ([self.lora_dir]) finds them without duplicate spool I/O or mid-use zeroization!
+				if filepath.Clean(body.LoraDir) != filepath.Clean(configuredLoraDir) {
+					sharedDirViolations.Add(1)
+					http.Error(w, fmt.Sprintf("lora_dir %q != configuredLoraDir %q", body.LoraDir, configuredLoraDir), http.StatusInternalServerError)
+					return
+				}
+				stagedLoRA := filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
+				stInfo, stErr := os.Stat(stagedLoRA)
+				if stErr != nil || stInfo.Mode().Perm() != 0o644 {
+					sharedDirViolations.Add(1)
+					http.Error(w, "expected 0644 LoRA in configuredLoraDir", http.StatusInternalServerError)
+					return
+				}
 				seq := loraGenSeq.Add(1)
 				if seq%2 == 0 {
 					time.Sleep(25 * time.Millisecond)
 				}
-				stagedLoRA := filepath.Join(configuredLoraDir, imgvid.LoraFileName(body.Request.Loras[0].SHA256))
 				if err := verifyStagedBytes(stagedLoRA, loraPlain, loraSHA); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
@@ -433,6 +442,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 
 	// Phase A: Simultaneous 16 voice + 16 ASR + 16 overlapping private LoRA tasks on one DiffusionWorker
 	// with explicit non-empty CASDir and LoraDir!
+	auditChain := &finalizableAuditChain{}
 	dwParallel, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		Service:       &imgvid.Service{BaseURL: ivcWorkerSrv.URL},
 		Registry:      reg,
@@ -442,7 +452,7 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 		CASDir:        configuredCASDir,
 		ChainID:       "trueopen-devnet-1",
 		Operator:      "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
-		Chain:         noopAuditChain{},
+		Chain:         auditChain,
 		MediaCAS:      workerMediaCAS,
 	})
 	if err != nil {
@@ -538,81 +548,51 @@ func TestRound4ConcurrentMediaCASAndPrivateLoRAIsolationUnderConfiguredSpoolDir(
 			enoentReads.Load(), zeroizeCorruptReads.Load(), shaMismatchReads.Load(), sharedDirViolations.Load())
 	}
 
-	// Phase B: 16 concurrent private LoRA tasks WITH CleanBaseWeightShadow active (exercising concurrent
-	// prepareWorkerTaskCAS staging ahead of LoRAShadow.AcquireLoRALease + 0-ulp base weight restoration).
-	workerShadow, err := lorahotswap.NewDefaultRuntimeShadow("round4-flux-lora-shadow")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dwShadow, err := NewDiffusionWorker(DiffusionWorkerConfig{
-		Service:       &imgvid.Service{BaseURL: ivcWorkerSrv.URL},
-		Registry:      reg,
-		StateDir:      filepath.Join(stateDir, "shadow"),
-		PublicBaseURL: "https://worker.trueopen.example/ivc",
-		LoraDir:       configuredLoraDir,
-		CASDir:        configuredCASDir,
-		ChainID:       "trueopen-devnet-1",
-		Operator:      "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
-		Chain:         noopAuditChain{},
-		MediaCAS:      workerMediaCAS,
-		LoRAShadow:    workerShadow,
-	})
-	if err != nil {
-		t.Fatalf("NewDiffusionWorker(dwShadow): %v", err)
-	}
-
-	shadowBarrier := make(chan struct{})
-	shadowErrCh := make(chan error, concurrency)
-	var shadowWG sync.WaitGroup
-	for i := 0; i < concurrency; i++ {
-		idx := i
-		shadowWG.Add(1)
-		go func() {
-			defer shadowWG.Done()
-			<-shadowBarrier
-			tid := round4TaskID(0xD4, idx)
-			if _, gErr := dwShadow.Generator(regHashes["flux-lora"]).GenerateDiffusion(context.Background(), worker.DiffusionTask{
-				TaskID: tid, SessionID: round4TaskID(0x44, idx), Input: loraInput,
-				Generation: nodewire.GenerationContext{TaskType: 5, Params: nodewire.GenerationParamsV1{MaxOutputTokens: 120}},
-			}); gErr != nil {
-				shadowErrCh <- fmt.Errorf("lora-shadow[%d] (%s): %w", idx, tid, gErr)
-			}
-		}()
-	}
-	close(shadowBarrier)
-	shadowWG.Wait()
-	close(shadowErrCh)
-
-	for e := range shadowErrCh {
-		t.Errorf("Phase B concurrent shadow LoRA failure: %v", e)
-	}
-	if enoentReads.Load() != 0 || zeroizeCorruptReads.Load() != 0 || shaMismatchReads.Load() != 0 || sharedDirViolations.Load() != 0 {
-		t.Fatalf("Phase B CAS/LoRA isolation race detected: enoent=%d zeroCorrupt=%d shaMismatch=%d dirViolations=%d",
-			enoentReads.Load(), zeroizeCorruptReads.Load(), shaMismatchReads.Load(), sharedDirViolations.Load())
-	}
-	if err := workerShadow.VerifyFullModelZeroULP(); err != nil {
-		t.Fatalf("workerShadow 0-ulp audit after 16 concurrent mounts: %v", err)
-	}
-	if stats := workerShadow.Stats(); stats.State != lorahotswap.StateCleanReady || stats.TotalMounts != concurrency || stats.TotalZeroULPRestores != concurrency {
-		t.Fatalf("unexpected workerShadow stats: %+v", stats)
-	}
-
 	// Verify 0 active in-RAM secret buffers and 0 residual plaintext files or subdirectories on disk!
 	if workerMediaCAS.ActiveVoicePromptCount() != 0 || workerMediaCAS.ActiveAudioInputCount() != 0 || workerMediaCAS.ActivePrivateLoRACount() != 0 {
 		t.Fatalf("active secret buffers leaked in RAM: voice=%d audio=%d lora=%d",
 			workerMediaCAS.ActiveVoicePromptCount(), workerMediaCAS.ActiveAudioInputCount(), workerMediaCAS.ActivePrivateLoRACount())
 	}
+	// Before audit finality, configuredLoraDir MUST retain <loraSHAHex>.safetensors so the Worker
+	// serves it on /lora/<sha> per ANCHOR_DIFFUSION_LORA_V1 §5.3 & R2-CX-03, while CAS spool dirs are already empty!
 	for _, checkDir := range []string{
 		configuredCASDir,
-		configuredLoraDir,
 		filepath.Join(stateDir, "parallel", "cas-spool"),
-		filepath.Join(stateDir, "shadow", "cas-spool"),
 	} {
 		files, dirs, names := countResidualEntries(t, checkDir)
 		if files != 0 || dirs != 0 {
 			t.Fatalf("residual plaintext files/dirs left under %s: files=%d dirs=%d entries=%v", checkDir, files, dirs, names)
 		}
 	}
+	retainedPath := filepath.Join(configuredLoraDir, imgvid.LoraFileName(loraSHAHex))
+	if err := verifyStagedBytes(retainedPath, loraPlain, loraSHA); err != nil {
+		t.Fatalf("expected LoRA retained in configuredLoraDir until audit finality (R2-CX-03): %v", err)
+	}
+
+	// Once all tasks reach chain audit finality, Step() drops task records and zero-overwrites + unlinks private CAS LoRAs!
+	auditChain.finalized.Store(true)
+	if err := dwParallel.Step(context.Background()); err != nil {
+		t.Fatalf("dwParallel.Step(finalized): %v", err)
+	}
+	files, dirs, names := countResidualEntries(t, configuredLoraDir)
+	if files != 0 || dirs != 0 {
+		t.Fatalf("expected finalized private CAS LoRA zero-wiped and removed from configuredLoraDir, got files=%d dirs=%d entries=%v", files, dirs, names)
+	}
+}
+
+type finalizableAuditChain struct {
+	finalized atomic.Bool
+}
+
+func (f *finalizableAuditChain) AnchorAudit(_ context.Context, _ string) (*taskv1.AnchorAuditState, error) {
+	if f.finalized.Load() {
+		return &taskv1.AnchorAuditState{FinalHeight: 100}, nil
+	}
+	return nil, chainclient.ErrNotFound
+}
+
+func (f *finalizableAuditChain) CommittedHeight(context.Context) (uint64, error) {
+	return 100, nil
 }
 
 // TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation verifies that diffusion_panel.go
@@ -624,24 +604,22 @@ func TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	casKey := sha256.Sum256([]byte("round4-panel-isolation-dek"))
-
 	voicePlain := bytes.Repeat([]byte("PANEL-VOICE-PROMPT-BF16-"), 96)
-	voiceEnv, voiceSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindVoice, voicePlain)
+	voiceEnv, voiceSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindVoice, voicePlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	voiceSHAHex := hex.EncodeToString(voiceSHA[:])
 
 	audioPlain := bytes.Repeat([]byte("PANEL-ASR-AUDIO-INPUT-"), 96)
-	audioEnv, audioSHA, err := casclient.SealPrivateCASBlobWithAlg(casclient.TVP1AlgAES256GCM, casKey, casclient.KindAudioIn, audioPlain)
+	audioEnv, audioSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindAudioIn, audioPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	audioSHAHex := hex.EncodeToString(audioSHA[:])
 
 	loraPlain := bytes.Repeat([]byte("PANEL-PRIVATE-LORA-WEIGHTS-"), 96)
-	loraEnv, loraSHA, err := casclient.SealPrivateCASBlob(casKey, casclient.KindLoRA, loraPlain)
+	loraEnv, loraSHA, err := casclient.SealTVP2Envelope(panelKey.PubKey(), casclient.KindLoRA, loraPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,8 +727,6 @@ func TestRound4ConcurrentPanelSameTaskIDAndSharedSpoolDirIsolation(t *testing.T)
 	panelMediaCAS := casclient.NewClient(casclient.ClientConfig{
 		RegionalCASEndpoint:  casSrv.URL,
 		ChainID:              "trueopen-devnet-1",
-		DefaultCASKey:        casKey,
-		HasDefaultCASKey:     true,
 		DefaultSignerPrivKey: panelKey,
 	})
 

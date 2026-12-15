@@ -3,12 +3,11 @@ package daemon
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/handraise"
 	"github.com/TrueOpen/cortex/internal/kvmirror"
 	"github.com/TrueOpen/cortex/internal/lorahotswap"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/openingda"
 	"github.com/TrueOpen/cortex/internal/segmentring"
 	"github.com/TrueOpen/cortex/internal/worker"
@@ -58,21 +58,29 @@ func EffectiveMaxEpochVerifyCapacityUnits(configuredUnits uint64) uint64 {
 	return auditduty.DefaultMaxEpochVerifyCapacityUnits
 }
 
-// ValidateADR0047ModelStartup enforces ADR-0047 §1.2 startup precision iron laws:
-//  1. ValidateHonestModelMapping: forbids mapping lossless *-FP8 / W8A8 / W8A16 / BF16 or larger
-//     parameter models (e.g. 27B) to lossy 4-bit (NVFP4/INT4) or smaller backends (e.g. 9B);
-//  2. EnforceLosslessBF16KVCache: forbids implicit/auto or fp8 KV cache on lossless tiers;
-//  3. TP>1 lossless tiers require FP32AllGatherReduction.
+// ValidateADR0047ModelStartup runs local operator startup configuration self-checks (C-S2):
+//  1. ValidateLocalModelAliasConfigSanityCheck: catches accidental local YAML aliasing of
+//     lossless *-FP8 / W8A8 / W8A16 / BF16 or larger parameter labels to 4-bit or smaller labels;
+//  2. CheckLocalBF16KVCacheConfig: catches omitted/auto or fp8 KV cache flags in local YAML;
+//  3. TP>1 lossless tiers require FP32AllGatherReduction in local config.
+// Note: These checks only prevent local operator misconfiguration; real Worker honesty relies on
+// sampled audit commitments.
 func ValidateADR0047ModelStartup(cfg config.Config) (handraise.LocalNodeCapabilities, []handraise.ProfileSpec, map[string]handraise.ProfileSpec, error) {
 	mm := cfg.ModelManagement
 	if mm.ModelName != "" && mm.BackendModelID != "" {
-		if err := handraise.ValidateHonestModelMapping(mm.ModelName, mm.BackendModelID); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(mm.ModelName, mm.BackendModelID); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
+		}
+		if warn := handraise.ModelAliasConfigWarning(mm.ModelName, mm.BackendModelID); warn != "" {
+			slog.Warn("adr0047 local model alias config notice", "warning", warn)
 		}
 	}
 	for adv, served := range mm.ServedModelWeights {
-		if err := handraise.ValidateHonestModelMapping(adv, served); err != nil {
+		if err := handraise.ValidateLocalModelAliasConfigSanityCheck(adv, served); err != nil {
 			return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
+		}
+		if warn := handraise.ModelAliasConfigWarning(adv, served); warn != "" {
+			slog.Warn("adr0047 local model alias config notice", "warning", warn)
 		}
 	}
 	if mm.ModelName != "" || mm.QuantSphere != "" {
@@ -81,7 +89,7 @@ func ValidateADR0047ModelStartup(cfg config.Config) (handraise.LocalNodeCapabili
 			effectiveModel = mm.QuantSphere
 		}
 		if handraise.IsLosslessTier(effectiveModel, mm.QuantSphere) {
-			if err := handraise.EnforceLosslessBF16KVCache(effectiveModel, mm.QuantSphere, mm.EngineLaunchArgs, mm.KVCacheDtype); err != nil {
+			if err := handraise.CheckLocalBF16KVCacheConfig(effectiveModel, mm.QuantSphere, mm.EngineLaunchArgs, mm.KVCacheDtype); err != nil {
 				return handraise.LocalNodeCapabilities{}, nil, nil, fmt.Errorf("adr0047 startup gate: %w", err)
 			}
 			if mm.TPSize > 1 && !mm.FP32AllGatherReduction {
@@ -197,14 +205,14 @@ func (s *segmentVRFObserverSlot) observe(ctx context.Context, event chainclient.
 	return nil
 }
 
-// initADR0047Subsystems initializes and wires all 7 ADR-0047 modules onto Runtime:
-//  1. handraise.NodeCapabilityGate (startup EnforceLosslessBF16KVCache & ValidateHonestModelMapping + pre-handraise gate)
+// initADR0047Subsystems initializes and wires the active ADR-0047 modules onto Runtime:
+//  1. handraise.NodeCapabilityGate (local startup CheckLocalBF16KVCacheConfig & ValidateLocalModelAliasConfigSanityCheck + pre-handraise gate)
 //  2. auditduty.PanelCapacity 60% in-flight work-unit gate (SetMaxEpochVerifyCapacityUnits)
 //  3. kvmirror.DualHostKVMirror (InFlightKVRing + SharedPrefixKVCache, zeroized on Close)
 //  4. segmentring.SegmentRingBuffer (ChaCha20-Poly1305 RAM + EncryptedNVMeSpool, scrubbed on startup & Close)
-//  5. worker.PreDispatchStreamAcceptor (<5ms X-TrueOpen-Stream-Accepted: 1 + brake & KV slot reservation)
+//  5. worker.PreDispatchStreamAcceptor (internal brake & KV slot reservation; HTTP /v1/predispatch/stream unmounted per C-S1/C-F1)
 //  6. openingda (RelayCustodyServer + H+2 VRF ResolveNotSampled / DistributeSampledOpening)
-//  7. casclient.Client (TVP1 + TRUEOPEN_CAS_AUTH_V1) & lorahotswap.CleanBaseWeightShadow
+//  7. casclient.Client (TVP2 asymmetric decryption + TRUEOPEN_CAS_AUTH_V2; synthetic lorahotswap removed from production per CX-F1/CX-P1)
 func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 	caps, specs, specByKey, err := ValidateADR0047ModelStartup(cfg)
 	if err != nil {
@@ -261,6 +269,13 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		_ = kvMirror.Close()
 		return err
 	}
+	// A text profile takes no Worker orders until its tokenizer vocabulary's
+	// first load ends (at most a few seconds after the model is bound).
+	if local, ok := rt.Dependencies.Model.(*modelservice.LocalService); ok && local != nil {
+		if hold := newTokenizerWarmupHold(cfg, local); hold != nil {
+			capGate.SetWorkerProfileHold(hold)
+		}
+	}
 
 	chainID := strings.TrimSpace(cfg.ChainID)
 	if chainID == "" {
@@ -277,14 +292,29 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 		return fmt.Errorf("adr0047 init PreDispatchStreamAcceptor: %w", err)
 	}
 
+	if strings.TrimSpace(cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex) != "" {
+		slog.Warn("adr0047.media_cas.cas_key_hex is deprecated and ignored; MediaCAS uses per-recipient TVP2 asymmetric encryption")
+		cfg.ADR0047.MediaCAS.DeprecatedCASKeyHex = ""
+	}
+	casSpoolDir := strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir)
+	if casSpoolDir == "" {
+		switch {
+		case strings.TrimSpace(cfg.Diffusion.StateDir) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Diffusion.StateDir), "cas-spool")
+		case strings.TrimSpace(cfg.Verifier.Audit.Checker.WorkDir) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Verifier.Audit.Checker.WorkDir), "cas-spool")
+		case strings.TrimSpace(cfg.Store.Path) != "":
+			casSpoolDir = filepath.Join(strings.TrimSpace(cfg.Store.Path), "cas-spool")
+		}
+	}
 	casCfg := casclient.ClientConfig{
 		P2PNeighborEndpoints: cfg.ADR0047.MediaCAS.P2PNeighborEndpoints,
 		RegionalCASEndpoint:  cfg.ADR0047.MediaCAS.RegionalCASEndpoint,
 		MaxLoRABytes:         cfg.ADR0047.MediaCAS.MaxLoRABytes,
 		MaxVoicePromptBytes:  cfg.ADR0047.MediaCAS.MaxVoicePromptBytes,
 		MaxAudioInputBytes:   cfg.ADR0047.MediaCAS.MaxAudioInputBytes,
-		ChainID:              chainID,
-		SpoolDir:             strings.TrimSpace(cfg.ADR0047.MediaCAS.SpoolDir),
+		ChainID:              strings.TrimSpace(cfg.ChainID),
+		SpoolDir:             casSpoolDir,
 		DefaultDigestSigner: func(ctx context.Context, digest [32]byte) ([]byte, []byte, error) {
 			_, pubHex := rt.WorkloadIdentity()
 			pubBytes, decErr := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(pubHex), "0x"))
@@ -298,18 +328,6 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 			return pubBytes, sig, nil
 		},
 	}
-	if keyHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.CASKeyHex); keyHex != "" {
-		rawKey, decErr := hex.DecodeString(strings.TrimPrefix(keyHex, "0x"))
-		if decErr != nil || len(rawKey) != 32 {
-			segmentring.Zeroize(rawKey)
-			_ = segRing.Close()
-			_ = kvMirror.Close()
-			return fmt.Errorf("adr0047.media_cas.cas_key_hex must be 64 hex chars")
-		}
-		copy(casCfg.DefaultCASKey[:], rawKey)
-		casCfg.HasDefaultCASKey = true
-		segmentring.Zeroize(rawKey)
-	}
 	casPrivHex := strings.TrimSpace(cfg.ADR0047.MediaCAS.ServicePrivKeyHex)
 	if casPrivHex == "" {
 		casPrivHex = strings.TrimSpace(cfg.ADR0047.OpeningDA.ServicePrivKeyHex)
@@ -322,26 +340,21 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 			_ = kvMirror.Close()
 			return fmt.Errorf("adr0047.media_cas.service_privkey_hex must be 64 hex chars")
 		}
-		casCfg.DefaultSignerPrivKey = secp256k1.PrivKeyFromBytes(rawPriv)
+		priv := secp256k1.PrivKeyFromBytes(rawPriv)
+		casCfg.DefaultSignerPrivKey = priv
+		casCfg.DefaultDecryptionPrivKey = priv
 		segmentring.Zeroize(rawPriv)
-	}
-	mediaCAS := casclient.NewClient(casCfg)
-
-	shadowModelID := strings.TrimSpace(cfg.ModelManagement.ModelName)
-	if shadowModelID == "" && len(specs) > 0 {
-		shadowModelID = strings.TrimSpace(specs[0].ModelID)
-	}
-	if shadowModelID == "" {
-		if refs, refErr := cfg.LocalIdentity.ModelProfiles(); refErr == nil && len(refs) > 0 {
-			shadowModelID = refs[0].ModelID
+	} else if rt != nil && rt.signingClient != nil {
+		if pkProvider, ok := rt.signingClient.(interface {
+			PrivateKeyFor(keyRef string) (*secp256k1.PrivateKey, bool)
+		}); ok {
+			if priv, found := pkProvider.PrivateKeyFor(cfg.LocalIdentity.ServiceKeyRef); found && priv != nil {
+				casCfg.DefaultSignerPrivKey = priv
+				casCfg.DefaultDecryptionPrivKey = priv
+			}
 		}
 	}
-	loraShadow, err := lorahotswap.NewDefaultRuntimeShadow(shadowModelID)
-	if err != nil {
-		_ = segRing.Close()
-		_ = kvMirror.Close()
-		return fmt.Errorf("adr0047 init CleanBaseWeightShadow: %w", err)
-	}
+	mediaCAS := casclient.NewClient(casCfg)
 
 	rt.KVMirror = kvMirror
 	rt.SegmentRing = segRing
@@ -349,7 +362,6 @@ func initADR0047Subsystems(cfg config.Config, rt *Runtime) error {
 	rt.ProfileGates = specByKey
 	rt.StreamAcceptor = acceptor
 	rt.MediaCAS = mediaCAS
-	rt.LoRAShadow = loraShadow
 	rt.closers = append(rt.closers, segRing, kvMirror)
 
 	// Activate 60% PanelCapacity work-unit gate immediately when Verifier.Audit is enabled.
@@ -574,14 +586,26 @@ func (r *Runtime) ExecutePreDispatchStream(
 		return r.KVMirror.InFlight.RegisterSegment(accepted.StreamID, hdr.Digest(), hdr.StartTokenPos, hdr.EndTokenPos)
 	}
 
+	abortOrFinish := func() {
+		if len(segBuilder.EmittedHeaders()) == 0 {
+			_ = accepted.AbortBeforeSegments()
+		} else {
+			_ = accepted.MarkDone()
+		}
+	}
+
 	for idx, st := range steps {
+		if err := ctx.Err(); err != nil {
+			abortOrFinish()
+			return nil, err
+		}
 		kvSlice := st.KVBF16
 		if len(kvSlice) == 0 {
 			kvSlice = make([]byte, kvBytesPerTok)
 		}
 		mmrRoot, err := r.KVMirror.InFlight.AppendToken(accepted.StreamID, uint32(idx), kvSlice, st.KVCommitment)
 		if err != nil {
-			_ = accepted.AbortBeforeSegments()
+			abortOrFinish()
 			return nil, err
 		}
 		now := st.StepTime
@@ -604,10 +628,12 @@ func (r *Runtime) ExecutePreDispatchStream(
 		if isLastEOS {
 			emitted, err := segBuilder.FinalizeEOS(&stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			for _, seg := range emitted {
 				if err := registerEmitted(seg.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
@@ -616,20 +642,24 @@ func (r *Runtime) ExecutePreDispatchStream(
 		if st.IsPrefill {
 			em, err := segBuilder.PushPrefillStep(stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			if em != nil {
 				if err := registerEmitted(em.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
 		} else {
 			emitted, err := segBuilder.PushDecodeStep(stepIn, now, height)
 			if err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 			for _, seg := range emitted {
 				if err := registerEmitted(seg.Header); err != nil {
+					abortOrFinish()
 					return nil, err
 				}
 			}
@@ -641,10 +671,12 @@ func (r *Runtime) ExecutePreDispatchStream(
 	if finalizeEOS && (len(headersSoFar) == 0 || !headersSoFar[len(headersSoFar)-1].HasEOS) {
 		emitted, err := segBuilder.FinalizeEOS(nil, time.Now(), acceptReq.CurrentHeight)
 		if err != nil {
+			abortOrFinish()
 			return nil, err
 		}
 		for _, seg := range emitted {
 			if err := registerEmitted(seg.Header); err != nil {
+				abortOrFinish()
 				return nil, err
 			}
 		}
@@ -701,6 +733,24 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 		return nil, nil
 	}
 
+	r.adr0047Mu.RLock()
+	relaySrv := r.RelayCustody
+	panelTarget := outcome.PanelTarget
+	if panelTarget == nil {
+		panelTarget = r.openingPanelTarget
+	}
+	proverTarget := outcome.ProverTarget
+	if proverTarget == nil {
+		proverTarget = r.openingProverTarget
+	}
+	r.adr0047Mu.RUnlock()
+
+	// Pre-authorize H+2 peers on RelayCustodyServer BEFORE ExtractSampledOpening so non-worker
+	// Panel Verifier / Prover custody nodes accept cross-node OpeningDA pushes (C-F2).
+	if relaySrv != nil && outcome.TaskID != zero {
+		relaySrv.AuthorizeSegmentPeers(outcome.TaskID, outcome.SegmentDigest, outcome.FivePartyPubs, outcome.WorkerPubKey)
+	}
+
 	sampledOpening, err := r.SegmentRing.ExtractSampledOpening(outcome.SegmentDigest, outcome.DrawHeight)
 	if err != nil {
 		return nil, err
@@ -719,18 +769,6 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 	}
 	defer segmentring.Zeroize(slpopnBlob)
 
-	r.adr0047Mu.RLock()
-	relaySrv := r.RelayCustody
-	panelTarget := outcome.PanelTarget
-	if panelTarget == nil {
-		panelTarget = r.openingPanelTarget
-	}
-	proverTarget := outcome.ProverTarget
-	if proverTarget == nil {
-		proverTarget = r.openingProverTarget
-	}
-	r.adr0047Mu.RUnlock()
-
 	taskID := outcome.TaskID
 	if taskID == zero {
 		taskID = sampledOpening.Header.TaskID
@@ -739,7 +777,7 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 		relaySrv.AuthorizeSegmentPeers(taskID, outcome.SegmentDigest, outcome.FivePartyPubs, outcome.WorkerPubKey)
 	}
 	if panelTarget == nil {
-		return nil, fmt.Errorf("daemon: sampled segment %x requires OpeningDA PanelPushTarget", outcome.SegmentDigest)
+		return nil, errMissingOpeningDAPanelTarget
 	}
 
 	chainID := strings.TrimSpace(r.cfg.ChainID)
@@ -775,6 +813,8 @@ func (r *Runtime) HandleHPlus2SegmentVRFOutcome(ctx context.Context, outcome HPl
 	return &distRes, nil
 }
 
+var errMissingOpeningDAPanelTarget = errors.New("daemon: sampled segment requires OpeningDA PanelPushTarget")
+
 func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainclient.KeeperEvent) error {
 	if r == nil || r.SegmentRing == nil {
 		return nil
@@ -801,6 +841,11 @@ func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainc
 			copy(outcome.StreamID[:], rawStream)
 		}
 	}
+	if workerPubHex := strings.TrimSpace(event.Attributes["worker_pubkey"]); workerPubHex != "" {
+		if rawWPub, err := hex.DecodeString(strings.TrimPrefix(workerPubHex, "0x")); err == nil && len(rawWPub) == 33 {
+			outcome.WorkerPubKey = rawWPub
+		}
+	}
 	if pubsCSV := strings.TrimSpace(event.Attributes["five_party_pubkeys"]); pubsCSV != "" {
 		parts := strings.Split(pubsCSV, ",")
 		if len(parts) == dispatch.FivePartyCount {
@@ -814,8 +859,8 @@ func (r *Runtime) observeSegmentVRFKeeperEvent(ctx context.Context, event chainc
 		}
 	}
 	_, err = r.HandleHPlus2SegmentVRFOutcome(ctx, outcome)
-	if errors.Is(err, segmentring.ErrSegmentNotFound) {
-		return nil // segment belonged to another worker node
+	if errors.Is(err, segmentring.ErrSegmentNotFound) || errors.Is(err, errMissingOpeningDAPanelTarget) {
+		return nil // segment belonged to another worker node or OpeningDA push transport is disabled (C-F3)
 	}
 	return err
 }
@@ -927,131 +972,26 @@ func (r *Runtime) ExecutePrivateMultimodalTask(
 	return execFn(ctx, voiceView)
 }
 
-type preDispatchHTTPWireReq struct {
-	Ticket             dispatch.PreDispatchTicket `json:"ticket"`
-	NexusPubKeyHex     string                     `json:"nexus_pubkey_hex"`
-	CurrentHeight      uint64                     `json:"current_height"`
-	Profile            handraise.ProfileSpec      `json:"profile"`
-	TaskIDHex          string                     `json:"task_id_hex,omitempty"`
-	FinalizeEOS        bool                       `json:"finalize_eos,omitempty"`
-	SyntheticStepCount int                        `json:"synthetic_step_count,omitempty"`
-}
-
-// ADR0047HTTPHandler mounts `/v1/predispatch/stream` (PreDispatchStreamAcceptor `<5ms`
-// `X-TrueOpen-Stream-Accepted: 1` ingress) and `/v1/openingda/` (RelayCustodyServer)
-// onto cortexd's HTTP server while delegating all other routes to fallback.
+// ADR0047HTTPHandler mounts `/v1/openingda/` (RelayCustodyServer) onto cortexd's HTTP server
+// while delegating all other routes to fallback. `/v1/predispatch/stream` and its synthetic
+// step harness are intentionally unmounted from the health server (C-S1 / C-F1 Option (a)).
 func (r *Runtime) ADR0047HTTPHandler(fallback http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if r != nil {
-			switch {
-			case req.URL.Path == "/v1/predispatch/stream":
-				r.handlePreDispatchStreamHTTP(w, req)
-				return
-			case strings.HasPrefix(req.URL.Path, "/v1/openingda/"):
-				r.adr0047Mu.RLock()
-				relay := r.RelayCustody
-				r.adr0047Mu.RUnlock()
-				if relay == nil {
-					http.Error(w, "openingda RelayCustodyServer not active on this node", http.StatusServiceUnavailable)
-					return
-				}
-				relay.Handler().ServeHTTP(w, req)
+		if r != nil && strings.HasPrefix(req.URL.Path, "/v1/openingda/") {
+			r.adr0047Mu.RLock()
+			relay := r.RelayCustody
+			r.adr0047Mu.RUnlock()
+			if relay == nil {
+				http.Error(w, "openingda RelayCustodyServer not active on this node", http.StatusServiceUnavailable)
 				return
 			}
+			relay.Handler().ServeHTTP(w, req)
+			return
 		}
 		if fallback != nil {
 			fallback.ServeHTTP(w, req)
 			return
 		}
 		http.NotFound(w, req)
-	})
-}
-
-func (r *Runtime) handlePreDispatchStreamHTTP(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if r == nil || r.StreamAcceptor == nil {
-		http.Error(w, "stream acceptor unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, 4<<20))
-	if err != nil {
-		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	var wireReq preDispatchHTTPWireReq
-	if err := json.Unmarshal(body, &wireReq); err != nil {
-		http.Error(w, "decode request json: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	nexusPub, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(wireReq.NexusPubKeyHex), "0x"))
-	if err != nil || len(nexusPub) != 33 {
-		http.Error(w, "invalid nexus_pubkey_hex", http.StatusBadRequest)
-		return
-	}
-	height := wireReq.CurrentHeight
-	if height == 0 {
-		height = r.ChainTipHeight()
-	}
-	profile := wireReq.Profile
-	if profile.ProfileVersion == 0 {
-		profile = r.ProfileSpecFor(profile.ModelID, 1)
-	}
-	acceptReq := worker.StreamAcceptRequest{
-		Ticket:             wireReq.Ticket,
-		NexusPubCompressed: nexusPub,
-		CurrentHeight:      height,
-		Profile:            profile,
-	}
-
-	if wireReq.SyntheticStepCount <= 0 {
-		accepted, err := r.StreamAcceptor.AcceptAndFlushHeader(req.Context(), w, acceptReq)
-		if err != nil {
-			return
-		}
-		if wireReq.FinalizeEOS {
-			_ = accepted.MarkDone()
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"stream_id":         hex.EncodeToString(accepted.StreamID[:]),
-			"accept_latency_us": accepted.AcceptLatency.Microseconds(),
-		})
-		return
-	}
-
-	var taskID [32]byte
-	if wireReq.TaskIDHex != "" {
-		rawTID, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(wireReq.TaskIDHex), "0x"))
-		if err != nil || len(rawTID) != 32 {
-			http.Error(w, "invalid task_id_hex", http.StatusBadRequest)
-			return
-		}
-		copy(taskID[:], rawTID)
-	} else {
-		taskID = wireReq.Ticket.SessionID
-	}
-	steps := make([]PreDispatchTokenStep, wireReq.SyntheticStepCount)
-	for i := range steps {
-		steps[i] = PreDispatchTokenStep{
-			TokenID:     uint32(100 + i),
-			FeeMicro:    10,
-			BlockHeight: height,
-		}
-	}
-	res, err := r.ExecutePreDispatchStream(req.Context(), w, acceptReq, taskID, steps, wireReq.FinalizeEOS)
-	if err != nil {
-		return
-	}
-	digHexes := make([]string, len(res.SegmentDigests))
-	for i, d := range res.SegmentDigests {
-		digHexes[i] = hex.EncodeToString(d[:])
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"stream_id":         hex.EncodeToString(res.Accepted.StreamID[:]),
-		"accept_latency_us": res.Accepted.AcceptLatency.Microseconds(),
-		"segments":          digHexes,
-		"segment_count":     strconv.Itoa(len(digHexes)),
 	})
 }

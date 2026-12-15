@@ -28,7 +28,9 @@ type AggregateProof struct {
 }
 
 // BuildAggregateProof encodes the aggregate proof for
-// metric_aggregate_proof_version = PREFILL_METRIC_AGGREGATE_PROOF_V1.
+// metric_aggregate_proof_version PREFILL_METRIC_AGGREGATE_PROOF_V1 or
+// PREFILL_METRIC_AGGREGATE_PROOF_ANOMALY_BUDGET_V1 (the binding's; the first
+// field names it, so the V1 bytes are unchanged).
 //
 // # This blob introduces no domain, and that is deliberate
 //
@@ -48,7 +50,7 @@ type AggregateProof struct {
 // metric_aggregate_proof_v1:
 //
 //	FRAME_V1(
-//	  utf8("PREFILL_METRIC_AGGREGATE_PROOF_V1"),   # self-describing version
+//	  utf8(metric_aggregate_proof_version),       # self-describing version
 //	  utf8(chain_id),
 //	  task_id,
 //	  model_id,                                     # raw 32 bytes
@@ -77,9 +79,11 @@ type AggregateProof struct {
 //
 // This binds the summary to the root, the count and the locked profile. It does
 // NOT by itself prove the summary is the aggregation of those leaves — that
-// property comes from SummaryV3 being the only aggregator, so an
-// opening that reveals the leaves lets anyone recompute the summary and check
-// it. A proof that carried the aggregation inline would be O(tokens) inside a
+// property comes from the locked metric_aggregate_proof_version naming exactly
+// one aggregator (SummaryV3 for PREFILL_METRIC_AGGREGATE_PROOF_V1,
+// SummaryV1PanelV3 for PREFILL_METRIC_AGGREGATE_PROOF_ANOMALY_BUDGET_V1), so an
+// opening that reveals the leaves lets anyone recompute the summary with the
+// aggregator the version names and check it. A proof that carried the aggregation inline would be O(tokens) inside a
 // consensus state whose bound nobody has published.
 func BuildAggregateProof(
 	binding Binding,
@@ -105,7 +109,11 @@ func BuildAggregateProof(
 	if err != nil {
 		return AggregateProof{}, err
 	}
-	fields := append([]hfields.Field{hfields.String(AggregateProofVersionV1)}, bindingFields...)
+	version := AggregateProofVersionV1
+	if binding.IsAnomalyBudget() {
+		version = AggregateProofVersionAnomalyBudgetV1
+	}
+	fields := append([]hfields.Field{hfields.String(version)}, bindingFields...)
 	fields = append(fields,
 		hfields.Hash(metricRoot),
 		hfields.Uint32(count),

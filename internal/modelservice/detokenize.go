@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
+
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // This file is the tokenizer source for issue #35: the committed output must
@@ -95,17 +98,15 @@ func (s *LocalService) calibrateDetokenize(ctx context.Context, servedModel stri
 	if calibrated {
 		return nil
 	}
-	ctx, cancel := s.withProbeTimeout(ctx)
-	defer cancel()
 	var tok tokenizeResponse
-	if err := s.post(ctx, "/tokenize", tokenizeRequest{Model: servedModel, Prompt: detokenizeProbe}, &tok); err != nil {
+	if err := s.postIdempotent(ctx, "/tokenize", tokenizeRequest{Model: servedModel, Prompt: detokenizeProbe}, &tok); err != nil {
 		return fmt.Errorf("modelservice local: tokenize the detokenize calibration probe: %w", err)
 	}
 	if len(tok.Tokens) == 0 {
 		return fmt.Errorf("modelservice local: /tokenize returned no tokens for the calibration probe")
 	}
 	var detok detokenizeResponse
-	if err := s.post(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: tok.Tokens}, &detok); err != nil {
+	if err := s.postIdempotent(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: tok.Tokens}, &detok); err != nil {
 		return fmt.Errorf("modelservice local: detokenize the calibration probe: %w", err)
 	}
 	if detok.Prompt != detokenizeProbe {
@@ -131,13 +132,49 @@ func (s *LocalService) detokenizeIDs(ctx context.Context, servedModel string, id
 	if err := s.calibrateDetokenize(ctx, servedModel); err != nil {
 		return nil, err
 	}
-	ctx, cancel := s.withProbeTimeout(ctx)
-	defer cancel()
 	var resp detokenizeResponse
-	if err := s.post(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: ids}, &resp); err != nil {
+	if err := s.postIdempotent(ctx, "/detokenize", detokenizeRequest{Model: servedModel, Tokens: ids}, &resp); err != nil {
 		return nil, fmt.Errorf("modelservice local: detokenize %d committed token ids: %w", len(ids), err)
 	}
 	return []byte(resp.Prompt), nil
+}
+
+// detokenizeAttempts bounds the tries of one /tokenize or /detokenize call, and
+// detokenizeRetryBackoff is the pause before the second try (doubled before the
+// third). These calls run after the generation, when the output frames are
+// already signed and the order can no longer be regenerated: one engine hiccup
+// (a probe timeout under load) used to fail the whole order
+// (OUTPUT_FRAMES_ALREADY_SIGNED) although the call is a pure function of its
+// input. Three tries of probe_timeout each keep the worst case bounded
+// (3 x probe_timeout + 0.3 s) and far inside the inference deadline.
+const (
+	detokenizeAttempts     = 3
+	detokenizeRetryBackoff = 100 * time.Millisecond
+)
+
+// postIdempotent is post for a side-effect-free engine call (/tokenize,
+// /detokenize): each try gets its own probe timeout, and a failed try is
+// repeated up to detokenizeAttempts times unless the caller's context is done.
+// Only a failed call is retried; an answer, whatever it says, is returned as is.
+func (s *LocalService) postIdempotent(ctx context.Context, path string, body any, out any) error {
+	backoff := detokenizeRetryBackoff
+	for tries := 1; ; tries++ {
+		tryCtx, cancel := s.withProbeTimeout(ctx)
+		err := s.post(tryCtx, path, body, out)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if tries >= detokenizeAttempts || ctx.Err() != nil {
+			return fmt.Errorf("%w (try %d of %d)", err, tries, detokenizeAttempts)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (try %d of %d)", err, tries, detokenizeAttempts)
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
 }
 
 // DetokenizeCommitted implements OutputDetokenizer against the local vLLM.
@@ -173,7 +210,8 @@ func (s *LocalService) DetokenizeCommitted(ctx context.Context, modelID, profile
 // two independent ways.
 //
 // The committed output is built from the generated tokens' own bytes (the chat
-// path concatenates logprobs.content[i].bytes; the completions path commits
+// path concatenates each id's bytes in the profile tokenizer's vocabulary when
+// it has one, else logprobs.content[i].bytes; the completions path commits
 // the engine's text only when checkRawTextCommittedOutput proved it can equal
 // that concatenation). The protocol defines it as decode(T minus one trailing
 // EOS) under the profile's tokenizer. Those two agree for a byte-level BPE
@@ -181,6 +219,15 @@ func (s *LocalService) DetokenizeCommitted(ctx context.Context, modelID, profile
 // whose two derivations disagree must not publish: the Verifier now runs this
 // same comparison (internal/verifier) and faults the Worker on a mismatch, so
 // refusing here is what keeps an honest Worker out of that fault.
+//
+// Which comparison it runs is a rollout switch (SetRelaxedTailSelfCheck,
+// model_management.relaxed_tail_selfcheck). Off -- the default -- it is
+// CommittedOutputEqualsDecode, the byte equality every Verifier ran before
+// D5: a Worker must not publish what a not-yet-upgraded Verifier on its
+// panel would fault. On, it is CommittedOutputMatchesDecode, which also
+// accepts a generation cut inside a character whether its tail was committed
+// as U+FFFD or withheld; every current Verifier accepts that rule, so it is
+// turned on once all Verifiers run it.
 //
 // It costs one extra round trip per generation (plus one calibration round
 // trip per served model per process). That is the price of not committing
@@ -209,7 +256,10 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(decoded, canonical) {
+	s.mu.RLock()
+	relaxed := s.relaxedTailSelfCheck
+	s.mu.RUnlock()
+	if relaxed && CommittedOutputMatchesDecode(decoded, canonical) || !relaxed && CommittedOutputEqualsDecode(decoded, canonical) {
 		return nil
 	}
 	// Both renderings are quoted. The difference is usually whitespace, and an
@@ -218,6 +268,51 @@ func (s *LocalService) corroborateOutputDecodes(ctx context.Context, profile loc
 	return fmt.Errorf("modelservice local: committed output does not decode from its token ids: "+
 		"per-token bytes gave %q (%d bytes), the tokenizer gave %q (%d bytes) over %d committed tokens",
 		canonical, len(canonical), decoded, len(decoded), len(committed))
+}
+
+// CommittedOutputMatchesDecode is the decode check the Verifier runs, and the
+// Worker's own corroboration when relaxed_tail_selfcheck is on (until then
+// the Worker runs the stricter CommittedOutputEqualsDecode, which every
+// output it accepts also passes here): output is the decode of the committed
+// token ids when the two are byte-equal after folding ill-formed UTF-8
+// (CanonicalUTF8) and normalizing the truncation tail by the network's
+// canonical rule (dispatch.NormalizeCanonicalUTF8Tail: a trailing U+FFFD or
+// 1..3 dangling bytes of an incomplete character are the same as none).
+//
+// The tail rule is what lets a generation cut at max_output_tokens inside a
+// character pass whichever convention built it: the tokenizer decodes the
+// partial character as U+FFFD, and an engine that withholds it (vLLM's
+// per-token bytes give the partial token as "") commits nothing there. Any
+// other difference, including a different character at the end, still fails.
+func CommittedOutputMatchesDecode(decoded, output []byte) bool {
+	return bytes.Equal(
+		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(decoded)),
+		dispatch.NormalizeCanonicalUTF8Tail(CanonicalUTF8(output)))
+}
+
+// CommittedOutputEqualsDecode is the decode check every Verifier ran before
+// D5, and the one this node's own corroboration runs while
+// relaxed_tail_selfcheck is off: the engine's decode of the committed ids
+// byte-equal to the output with ill-formed UTF-8 folded to U+FFFD
+// (CanonicalUTF8). A generation cut inside a character passes it only when
+// the output carries the same U+FFFD the decode ends with -- an output built
+// from the profile's vocabulary does; one built from the engine's per-token
+// bytes, or the completions path's text, withholds the partial character
+// and fails it.
+func CommittedOutputEqualsDecode(decoded, output []byte) bool {
+	return bytes.Equal(decoded, CanonicalUTF8(output))
+}
+
+// SetRelaxedTailSelfCheck selects the comparison corroborateOutputDecodes
+// runs: CommittedOutputMatchesDecode when on, CommittedOutputEqualsDecode
+// (the default) when off. Turn it on only once every Verifier runs
+// CommittedOutputMatchesDecode: a Verifier that still requires equality
+// faults the Worker (WORKER_EVIDENCE_FAULT) for an output this rule lets
+// through.
+func (s *LocalService) SetRelaxedTailSelfCheck(enabled bool) {
+	s.mu.Lock()
+	s.relaxedTailSelfCheck = enabled
+	s.mu.Unlock()
 }
 
 // SetDetokenizeCorroboration turns corroborateOutputDecodes on for every

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,8 +20,8 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
-	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/taskdataauth"
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // The panel member's side of a diffusion audit (wire
@@ -89,9 +90,8 @@ func (o DiffusionPanelOrders) DiffusionOrder(ctx context.Context, taskID string)
 // The LoRA files a request names (wire ANCHOR_DIFFUSION_LORA_V1 section 5.4)
 // come from the Task Builders' LoRA stores, in the same frozen order over the
 // same pinned TLS, and then from the Worker's <base>/lora/<sha256>.
-// DiffusionPanelConfig configures the 3-Verifier panel material fetcher,
-// MediaCAS TVP1 decryption (RolePanelVerifier), and LoRAShadow 0-ulp base-weight
-// lifecycle for diffusion / speech / ASR / ivc4 audits.
+// DiffusionPanelConfig configures the 3-Verifier panel material fetcher and
+// MediaCAS TVP2 decryption (RolePanelVerifier) for diffusion / speech / ASR / ivc4 audits.
 type DiffusionPanelConfig struct {
 	Chain         DiffusionOrderChain
 	Builders      chainclient.SelectedTaskBuildersReader
@@ -104,13 +104,23 @@ type DiffusionPanelConfig struct {
 	Transport     builderclient.TaskDataTransport
 	SpoolDir      string
 	MediaCAS      *casclient.Client
-	LoRAShadow    *lorahotswap.CleanBaseWeightShadow
 	CASKey        *[32]byte
 	CASCredential *casclient.AuthCredential
 }
 
-// NewDiffusionPanelMaterial constructs a DiffusionPanelMaterial wired with MediaCAS and LoRAShadow.
+// NewDiffusionPanelMaterial constructs a DiffusionPanelMaterial wired with MediaCAS and sweeps
+// stale marker-tagged spool subdirectories when MediaCAS endpoints are configured and cfg.SpoolDir
+// differs from MediaCAS.SpoolDir() (R2-CX-04).
 func NewDiffusionPanelMaterial(cfg DiffusionPanelConfig) DiffusionPanelMaterial {
+	spoolDir := strings.TrimSpace(cfg.SpoolDir)
+	if cfg.MediaCAS != nil && cfg.MediaCAS.HasEndpoints() && spoolDir != "" {
+		casSpool := cfg.MediaCAS.SpoolDir()
+		if casSpool == "" || filepath.Clean(spoolDir) != filepath.Clean(casSpool) {
+			if err := casclient.CleanStaleSpool(spoolDir); err != nil {
+				slog.Default().Warn("panel MediaCAS startup spool sweep encountered errors", "spool_dir", spoolDir, "error", err)
+			}
+		}
+	}
 	return DiffusionPanelMaterial{
 		Chain:         cfg.Chain,
 		Builders:      cfg.Builders,
@@ -123,7 +133,6 @@ func NewDiffusionPanelMaterial(cfg DiffusionPanelConfig) DiffusionPanelMaterial 
 		Transport:     cfg.Transport,
 		SpoolDir:      cfg.SpoolDir,
 		MediaCAS:      cfg.MediaCAS,
-		LoRAShadow:    cfg.LoRAShadow,
 		CASKey:        cfg.CASKey,
 		CASCredential: cfg.CASCredential,
 	}
@@ -148,10 +157,8 @@ type DiffusionPanelMaterial struct {
 	// SpoolDir holds task-isolated decrypted MediaCAS blobs during panel verification,
 	// overwritten with 0x00 bytes and deleted on defer.
 	SpoolDir string
-	// MediaCAS pulls and decrypts TVP1 voice_prompt_sha256, audio_sha256, and private LoRAs as RolePanelVerifier.
-	MediaCAS *casclient.Client
-	// LoRAShadow mounts and unmounts (0-ulp restore) LoRA adapters during panel verification.
-	LoRAShadow    *lorahotswap.CleanBaseWeightShadow
+	// MediaCAS pulls and decrypts TVP2 voice_prompt_sha256, audio_sha256, and private LoRAs as RolePanelVerifier.
+	MediaCAS      *casclient.Client
 	CASKey        *[32]byte
 	CASCredential *casclient.AuthCredential
 }
@@ -197,10 +204,10 @@ func (m DiffusionPanelMaterial) Material(taskID, worker, openingURI, anchorCommi
 			if err != nil {
 				return nil, fmt.Errorf("read the task's profile for its LoRA downloads: %w", err)
 			}
-			return stores.Sources(ctx, taskID, facts.ModelID, facts.ProfileVersion)
+			return stores.SourcesForSession(ctx, facts.SessionID, taskID, facts.ModelID, facts.ProfileVersion)
 		}
 	}
-	if m.MediaCAS != nil || m.LoRAShadow != nil {
+	if m.MediaCAS != nil {
 		return panelMaterial{
 			HTTPMaterial: material,
 			source:       m,
@@ -215,20 +222,63 @@ type panelMaterial struct {
 }
 
 var (
-	_ imgvid.Material            = panelMaterial{}
-	_ imgvid.LoraMaterial        = panelMaterial{}
-	_ imgvid.CASMaterial         = panelMaterial{}
-	_ imgvid.LoRAShadowLifecycle = panelMaterial{}
+	_ imgvid.Material     = panelMaterial{}
+	_ imgvid.LoraMaterial = panelMaterial{}
+	_ imgvid.CASMaterial  = panelMaterial{}
 )
 
-func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, registry imgvid.Registry, request imgvid.Request) (casDir string, loraDir string, release func() error, unavailable bool, err error) {
-	if p.source.MediaCAS == nil || !p.source.MediaCAS.HasEndpoints() {
-		return "", "", nil, false, nil
+func isPanelCASStorageFault(fErr error) bool {
+	if fErr == nil {
+		return false
 	}
+	if errors.Is(fErr, casclient.ErrCASAuthRejected) ||
+		errors.Is(fErr, dispatch.ErrTVP2OutputWrite) ||
+		errors.Is(fErr, casclient.ErrCASMissingChainID) ||
+		(errors.Is(fErr, casclient.ErrCASDecryptFailed) && !errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported)) {
+		return false
+	}
+	return errors.Is(fErr, casclient.ErrCASLegacyTVP1Unsupported) ||
+		errors.Is(fErr, casclient.ErrCASForbidden) ||
+		errors.Is(fErr, casclient.ErrCASNotFound) ||
+		errors.Is(fErr, casclient.ErrCASServerFault) ||
+		errors.Is(fErr, casclient.ErrCASHashMismatch)
+}
+
+func classifyPanelVoiceOrAudioCASErr(fErr error) error {
+	if fErr == nil {
+		return nil
+	}
+	// HTTP 401 (after both V2 and V1 attempts) means this Verifier's own signature / timestamp /
+	// ChainID was rejected by MediaCAS: local verifier auth misconfiguration -> log error and do NOT
+	// cast GATEWAY_FILE abstention (round-03/FINDINGS.md L550).
+	if errors.Is(fErr, casclient.ErrCASAuthRejected) {
+		slog.Default().Error("panel MediaCAS rejected verifier authentication (HTTP 401); leaving round without vote", "error", fErr)
+		return fErr
+	}
+	// Explicit Gateway / storage faults (403 unbound task on gateway, 404, 429/5xx, network/timeout/
+	// transport fault, hash mismatch, or legacy TVP1) cast on-chain abstain("gateway_file") strictly
+	// on schema-3 diffusion/multimodal panels. Do NOT match the outer casclient.ErrCASFetchFailed
+	// wrapper so local signer errors and local disk ErrTVP2OutputWrite errors fall through as local
+	// verifier errors without voting GATEWAY_FILE (R2-CX-01, R3-CX-01, R3-CX-04, R4-CX-02).
+	if isPanelCASStorageFault(fErr) {
+		return fmt.Errorf("%w: %w", imgvid.ErrCASGatewayFileUnavailable, fErr)
+	}
+	return fErr
+}
+
+func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, registry imgvid.Registry, request imgvid.Request) (casDir string, loraDir string, release func() error, unavailable bool, err error) {
 	needsVoice := request.Speech != nil && request.Speech.VoicePromptSHA256 != ""
 	needsAudio := request.Transcribe != nil && request.Transcribe.AudioSHA256 != ""
 	needsLoRA := len(request.Loras) > 0
 	if !needsVoice && !needsAudio && !needsLoRA {
+		return "", "", nil, false, nil
+	}
+	if p.source.MediaCAS == nil || !p.source.MediaCAS.HasEndpoints() {
+		if needsVoice || needsAudio {
+			// Local MediaCAS endpoint not configured on a voice/audio-in CAS task: Verifier's own local fault -> no vote.
+			return "", "", nil, false, errors.New("panel member has no MediaCAS endpoint configured for voice/audio-in verification")
+		}
+		// For LoRA orders, returning loraDir="" lets imgvid.Decide invoke fetchLoras (Builders + Worker).
 		return "", "", nil, false, nil
 	}
 	taskIDBytes, err := decodeHexHash32(request.RequestID)
@@ -237,25 +287,21 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 	}
 
 	spoolBase := strings.TrimSpace(p.source.SpoolDir)
-	if spoolBase != "" {
-		if err := os.MkdirAll(spoolBase, 0o700); err != nil {
-			return "", "", nil, false, err
-		}
+	if spoolBase == "" {
+		spoolBase = p.source.MediaCAS.SpoolDir()
 	}
 	var taskRoot string
+	var unlockTaskRoot func()
 	ensureTaskRoot := func() (string, error) {
 		if taskRoot != "" {
 			return taskRoot, nil
 		}
-		dir, tErr := os.MkdirTemp(spoolBase, "panel-"+request.RequestID+"-")
+		dir, unlock, tErr := casclient.CreateManagedSpoolTempDir(spoolBase, "panel-"+request.RequestID+"-")
 		if tErr != nil {
 			return "", tErr
 		}
-		if cErr := os.Chmod(dir, 0o700); cErr != nil {
-			_ = os.RemoveAll(dir)
-			return "", cErr
-		}
 		taskRoot = dir
+		unlockTaskRoot = unlock
 		return taskRoot, nil
 	}
 
@@ -270,24 +316,17 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 					errs = append(errs, cErr)
 				}
 			}
+			if unlockTaskRoot != nil {
+				unlockTaskRoot()
+			}
 			if taskRoot != "" {
-				if rErr := os.RemoveAll(taskRoot); rErr != nil {
+				if rErr := os.RemoveAll(taskRoot); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 					errs = append(errs, rErr)
 				}
 			}
 			cleanErr = errors.Join(errs...)
 		})
 		return cleanErr
-	}
-
-	classifyPanelCASErr := func(fErr error) (bool, error) {
-		if errors.Is(fErr, casclient.ErrCASHashMismatch) || errors.Is(fErr, casclient.ErrCASFetchFailed) {
-			return true, nil
-		}
-		if ctx.Err() != nil {
-			return true, nil
-		}
-		return false, fErr
 	}
 
 	if needsVoice {
@@ -301,8 +340,7 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 		}
 		secret, fErr := p.source.MediaCAS.FetchVoicePrompt(ctx, voiceSHA, casKey, cred)
 		if fErr != nil {
-			unavail, e := classifyPanelCASErr(fErr)
-			return "", "", releaseAll, unavail, e
+			return "", "", releaseAll, false, classifyPanelVoiceOrAudioCASErr(fErr)
 		}
 		rootDir, dErr := ensureTaskRoot()
 		if dErr != nil {
@@ -330,8 +368,7 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 		}
 		secret, fErr := p.source.MediaCAS.FetchAudioInput(ctx, audioSHA, casKey, cred)
 		if fErr != nil {
-			unavail, e := classifyPanelCASErr(fErr)
-			return "", "", releaseAll, unavail, e
+			return "", "", releaseAll, false, classifyPanelVoiceOrAudioCASErr(fErr)
 		}
 		rootDir, dErr := ensureTaskRoot()
 		if dErr != nil {
@@ -357,93 +394,107 @@ func (p panelMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regist
 			return "", "", releaseAll, false, fmt.Errorf("entry %q registers no lora block", request.Model)
 		}
 		maxBytes := entry.OrderInput.Lora.File.MaxBytes
-		hasPublicFallback := p.source.Builders != nil || p.HTTPMaterial.AnchorCommitURI != ""
+		if maxBytes <= 0 {
+			return "", "", releaseAll, false, fmt.Errorf("entry %q registers non-positive lora max_bytes %d", request.Model, maxBytes)
+		}
 		_, _, keyErr := p.source.MediaCAS.ResolveAuthAndKey(casclient.RolePanelVerifier, taskIDBytes, p.source.CASKey, p.source.CASCredential)
 		if keyErr != nil {
-			if hasPublicFallback {
-				return casDir, "", releaseAll, false, nil
-			}
-			return "", "", releaseAll, false, keyErr
+			// No local MediaCAS key configured: leave loraDir="" so imgvid.Decide falls back to
+			// fetchLoras (Builders + Worker data endpoint), catching LoRA-withholding Workers (R2-CX-02).
+			return casDir, "", releaseAll, false, nil
 		}
-		var privateLoraDir string
+
+		rootDir, dErr := ensureTaskRoot()
+		if dErr != nil {
+			return "", "", releaseAll, false, dErr
+		}
+		privateLoraDir := filepath.Join(rootDir, "lora")
+		var loraCleanups []func() error
+		wipePartialLoRAs := func() {
+			for i := len(loraCleanups) - 1; i >= 0; i-- {
+				_ = loraCleanups[i]()
+			}
+			_ = os.RemoveAll(privateLoraDir)
+		}
+
+		tryWorkerOrBuilderLoRAs := func() (string, bool) {
+			fallbackDir := filepath.Join(rootDir, "fallback-lora")
+			if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
+				return "", false
+			}
+			var fbFiles []string
+			for _, l := range request.Loras {
+				if lErr := p.Lora(ctx, l.SHA256, maxBytes, fallbackDir); lErr != nil {
+					for _, fp := range fbFiles {
+						_ = casclient.ZeroizeAndRemoveFile(fp)
+					}
+					_ = os.RemoveAll(fallbackDir)
+					return "", false
+				}
+				fbFiles = append(fbFiles, filepath.Join(fallbackDir, imgvid.LoraFileName(l.SHA256)))
+			}
+			for _, fp := range fbFiles {
+				pathCopy := fp
+				cleanups = append(cleanups, func() error {
+					return casclient.ZeroizeAndRemoveFile(pathCopy)
+				})
+			}
+			return fallbackDir, true
+		}
+
 		stagedCount := 0
 		for _, lora := range request.Loras {
 			casKey, cred, rErr := p.source.MediaCAS.ResolveAuthAndKey(casclient.RolePanelVerifier, taskIDBytes, p.source.CASKey, p.source.CASCredential)
 			if rErr != nil {
+				wipePartialLoRAs()
 				return "", "", releaseAll, false, rErr
 			}
 			loraSHA, hErr := decodeHexHash32(lora.SHA256)
 			if hErr != nil {
+				wipePartialLoRAs()
 				return "", "", releaseAll, false, hErr
 			}
-			secret, fErr := p.source.MediaCAS.FetchPrivateLoRA(ctx, loraSHA, casKey, cred)
-			if fErr != nil {
-				if stagedCount == 0 && hasPublicFallback && errors.Is(fErr, casclient.ErrCASFetchFailed) {
-					break
-				}
-				unavail, e := classifyPanelCASErr(fErr)
-				return "", "", releaseAll, unavail, e
-			}
-			plain, bErr := secret.Bytes()
-			if bErr != nil {
-				_ = secret.Close()
-				return "", "", releaseAll, false, bErr
-			}
-			if maxBytes > 0 && int64(len(plain)) > maxBytes {
-				_ = secret.Close()
-				return "", "", releaseAll, true, nil
-			}
-			rootDir, dErr := ensureTaskRoot()
-			if dErr != nil {
-				_ = secret.Close()
-				return "", "", releaseAll, false, dErr
-			}
-			privateLoraDir = filepath.Join(rootDir, "lora")
 			stagePath := filepath.Join(privateLoraDir, imgvid.LoraFileName(lora.SHA256))
-			stageClean, sErr := casclient.StageDecryptedFile(stagePath, secret)
-			if sErr != nil {
-				_ = secret.Close()
-				return "", "", releaseAll, false, sErr
+			_, fErr := p.source.MediaCAS.FetchAndStageDecryptedFile(ctx, casclient.KindLoRA, loraSHA, casKey, cred, uint64(maxBytes), stagePath, 0o644)
+			if fErr != nil {
+				wipePartialLoRAs()
+				// HTTP 401 (verifier's own CAS signature rejected) is local verifier auth misconfiguration -> no vote.
+				if errors.Is(fErr, casclient.ErrCASAuthRejected) {
+					slog.Default().Error("panel MediaCAS rejected verifier authentication on LoRA (HTTP 401); leaving round without vote", "error", fErr)
+					return "", "", releaseAll, false, fErr
+				}
+				// On 404 or 403 when stagedCount == 0: treat as non-CAS / unbound LoRA and return
+				// loraDir="" so imgvid.Decide runs fetchLoras (Builders + Worker task-data endpoint),
+				// voting OpeningUnavailable if a dishonest Worker withholds the LoRA (R2-CX-02)!
+				if stagedCount == 0 && (errors.Is(fErr, casclient.ErrCASNotFound) || errors.Is(fErr, casclient.ErrCASForbidden)) {
+					return casDir, "", releaseAll, false, nil
+				}
+				// Local TVP2 ECDH/AEAD decryption failure, local disk write failure (ErrTVP2OutputWrite),
+				// or local signer/ChainID failure: Verifier's own local fault -> no vote (R4-CX-02).
+				if !isPanelCASStorageFault(fErr) {
+					return "", "", releaseAll, false, fErr
+				}
+				// On CAS storage 5xx/timeout/transport/hash-mismatch/TVP1: first try obtaining the LoRA from
+				// Builders or the honest Worker's /lora/<sha> endpoint (R2-CX-03); if served there,
+				// proceed with verification; otherwise cast abstain("gateway_file") (R2-CX-01, R3-CX-01).
+				if fbDir, ok := tryWorkerOrBuilderLoRAs(); ok {
+					return casDir, fbDir, releaseAll, false, nil
+				}
+				return "", "", releaseAll, false, classifyPanelVoiceOrAudioCASErr(fErr)
 			}
-			cleanups = append(cleanups, stageClean)
+			pathCopy := stagePath
+			loraCleanups = append(loraCleanups, func() error {
+				return casclient.ZeroizeAndRemoveFile(pathCopy)
+			})
 			stagedCount++
 		}
 		if stagedCount == len(request.Loras) {
+			cleanups = append(cleanups, loraCleanups...)
 			loraDir = privateLoraDir
 		}
 	}
 
 	return casDir, loraDir, releaseAll, false, nil
-}
-
-func (p panelMaterial) MountTaskLoRAs(ctx context.Context, taskID string, request imgvid.Request, loraDir string) (func() error, error) {
-	if p.source.LoRAShadow == nil || len(request.Loras) == 0 || strings.TrimSpace(loraDir) == "" {
-		return nil, nil
-	}
-	var allDeltas []lorahotswap.LoRALayerDelta
-	for _, lora := range request.Loras {
-		path := filepath.Join(loraDir, imgvid.LoraFileName(lora.SHA256))
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			for i := range allDeltas {
-				allDeltas[i].Zeroize()
-			}
-			return nil, fmt.Errorf("read panel LoRA %s for shadow mount: %w", lora.SHA256, err)
-		}
-		scale := float32(lora.ScaleMilli) / 1000.0
-		deltas, dErr := p.source.LoRAShadow.DeriveDeltasFromLoRAPayload(raw, scale)
-		for i := range raw {
-			raw[i] = 0
-		}
-		if dErr != nil {
-			for i := range allDeltas {
-				allDeltas[i].Zeroize()
-			}
-			return nil, dErr
-		}
-		allDeltas = append(allDeltas, deltas...)
-	}
-	return p.source.LoRAShadow.AcquireLoRALease(ctx, request.RequestID, allDeltas)
 }
 
 func (m DiffusionPanelMaterial) fromBuilders(ctx context.Context, taskID string, kind builderclient.DataKind) ([]byte, error) {

@@ -143,3 +143,39 @@ func requireFields(raw json.RawMessage, context string, names ...string) error {
 	}
 	return nil
 }
+
+// VerifySegmentParsers returns the reasoning_parsing and tool_calling blocks of the manifest
+// whose bytes are body after checking that body hashes to manifestHash.
+func VerifySegmentParsers(body []byte, manifestHash chainclient.ProtoBytes32) (ReasoningParsing, ToolCalling, error) {
+	if !manifestHash.IsSet() {
+		return ReasoningParsing{}, ToolCalling{}, errors.New("chain profile has no manifest_hash")
+	}
+	if len(body) > MaxManifestBytes {
+		return ReasoningParsing{}, ToolCalling{}, fmt.Errorf("manifest is %d bytes, above max_manifest_bytes %d", len(body), MaxManifestBytes)
+	}
+	digest := Hash(body)
+	if !bytes.Equal(digest[:], manifestHash) {
+		return ReasoningParsing{}, ToolCalling{}, fmt.Errorf("%w: got %s, chain has %s", ErrHashMismatch, digest, manifestHash.Hex())
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return ReasoningParsing{}, ToolCalling{}, fmt.Errorf("%w: parse manifest: %v", ErrInvalid, err)
+	}
+	var rp ReasoningParsing
+	if rawRP, ok := top["reasoning_parsing"]; ok && !bytes.Equal(bytes.TrimSpace(rawRP), []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(rawRP))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rp); err != nil {
+			return ReasoningParsing{}, ToolCalling{}, fmt.Errorf("%w: parse reasoning_parsing: %v", ErrInvalid, err)
+		}
+	}
+	var tc ToolCalling
+	if rawTC, ok := top["tool_calling"]; ok && !bytes.Equal(bytes.TrimSpace(rawTC), []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(rawTC))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&tc); err != nil {
+			return ReasoningParsing{}, ToolCalling{}, fmt.Errorf("%w: parse tool_calling: %v", ErrInvalid, err)
+		}
+	}
+	return rp, tc, nil
+}

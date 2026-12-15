@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/modelmanifest"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/signer"
 	"github.com/TrueOpen/cortex/internal/store"
@@ -92,7 +94,14 @@ type TaskRunnerConfig struct {
 	InferDeadlineDeltaHeights, VerifyDeadlineDeltaHeight              uint64
 	// MaxOutputBytes bounds the verifier's output artifact fetch. Zero lets the
 	// verifier apply its own default; it never means unbounded.
-	MaxOutputBytes           uint64
+	MaxOutputBytes             uint64
+	AttachBillingTokenMetadata bool
+	InlineOutputMaxBytes       uint64
+	SegmentParsers             SegmentParserReader
+	// AsyncFramePersistence toggles asynchronous batched output-frame disk
+	// persistence on the Worker (nil or *true: enabled; *false: synchronous
+	// per-frame persistence before sending).
+	AsyncFramePersistence    *bool
 	BatchSize                int
 	MaxConcurrency           uint32
 	PollInterval, RetryDelay time.Duration
@@ -160,6 +169,12 @@ type TaskRunnerConfig struct {
 }
 type KeeperProfileReader interface {
 	CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error)
+}
+
+// SegmentParserReader reads the hash-verified reasoning_parsing and tool_calling blocks
+// from a registered model profile's manifest for canonical 3-segment billing metadata.
+type SegmentParserReader interface {
+	SegmentParsers(context.Context, chainclient.CurrentProfileSnapshot) (modelmanifest.ReasoningParsing, modelmanifest.ToolCalling, error)
 }
 
 type TaskRunnerDiagnostic struct {
@@ -451,13 +466,26 @@ func (r *TaskRunner) Run(ctx context.Context) error {
 	// against them.
 	stop := func(err error) error {
 		r.executions.Wait()
+		// The failure the drained executors parked is taken whatever the reason for stopping:
+		// left behind, the next Run (the readiness gate reopening with a new context) would take
+		// this generation's context.Canceled as its own fatal error and stop the daemon (D9
+		// round-01 #1: GPU1's cx3 exited 9 ms after its gate reopened).
+		pending := r.takeExecutionFailure()
 		if err == nil {
-			err = r.takeExecutionFailure()
+			err = pending
 		}
 		if isContextShutdown(ctx, err) {
 			return nil
 		}
 		return err
+	}
+	// A cancellation parked by a previous Run's executions belongs to that Run's context, not
+	// this one: it is dropped. Any other parked failure is still this node's store refusing a
+	// write and stops it below, as before.
+	if err := r.takeExecutionFailure(); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return stop(err)
+		}
 	}
 	for {
 		// Before dispatching, so a write failure parked by the previous

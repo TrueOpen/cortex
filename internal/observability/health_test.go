@@ -343,3 +343,39 @@ func TestHealthRegisterDependency(t *testing.T) {
 		t.Fatalf("ready = %v deps = %v: an optional row never blocks", ready, deps)
 	}
 }
+
+// A non-gating row's detail is printed by /readyz without changing its
+// answer: a profile serving without its tokenizer vocabulary is degraded, not
+// unready, and must still be seen.
+func TestReadyzPrintsDegradedDetailsWithoutGating(t *testing.T) {
+	health := NewHealth()
+	for _, name := range []string{"chain", "model", "store"} {
+		if err := health.SetDependency(name, true); err != nil {
+			t.Fatalf("SetDependency(%s): %v", name, err)
+		}
+	}
+	const row = "profile_tokenizer:abc@1"
+	if err := health.SetDetail(row, "missing"); err != ErrUnknownDependency {
+		t.Fatalf("SetDetail on an unregistered row = %v, want ErrUnknownDependency", err)
+	}
+	health.RegisterDependency(row, false)
+	if err := health.SetDetail(row, "missing: no snapshot of Org/Model@017b"); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	health.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ready\ndegraded profile_tokenizer:abc@1: missing: no snapshot of Org/Model@017b\n" {
+		t.Fatalf("/readyz = %d %q", rec.Code, rec.Body.String())
+	}
+	if ready, deps := health.Readiness(); !ready || deps[row] {
+		t.Fatalf("Readiness() = %v, %v; want ready with the row reported not ready", ready, deps)
+	}
+	if err := health.SetDetail(row, ""); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	health.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Body.String() != "ready\n" {
+		t.Fatalf("/readyz after the detail cleared = %q", rec.Body.String())
+	}
+}

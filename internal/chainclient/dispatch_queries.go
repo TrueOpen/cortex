@@ -192,7 +192,9 @@ func (c *KeeperABCIClient) DispatchParamsAt(ctx context.Context, height uint64) 
 
 func dispatchParamsSnapshot(height uint64, params *taskv1.TaskParamsV1) (DispatchParamsSnapshot, error) {
 	d := params.GetDispatch()
-	if params.GetSchemaVersion() != 1 || d == nil || d.GetRecordDeadlineBlocks() == 0 {
+	// Every Task params schema (1; 2 adds the isolated-session group; 3 the
+	// V1 groups) frames the dispatch group the same way.
+	if params.GetSchemaVersion() < 1 || d == nil || d.GetRecordDeadlineBlocks() == 0 {
 		return DispatchParamsSnapshot{}, fmt.Errorf("Keeper Task params carry no dispatch record_deadline_blocks")
 	}
 	return DispatchParamsSnapshot{
@@ -232,7 +234,7 @@ func (c *KeeperABCIClient) WorkerLiabilityParamsAt(ctx context.Context, height u
 		return WorkerLiabilityParamsSnapshot{}, err
 	}
 	s := response.GetParams().GetService()
-	if response.GetParams().GetSchemaVersion() != 2 || s == nil {
+	if !HubParamsSchemaSupported(response.GetParams().GetSchemaVersion()) || s == nil {
 		return WorkerLiabilityParamsSnapshot{}, fmt.Errorf("Keeper Hub params carry no service block")
 	}
 	units := s.GetMinTaskLiability().GetAtomicUnits()

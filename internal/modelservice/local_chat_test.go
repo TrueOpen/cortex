@@ -376,28 +376,26 @@ func TestLocalServiceChatStreamObserverReceivesFrames(t *testing.T) {
 		t.Fatalf("Infer() error = %v", err)
 	}
 
-	// Each token's text is held back until the next token arrives, because only
-	// then is it known not to be a trailing EOS; the last one is released when
-	// the stream ends, on a text-only frame before the done frame.
-	if len(obs.frames) != 4 {
-		t.Fatalf("observer frames = %d, want 4 (two deltas + final text + done)", len(obs.frames))
+	// A token that is not an EOS is delivered on the frame that brings it (only
+	// an EOS may be the dropped trailing token, and this unbound service has no
+	// EOS set), so there is no held-back text left at the end: two deltas and the
+	// done frame.
+	if len(obs.frames) != 3 {
+		t.Fatalf("observer frames = %d, want 3 (two deltas + done)", len(obs.frames))
 	}
 	for i, f := range obs.frames {
 		if f.RequestID != "chat-stream" || f.JobID != "chat-job" || f.TaskID != "chat-task" || f.ModelID != testQwenModelID() {
 			t.Fatalf("frame[%d] identity = %+v, want chat-stream/chat-job/chat-task/%s", i, f, testQwenModelID())
 		}
 	}
-	if f := obs.frames[0]; f.TextDelta != "" || !slices.Equal(f.TokenIDs, []int{10}) || f.FinishReason != "" || f.Done {
-		t.Fatalf("frame[0] = %+v, want empty delta / [10] / not done", f)
+	if f := obs.frames[0]; f.TextDelta != "hello" || !slices.Equal(f.TokenIDs, []int{10}) || f.FinishReason != "" || f.Done {
+		t.Fatalf("frame[0] = %+v, want delta hello / [10] / not done", f)
 	}
-	if f := obs.frames[1]; f.TextDelta != "hello" || !slices.Equal(f.TokenIDs, []int{11}) || f.FinishReason != "stop" || f.Done {
-		t.Fatalf("frame[1] = %+v, want delta hello / [11] / stop", f)
+	if f := obs.frames[1]; f.TextDelta != " world" || !slices.Equal(f.TokenIDs, []int{11}) || f.FinishReason != "stop" || f.Done {
+		t.Fatalf("frame[1] = %+v, want delta world / [11] / stop", f)
 	}
-	if f := obs.frames[2]; f.TextDelta != " world" || len(f.TokenIDs) != 0 || f.Done {
-		t.Fatalf("frame[2] = %+v, want the released last token world", f)
-	}
-	if f := obs.frames[3]; !f.Done || f.FinishReason != "stop" || f.TextDelta != "" {
-		t.Fatalf("frame[3] = %+v, want terminal done frame with finish reason", f)
+	if f := obs.frames[2]; !f.Done || f.FinishReason != "stop" || f.TextDelta != "" {
+		t.Fatalf("frame[2] = %+v, want terminal done frame with finish reason", f)
 	}
 
 	// The observed (decoded) deltas reassemble the committed output byte-for-byte.
@@ -405,7 +403,7 @@ func TestLocalServiceChatStreamObserverReceivesFrames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchArtifact(output) error = %v", err)
 	}
-	if streamed := obs.frames[1].TextDelta + obs.frames[2].TextDelta; string(output.Data) != streamed {
+	if streamed := obs.frames[0].TextDelta + obs.frames[1].TextDelta; string(output.Data) != streamed {
 		t.Fatalf("output %q != concatenated deltas %q", output.Data, streamed)
 	}
 	if string(output.Data) != "hello world" {
@@ -638,21 +636,17 @@ func TestLocalServiceChatStreamBuffersSplitMultibyte(t *testing.T) {
 		reassembled.WriteString(f.TextDelta)
 	}
 
-	// A token's bytes are released one token late (it might be a trailing
-	// EOS), and released bytes are then held until they end a character: U+4F60
-	// is whole once token 21 is released, on frame 2, and U+597D once the last
-	// token is released at the end of the stream.
+	// A token that is not an EOS is released on its own frame, and released
+	// bytes are then held until they end a character: U+4F60 is whole once
+	// token 21 arrives, on frame 1, and U+597D once token 22 arrives, on frame 2.
 	if f := obs.frames[0]; f.TextDelta != "" || !slices.Equal(f.TokenIDs, []int{20}) {
 		t.Fatalf("frame[0] = %+v, want empty delta with token [20]", f)
 	}
-	if f := obs.frames[1]; f.TextDelta != "" || !slices.Equal(f.TokenIDs, []int{21}) {
-		t.Fatalf("frame[1] = %+v, want empty delta with token [21]", f)
+	if f := obs.frames[1]; f.TextDelta != "\u4f60" || !slices.Equal(f.TokenIDs, []int{21}) {
+		t.Fatalf("frame[1] = %+v, want delta U+4F60 with token [21]", f)
 	}
-	if f := obs.frames[2]; f.TextDelta != "\u4f60" || !slices.Equal(f.TokenIDs, []int{22}) || f.FinishReason != "stop" {
-		t.Fatalf("frame[2] = %+v, want delta U+4F60 with token [22] / stop", f)
-	}
-	if f := obs.frames[3]; f.TextDelta != "\u597d" || f.Done {
-		t.Fatalf("frame[3] = %+v, want the final delta U+597D", f)
+	if f := obs.frames[2]; f.TextDelta != "\u597d" || !slices.Equal(f.TokenIDs, []int{22}) || f.FinishReason != "stop" {
+		t.Fatalf("frame[2] = %+v, want delta U+597D with token [22] / stop", f)
 	}
 	if f := obs.frames[len(obs.frames)-1]; !f.Done {
 		t.Fatalf("last frame = %+v, want terminal done frame", f)

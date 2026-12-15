@@ -98,4 +98,4 @@ dispatch:
     roster_grace_blocks: @@DISPATCH_ROSTER_GRACE_BLOCKS@@
     challenge_margin_blocks: @@DISPATCH_CHALLENGE_MARGIN_BLOCKS@@
 health:
-  bind: 0.0.0.0:@@HEALTH_PORT@@
+  bind: 127.0.0.1:@@HEALTH_PORT@@

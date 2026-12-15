@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -90,6 +91,7 @@ func requireUsableKeeperClient(keeper KeeperClient) error {
 
 type Dependencies struct {
 	Model          modelservice.Client
+	Manifests      *modelmanifest.Fetcher
 	Builder        builderclient.Client
 	OutputPackages builderclient.OutputPackageStore
 	TaskData       builderclient.TaskDataClient
@@ -186,6 +188,9 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// readiness check (bindLocalModels), which keeps the node unready
 		// until every configured model is bound and served.
 		local := modelservice.NewLocalService(cfg.ModelManagement.Endpoint, cfg.LocalIdentity.ModelServiceID, cfg.ModelManagement.MaxConcurrency, cfg.ModelManagement.InferTimeout(), cfg.ModelManagement.ProbeTimeout())
+		if d := cfg.ModelManagement.IdleConnTimeout(); d > 0 {
+			local.SetIdleConnTimeout(d)
+		}
 		// An engine shared with other clients may require a bearer key. A
 		// configured file that cannot be read, or holds no key, stops startup:
 		// running on would only show every request refused with 401.
@@ -206,13 +211,15 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// operator placed in the cache as <manifest_hash hex>.json, which is
 		// hash-checked like any other source.
 		manifests, err := modelmanifest.NewFetcher(modelmanifest.FetcherConfig{
-			CacheDir:    cfg.ManifestCacheDir(),
-			IPFSGateway: cfg.ModelManifest.IPFSGateway,
-			Mirrors:     cfg.ModelManifest.Mirrors,
+			CacheDir:       cfg.ManifestCacheDir(),
+			IPFSGateway:    cfg.ModelManifest.IPFSGateway,
+			Mirrors:        cfg.ModelManifest.Mirrors,
+			HFHubCacheDirs: []string{cfg.HFHubCacheDir()},
 		}, nil)
 		if err != nil {
 			return Dependencies{}, fmt.Errorf("model_manifest: %w", err)
 		}
+		deps.Manifests = manifests
 		local.SetAnchorCommitTimeout(cfg.ModelManagement.AnchorCommitTimeout())
 		local.SetAnchorSeedRule(cfg.ModelManagement.AnchorSeedRule)
 		local.SetOutputDecodingSource(manifests)
@@ -222,6 +229,14 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// <sha256 hex>.decode_vectors.json or from the mirrors, and only bytes
 		// hashing to the manifest's committed digest are accepted.
 		local.SetDecodeVectorsSource(manifests)
+		// The chat path builds each committed output, and the frames streamed
+		// to the Builder, from the vocabulary of the tokenizer.json the
+		// profile manifest pins, read from <sha256 hex>.tokenizer.json in the
+		// manifest cache or from the engine's Hugging Face hub cache and
+		// accepted only when it hashes to the manifest's digest. A profile
+		// whose tokenizer cannot be obtained keeps the engine's per-token
+		// bytes, as before.
+		local.SetTokenizerSource(manifests)
 		if resolver := newKeeperLocalProfileResolver(deps.Keeper); resolver != nil {
 			local.SetProfileResolver(resolver)
 		}
@@ -229,6 +244,10 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		// comparison would fault: corroborate every committed output against
 		// the engine's own decode of its token ids before publishing.
 		local.SetDetokenizeCorroboration(true)
+		// Which comparison that corroboration runs is a rollout switch: the
+		// pre-D5 byte equality until every Verifier accepts the D5
+		// truncation-tail rule (model_management.relaxed_tail_selfcheck).
+		local.SetRelaxedTailSelfCheck(cfg.ModelManagement.RelaxedTailSelfCheck)
 		deps.Model = local
 	case isFakeModelTransport(cfg):
 		fake, err := modelservice.NewSharedFakeService(cfg.LocalIdentity.ModelServiceID, cfg.TaskExecution.FixtureRoot, configuredModelIDs(cfg)...)
@@ -368,6 +387,77 @@ func bindLocalModels(ctx context.Context, keeper KeeperClient, local *modelservi
 		}
 	}
 	return nil
+}
+
+// textModelIDs is configuredModelIDs without the diffusion (image, video,
+// speech) profiles: those are served by the diffusion service, and the local
+// text engine never serves their repository, so binding them would keep a node
+// that runs both a text engine and a diffusion profile unready forever. The
+// chain's profile decides which is which; without a profile reader every id is
+// kept, as before.
+func textModelIDs(ctx context.Context, keeper any, cfg config.Config) ([]string, error) {
+	profiles, err := cfg.LocalIdentity.ModelProfiles()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := keeper.(diffusionProfileReader)
+	if !ok {
+		return configuredModelIDs(cfg), nil
+	}
+	seen := make(map[string]bool, len(profiles))
+	diffusion := make(map[string]bool, len(profiles))
+	for _, profile := range profiles {
+		current, err := reader.CurrentModelProfile(ctx, profile.ModelID, fmt.Sprintf("%d", profile.ProfileVersion))
+		if err != nil {
+			return nil, fmt.Errorf("query Keeper model profile %s@%d: %w", profile.ModelID, profile.ProfileVersion, err)
+		}
+		if current.Profile.IsDiffusion() {
+			diffusion[profile.ModelID] = true
+		}
+	}
+	ids := make([]string, 0, len(profiles))
+	for _, profile := range profiles {
+		if seen[profile.ModelID] || diffusion[profile.ModelID] {
+			continue
+		}
+		seen[profile.ModelID] = true
+		ids = append(ids, profile.ModelID)
+	}
+	return ids, nil
+}
+
+// DependencyProfileTokenizerPrefix names the readiness rows that report each
+// configured text profile's tokenizer vocabulary (ProfileTokenizerDependencyName).
+// They never gate readiness: a profile without its vocabulary still serves,
+// building outputs from the engine's per-token bytes, and these rows are how
+// that degraded state is seen.
+const DependencyProfileTokenizerPrefix = "profile_tokenizer:"
+
+// ProfileTokenizerDependencyName is the readiness row of one profile's
+// tokenizer vocabulary.
+func ProfileTokenizerDependencyName(modelID, profileVersion string) string {
+	return DependencyProfileTokenizerPrefix + modelID + "@" + profileVersion
+}
+
+// ConfiguredTextProfiles lists the supported_model_profiles a local model
+// service serves on the text path: those whose committed outputs a profile
+// tokenizer builds. It is empty unless model_management.transport is local.
+func ConfiguredTextProfiles(cfg config.Config) []modelservice.ProfileRef {
+	if !isLocalModelTransport(cfg) {
+		return nil
+	}
+	profiles, err := cfg.LocalIdentity.ModelProfiles()
+	if err != nil {
+		return nil
+	}
+	refs := make([]modelservice.ProfileRef, 0, len(profiles))
+	for _, profile := range profiles {
+		if profile.Capability != modelservice.CapabilityLLMTextV1 {
+			continue
+		}
+		refs = append(refs, modelservice.ProfileRef{ModelID: profile.ModelID, ProfileVersion: strconv.FormatUint(uint64(profile.ProfileVersion), 10)})
+	}
+	return refs
 }
 
 func configuredModelIDs(cfg config.Config) []string {

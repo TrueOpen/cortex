@@ -106,19 +106,12 @@ type LoraStore interface {
 }
 
 // CASMaterial is the optional part of a Material that pulls and decrypts
-// TVP1-protected MediaCAS assets (voice_prompt_sha256, audio_sha256, and
+// TVP2-protected MediaCAS assets (voice_prompt_sha256, audio_sha256, and
 // private LoRA adapters) as RolePanelVerifier into a task-isolated directory,
 // returning a release closure that zeroizes and deletes temporary files and
 // closes the in-RAM secret buffers once verification finishes.
 type CASMaterial interface {
 	PrepareTaskCAS(ctx context.Context, taskID string, registry Registry, request Request) (casDir string, loraDir string, release func() error, unavailable bool, err error)
-}
-
-// LoRAShadowLifecycle is the optional part of a Material that mounts a task's
-// LoRA deltas onto CleanBaseWeightShadow prior to checker.Verify and unmounts
-// + verifies 0-ulp base weight restoration on completion.
-type LoRAShadowLifecycle interface {
-	MountTaskLoRAs(ctx context.Context, taskID string, request Request, loraDir string) (release func() error, err error)
 }
 
 // ErrOwnMaterial is Decide's refusal to vote when the checker cannot read the
@@ -130,6 +123,13 @@ var ErrOwnMaterial = errors.New("the member's own material is unreadable")
 // own configuration (a stale registry file, a checker pointed at the wrong
 // one), never a verdict on the order: no vote is cast.
 var ErrRegistrationNotHeld = errors.New("the registry this node judges with does not hold the profile's registration")
+
+// ErrCASGatewayFileUnavailable signals that the external Gateway / Builder MediaCAS
+// failed to serve a required task asset (404, 401/403 when local credentials are
+// configured, 429/5xx, timeout, hash mismatch, or legacy TVP1 format), attributing
+// the abstention to GATEWAY_FILE on-chain rather than leaving the Verifier silent
+// (which would record verifier_miss) or blaming an honest Worker (R2-CX-01).
+var ErrCASGatewayFileUnavailable = errors.New("gateway MediaCAS failed to serve a valid task asset")
 
 // Decide runs §7 for one task and returns the reveal. It never returns an
 // outcome it did not reach: an error here means the member could not vote at
@@ -213,6 +213,9 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 				if stopped() != nil {
 					return Vote{}, stopped()
 				}
+				if errors.Is(err, ErrCASGatewayFileUnavailable) {
+					return abstain(ReasonGatewayFile)
+				}
 				return Vote{}, err
 			}
 			if unavailable {
@@ -236,17 +239,6 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 			return Vote{Verdict: OpeningUnavailable}, nil
 		}
 		loraDir = dir
-	}
-	if needsLoRA {
-		if shadowMat, ok := material.(LoRAShadowLifecycle); ok {
-			releaseShadow, err := shadowMat.MountTaskLoRAs(ctx, task.TaskID, request, loraDir)
-			if err != nil {
-				return Vote{}, err
-			}
-			if releaseShadow != nil {
-				defer func() { _ = releaseShadow() }()
-			}
-		}
 	}
 
 	// A speech or transcription checker does not map recorded positions to image/video denoising steps.
@@ -445,3 +437,8 @@ const replayKind = "steps"
 // REQUEST_INVALID, reused for the two refusals a member makes before the
 // checker is reached.
 const ReasonRequestInvalid = "request_not_registered"
+
+// ReasonGatewayFile is the checker kind whose abstain reason is GATEWAY_FILE,
+// used when Gateway / Builder MediaCAS storage fails to serve voice or audio-in
+// material while the Worker's own opening and input are valid (R2-CX-01).
+const ReasonGatewayFile = "gateway_file"

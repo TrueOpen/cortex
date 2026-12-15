@@ -145,8 +145,10 @@ func (a *PreDispatchStreamAcceptor) AcceptAndFlushHeader(
 
 	// 2. Check ProfileVersion / from_height, bf16 KV precision lock, env_class_id & track gate.
 	if a.CapabilityGate != nil {
-		if err := a.CapabilityGate.CanHandraiseOrAccept(req.CurrentHeight, req.Profile); err != nil {
-			if errors.Is(err, handraise.ErrAdmissionBrakeEngaged) {
+		if err := a.CapabilityGate.CanWorkerHandraiseOrAccept(req.CurrentHeight, req.Profile); err != nil {
+			// A profile whose tokenizer is still loading is refused like a brake: 503, so
+			// the Builder fails over at once, and the next ticket is taken once it loads.
+			if errors.Is(err, handraise.ErrAdmissionBrakeEngaged) || errors.Is(err, handraise.ErrProfileTokenizerWarming) {
 				writeBrakeRejection(rw, err)
 			} else if rw != nil {
 				http.Error(rw, err.Error(), http.StatusForbidden)

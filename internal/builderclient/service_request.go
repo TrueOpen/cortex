@@ -27,8 +27,9 @@ const (
 	// LoraModelIDHeader and LoraProfileVersionHeader name the profile a LoRA download is for.
 	LoraModelIDHeader        = "X-Lora-Model-Id"
 	LoraProfileVersionHeader = "X-Lora-Profile-Version"
-	// WorkerDataTaskHeader names the task a read of a Worker's /lora/ is for.
-	WorkerDataTaskHeader = "X-Trueopen-Task-Id"
+	// WorkerDataTaskHeader and WorkerDataSessionHeader bind LoRA and worker data reads to one task/session.
+	WorkerDataTaskHeader    = "X-Trueopen-Task-Id"
+	WorkerDataSessionHeader = "X-Trueopen-Session-Id"
 )
 
 // serviceRequestJSON is the header's JSON form (the nexus lorastore.RequestAuthJSON).

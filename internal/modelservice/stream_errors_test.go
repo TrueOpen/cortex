@@ -19,7 +19,7 @@ const shimAbortedChatStream = `data: {"id":"chatcmpl-1","choices":[{"index":0,"d
 func reassembleChat(t *testing.T, body string) error {
 	t.Helper()
 	var out chatCompletionResponse
-	return (&LocalService{}).reassembleChatStream(context.Background(), strings.NewReader(body), &out, inferStreamIdentity{}, time.Time{}, modelmanifest.OutputDecoding{})
+	return (&LocalService{}).reassembleChatStream(context.Background(), strings.NewReader(body), &out, inferStreamIdentity{}, time.Time{}, modelmanifest.OutputDecoding{}, nil)
 }
 
 func reassembleCompletion(t *testing.T, body string) error {

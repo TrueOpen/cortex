@@ -147,8 +147,18 @@ func (d *dedup) delivered(ctx context.Context, key []byte) (bool, error) {
 	return ok && rec.State == stateDone && d.now().UnixMilli() < rec.ExpiresAtUnixMs, nil
 }
 
-// mark durably writes state for key with a fresh expiry, moving its index.
+// mark writes state for key with a fresh expiry, moving its index. The write
+// does not sync the WAL itself (store.WithDeferredSync): it becomes durable with
+// the next synced write of this store, which the Handler's own answer or any
+// other durable write provides within milliseconds. Neither state needs more.
+// stateReceived is never read for a decision, and losing a stateDone to a
+// crash only lets the message reach the Handler once more, which the Handler
+// contract already requires to be harmless (handler.go: idempotent per
+// message) -- the same as a crash between the Handler and this mark. Syncing
+// both marks cost two WAL syncs per inbound frame on the single loop that also
+// carries every dispatch offer.
 func (d *dedup) mark(ctx context.Context, key []byte, state deliveryState) error {
+	ctx = store.WithDeferredSync(ctx)
 	rec := dedupRecord{State: state, ExpiresAtUnixMs: d.now().Add(d.retention).UnixMilli()}
 	value, err := json.Marshal(rec)
 	if err != nil {

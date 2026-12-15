@@ -99,3 +99,35 @@ func TestStartDispatchedInferNeverRegressesTheStage(t *testing.T) {
 		t.Fatalf("another ticket for the same task: err = %v, want ErrConflict", err)
 	}
 }
+
+// D8: a start whose records were written under store.WithDeferredSync makes
+// them durable before the runner is woken (the inference never starts from a
+// record a crash could take back), also on a repeated start.
+func TestStartDispatchedInferSyncsDeferredWritesBeforeTheWake(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	r := NewTaskRunner(TaskRunnerConfig{Store: st})
+	e := DispatchInferEntry{
+		TicketHash: layout.StoredHash{1}, TaskHash: layout.StoredHash{2},
+		TaskID: strings.Repeat("03", 32), SessionID: strings.Repeat("04", 32), OrderSequence: 1,
+		ModelID: hrModelAB, ProfileVersion: 1, InputHash: layout.StoredHash{5}, InputSizeBytes: 10,
+		BuilderOperator: hrBuilderA, WorkerAddress: hrCortex, BuilderSetID: "7", BuilderSetHash: bytes.Repeat([]byte{0x15}, 32),
+		ClaimFromHeight: 159,
+	}
+	dctx := store.WithDeferredSync(ctx)
+	for i := 0; i < 2; i++ {
+		if err := st.PutRaw(dctx, []byte("d8/deferred"), []byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.StartDispatchedInfer(dctx, e); err != nil {
+			t.Fatal(err)
+		}
+		if st.SyncPending() {
+			t.Fatalf("start %d woke the runner with deferred writes not synced", i)
+		}
+	}
+}

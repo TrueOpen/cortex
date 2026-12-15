@@ -1,7 +1,6 @@
 package verifier
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -122,7 +121,14 @@ func (v *Verifier) acceptedWorkerReceipt(ctx context.Context, state TaskState, l
 // minus one trailing EOS) under the profile manifest's output_decoding,
 // compared byte for byte after folding ill-formed sequences to U+FFFD on both
 // sides (CanonicalUTF8 -- the decode side already arrives folded, so the fold
-// only ever touches a raw output whose generation was cut mid-character).
+// only ever touches a raw output whose generation was cut mid-character) and
+// normalizing the truncation tail by the network's canonical rule
+// (modelservice.CommittedOutputMatchesDecode): a generation cut inside a
+// character matches whether the Worker committed that tail as U+FFFD or
+// withheld it. The Verifier always accepts this rule; Workers keep the
+// stricter pre-D5 equality for their own check until
+// relaxed_tail_selfcheck is turned on, which is safe only once every
+// Verifier runs this.
 //
 // The decode comes from the local model service's calibrated /detokenize
 // (modelservice.OutputDetokenizer). A model service without that capability --
@@ -142,7 +148,7 @@ func (v *Verifier) checkOutputDecodesFromTokens(ctx context.Context, state TaskS
 		}
 		return fmt.Errorf("decode the Worker's committed token ids: %w", err)
 	}
-	if bytes.Equal(decoded, modelservice.CanonicalUTF8(output)) {
+	if modelservice.CommittedOutputMatchesDecode(decoded, output) {
 		return nil
 	}
 	return fmt.Errorf("%w: verifier evidence rejected: WORKER_EVIDENCE_FAULT: the confirmed output (%d bytes) is not the decode of the %d committed generated token ids (%d bytes)",

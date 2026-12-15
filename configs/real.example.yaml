@@ -32,6 +32,17 @@ model_management:
   # Profile is not offered. Unset, such a generation is sampled like any
   # other, with the order's seed.
   # anchor_seed_rule: seed-v2
+  # The check a Worker runs on its own output before publishing it: the
+  # engine's /detokenize of the committed ids against the committed bytes.
+  # false (default): byte equality, the rule every Verifier ran before D5.
+  # An honest generation cut at max_output_tokens / max_output_duration inside
+  # a multi-byte character is then refused by the Worker itself when its
+  # output was not built from the profile tokenizer (raw-text path, or a chat
+  # profile whose tokenizer is not loaded): the task fails, nothing is
+  # published. true: also accept such a withheld partial character, the D5
+  # truncation-tail rule. Turn on only after every Verifier is upgraded; a
+  # Verifier on the old rule faults these outputs (WORKER_EVIDENCE_FAULT).
+  relaxed_tail_selfcheck: false
 node:
   rpc_endpoint: https://rpc.trueopen.example.org
   rest_endpoint: https://api.trueopen.example.org
@@ -130,6 +141,9 @@ tx:
   max_attempts: 5
   poll_attempts: 30
   gas_limit: 250000
+  # fee_denom per gas; at least the chain's minimum-gas-prices (mainnet runbook: 0.005uusdc).
+  # Set: a transaction pays gas x gas_price (rounded up, within max_fee_amount). Empty: pays max_fee_amount.
+  gas_price: ""
 artifacts:
   root: /var/lib/cortex/evidence
   retention_policy_version: retention-v1
@@ -150,6 +164,15 @@ model_manifest:
   ipfs_gateway: ""
   # https base URLs serving manifests at <mirror>/<manifest_hash hex>.
   mirrors: []
+  # Hugging Face hub cache the local vLLM downloaded its models into; the
+  # profile's pinned tokenizer.json (and tokenizer_config.json) is read from
+  # it (hash-checked) to build committed outputs. Empty: $HF_HUB_CACHE, else
+  # $HF_HOME/hub, else ~/.cache/huggingface/hub of the user cortexd runs as.
+  # REQUIRED when cortexd and vLLM run as different users or in different
+  # containers (mount vLLM's hub cache and point this at it); otherwise the
+  # profile tokenizer is reported missing in /readyz, cortexctl diagnostics
+  # and cortex_profile_tokenizer_state.
+  hf_hub_cache: ""
 signer:
   uri: http://127.0.0.1:9080
   readiness_proof_interval_ms: 30000
@@ -211,6 +234,14 @@ dispatch:
   # before the accept; an input that fails is refused INVALID_TICKET. true
   # accepts first and checks after, as before.
   # offer_input_check_off: false
+  # Largest text order input (bytes) this node takes inline in a dispatch
+  # offer, so the order starts without a separate input read. Absent or 0: off
+  # (the node declares nothing; Builders send offers as before). 262144
+  # (256 KiB) is the recommended value, 524288 the protocol ceiling. The node
+  # declares the value to each Builder when it opens the dispatch stream, so a
+  # Builder sends inline input only to nodes that set it. Frames stay within
+  # the stream's 1 MiB bound either way.
+  # inline_input_max_bytes: 262144
   # For Profiles that require the anchor commitment only: the longest
   # sequence (prompt plus generated tokens) of an order this node takes. An
   # audit opening grows with the sequence and is bounded by the chain and the
@@ -378,9 +409,16 @@ health:
 #   block_interval_ms: 0                            # 0 measures it from the chain
 #   opening_poll_ms: 5000
 #   # LoRA files of image orders (wire docs/ANCHOR_DIFFUSION_LORA_V1.md), kept as
-#   # <sha256>.safetensors: fetched from the task's Task Builders' stores
-#   # (GET <builder>/v1/loras/<sha256>, pinned TLS) before each generation, read
-#   # by the worker service (its LoRA directory), served to panel members at
-#   # <data_public_base_url>/lora/<sha256>, and never deleted by the node.
+#   # <sha256>.safetensors: fetched before each generation (public LoRAs from Task
+#   # Builders' stores at GET <builder>/v1/loras/<sha256> with pinned TLS; private
+#   # CAS LoRAs via MediaCAS with `.private-cas-<sha>.marker` tracking), read by
+#   # the worker service (its `--lora-dir`), and served to panel members at
+#   # <data_public_base_url>/lora/<sha256>. Public LoRAs remain cached on disk,
+#   # whereas private CAS LoRAs are zero-wiped and unlinked once their task record
+#   # is pruned or their inference deadline expires without a persisted record.
+#   # IMPORTANT: `lora_dir` MUST be exclusive to a single `cortexd` process (never
+#   # share one `lora_dir` across multiple `cortexd` instances on the same host,
+#   # or startup reconciliation in one process will zero-wipe private CAS LoRAs in
+#   # use by another process).
 #   # Absolute path; empty means profiles whose orders name LoRAs are not offered.
 #   lora_dir: /var/lib/cortex/loras

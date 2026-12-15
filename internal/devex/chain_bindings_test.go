@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	_ "github.com/TrueOpen/cortex/proto/cortex/v1"
 	_ "github.com/TrueOpen/cortex/proto/hub/v1"
 	_ "github.com/TrueOpen/cortex/proto/nexus/v1"
 	_ "github.com/TrueOpen/cortex/proto/shared/v1"
@@ -24,11 +25,13 @@ import (
 )
 
 func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
-	data, err := os.ReadFile("../../proto/testdata/wire-v0.6.3.binpb")
+	// The unified off-chain integration descriptor (proto/CHAIN_BINDINGS.md
+	// "Off-chain integration descriptor"); scripts/wiregen pins the same digest.
+	data, err := os.ReadFile("../../proto/testdata/wire-v1-offchain.binpb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != "5b46a8a041992811e6cf2be799d41bddf12856c03f268382bc72b14dddab18be" {
+	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != "a85c44ceb4ef612a6264cb92baf043ac482578d9b8bfbf5fc5b36754e811734c" {
 		t.Fatalf("pinned wire descriptor changed: %s", got)
 	}
 	var set descriptorpb.FileDescriptorSet
@@ -41,10 +44,11 @@ func TestChainBindingsMatchReleasedDescriptor(t *testing.T) {
 		if !strings.HasPrefix(name, "hub/v1/") && !strings.HasPrefix(name, "task/v1/") && !strings.HasPrefix(name, "shared/v1/") && !strings.HasPrefix(name, "nexus/v1/") {
 			continue
 		}
-		// Builder-to-Builder replication (SyncRequest): Cortex is not a party
-		// to it and ingress.proto does not import it, so wiregen does not
-		// generate it.
-		if name == "nexus/v1/builder_sync.proto" {
+		// Builder-to-Builder replication (SyncRequest) and the Builder's
+		// shielded relay: Cortex is not a party to either and neither
+		// ingress.proto nor audit_material.proto imports them, so wiregen
+		// does not generate them.
+		if name == "nexus/v1/builder_sync.proto" || name == "nexus/v1/shield_relay.proto" {
 			continue
 		}
 		actual, err := protoregistry.GlobalFiles.FindFileByPath(name)

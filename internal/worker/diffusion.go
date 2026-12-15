@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TrueOpen/wire/dispatch"
+
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -58,12 +60,13 @@ func (t DiffusionTask) WorkUnits() uint64 { return t.Generation.Params.MaxOutput
 // file, the anchor root, the file's audit path and the opening the Worker
 // keeps until the audit ends.
 type DiffusionDelivery struct {
-	File             []byte
-	MediaType        string
-	AnchorRoot       [32]byte
-	FilePath         [][32]byte
-	OpeningHash      [32]byte
-	OpeningSizeBytes uint64
+	File                    []byte
+	MediaType               string
+	AnchorRoot              [32]byte
+	FilePath                [][32]byte
+	OpeningHash             [32]byte
+	OpeningSizeBytes        uint64
+	MeasuredAudioDurationMS uint64
 }
 
 // DiffusionGenerator produces the delivery of one task. It must be idempotent
@@ -163,6 +166,24 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 		tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
 		tasktrace.Millis("generate_ms", time.Since(generatedAt)))
 
+	// Inline media relay is a best-effort zero-chain-wait acceleration path: ANY error
+	// (4xx, 409, 5xx, timeout, connection failure) only traces and falls back cleanly
+	// to the baseline object storage upload & receipt path without failing the task.
+	if w.cfg.InlineOutputMaxBytes > 0 && uint64(len(delivery.File)) <= w.cfg.InlineOutputMaxBytes {
+		if inlineErr := w.deliverInlineMediaPreChain(ctx, event, delivery, mediaType, task.WorkUnits()); inlineErr != nil {
+			w.cfg.Trace.Event("diffusion_inline_delivery_fallback",
+				tasktrace.Str("task", event.TaskID),
+				tasktrace.Str("error", inlineErr.Error()))
+		}
+	}
+	if w.cfg.AttachBillingTokenMetadata && delivery.MeasuredAudioDurationMS > 0 {
+		if metaErr := w.deliverPreChainAudioBillingMeta(ctx, event, delivery.MeasuredAudioDurationMS); metaErr != nil {
+			w.cfg.Trace.Event("worker_audio_billing_meta_fallback",
+				tasktrace.Str("task", event.TaskID),
+				tasktrace.Str("error", metaErr.Error()))
+		}
+	}
+
 	// The receipt signs the record's infer_deadline_height as its expiry
 	// height (S5 Q1), so it waits for the record as a text receipt does.
 	state, err := w.deliveryState(ctx, event)
@@ -177,7 +198,11 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	event.WinnerConfirmHeight, event.InferDeadlineHeight = state.RecordedHeight, state.InferDeadlineHeight
 
-	receipt, digest, err := w.ensureDiffusionReceipt(ctx, event, delivery, task.WorkUnits())
+	receiptUnits, err := w.diffusionReceiptUnits(ctx, event.TaskID, generation.TaskType, delivery, task.WorkUnits())
+	if err != nil {
+		return InferResult{}, err
+	}
+	receipt, digest, err := w.ensureDiffusionReceipt(ctx, event, delivery, receiptUnits)
 	if err != nil {
 		return InferResult{}, err
 	}
@@ -215,6 +240,34 @@ func (w *Worker) checkDiffusionDelivery(delivery DiffusionDelivery, mediaType st
 		return fmt.Errorf("the opening is %d bytes, above the profile's max_encoded_size_bytes %d", delivery.OpeningSizeBytes, limit)
 	}
 	return nil
+}
+
+// Speech task types (wire TaskType numbers) whose V1 receipts count milliseconds.
+const (
+	taskTypeSpeechGeneration    = 8
+	taskTypeSpeechTranscription = 10
+)
+
+// diffusionReceiptUnits is the receipt's generated_token_count: the order's work units W, except
+// that when the task runs under the V1 protocol (its frozen parameters, as the chain judges it) a
+// speech receipt counts the measured audio duration in milliseconds
+// (D5 round 3 new 2; node checks it against speech_max_billing_duration_ms). A V1 speech
+// delivery without a measured duration cannot be receipted honestly and fails.
+func (w *Worker) diffusionReceiptUnits(ctx context.Context, taskID string, taskType uint32, delivery DiffusionDelivery, workUnits uint64) (uint64, error) {
+	if taskType != taskTypeSpeechGeneration && taskType != taskTypeSpeechTranscription || w.cfg.V1SpeechReceiptMilliseconds == nil {
+		return workUnits, nil
+	}
+	v1, err := w.cfg.V1SpeechReceiptMilliseconds(ctx, taskID)
+	if err != nil {
+		return 0, builderclient.Retryable(fmt.Errorf("read whether the task runs under the V1 protocol: %w", err))
+	}
+	if !v1 {
+		return workUnits, nil
+	}
+	if delivery.MeasuredAudioDurationMS == 0 {
+		return 0, errors.New("a V1 speech receipt counts milliseconds, and this delivery has no measured audio duration")
+	}
+	return delivery.MeasuredAudioDurationMS, nil
 }
 
 // ensureDiffusionReceipt returns the receipt this node signed for the task,
@@ -408,6 +461,7 @@ func (w *Worker) uploadDiffusionAt(ctx context.Context, event chainclient.Assign
 	metadata, err := w.cfg.TaskData.UploadTaskResultObject(dialCtx, endpoint.Endpoint, builderclient.UploadTaskResultRequest{
 		Key: key, SizeBytes: size, MediaType: mediaType, Auth: auth, Data: delivery.File,
 		InferReceipt: &signed, OutputFilePath: delivery.FilePath,
+		MeasuredAudioDurationMS: delivery.MeasuredAudioDurationMS,
 	})
 	if err != nil {
 		return err
@@ -470,4 +524,200 @@ func (w *Worker) confirmedDiffusionBuilders(ctx context.Context, event chainclie
 		done[record.BuilderOperator] = true
 	}
 	return done, nil
+}
+
+func canonicalHash32Hex(v string) string {
+	if norm, err := dispatch.CanonicalHexHash32(v); err == nil {
+		return norm
+	}
+	return builderclient.ToIngressHash32(strings.ToLower(strings.TrimPrefix(strings.TrimSpace(v), "0x")))
+}
+
+func (w *Worker) deliverInlineMediaPreChain(
+	ctx context.Context,
+	event chainclient.AssignmentFinalized,
+	delivery DiffusionDelivery,
+	mediaType string,
+	workUnits uint64,
+) error {
+	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-inline-media-delivered"); err == nil && len(existing) > 0 {
+		return nil
+	}
+	deliverer, ok := w.cfg.TaskData.(builderclient.InlineMediaDeliverer)
+	if !ok {
+		return nil
+	}
+	facts, err := w.taskFacts(ctx, event.TaskID)
+	if err != nil {
+		return err
+	}
+	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	if err != nil {
+		return err
+	}
+	outputHash := codec.HashBytes(delivery.File)
+	pathHex := make([]string, 0, len(delivery.FilePath))
+	for _, sib := range delivery.FilePath {
+		pathHex = append(pathHex, "0x"+hex.EncodeToString(sib[:]))
+	}
+	proof := dispatch.InlineMediaDeliveryProofV1{
+		ChainID:                   w.cfg.ChainID,
+		SessionID:                 canonicalHash32Hex(event.SessionID),
+		TaskID:                    canonicalHash32Hex(event.TaskID),
+		TaskHash:                  canonicalHash32Hex(facts.AcceptedTaskHash.Hex()),
+		DispatchTicketHash:        canonicalHash32Hex(w.cfg.DispatchTicketHash.String()),
+		WorkerOperatorAddress:     w.cfg.WorkerAddress,
+		ServiceAuthorizationNonce: nonce,
+		MediaType:                 mediaType,
+		OutputHash:                canonicalHash32Hex(outputHash.String()),
+		OutputSizeBytes:           uint64(len(delivery.File)),
+		WorkUnits:                 workUnits,
+		AnchorRoot:                canonicalHash32Hex(hex.EncodeToString(delivery.AnchorRoot[:])),
+		OpeningSizeBytes:          delivery.OpeningSizeBytes,
+		OutputFilePath:            pathHex,
+		MeasuredAudioDurationMS:   delivery.MeasuredAudioDurationMS,
+	}
+	digest, err := proof.SigningDigest()
+	if err != nil {
+		return err
+	}
+	sig, err := w.signDigest(ctx, codec.Hash(digest))
+	if err != nil {
+		return err
+	}
+	if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, codec.Hash(digest), sig); err != nil {
+		return fmt.Errorf("locally verify inline media proof signature: %w", err)
+	}
+	proof.ServiceSignature = hex.EncodeToString(sig)
+
+	ref := receivingBuilderRef(event)
+	relay, err := w.receivingBuilder(ctx, ref)
+	if err != nil {
+		return err
+	}
+	send := func(endpoint BuilderEndpoint) error {
+		return deliverer.DeliverInlineMedia(
+			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash),
+			endpoint.Endpoint,
+			proof,
+			delivery.File,
+		)
+	}
+	if err := send(relay); err != nil {
+		if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
+			if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
+				err = send(fresh)
+			}
+		}
+		if err != nil {
+			if !builderclient.IsRetryable(err) {
+				_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+					TaskID: event.TaskID,
+					Kind:   "worker-inline-media-delivered",
+					Data:   []byte("fallback"),
+				})
+			}
+			return err
+		}
+	}
+	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID,
+		Kind:   "worker-inline-media-delivered",
+		Data:   []byte(outputHash.String()),
+	}); err != nil {
+		return err
+	}
+	w.cfg.Trace.Event("diffusion_inline_delivered",
+		tasktrace.Str("task", event.TaskID),
+		tasktrace.Hash("output_hash", outputHash),
+		tasktrace.Int("output_size_bytes", len(delivery.File)))
+	return nil
+}
+
+func (w *Worker) deliverPreChainAudioBillingMeta(
+	ctx context.Context,
+	event chainclient.AssignmentFinalized,
+	measuredAudioDurationMS uint64,
+) error {
+	if measuredAudioDurationMS == 0 || w.cfg.Persistence == nil || w.cfg.TaskDataAuth == nil {
+		return nil
+	}
+	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-audio-billing-meta-sent"); err == nil && len(existing) > 0 {
+		return nil
+	}
+	deliverer, ok := w.cfg.TaskData.(builderclient.WorkerBillingMetaDeliverer)
+	if !ok {
+		return nil
+	}
+	facts, err := w.taskFacts(ctx, event.TaskID)
+	if err != nil {
+		return err
+	}
+	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	if err != nil {
+		return err
+	}
+	emptyHash, err := nodewire.GeneratedTokenIDsHash(nil)
+	if err != nil {
+		return err
+	}
+	proof := dispatch.WorkerBillingMetadataProofV1{
+		ChainID:                   w.cfg.ChainID,
+		SessionID:                 canonicalHash32Hex(event.SessionID),
+		TaskID:                    canonicalHash32Hex(event.TaskID),
+		TaskHash:                  canonicalHash32Hex(facts.AcceptedTaskHash.Hex()),
+		DispatchTicketHash:        canonicalHash32Hex(w.cfg.DispatchTicketHash.String()),
+		WorkerOperatorAddress:     w.cfg.WorkerAddress,
+		ServiceAuthorizationNonce: nonce,
+		GeneratedTokenCount:       0,
+		GeneratedTokenIDsHash:     canonicalHash32Hex(emptyHash.String()),
+		MeasuredAudioDurationMS:   measuredAudioDurationMS,
+	}
+	digest, err := proof.SigningDigest()
+	if err != nil {
+		return err
+	}
+	sig, err := w.signDigest(ctx, codec.Hash(digest))
+	if err != nil {
+		return err
+	}
+	proof.ServiceSignature = hex.EncodeToString(sig)
+
+	ref := receivingBuilderRef(event)
+	relay, err := w.receivingBuilder(ctx, ref)
+	if err != nil {
+		return err
+	}
+	send := func(endpoint BuilderEndpoint) error {
+		return deliverer.SubmitWorkerBillingMetadata(
+			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash),
+			endpoint.Endpoint,
+			proof,
+			nil,
+			nil,
+		)
+	}
+	if err := send(relay); err != nil {
+		if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
+			if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
+				err = send(fresh)
+			}
+		}
+		if err != nil {
+			if !builderclient.IsRetryable(err) {
+				_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+					TaskID: event.TaskID,
+					Kind:   "worker-audio-billing-meta-sent",
+					Data:   []byte("fallback"),
+				})
+			}
+			return err
+		}
+	}
+	_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID,
+		Kind:   "worker-audio-billing-meta-sent",
+		Data:   []byte("1"),
+	})
+	return nil
 }

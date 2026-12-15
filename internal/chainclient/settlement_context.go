@@ -122,7 +122,7 @@ func (c *KeeperABCIClient) SettlementContext(ctx context.Context, taskID string)
 		return SettlementContext{}, err
 	}
 	grace, count, anchor := params.GetParams().GetBuilder().GetSettlementBuilderGraceBlocks(), uint64(selection.SelectedTaskBuilderCount), effective.RevealDeadlineHeight
-	if params.GetParams().GetSchemaVersion() != 2 || grace == 0 || anchor == math.MaxUint64 || grace > (math.MaxUint64-anchor-1)/count {
+	if !HubParamsSchemaSupported(params.GetParams().GetSchemaVersion()) || grace == 0 || anchor == math.MaxUint64 || grace > (math.MaxUint64-anchor-1)/count {
 		return SettlementContext{}, fmt.Errorf("settlement grace parameter is missing or its window overflows")
 	}
 	state.PermissionlessHeight = anchor + count*grace + 1

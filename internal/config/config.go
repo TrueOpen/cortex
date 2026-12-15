@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -66,6 +67,8 @@ type Config struct {
 	Inventory         InventoryConfig         `yaml:"inventory"`
 	Diffusion         DiffusionConfig         `yaml:"diffusion"`
 	ADR0047           ADR0047Config           `yaml:"adr0047"`
+	AuditMaterial     AuditMaterialConfig     `yaml:"audit_material"`
+	V1Verify          V1VerifyConfig          `yaml:"v1_verify"`
 }
 
 // ADR0047Config groups the ADR-0047 v4.0 streaming evidence ring, dual host KV mirror,
@@ -102,7 +105,7 @@ type ADR0047MediaCASConfig struct {
 	MaxLoRABytes         uint64   `yaml:"max_lora_bytes"`
 	MaxVoicePromptBytes  uint64   `yaml:"max_voice_prompt_bytes"`
 	MaxAudioInputBytes   uint64   `yaml:"max_audio_input_bytes"`
-	CASKeyHex            string   `yaml:"cas_key_hex"`
+	DeprecatedCASKeyHex  string   `yaml:"cas_key_hex,omitempty"`
 	ServicePrivKeyHex    string   `yaml:"service_privkey_hex"`
 	SpoolDir             string   `yaml:"spool_dir"`
 }
@@ -200,6 +203,16 @@ type DiffusionConfig struct {
 	// every task that used it is final. Empty means the node offers no
 	// profile whose orders name LoRA files.
 	LoraDir string `yaml:"lora_dir"`
+	// InlineOutputMaxBytes is the largest multimedia output file (bytes) this
+	// Worker streams inline to the dispatching Builder immediately upon step-checker
+	// generation without waiting for the on-chain dispatch record or receipt block.
+	// 0 (the default) turns inline multimedia delivery off; 2097152 (2 MiB) is the
+	// recommended limit when enabled; MaxInlineOutputBytes (16 MiB) is the ceiling.
+	InlineOutputMaxBytes uint64 `yaml:"inline_output_max_bytes"`
+	// EnforceASRPaidDurationCap enables the hard paid-duration decode/inference cap
+	// (max_chunks * chunk_seconds) on SPEECH_TRANSCRIPTION audio inputs and attaches
+	// actual measured_audio_duration_ms to receipt delivery metadata. Off by default.
+	EnforceASRPaidDurationCap bool `yaml:"enforce_asr_paid_duration_cap"`
 }
 
 // Enabled reports whether the node is configured to work diffusion orders.
@@ -209,6 +222,9 @@ func (c DiffusionConfig) Enabled() bool { return strings.TrimSpace(c.ServiceURL)
 // image profile and could not serve the opening of a sampled task would be
 // timed out and slashed for it.
 func (c DiffusionConfig) Validate() error {
+	if c.InlineOutputMaxBytes > dispatch.MaxInlineOutputBytes {
+		return fmt.Errorf("diffusion.inline_output_max_bytes must not exceed %d; 0 turns it off", dispatch.MaxInlineOutputBytes)
+	}
 	if !c.Enabled() {
 		return nil
 	}
@@ -472,6 +488,27 @@ type DispatchConfig struct {
 	// refuse such an input INVALID_TICKET, which no one counts, instead of
 	// accepting it and timing out on it.
 	OfferInputCheckOff bool `yaml:"offer_input_check_off"`
+	// InlineInputMaxBytes is the largest order input this node takes inline
+	// in a dispatch offer (wire DispatchOfferV1.inline_input), so that a text
+	// order starts without a separate input read. 0, the default, takes
+	// none: the node declares nothing and Builders send it offers as before.
+	// A positive value is declared to every Builder on the dispatch stream
+	// call; a Builder then sends inline input up to that many bytes, for
+	// text orders (TEXT_GENERATION, CHAT) only. The recommended value is
+	// 262144 (256 KiB); the protocol ceiling is 524288. It does not change
+	// the size of the frames this node reads: an inline offer fits the one
+	// frame bound of the stream (1 MiB). Inline input that is above this
+	// bound, or that comes with another kind of order, is not used.
+	InlineInputMaxBytes uint64 `yaml:"inline_input_max_bytes"`
+	// AsyncInlineInputCommit commits an inline offer's input on its own
+	// goroutine once the accept is on the stream, so the stream loop takes the
+	// next offer without waiting for the input's file and WAL syncs. Off by
+	// default: measured on the D8 test box it shortened the gap between the
+	// accepts of a burst but started each inference later (the commit then
+	// queues for the work lock), which costs the first token at concurrency 1,
+	// and it did not fix the concurrency-16 accept timeouts. Kept for further
+	// experiments.
+	AsyncInlineInputCommit bool `yaml:"async_inline_input_commit"`
 	// AnchorMaxSequenceTokens is, for a Profile that requires the anchor
 	// commitment, the longest sequence (prompt plus generated tokens) of an
 	// order this node takes; 0 sets no limit. An audit opening grows with the
@@ -758,6 +795,9 @@ func (c *Config) dispatchProblems() []string {
 	if s.MaxMissed < 1 {
 		problems = append(problems, "dispatch.stream.max_missed must be at least 1 (deployment setting; no built-in default)")
 	}
+	if d.InlineInputMaxBytes > dispatch.MaxInlineInputBytes {
+		problems = append(problems, fmt.Sprintf("dispatch.inline_input_max_bytes must not exceed %d (the protocol ceiling of inline offer input); 0 turns it off", dispatch.MaxInlineInputBytes))
+	}
 	if s.ReconnectMaxMS != 0 && s.ReconnectMinMS > s.ReconnectMaxMS {
 		problems = append(problems, "dispatch.stream.reconnect_min_ms must not exceed dispatch.stream.reconnect_max_ms")
 	}
@@ -805,6 +845,38 @@ type ModelManifestConfig struct {
 	// Mirrors are https base URLs serving manifests at
 	// <mirror>/<manifest_hash hex>, tried after the profile's manifest_uri.
 	Mirrors []string `yaml:"mirrors"`
+	// HFHubCache is the Hugging Face hub cache the local engine downloaded its
+	// models into. A Worker reads each profile's pinned tokenizer.json from
+	// the snapshot of the manifest's source revision there, accepting only
+	// bytes that hash to the manifest's digest, and builds committed outputs
+	// from its vocabulary. Empty means $HF_HUB_CACHE, else $HF_HOME/hub, else
+	// ~/.cache/huggingface/hub. A copy placed in cache_dir as
+	// <sha256 hex>.tokenizer.json is read first. Set it whenever cortexd and
+	// vLLM run as different users or in different containers: the defaults
+	// then point at cortexd's own home, the profile serves without its
+	// vocabulary, and the readiness snapshot reports its tokenizer as
+	// missing.
+	HFHubCache string `yaml:"hf_hub_cache"`
+}
+
+// HFHubCacheDir is model_manifest.hf_hub_cache, or the directory
+// huggingface_hub itself defaults to when it is empty: $HF_HUB_CACHE, then
+// $HF_HOME/hub, then ~/.cache/huggingface/hub. It returns "" when none of
+// those can be resolved.
+func (c Config) HFHubCacheDir() string {
+	if dir := strings.TrimSpace(c.ModelManifest.HFHubCache); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("HF_HUB_CACHE")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("HF_HOME")); dir != "" {
+		return filepath.Join(dir, "hub")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".cache", "huggingface", "hub")
+	}
+	return ""
 }
 
 // ManifestCacheDir is model_manifest.cache_dir, or a "manifests" directory beside the store
@@ -845,6 +917,10 @@ type ModelManagementConfig struct {
 	// ProbeTimeoutMs bounds /health, /v1/models, and /metrics probes. It should
 	// stay short so readiness decisions do not stall on a stuck vLLM.
 	ProbeTimeoutMs uint32 `yaml:"probe_timeout_ms"`
+	// IdleConnTimeoutMs bounds how long pooled HTTP keep-alive connections to
+	// the local engine sit idle before being evicted. Zero uses the model
+	// service default (4 s, strictly below uvicorn/vLLM's default 5 s keep-alive).
+	IdleConnTimeoutMs uint32 `yaml:"idle_conn_timeout_ms"`
 	// APIKeyFile names a file holding the bearer key the local transport sends
 	// to the engine (vLLM --api-key), for an engine that is shared with other
 	// clients and so requires one. The file is read once at startup and its
@@ -872,11 +948,28 @@ type ModelManagementConfig struct {
 	// sampled order generated with any other. On, the engine must declare
 	// the rule or the Profile is not offered.
 	AnchorSeedRule string `yaml:"anchor_seed_rule"`
-	// ADR-0047 lossless precision & capability gate settings for the backing engine:
-	// ModelName / BackendModelID / ServedModelWeights enforce ValidateHonestModelMapping
-	// (refusing dishonest *-FP8 -> nvfp4 or 27B -> 9B aliasing at startup), and
-	// QuantSphere / KVCacheDtype / EngineLaunchArgs enforce EnforceLosslessBF16KVCache
-	// (refusing implicit/auto or fp8 KV cache on lossless *-FP8 / W8A16 / W8A8_E4M3_G128 tiers).
+	// RelaxedTailSelfCheck selects the comparison a Worker runs between its
+	// committed output and the engine's /detokenize of the committed ids
+	// before it publishes. Off (the default) it is the byte equality every
+	// Verifier required before D5, so no Verifier, upgraded or not, can
+	// fault what the Worker publishes. On it also accepts a generation cut
+	// inside a character whose partial last character was withheld rather
+	// than committed as U+FFFD -- the D5 truncation-tail rule Verifiers now
+	// apply. A Verifier still on the old rule faults such an output
+	// (WORKER_EVIDENCE_FAULT), so turn this on only after every Verifier has
+	// been upgraded. Off costs: such an honest generation is refused by the
+	// Worker itself (the task fails, nothing is published), which happens
+	// only when the output was not built from the profile's tokenizer
+	// vocabulary -- the raw-text path, or a chat output on a profile whose
+	// tokenizer is not loaded -- and the generation stopped at
+	// max_output_tokens or max_output_duration inside a multi-byte
+	// character.
+	RelaxedTailSelfCheck bool `yaml:"relaxed_tail_selfcheck"`
+	// Local operator configuration sanity-check & capability settings for the backing engine (C-S2):
+	// ModelName / BackendModelID / ServedModelWeights feed ValidateLocalModelAliasConfigSanityCheck
+	// (catching accidental local YAML mapping of *-FP8 / BF16 / 27B labels to 4-bit or smaller checkpoints),
+	// and QuantSphere / KVCacheDtype / EngineLaunchArgs feed CheckLocalBF16KVCacheConfig
+	// (catching omitted/auto or fp8 KV cache flags in local YAML on lossless tiers).
 	ModelName              string            `yaml:"model_name"`
 	BackendModelID         string            `yaml:"backend_model_id"`
 	QuantSphere            string            `yaml:"quant_sphere"`
@@ -910,6 +1003,12 @@ func (m ModelManagementConfig) AnchorCommitTimeout() time.Duration {
 // means "use the model service default".
 func (m ModelManagementConfig) ProbeTimeout() time.Duration {
 	return time.Duration(m.ProbeTimeoutMs) * time.Millisecond
+}
+
+// IdleConnTimeout returns the engine HTTP connection-pool idle timeout as a
+// time.Duration. Zero means "use the model service default (4 s)".
+func (m ModelManagementConfig) IdleConnTimeout() time.Duration {
+	return time.Duration(m.IdleConnTimeoutMs) * time.Millisecond
 }
 
 type NodeConfig struct {
@@ -953,6 +1052,28 @@ type TxConfig struct {
 	MaxAttempts  int    `yaml:"max_attempts"`
 	PollAttempts int    `yaml:"poll_attempts"`
 	GasLimit     uint64 `yaml:"gas_limit"`
+	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"): the least price a
+	// transaction pays. Every transaction pays its gas limit (its simulated gas with margin) ×
+	// max(gas_price, the node's minimum-gas-prices read from /cosmos/base/node/v1beta1/config),
+	// rounded up; max_fee_amount is only a cap, and at a price of 0 the fee is 0 (I3 item 2).
+	// Empty or 0 follows the node's price alone.
+	GasPrice string `yaml:"gas_price"`
+}
+
+// txGasPricePattern is a plain non-negative decimal.
+var txGasPricePattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+// GasPriceRat is tx.gas_price, nil when it is unset, zero or malformed (Validate reports that).
+func (t TxConfig) GasPriceRat() *big.Rat {
+	price := strings.TrimSpace(t.GasPrice)
+	if !txGasPricePattern.MatchString(price) {
+		return nil
+	}
+	r, ok := new(big.Rat).SetString(price)
+	if !ok || r.Sign() == 0 {
+		return nil
+	}
+	return r
 }
 
 // MinFastJoinLookbackBlocks is the smallest keeper.fast_join_lookback_blocks
@@ -1027,6 +1148,26 @@ type TaskExecutionConfig struct {
 	// before the output hash can reject anything. Zero takes the built-in
 	// default; there is deliberately no way to express "unbounded".
 	MaxOutputBytes uint64 `yaml:"max_output_bytes"`
+	// AsyncOutputFramePersistence controls whether signed output stream frames
+	// are persisted asynchronously in batches off the streaming hot path (with
+	// a per-attempt started marker made durable before the first frame is
+	// signed, and a full flush barrier before Fin/Receipt). Defaults to true
+	// when omitted; set to false to revert to synchronous per-frame disk
+	// persistence before each network send, which writes no marker.
+	AsyncOutputFramePersistence *bool `yaml:"async_output_frame_persistence"`
+	// AttachBillingTokenMetadata attaches engine-reported prompt_tokens and
+	// generated_token_ids (uint32[]) to off-chain pre-chain Fin metadata and
+	// receipt delivery for Nexus async token billing verification. Off by default.
+	AttachBillingTokenMetadata bool `yaml:"attach_billing_token_metadata"`
+}
+
+// AsyncFramePersistenceEnabled reports whether asynchronous batched output
+// frame persistence is enabled (default true when unset).
+func (c TaskExecutionConfig) AsyncFramePersistenceEnabled() bool {
+	if c.AsyncOutputFramePersistence == nil {
+		return true
+	}
+	return *c.AsyncOutputFramePersistence
 }
 
 // InputResolverMode returns the canonical resolver mode.
@@ -1422,7 +1563,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_ADMIN_SOCKET":                       "admin_socket",
 	"CORTEX_MODEL_ENDPOINT":                     "model_endpoint",
 	"CORTEX_MODEL_TRANSPORT":                    "model_transport",
-	"CORTEX_MODEL_MAX_CONCURRENCY":              "model_max_concurrency",
+	"CORTEX_MODEL_MAX_CONCURRENCY":                   "model_max_concurrency",
+	"CORTEX_MODEL_IDLE_CONN_TIMEOUT_MS":              "model_idle_conn_timeout_ms",
 	"CORTEX_NODE_RPC":                           "node_rpc",
 	"CORTEX_NODE_REST":                          "node_rest",
 	"CORTEX_KEEPER_API":                         "keeper_api",
@@ -1440,7 +1582,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_TASK_MAX_RETRY_ATTEMPTS":            "task_max_retry_attempts",
 	"CORTEX_TASK_INPUT_RESOLVER":                "task_input_resolver",
 	"CORTEX_TASK_FIXTURE_ROOT":                  "task_fixture_root",
-	"CORTEX_TASK_MAX_OUTPUT_BYTES":              "task_max_output_bytes",
+	"CORTEX_TASK_MAX_OUTPUT_BYTES":                   "task_max_output_bytes",
+	"CORTEX_TASK_ASYNC_OUTPUT_FRAME_PERSISTENCE":     "task_async_output_frame_persistence",
 	"CORTEX_NEXUS_INGRESS":                      "nexus_ingress",
 	"CORTEX_NEXUS_AUTH_TOKEN_FILE":              "nexus_auth_token_file",
 	"CORTEX_MODEL_API_KEY_FILE":                 "model_api_key_file",
@@ -1467,6 +1610,9 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_DISPATCH_BUILDERS":                  "dispatch_builders",
 	"CORTEX_ANCHOR_ADMISSION_FILE":              "anchor_admission_file",
 	"CORTEX_ANCHOR_ADMISSION_MAX_AGE_S":         "anchor_admission_max_age_s",
+	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
+	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
+	"CORTEX_ASR_ENFORCE_PAID_DURATION_CAP":      "asr_enforce_paid_duration_cap",
 }
 
 func setDeploymentValue(cfg *Config, key, value string) error {
@@ -1490,6 +1636,15 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return fmt.Errorf("model_max_concurrency %d exceeds uint32", parsed)
 		}
 		cfg.ModelManagement.MaxConcurrency = uint32(parsed)
+	case "model_idle_conn_timeout_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		if parsed > math.MaxUint32 {
+			return fmt.Errorf("model_idle_conn_timeout_ms %d exceeds uint32", parsed)
+		}
+		cfg.ModelManagement.IdleConnTimeoutMs = uint32(parsed)
 	case "node_rpc":
 		cfg.Node.RPCEndpoint = value
 	case "node_rest":
@@ -1530,6 +1685,12 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.TaskExecution.MaxOutputBytes = parsed
+	case "task_async_output_frame_persistence":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid task_async_output_frame_persistence %q: %w", value, err)
+		}
+		cfg.TaskExecution.AsyncOutputFramePersistence = &parsed
 	case "inventory_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1642,6 +1803,24 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Dispatch.AnchorAdmission.MaxAgeS = parsed
+	case "billing_attach_token_metadata":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid billing_attach_token_metadata %q: %w", value, err)
+		}
+		cfg.TaskExecution.AttachBillingTokenMetadata = parsed
+	case "inline_output_max_bytes":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineOutputMaxBytes = parsed
+	case "asr_enforce_paid_duration_cap":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid asr_enforce_paid_duration_cap %q: %w", value, err)
+		}
+		cfg.Diffusion.EnforceASRPaidDurationCap = parsed
 	default:
 		return fmt.Errorf("unknown deployment override %q", key)
 	}
@@ -1753,10 +1932,18 @@ func (c *Config) Validate() error {
 		// more_checkers entry would be ignored without a word.
 		problems = append(problems, "verifier.audit.more_checkers needs verifier.audit.checker with its program and registry_file")
 	}
-	if !c.Verifier.Audit.Enabled && c.Verifier.Audit.Checker.Enabled() {
-		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled: the step checker is only read when this node takes panel rounds")
+	if !c.Verifier.Audit.Enabled && !c.V1Verify.Enabled && c.Verifier.Audit.Checker.Enabled() {
+		// The V1 Verifier path judges step-sampled tasks with the same
+		// checker (package C round 6), without the pre-V1 panel duty.
+		problems = append(problems, "verifier.audit.checker needs verifier.audit.enabled or v1_verify.enabled: the step checker is only read when this node takes panel rounds")
 	}
 	if err := c.Diffusion.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.AuditMaterial.Validate(c.Tx.Enabled); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.V1Verify.ValidateWithGas(c.Tx.Enabled, c.Tx.GasLimit); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if c.Diffusion.Enabled() && c.UsesRealDependencies() && !c.Tx.Enabled {
@@ -1796,6 +1983,10 @@ func (c *Config) Validate() error {
 			c.Artifacts.MinimumRetentionBlocks = c.Evidence.MinimumRetentionBlocks
 		}
 		slog.Info("warning: evidence.* is deprecated; use artifacts.*")
+	}
+	if strings.TrimSpace(c.ADR0047.MediaCAS.DeprecatedCASKeyHex) != "" {
+		slog.Warn("adr0047.media_cas.cas_key_hex is deprecated and ignored; MediaCAS uses per-recipient TVP2 asymmetric encryption")
+		c.ADR0047.MediaCAS.DeprecatedCASKeyHex = ""
 	}
 	if strings.TrimSpace(c.Artifacts.RetentionPolicyVersion) == "" {
 		c.Artifacts.RetentionPolicyVersion = "retention-v1"
@@ -1926,6 +2117,15 @@ func (c *Config) Validate() error {
 			if c.Tx.GasLimit == 0 {
 				problems = append(problems, "tx.gas_limit is required")
 			}
+			if price := strings.TrimSpace(c.Tx.GasPrice); price != "" && !txGasPricePattern.MatchString(price) {
+				problems = append(problems, fmt.Sprintf("tx.gas_price %q must be a plain non-negative decimal amount of fee_denom per gas", c.Tx.GasPrice))
+			} else if r := c.Tx.GasPriceRat(); r != nil && c.Tx.MaxFeeAmount > 0 {
+				// The configured gas limit must be payable; a simulated limit above it is checked
+				// per transaction.
+				if need := new(big.Rat).Mul(new(big.Rat).SetUint64(c.Tx.GasLimit), r); need.Cmp(new(big.Rat).SetUint64(c.Tx.MaxFeeAmount)) > 0 {
+					problems = append(problems, fmt.Sprintf("tx.max_fee_amount %d is below tx.gas_limit %d × tx.gas_price %s", c.Tx.MaxFeeAmount, c.Tx.GasLimit, c.Tx.GasPrice))
+				}
+			}
 			if c.Tx.PollAttempts <= 0 {
 				problems = append(problems, "tx.poll_attempts is required")
 			}
@@ -2035,7 +2235,8 @@ func defaults() Config {
 			MaxRetryDelayMS: 900000,
 			// Roughly an hour at the retry delay above. It only bounds queue
 			// rows with no protocol deadline to compare against.
-			MaxRetryAttempts: 120,
+			MaxRetryAttempts:            120,
+			AsyncOutputFramePersistence: boolPtr(true),
 		},
 		Artifacts: ArtifactsConfig{
 			SweepGracePeriod: time.Hour,
@@ -2048,6 +2249,10 @@ func defaults() Config {
 			Bind: "127.0.0.1:8081",
 		},
 	}
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 func splitCSV(value string) []string {

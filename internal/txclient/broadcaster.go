@@ -2,8 +2,13 @@ package txclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/big"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,9 +18,12 @@ import (
 )
 
 const (
-	CodeOK                uint32 = 0
-	CodeWrongSequence     uint32 = 32
-	CodeMempoolRejected   uint32 = 33
+	CodeOK              uint32 = 0
+	CodeWrongSequence   uint32 = 32
+	CodeMempoolRejected uint32 = 33
+	// CodeInsufficientFee is the SDK's ErrInsufficientFee: the fee is below gas × the node's
+	// minimum-gas-prices.
+	CodeInsufficientFee   uint32 = 13
 	CodeInsufficientFunds uint32 = 34
 )
 
@@ -28,6 +36,95 @@ type RPC interface {
 	Account(context.Context, string) (Account, error)
 	BroadcastTx(context.Context, []byte) (BroadcastResult, error)
 	Tx(context.Context, string) (InclusionResult, error)
+}
+
+// GasSimulator is an RPC that can simulate a signed transaction (CosmosHTTPClient): the gas
+// it would use on the chain's current state.
+type GasSimulator interface {
+	Simulate(ctx context.Context, txRaw []byte) (uint64, error)
+}
+
+// Sizing the gas of a transaction from its simulation: gas used x 1.3 + 20000, plus the kind's
+// reserve for what the simulation cannot see (unsimulatedGasReserve), never above
+// maxSimulatedGas. BroadcasterConfig.GasLimit is the gas of a transaction that cannot be
+// simulated; it no longer floors a simulated one, whose fee is its gas × the chain's price (I3).
+const (
+	simulatedGasMarginNum = 13
+	simulatedGasMarginDen = 10
+	simulatedGasHeadroom  = 20_000
+	maxSimulatedGas       = 20_000_000
+	simulateGasTimeout    = 2 * time.Second
+)
+
+// unsimulatedGasReserve is the gas a kind may need beyond its simulation because the path it takes
+// depends on transactions the simulation cannot see: the commit or result of a round that the
+// block executes last starts the reveal or closes the round (D9 measurement, three Verifiers:
+// commit 141,840 -> 201,832, result 169,460 -> 291,124; a panel reveal that completes the panel
+// also settles it, PC: 251,394 against a 250,000 limit). The reserves are about 1.6 times the
+// measured extra cost.
+//
+// A V1 panel reveal (MsgSubmitVerifyResult with a schema_version 4 receipt) and a reference
+// verdict are sized apart (I4 item 4). I3 found the reveal that completes a V1 panel paying for the
+// whole conclusion (up to 1,359,629 gas against about 100,000-125,000 for one that does not
+// close) and raised every result's reserve to 1,200,000 (signed at about 1,700,000 gas). The chain
+// now runs that conclusion under an infinite gas meter (node 3b72435), so a closing reveal costs
+// what any reveal costs; the reserves below are the largest gas a V1 reveal / verdict used beyond
+// its simulation in the I4 runs, plus about 30%.
+func unsimulatedGasReserve(kind Kind, payload []byte) uint64 {
+	switch k := string(kind); {
+	case kind == MsgSubmitVerifyResult:
+		if isV1PanelResult(payload) {
+			return v1PanelResultGasReserve
+		}
+		return 200_000
+	case kind == MsgSubmitReferenceVerdict:
+		return v1ReferenceVerdictGasReserve
+	case kind == MsgSubmitVerifyCommit:
+		return 100_000
+	case strings.Contains(k, "Reveal"), strings.Contains(k, "Verdict"):
+		return 200_000
+	default:
+		return 0
+	}
+}
+
+// requestGasReserve is the reserve of a request: a V1 panel seat's commit (Request.V1Panel) takes
+// v1PanelCommitGasReserve, everything else unsimulatedGasReserve.
+func requestGasReserve(req Request) uint64 {
+	if req.Kind == MsgSubmitVerifyCommit && req.V1Panel {
+		return v1PanelCommitGasReserve
+	}
+	return unsimulatedGasReserve(req.Kind, req.Payload)
+}
+
+// v1PanelCommitGasReserve is the reserve of a V1 panel seat's commit (I5 item 3). The D9 commit
+// reserve (100,000) was sized for the legacy rounds, whose last commit started the reveal of the
+// whole round. A V1 commit that completes its panel only opens the reveals (v1RefreshRevealOpen):
+// the I5 measurement run (0 uusdc/gas, 75 V1 commits by the independent and reference Verifiers)
+// saw at most 10,745 gas beyond the simulation (4,905 for the independent seats); the reserve is
+// that plus about 30%. Commits of anchor panels and legacy rounds keep 100,000.
+const v1PanelCommitGasReserve = 14_000
+
+// The reserves of a V1 panel reveal and a reference verdict (see unsimulatedGasReserve). I4
+// measured on the integration stack after the chain fix (0.005 uusdc/gas, three independent and
+// three reference Verifiers, 84 orders, 138 V1 reveals of which 34 closed a panel, 3 reference
+// verdicts): a reveal used 109,515-123,108 gas whether or not it closed its panel, at most 4,903
+// beyond its simulation; a verdict 65,371-65,374, at most 4,783 beyond. The reserve is the larger,
+// plus about 30%: a V1 reveal is now signed at about 170,000-190,000 gas instead of 1,700,000.
+const (
+	v1PanelResultGasReserve      = 6_500
+	v1ReferenceVerdictGasReserve = 6_500
+)
+
+// isV1PanelResult reports whether a MsgSubmitVerifyResult payload carries a V1 panel receipt
+// (schema_version 4); a schema 3 receipt (an anchor panel or a legacy round) keeps the D9 reserve.
+func isV1PanelResult(payload []byte) bool {
+	var msg struct {
+		Receipt struct {
+			SchemaVersion ProtoUint32 `json:"schema_version"`
+		} `json:"receipt"`
+	}
+	return json.Unmarshal(payload, &msg) == nil && msg.Receipt.SchemaVersion == ResultReceiptSchemaVersionV1Panel
 }
 
 type Account struct {
@@ -109,10 +206,15 @@ type BroadcasterConfig struct {
 	PollAttempts int
 	PollInterval time.Duration
 	GasLimit     uint64
-	Signer       Signer
-	RPC          RPC
-	Confirmer    Confirmer
-	Lifecycle    LifecycleRecorder
+	// GasPrice, fee_denom per unit of gas (tx.gas_price), is the least price a transaction pays:
+	// it pays its gas limit × max(GasPrice, the chain's minimum gas price read from the node when
+	// the RPC is a ChainGasPricer) rounded up, within its fee cap (D9 round-01 #6, I3 item 2).
+	// The fee cap is a cap only: at a price of 0 the fee is 0.
+	GasPrice  *big.Rat
+	Signer    Signer
+	RPC       RPC
+	Confirmer Confirmer
+	Lifecycle LifecycleRecorder
 	// Heights reads the chain height before a transaction with a deadline is
 	// signed, so one whose window already closed is never broadcast (see
 	// deadline.go). Nil: only the chain's code 30 refusal is seen.
@@ -210,6 +312,15 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	var accountNumber uint64
 	var lastRejected Observation
 	var timeout, seenHeight uint64
+	// gasLimit starts at the configured limit and is raised once to the transaction's simulation
+	// (sizeGas); later attempts keep it.
+	gasLimit, gasSized := b.cfg.GasLimit, false
+	// feeFloor is the fee a node refused a lower one with (CodeInsufficientFee); 0 before.
+	var feeFloor uint64
+	// zeroFee: a V1 protocol transaction is first signed with no fee while the chain charges one
+	// (ProtocolFeeExempt); a node that refuses it for its fee turns this off for the remaining
+	// attempts, which pay gas × price as before.
+	zeroFee := ProtocolFeeExempt(req.Kind)
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Observation{}, err
@@ -238,23 +349,45 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				useRequestedSequence = false
 			}
 		}
+		price := b.gasPrice(ctx, fee.Denom)
+		exemptAt := func(gas uint64) bool {
+			return zeroFee && price != nil && price.Sign() > 0 && gas <= ProtocolFeeExemptMaxGas
+		}
+		exempt := exemptAt(gasLimit)
+		paid, err := b.feeOrExempt(exempt, fee, gasLimit, feeFloor, price)
+		if err != nil {
+			return Observation{}, err
+		}
 		signReq := SignRequest{
 			ChainID:         b.cfg.ChainID,
 			TaskID:          req.TaskID,
 			Kind:            req.Kind,
 			Payload:         append([]byte(nil), req.Payload...),
 			GasPayer:        gasPayer,
-			Fee:             fee,
+			Fee:             paid,
 			FeeGrant:        req.FeeGrant,
 			Memo:            req.Memo,
 			AccountSequence: sequence,
 			AccountNumber:   accountNumber,
-			GasLimit:        b.cfg.GasLimit,
+			GasLimit:        gasLimit,
 			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
 			PayloadDigest:   payloadDigest,
 		}
 		signed, err := b.cfg.Signer.Sign(ctx, signReq)
+		if err == nil && !gasSized {
+			gasSized = true
+			if sized := b.sizeGas(ctx, req, signed, gasLimit); sized != gasLimit {
+				gasLimit, signReq.GasLimit = sized, sized
+				// The fee follows the gas (gas × price), within the fee cap.
+				exempt = exemptAt(gasLimit)
+				if paid, err = b.feeOrExempt(exempt, fee, gasLimit, feeFloor, price); err != nil {
+					return Observation{}, err
+				}
+				signReq.Fee = paid
+				signed, err = b.cfg.Signer.Sign(ctx, signReq)
+			}
+		}
 		if err != nil {
 			if retryableDependencyError(err) && attempt+1 < b.cfg.MaxAttempts {
 				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
@@ -275,7 +408,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			RejectReason:    result.Log,
 			PayloadDigest:   payloadDigest,
 			AccountSequence: sequence,
-			Fee:             fee,
+			Fee:             signReq.Fee,
 			GasPayer:        gasPayer,
 			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
@@ -293,6 +426,22 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		case retryableBroadcastCode(result.Code):
 			lastRejected = obs
 			sequence = 0
+			continue
+		case result.Code == CodeInsufficientFee && exempt:
+			// The chain did not exempt this zero-fee protocol transaction (this signer does not
+			// hold the role, it is past its per-block allowance, the gas is over the exempt cap,
+			// or the chain has no exemption). CheckTx refused it, so the sequence is unused: the
+			// next attempt pays gas × price, or what the node asked for, within the cap.
+			slog.Warn("zero-fee protocol transaction refused for its fee; signing it again with the fee",
+				"kind", string(req.Kind), "task_id", req.TaskID, "signer", address, "sequence", sequence, "log", result.Log)
+			zeroFee = false
+			b.raiseFee(fee, signReq.Fee, result.Log, &feeFloor)
+			lastRejected = obs
+			continue
+		case result.Code == CodeInsufficientFee && b.raiseFee(fee, signReq.Fee, result.Log, &feeFloor):
+			// The node's minimum-gas-prices is above tx.gas_price: signed again with the fee it
+			// asked for, still within the cap. CheckTx refused it, so the sequence is unused.
+			lastRejected = obs
 			continue
 		case result.Code == CodeTxTimeoutHeight:
 			// The chain is past this bound: the same bytes are refused for
@@ -328,6 +477,101 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		return lastRejected, err
 	}
 	return lastRejected, nil
+}
+
+// gasPrice is the price per gas a transaction pays: the larger of tx.gas_price and the chain's
+// minimum gas price (ChainGasPricer); nil when neither is above 0.
+func (b *Broadcaster) gasPrice(ctx context.Context, denom string) *big.Rat {
+	var price *big.Rat
+	if configured := b.cfg.GasPrice; configured != nil && configured.Sign() > 0 {
+		price = configured
+	}
+	if pricer, ok := b.cfg.RPC.(ChainGasPricer); ok {
+		if chain, known := pricer.ChainGasPrice(ctx, denom); known && chain != nil && chain.Sign() > 0 &&
+			(price == nil || chain.Cmp(price) > 0) {
+			price = chain
+		}
+	}
+	return price
+}
+
+// feeOrExempt is no fee for a V1 protocol transaction the chain may exempt (exempt), otherwise
+// feeFor.
+func (b *Broadcaster) feeOrExempt(exempt bool, capFee Coin, gasLimit, floor uint64, price *big.Rat) (Coin, error) {
+	if exempt {
+		return Coin{Denom: capFee.Denom}, nil
+	}
+	return b.feeFor(capFee, gasLimit, floor, price)
+}
+
+// feeFor is the fee a transaction with gasLimit pays: gasLimit × price rounded up, 0 without a
+// price; never below floor (the fee a node asked for), never above the cap. The cap is only a
+// bound: I3 item 2 found every V1 transaction paying it on a chain whose price is 0.
+func (b *Broadcaster) feeFor(capFee Coin, gasLimit, floor uint64, price *big.Rat) (Coin, error) {
+	paid := Coin{Denom: capFee.Denom}
+	if price != nil && price.Sign() > 0 {
+		amount := new(big.Rat).Mul(new(big.Rat).SetUint64(gasLimit), price)
+		q, r := new(big.Int).QuoRem(amount.Num(), amount.Denom(), new(big.Int))
+		if r.Sign() != 0 {
+			q.Add(q, big.NewInt(1))
+		}
+		if !q.IsUint64() || q.Uint64() > capFee.Amount {
+			return Coin{}, fmt.Errorf("fee cap exceeded: %d gas at gas_price %s %s needs %s, cap %d (raise tx.max_fee_amount to at least %d × gas_price)",
+				gasLimit, price.FloatString(6), capFee.Denom, q, capFee.Amount, uint64(maxSimulatedGas))
+		}
+		paid.Amount = q.Uint64()
+	}
+	paid.Amount = max(paid.Amount, floor)
+	if paid.Amount > capFee.Amount {
+		return Coin{}, fmt.Errorf("fee cap exceeded: %d > %d %s", paid.Amount, capFee.Amount, capFee.Denom)
+	}
+	return paid, nil
+}
+
+// insufficientFeeRequired matches the SDK's "insufficient fees; got: X required: Y" refusal.
+var insufficientFeeRequired = regexp.MustCompile(`required:\s*([0-9A-Za-z/:._,-]+)`)
+
+// raiseFee sets floor to the fee the node asked for in an insufficient-fee refusal when that is
+// above what was paid and within the cap, and reports whether it did.
+func (b *Broadcaster) raiseFee(capFee, paid Coin, log string, floor *uint64) bool {
+	m := insufficientFeeRequired.FindStringSubmatch(log)
+	if m == nil {
+		return false
+	}
+	for _, coin := range strings.Split(strings.TrimRight(m[1], ":,"), ",") {
+		coin = strings.TrimSpace(coin)
+		if !strings.HasSuffix(coin, capFee.Denom) {
+			continue
+		}
+		amount, err := strconv.ParseUint(strings.TrimSuffix(coin, capFee.Denom), 10, 64)
+		if err != nil || amount <= paid.Amount || amount > capFee.Amount {
+			return false
+		}
+		*floor = amount
+		return true
+	}
+	return false
+}
+
+// sizeGas is the gas the signed transaction calls for when the RPC can simulate it: its simulated
+// gas with margin and the kind's reserve. A fixed tx.gas_limit ran Verifier results, panel
+// reveals and reference verdicts out of gas (D9 / PC: 250,000 against 251,394), and a chain
+// state the limit was not chosen for does the same to any kind. current (tx.gas_limit) is
+// returned only when the RPC cannot simulate or the simulation fails: a simulated transaction is
+// signed with its simulated gas even below tx.gas_limit, since its fee is that gas × the price.
+func (b *Broadcaster) sizeGas(ctx context.Context, req Request, signed []byte, current uint64) uint64 {
+	sim, ok := b.cfg.RPC.(GasSimulator)
+	if !ok {
+		return current
+	}
+	simCtx, cancel := context.WithTimeout(ctx, simulateGasTimeout)
+	defer cancel()
+	used, err := sim.Simulate(simCtx, signed)
+	if err != nil || used == 0 {
+		return current
+	}
+	need := (used+requestGasReserve(req))*simulatedGasMarginNum/simulatedGasMarginDen + simulatedGasHeadroom
+	return min(need, uint64(maxSimulatedGas))
 }
 
 func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (BroadcastResult, error) {

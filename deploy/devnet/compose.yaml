@@ -14,8 +14,12 @@ services:
       - ${NEXUS_TOKEN_FILE}:/run/secrets/nexus.token:ro
       - cortex-state:/var/lib/cortex
       - cortex-run:/var/run/cortex
+    # cortexd binds health.bind to 127.0.0.1:8081 inside the container by default (probed by the
+    # in-container healthcheck below). Keep any published host mapping bound strictly to 127.0.0.1;
+    # if host-side /readyz or /metrics scraping is needed in devnet, set CORTEX_HEALTH_BIND=0.0.0.0:8081
+    # explicitly in runtime.env while preserving the 127.0.0.1 host port binding (C-S1, R2-CX-07).
     ports:
-      - ${CORTEX_HEALTH_PORT:-8081}:8081
+      - 127.0.0.1:${CORTEX_HEALTH_PORT:-8081}:8081
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8081/healthz"]
       interval: 10s

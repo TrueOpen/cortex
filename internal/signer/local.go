@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/codec"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 // ErrCosmosTxUnsupported is the refusal of a signer that cannot build Cosmos
@@ -104,6 +105,43 @@ func (s *LocalSigner) AddressFor(keyRef string) (string, bool) {
 		return "", false
 	}
 	return id.Address, true
+}
+
+// PrivateKeyFor returns a cloned secp256k1 private key for keyRef so subsystems such as
+// MediaCAS TVP2 ECDH decryption can reuse the node's service key without static YAML secrets.
+// When keyRef is non-empty, only that exact key reference is returned. When keyRef is empty,
+// a sole loaded key is returned only if its reference does not name an operator account key
+// (or unambiguously names a service key), preventing accidental operator-key substitution.
+func (s *LocalSigner) PrivateKeyFor(keyRef string) (*secp256k1.PrivateKey, bool) {
+	if s == nil {
+		return nil, false
+	}
+	var key *Key
+	if trimmed := strings.TrimSpace(keyRef); trimmed != "" {
+		key = s.keys[trimmed]
+	} else {
+		var serviceMatches []*Key
+		for ref, k := range s.keys {
+			if strings.Contains(strings.ToLower(ref), "service") {
+				serviceMatches = append(serviceMatches, k)
+			}
+		}
+		if len(serviceMatches) == 1 {
+			key = serviceMatches[0]
+		} else if len(s.keys) == 1 {
+			for ref, k := range s.keys {
+				if !strings.Contains(strings.ToLower(ref), "operator") {
+					key = k
+				}
+			}
+		}
+	}
+	if key == nil || key.private == nil {
+		return nil, false
+	}
+	raw := key.private.Serialize()
+	defer zero(raw)
+	return secp256k1.PrivKeyFromBytes(raw), true
 }
 
 // Keys returns the public identity of every loaded key, safe to log.

@@ -285,6 +285,11 @@ type fakeDispatchChain struct {
 	ineligible     map[[32]byte]chainclient.DispatchWinnerIneligibleSnapshot
 	byBuilderCalls int
 	byBuilderErr   error
+	// D9: nextHeights, when set, are what the next CommittedHeight calls answer, in order (then
+	// height); epochFrom, when set, is the first height whose epoch reads carry the beacon (below
+	// it the epoch-start block is not committed yet).
+	nextHeights []uint64
+	epochFrom   uint64
 }
 
 func (f *fakeDispatchChain) DispatchCompensationClaim(_ context.Context, ticket []byte) (chainclient.DispatchClaimSnapshot, error) {
@@ -363,6 +368,11 @@ func (f *fakeDispatchChain) CommittedHeight(context.Context) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.heightCalls++
+	if len(f.nextHeights) > 0 {
+		h := f.nextHeights[0]
+		f.nextHeights = f.nextHeights[1:]
+		return h, nil
+	}
 	return f.height, nil
 }
 
@@ -444,6 +454,11 @@ func (f *fakeDispatchChain) DispatchEpochAt(_ context.Context, _, height uint64)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pinned(height)
+	if f.epochFrom != 0 && height < f.epochFrom {
+		ep := f.epoch
+		ep.Verified, ep.Randomness = false, nil
+		return ep, nil
+	}
 	return f.epoch, nil
 }
 
@@ -590,6 +605,11 @@ type fakeDispatchEnqueuer struct {
 	fail   error
 	// during runs after a successful enqueue, before Enqueue returns.
 	during func()
+	// noFlush makes every Flush report that nothing was written (no binding);
+	// onFlush runs inside Flush; flushes lists the sequences flushed.
+	noFlush bool
+	onFlush func()
+	flushes []uint64
 }
 
 func (q *fakeDispatchEnqueuer) Enqueue(_ context.Context, p dispatchstream.Outgoing) (uint64, error) {
@@ -624,6 +644,23 @@ func (q *fakeDispatchEnqueuer) WasSent(seq uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return !q.unsent[seq]
+}
+
+// Flush stands in for the stream write: a sequence is on the stream unless it
+// was marked unsent or noFlush is set. onFlush runs first, as the time the
+// write takes.
+func (q *fakeDispatchEnqueuer) Flush(_ context.Context, seq uint64) bool {
+	q.mu.Lock()
+	onFlush := q.onFlush
+	q.mu.Unlock()
+	if onFlush != nil {
+		onFlush()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.flushes = append(q.flushes, seq)
+	q.log.add("flush")
+	return !q.noFlush && !q.unsent[seq] && seq >= 1 && int(seq) <= len(q.sent)
 }
 
 func (q *fakeDispatchEnqueuer) markUnsent(seq uint64) {

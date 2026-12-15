@@ -26,7 +26,7 @@ const (
 type ReportDataUnavailableMessage struct {
 	TaskID                       ProtoBytes32 `json:"task_id"`
 	VerifyRound                  ProtoUint32  `json:"verify_round"`
-	UnavailableTaskBuilderBitmap ProtoBytes   `json:"unavailable_task_builder_bitmap"`
+	UnavailableTaskBuilderBitmap ProtoBytes   `json:"unavailable_task_builder_bitmap,omitempty"`
 	SubmitterAddress             string       `json:"submitter_address"`
 	EvidenceKind                 string       `json:"evidence_kind"`
 	Reason                       string       `json:"reason"`
@@ -42,8 +42,13 @@ func validateReportDataUnavailable(m ReportDataUnavailableMessage) error {
 	if m.VerifyRound < 1 {
 		return fmt.Errorf("data unavailable report verify_round must be at least 1")
 	}
-	bitmap, err := hex.DecodeString(m.UnavailableTaskBuilderBitmap.Hex())
-	if err != nil || len(bitmap) == 0 || bytes.Equal(bitmap, make([]byte, len(bitmap))) {
+	// A V1 task's report (package B) is about the locked audit material:
+	// round 1, no bitmap, evidence_kind UNSPECIFIED and a reason.
+	if m.UnavailableTaskBuilderBitmap == "" {
+		if m.VerifyRound != 1 || m.EvidenceKind != EvidenceKindUnspecified || m.Reason == "" {
+			return fmt.Errorf("data unavailable report bitmap must mark at least one Task Builder (only a V1 report, round 1 with a reason, carries none)")
+		}
+	} else if bitmap, err := hex.DecodeString(m.UnavailableTaskBuilderBitmap.Hex()); err != nil || len(bitmap) == 0 || bytes.Equal(bitmap, make([]byte, len(bitmap))) {
 		return fmt.Errorf("data unavailable report bitmap must mark at least one Task Builder")
 	}
 	switch m.EvidenceKind {

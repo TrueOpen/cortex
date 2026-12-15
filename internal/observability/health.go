@@ -32,7 +32,33 @@ type Health struct {
 	order        []string
 	required     map[string]bool
 	warnings     []string
-	metrics      http.Handler
+	// details are per-dependency notes /readyz prints whatever it answers:
+	// a degraded state that never gates readiness but must not go unseen
+	// (SetDetail).
+	details map[string]string
+	metrics http.Handler
+}
+
+// SetDetail attaches a note to a registered dependency, printed by /readyz
+// as "degraded <name>: <detail>" after its first line; "" clears it. It is
+// for non-gating rows whose failure changes what the node does (a profile
+// serving without its tokenizer vocabulary), so the reason is on the health
+// endpoint and not only in a log line.
+func (h *Health) SetDetail(name, detail string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.dependencies[name]; !ok {
+		return ErrUnknownDependency
+	}
+	if detail == "" {
+		delete(h.details, name)
+		return nil
+	}
+	if h.details == nil {
+		h.details = make(map[string]string)
+	}
+	h.details[name] = detail
+	return nil
 }
 
 func (h *Health) SetWarning(warning string) {
@@ -170,6 +196,7 @@ func (h *Health) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 		// cortexctl diagnostics, which reports the boundaries resolved at
 		// startup.
 		fmt.Fprintf(w, "not ready: %s\n", strings.Join(blocking, " "))
+		h.writeDetails(w)
 		return
 	}
 
@@ -179,9 +206,22 @@ func (h *Health) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	h.mu.RUnlock()
 	if len(warnings) == 0 {
 		fmt.Fprintln(w, "ready")
-		return
+	} else {
+		fmt.Fprintf(w, "ready %s\n", warnings[0])
 	}
-	fmt.Fprintf(w, "ready %s\n", warnings[0])
+	h.writeDetails(w)
+}
+
+// writeDetails prints every SetDetail note, one line each, in registration
+// order.
+func (h *Health) writeDetails(w http.ResponseWriter) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, name := range h.order {
+		if detail, ok := h.details[name]; ok {
+			fmt.Fprintf(w, "degraded %s: %s\n", name, detail)
+		}
+	}
 }
 
 // blockingDependencies lists the required dependencies that are not ready, in

@@ -302,6 +302,83 @@ cache as `<manifest_hash hex>.json`. Streamed output frames follow the same
 rule: the last token is held back until the next one arrives or the stream
 ends, so a trailing EOS is never signed or sent.
 
+On the chat path a token's bytes are its bytes in the profile's own
+tokenizer: the `tokenizer.json` that the manifest's `artifacts.files` lists
+with role `TOKENIZER`, accepted only when it hashes to the listed digest.
+cortexd reads it from the manifest cache as `<sha256 hex>.tokenizer.json`, or
+from the Hugging Face hub cache vLLM downloaded the model into, at
+`models--<owner>--<name>/snapshots/<revision>/tokenizer.json` for the
+manifest's `source` (`model_manifest.hf_hub_cache`, default `$HF_HUB_CACHE`,
+else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`), and caches a copy. The
+`added_tokens_decoder` of the same snapshot's `tokenizer_config.json` is
+merged in as transformers merges it (ids `tokenizer.json` already defines keep
+its bytes; special flags are the union): hash-checked when the manifest pins
+it with role `TOKENIZER_CONFIG`, otherwise read from the snapshot directory of
+the manifest's source revision, beside the verified `tokenizer.json`. The
+committed output is then exactly the tokenizer's decode, ill-formed UTF-8 as
+U+FFFD, and the streamed frames carry the same text. vLLM's per-token
+logprob bytes are used when no tokenizer can be obtained, while it is still
+loading, and for a whole output that contains a committed id the vocabulary
+does not define; they lose or mangle a character split across tokens, which
+the decode check below then refuses, as before.
+
+Vocabularies are loaded in the background, never on an order: the readiness
+pass loads each configured `llm_text_v1` profile's as soon as its model is
+bound, and an order on a profile without one is served from per-token bytes
+and starts its load. Loads run once per manifest and in parallel across
+profiles. A failure is retried after a minute when it may clear by itself
+(`missing`: no cache copy and no snapshot of the source revision in the hub
+cache; `error`: the manifest or a file could not be read), and with a backoff
+from one minute doubling to one hour when only an operator can change it
+(`hash_mismatch`, `unsupported` decoder, `invalid` file, `not_pinned`). Each
+configured profile's state is reported, without ever holding the node down:
+
+- `/readyz` prints a `degraded profile_tokenizer:<model_id>@<version>: <state>: <reason>`
+  line while the profile is not `ok`;
+- `cortexctl diagnostics` lists the same row (optional, with the reason);
+- `/metrics` has `cortex_profile_tokenizer_state{model_id,profile_version,state}`
+  (1 on the current state), `cortex_dependency_ready{dependency="profile_tokenizer:..."}`,
+  `cortex_profile_tokenizer_load_seconds`, and
+  `cortex_vocabulary_unknown_id_fallbacks_total`;
+- the readiness log states each change of state once.
+
+Alert on any registered profile whose state is not `ok`: its Chinese and other
+multi-byte outputs are then the ones the decode check refuses.
+
+Until a text profile's first tokenizer load has ended, the Worker raises no
+hand for it and refuses its Builder-pushed orders (503 with the admission
+brake header, so the Builder fails over at once): `handraise:
+profile tokenizer vocabulary is still loading`, counted in
+`cortex_profile_tokenizer_warmup_refusals_total`. That is about half a second
+after the model is bound. Any end of the load lifts it -- `ok`, and also every
+failure (the profile is then served from per-token bytes and reported
+degraded, as above) -- and so does a 30 s cap, with a warning. Verifier
+duties are never held.
+
+Before it commits, a Worker compares the output with vLLM's `/detokenize` of
+the committed ids, and a Verifier runs the same comparison on the confirmed
+output. The Verifier compares byte-equal after folding ill-formed UTF-8 to
+U+FFFD and normalizing the end by the network's truncation rule, under which a
+generation cut inside a character matches whether its tail was committed as
+U+FFFD or withheld. The Worker's own check is
+`model_management.relaxed_tail_selfcheck`:
+
+- `false` (default): plain byte equality after the fold, the rule every
+  Verifier ran before this release. Nothing the Worker publishes can then be
+  faulted by any Verifier, upgraded or not. The cost: an honest generation
+  that stopped at `max_output_tokens` or `max_output_duration` inside a
+  multi-byte character, and whose output was not built from the profile
+  tokenizer (the raw-text `/v1/completions` path, or a chat profile whose
+  tokenizer is not `ok`), is refused by the Worker itself: the task fails and
+  nothing is published, as before this release. Chat outputs built from the
+  vocabulary end in the same U+FFFD the decode does and pass either way.
+- `true`: the Verifier's truncation-tail rule.
+
+Release order: upgrade every Verifier first, then turn
+`relaxed_tail_selfcheck` on for Workers. A Verifier still on the old rule
+faults (`WORKER_EVIDENCE_FAULT`) a withheld tail that a relaxed Worker
+published.
+
 The raw-text path (`/v1/completions`) gets no per-token bytes from vLLM, so it
 commits the engine's text, requested with `skip_special_tokens` and
 `spaces_between_special_tokens` false, and only when the token the engine left
@@ -736,6 +813,16 @@ Required real-mode boundaries include:
 - stable Cortex node/operator identity, ServiceKey, and model service ID
 - durable evidence root and Pebble KV path
 - admin socket and health endpoint
+- `model_manifest.hf_hub_cache` for a Worker on `transport: local`: the
+  Hugging Face hub cache vLLM downloaded its models into. Required whenever
+  cortexd and vLLM run as different users or in different containers (mount
+  vLLM's hub cache read-only into cortexd and point this at it); the default
+  is cortexd's own `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`.
+  Without it each profile's tokenizer is reported `missing` (see "Committed
+  output and the trailing EOS"); a copy placed in `model_manifest.cache_dir`
+  as `<sha256>.tokenizer.json` works too.
+- `model_management.relaxed_tail_selfcheck` stays `false` until every Verifier
+  on the network runs this release.
 
 Operator runbooks live in `docs/operations/`:
 

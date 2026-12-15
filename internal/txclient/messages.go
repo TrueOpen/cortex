@@ -465,7 +465,23 @@ type ResultReceiptMessage struct {
 	// of an anchor task) and only there: the Verifier's verdict on the
 	// Worker's proof, whose digest is verifier_value_root.
 	ProofVerdict *ProofVerdictResultMessage `json:"proof_verdict,omitempty"`
+	// BillingCheckVerdict and VerifiedBillingUnits (fields 21, 22) are set on
+	// a V1 panel reveal (schema_version 4) only; a schema 3 receipt omits
+	// them, so its payload is unchanged.
+	BillingCheckVerdict  string      `json:"billing_check_verdict,omitempty"`
+	VerifiedBillingUnits ProtoUint64 `json:"verified_billing_units,omitempty"`
 }
+
+// ResultReceiptSchemaVersionV1Panel is the schema_version of a V1 panel
+// reveal (C3).
+const ResultReceiptSchemaVersionV1Panel ProtoUint32 = 4
+
+// The BillingCheckVerdictV1 names a V1 panel reveal carries.
+const (
+	BillingCheckVerdictPassed             = "BILLING_CHECK_VERDICT_V1_PASSED"
+	BillingCheckVerdictMismatch           = "BILLING_CHECK_VERDICT_V1_MISMATCH"
+	BillingCheckVerdictDigestClueReferArb = "BILLING_CHECK_VERDICT_V1_DIGEST_CLUE_REFER_ARB"
+)
 
 // The AnchorVerdictV1 names a proof verdict may carry.
 const (
@@ -487,10 +503,14 @@ type AnchorPositionVerdictMessage struct {
 
 // ProofVerdictResultMessage mirrors task.v1.ProofVerdictResultV1.
 type ProofVerdictResultMessage struct {
-	OpeningHash ProtoBytes32                   `json:"opening_hash"`
-	ProofHash   ProtoBytes32                   `json:"proof_hash"`
-	Verdict     string                         `json:"verdict"`
+	OpeningHash ProtoBytes32                   `json:"opening_hash,omitempty"`
+	ProofHash   ProtoBytes32                   `json:"proof_hash,omitempty"`
+	Verdict     string                         `json:"verdict,omitempty"`
 	Verdicts    []AnchorPositionVerdictMessage `json:"verdicts,omitempty"`
+	// PrimaryMetricsFP1e6 and IsolatedPositionBreach (fields 6, 7) are the
+	// step metrics of a V1 panel reveal, which uses no other field.
+	PrimaryMetricsFP1e6    []ProtoUint32 `json:"primary_metrics_fp_1e6,omitempty"`
+	IsolatedPositionBreach bool          `json:"isolated_position_breach,omitempty"`
 }
 
 // validateProofVerdict checks the shape of a revealed proof verdict; whether
@@ -983,6 +1003,12 @@ func validateSubmitVerifyResult(m SubmitVerifyResultMessage) error {
 		return err
 	}
 	r := m.Receipt
+	if r.SchemaVersion == ResultReceiptSchemaVersionV1Panel {
+		return validateV1PanelResult(r)
+	}
+	if r.BillingCheckVerdict != "" || r.VerifiedBillingUnits != 0 {
+		return fmt.Errorf("billing_check_verdict and verified_billing_units belong to a schema_version %d receipt", ResultReceiptSchemaVersionV1Panel)
+	}
 	if r.SchemaVersion != ResultReceiptSchemaVersionV3 {
 		return fmt.Errorf("verify result schema_version must be %d", ResultReceiptSchemaVersionV3)
 	}
@@ -1024,6 +1050,54 @@ func validateSubmitVerifyResult(m SubmitVerifyResultMessage) error {
 // validateProofVerdictResult is the result of a Verifier panel round: the
 // receipt reveals a proof verdict and its logprob fields carry their empty
 // values (the chain refuses anything else).
+// validateV1PanelResult checks a V1 panel reveal (schema_version 4): round 1,
+// every Hash32 present, a non-zero salt, the reserved key slot zero, a
+// billing verdict, and a proof_verdict that carries only the step metrics.
+func validateV1PanelResult(r ResultReceiptMessage) error {
+	if r.VerifyRound != VerifyRoundV1 {
+		return fmt.Errorf("a V1 panel reveal names round %d, not %d", VerifyRoundV1, r.VerifyRound)
+	}
+	if err := requireStrings(r.ChainID, r.VerifierOperatorAddress); err != nil {
+		return err
+	}
+	for _, field := range []struct{ name, hex string }{
+		{"task_id", r.TaskID.Hex()},
+		{"generation_params_digest", r.GenerationParamsDigest.Hex()},
+		{"metric_root", r.MetricRoot.Hex()},
+		{"aggregate_proof_hash", r.AggregateProofHash.Hex()},
+		{"verifier_evidence_bundle_hash", r.VerifierEvidenceBundleHash.Hex()},
+		{"salt", r.Salt.Hex()},
+		{"verifier_value_root", r.VerifierValueRoot.Hex()},
+	} {
+		if err := validateHashHex(field.hex); err != nil {
+			return fmt.Errorf("verify result %s: %w", field.name, err)
+		}
+	}
+	if r.Salt.Hex() == zeroHash32Hex {
+		return fmt.Errorf("verify result salt must not be ZERO32")
+	}
+	if r.VerifierEvidenceKeyCommitment.Hex() != zeroHash32Hex {
+		return fmt.Errorf("verify result verifier_evidence_key_commitment must be ZERO32 in plaintext")
+	}
+	switch r.BillingCheckVerdict {
+	case BillingCheckVerdictPassed, BillingCheckVerdictMismatch, BillingCheckVerdictDigestClueReferArb:
+	default:
+		return fmt.Errorf("a V1 panel reveal needs a billing_check_verdict, got %q", r.BillingCheckVerdict)
+	}
+	if pv := r.ProofVerdict; pv != nil {
+		if pv.OpeningHash != "" || pv.ProofHash != "" || pv.Verdict != "" || len(pv.Verdicts) != 0 {
+			return fmt.Errorf("a V1 panel reveal uses only fields 6 and 7 of proof_verdict")
+		}
+		if len(pv.PrimaryMetricsFP1e6) > 4 {
+			return fmt.Errorf("a V1 panel reveal carries at most 4 primary metrics")
+		}
+	}
+	if r.ServiceAuthorizationNonce == 0 || r.ExpiryHeight == 0 {
+		return fmt.Errorf("verify result service_authorization_nonce and expiry_height are required")
+	}
+	return validateSignatureHex(r.ServiceSignature.Hex())
+}
+
 func validateProofVerdictResult(r ResultReceiptMessage) error {
 	if r.VerifyRound < 2 || r.VerifyRound > MaxPanelVerifyRound {
 		return fmt.Errorf("a proof verdict result names a panel round (2 to %d), not round %d", MaxPanelVerifyRound, r.VerifyRound)
@@ -1231,7 +1305,11 @@ func ValidateModelProfileProjection(profile ModelProfileProjectionMessage) error
 	if verification.VerificationProfileID == 0 || verification.VerificationMode != "VERIFICATION_MODE_SINGLE_SAMPLE" || verification.TokenScope != "TOKEN_SCOPE_ALL_GENERATED_OUTPUT_TOKENS" || verification.Metrics.NumericScale != "NUMERIC_SCALE_FP_1E6" {
 		return fmt.Errorf("model profile verification identity, mode, token scope, and scale are required")
 	}
-	if verification.JudgmentFunctionVersion != "PREFILL_GENERATED_TOKEN_METRICS_V1" || verification.CanonicalEncodingVersion != "CANONICAL_OUTPUT_TEXT_V1" || verification.MetricAggregateProofVersion != "PREFILL_METRIC_AGGREGATE_PROOF_V1" {
+	// The judgment and aggregation selectors come in pairs: the V1 pair or
+	// the anomaly-budget pair (I8; node shared.IsTextVerificationVersions).
+	v1Pair := verification.JudgmentFunctionVersion == "PREFILL_GENERATED_TOKEN_METRICS_V1" && verification.MetricAggregateProofVersion == "PREFILL_METRIC_AGGREGATE_PROOF_V1"
+	budgetPair := verification.JudgmentFunctionVersion == "PREFILL_GENERATED_TOKEN_METRICS_ANOMALY_BUDGET_V1" && verification.MetricAggregateProofVersion == "PREFILL_METRIC_AGGREGATE_PROOF_ANOMALY_BUDGET_V1"
+	if !(v1Pair || budgetPair) || verification.CanonicalEncodingVersion != "CANONICAL_OUTPUT_TEXT_V1" {
 		return fmt.Errorf("unsupported model profile verification wire identifiers")
 	}
 	if verification.EvidenceSchema.SchemaVersion != 1 || len(verification.EvidenceSchema.RequiredInferEvidence) == 0 {
