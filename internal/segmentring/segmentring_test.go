@@ -526,7 +526,13 @@ func TestCrossRepoGoVerifierCheckOpeningOnly64LayerSLPOPNAnd1ByteTamper(t *testi
 	}
 
 	// 3. Compile bls12_compute_1208/go_verifier in read-only mode into t.TempDir() (zero changes to bls12_compute_1208!).
-	goVerifierDir := filepath.Clean("/Users/xinchuanxueyuan/Documents/zkml/trueopen/bls12_compute_1208/go_verifier")
+	//    The go_verifier lives in the separate bls12_compute repository, which CI does not
+	//    check out; TRUEOPEN_GO_VERIFIER_DIR names a checkout, and the test is skipped without one.
+	goVerifierDir := os.Getenv("TRUEOPEN_GO_VERIFIER_DIR")
+	if goVerifierDir == "" {
+		t.Skip("TRUEOPEN_GO_VERIFIER_DIR not set: cross-repo go_verifier check skipped")
+	}
+	goVerifierDir = filepath.Clean(goVerifierDir)
 	if _, err := os.Stat(filepath.Join(goVerifierDir, "go.mod")); err != nil {
 		t.Fatalf("required cross-repo go_verifier directory missing at %s: %v", goVerifierDir, err)
 	}

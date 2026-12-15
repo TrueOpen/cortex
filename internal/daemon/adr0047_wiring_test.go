@@ -373,7 +373,15 @@ func TestDaemonFullClosedLoopStreamAcceptKVMirrorSLPOPNGoVerifierAndOpeningDA(t 
 	}
 
 	// Adjudicate the relay-pulled SLPOPN\x02\n directly with bls12_compute_1208/go_verifier --check-opening-only!
-	goVerifierDir := filepath.Clean("/Users/xinchuanxueyuan/Documents/zkml/trueopen/bls12_compute_1208/go_verifier")
+	// The go_verifier lives in the separate bls12_compute repository, which CI does not
+	// check out. TRUEOPEN_GO_VERIFIER_DIR names a checkout; without one the closed loop
+	// above has been checked in full and only this cross-repo adjudication is left out.
+	goVerifierDir := os.Getenv("TRUEOPEN_GO_VERIFIER_DIR")
+	if goVerifierDir == "" {
+		t.Log("TRUEOPEN_GO_VERIFIER_DIR not set: cross-repo go_verifier adjudication skipped")
+		return
+	}
+	goVerifierDir = filepath.Clean(goVerifierDir)
 	verifierBin := filepath.Join(tmpDir, "go_verifier_daemon_test")
 	buildCmd := exec.Command("go", "build", "-C", goVerifierDir, "-mod=readonly", "-o", verifierBin, "./cmd/go_verifier")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
