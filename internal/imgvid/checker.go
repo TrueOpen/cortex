@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -41,6 +42,9 @@ type Checker struct {
 	// VoiceRefDir, when set, is forwarded to the checker subprocess as
 	// TRUEOPEN_VOICE_REF_DIR so MM7 speech verifiers locate preset voice references.
 	VoiceRefDir string
+	// RegistrySHA256, when set, is forwarded to the checker subprocess as
+	// CORTEX_EXPECTED_REGISTRY_SHA256 so the CLI enforces end-to-end registry pinning (F-3 / H-2).
+	RegistrySHA256 string
 	// Estimate is how long one run takes for an order's W, which a panel
 	// member keeps back from the fetch of the material and checks against the
 	// commit phase before it raises its hand. Zero fields take the defaults.
@@ -53,6 +57,23 @@ type Checker struct {
 // NewChecker returns a Checker that runs the program as a child process.
 func NewChecker(program string, prefix []string, registryDir, workDir string) *Checker {
 	return &Checker{Program: program, Prefix: prefix, RegistryDir: registryDir, WorkDir: workDir, Run: runProcess}
+}
+
+// IsMM7 reports whether the checker command invokes an MM7 or embedded P1 CLI
+// (rather than Video ivcw or legacy ivc).
+func (c *Checker) IsMM7() bool {
+	if c == nil {
+		return false
+	}
+	for _, s := range append([]string{c.Program}, c.Prefix...) {
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "mm7_v1_cli") ||
+			strings.Contains(lower, "ivc_audio.mm7") ||
+			strings.Contains(lower, "embedded_verify_cli") {
+			return true
+		}
+	}
+	return false
 }
 
 // DeadlineEnv is the environment variable a checker run is given when its
@@ -68,6 +89,14 @@ const CASDirEnv = "TRUEOPEN_CAS_DIR"
 // VoiceRefDirEnv is the environment variable pointing MM7 speech verifiers at
 // the local preset voice reference directory.
 const VoiceRefDirEnv = "TRUEOPEN_VOICE_REF_DIR"
+
+// ExpectedRegistrationHashEnv and ExpectedRegistrySHA256Env pin the on-chain
+// registration_hash (0x<entry_model_id>) and pinned registry.json SHA-256 across
+// the checker subprocess boundary (F-3 / H-2).
+const (
+	ExpectedRegistrationHashEnv = "CORTEX_EXPECTED_REGISTRATION_HASH"
+	ExpectedRegistrySHA256Env   = "CORTEX_EXPECTED_REGISTRY_SHA256"
+)
 
 type checkerEnvKey struct{}
 
@@ -258,6 +287,11 @@ type VerifyTask struct {
 	// decrypted cas/voice/<sha256> or cas/audio-in/<sha256> payloads for
 	// ivc_audio verification, wiped and unlinked once Verify completes.
 	CASDir string `json:"cas_dir,omitempty"`
+	// ExpectedRegistrationHash ("0x" + 64-hex recomputed entry model id) and
+	// ExpectedRegistrySHA256 (64-hex SHA-256 of registry.json) are forwarded via
+	// subprocess environment variables to enforce end-to-end registry pinning (F-3 / H-2).
+	ExpectedRegistrationHash string `json:"-"`
+	ExpectedRegistrySHA256   string `json:"-"`
 }
 
 // VerifyResult is one row of the checker's verdict output.
@@ -292,6 +326,21 @@ func (c *Checker) Verify(ctx context.Context, model string, task VerifyTask) (Ve
 	}
 	if c.VoiceRefDir != "" {
 		ctx = withCheckerEnv(ctx, VoiceRefDirEnv+"="+c.VoiceRefDir)
+	}
+	if expReg := strings.TrimSpace(task.ExpectedRegistrationHash); expReg != "" {
+		if !strings.HasPrefix(expReg, "0x") && !strings.HasPrefix(expReg, "0X") {
+			expReg = "0x" + strings.ToLower(expReg)
+		} else {
+			expReg = "0x" + strings.ToLower(expReg[2:])
+		}
+		ctx = withCheckerEnv(ctx, ExpectedRegistrationHashEnv+"="+expReg)
+	}
+	regSHA := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.RegistrySHA256), "0x"))
+	if regSHA == "" {
+		regSHA = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(task.ExpectedRegistrySHA256), "0x"))
+	}
+	if regSHA != "" {
+		ctx = withCheckerEnv(ctx, ExpectedRegistrySHA256Env+"="+regSHA)
 	}
 	tasks, err := c.writeJSON("tasks-"+task.Request.RequestID+".json", []VerifyTask{task})
 	if err != nil {

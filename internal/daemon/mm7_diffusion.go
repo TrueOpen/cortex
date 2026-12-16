@@ -23,6 +23,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/v1verify"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -137,6 +138,18 @@ func (a *mm7TaskArtifacts) zero() {
 
 func (d *DiffusionWorker) isMM7Loopback() bool {
 	return d != nil && d.cfg.MM7Loopback != nil
+}
+
+func (d *DiffusionWorker) registryHasP1V21() bool {
+	if d == nil {
+		return false
+	}
+	for name := range d.cfg.Registry.Models {
+		if e, err := d.cfg.Registry.Entry(name); err == nil && e.IsP1V21() {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DiffusionWorker) hasMM7LoraCatalog() bool {
@@ -436,6 +449,9 @@ func (d *DiffusionWorker) servesMM7Profile(profile chainclient.CurrentProfileSna
 	}
 	targetClient := d.cfg.MM7Loopback.ForModel(name, workerModel)
 	targetURL := strings.TrimRight(strings.TrimSpace(targetClient.BaseURL), "/")
+	if !entry.IsSpeech() && !entry.IsP1V21() && (!targetClient.AllowTestRecomputeBackend || d.registryHasP1V21()) {
+		return fmt.Errorf("mm7 P1 loopback worker refuses non-P1 image profile %q", name)
+	}
 
 	d.mm7Mu.Lock()
 	ready := d.mm7Ready
@@ -517,12 +533,17 @@ func (d *DiffusionWorker) checkMM7CatalogLoras(request imgvid.Request) error {
 	if !d.hasMM7LoraCatalog() {
 		return &InputRefusal{Reason: "lora_catalog_required"}
 	}
-	var workerModel string
-	if entry, err := d.cfg.Registry.Entry(request.Model); err == nil {
-		workerModel = entry.WorkerModel
+	entry, err := d.cfg.Registry.Entry(request.Model)
+	if err != nil {
+		return &InputRefusal{Reason: "model_not_registered"}
 	}
+	workerModel := entry.WorkerModel
 	for _, l := range request.Loras {
-		if _, reason := d.cfg.MM7Loopback.LoraCatalog.ValidateOrderLora(l.SHA256, l.ScaleMilli, workerModel, request.Model); reason != "" {
+		scale, entryReason := entry.ResolveAndValidateOrderLora(l.SHA256, l.ScaleMilli, request.Model, workerModel)
+		if entryReason != "" {
+			return &InputRefusal{Reason: entryReason}
+		}
+		if _, reason := d.cfg.MM7Loopback.LoraCatalog.ValidateOrderLora(l.SHA256, scale, workerModel, request.Model); reason != "" {
 			return &InputRefusal{Reason: reason}
 		}
 	}
@@ -649,18 +670,26 @@ func (g diffusionGenerator) generateMM7Loopback(
 			return worker.DiffusionDelivery{}, builderclient.Retryable(err)
 		}
 		if imgvid.IsServiceRefusal(err) || IsInputRefusal(err) {
-			// E-16: HTTP 451 (prompt guard / output safety classifier interception) and any
-			// permanent 4xx order refusal (non-409) before a receipt is recorded must be
-			// treated as a non-retryable order rejection AND immediately clean up any
-			// pre-staged input or intercepted worker stage so tmpfs never leaks.
+			// E-16 & 中-2: HTTP 451 (prompt guard / output safety classifier interception)
+			// and any permanent 4xx order refusal (non-409) before a receipt is recorded
+			// must clean up any staged material immediately AND classify HTTP 451 as
+			// deterministic fault CONTENT_POLICY_REFUSED so TaskRunner halts at once
+			// (AutoHalted=true, RetryCount=0) instead of retrying 120 times.
+			is451 := imgvid.IsContentPolicyRefusal(err)
 			if errors.Is(recErr, os.ErrNotExist) {
 				why := "order_refused"
-				if imgvid.IsContentPolicyRefusal(err) {
+				if is451 {
 					why = "content_policy_451"
 					d.log.Info("mm7 worker rejected order under content safety policy (HTTP 451); deleting staged material",
 						"task_id", request.RequestID, "model", request.Model, "error", err)
 				}
 				d.DestroyMM7StageForModel(ctx, request.RequestID, request.Model, why)
+			}
+			if is451 {
+				return worker.DiffusionDelivery{}, modelservice.Deterministic(
+					"CONTENT_POLICY_REFUSED",
+					fmt.Errorf("%w: %w", imgvid.ErrMM7ContentPolicyRefused, err),
+				)
 			}
 			return worker.DiffusionDelivery{}, err
 		}
@@ -1091,6 +1120,11 @@ func (d *DiffusionWorker) OnV1AuditMaterialDone(ctx context.Context, taskID stri
 // AnchorAudit returns ErrNotFound, immediately triggering DELETE on unsampled
 // V1 draws and concluded audits, and ensuring .pin on sampled V1 draws.
 func (d *DiffusionWorker) stepV1AuditTask(ctx context.Context, record diffusionTaskRecord) (handled bool, err error) {
+	// 低-7: Gate QueryV1AuditMaterial chain polling strictly to MM7 loopback tasks
+	// so Video (ivcw/ivc4) nodes emit zero extra V1AuditMaterial queries per tick.
+	if !record.MM7Loopback && !d.isMM7Loopback() {
+		return false, nil
+	}
 	reader, ok := d.cfg.Chain.(v1AuditMaterialChainReader)
 	if !ok {
 		return false, nil
@@ -1107,7 +1141,10 @@ func (d *DiffusionWorker) stepV1AuditTask(ctx context.Context, record diffusionT
 		return true, err
 	}
 	if !view.GetAuditKnown() {
-		return true, nil // V1 receipt not yet drawn
+		// 低-7: Return handled=false when AuditKnown is false so stepTask falls
+		// through to the RecordTTL check and destroys any unpinned worker stage
+		// once RecordTTL expires (e.g. if a receipt never landed on chain).
+		return false, nil
 	}
 	if view.GetWorker() != "" && view.GetWorker() != d.cfg.Operator {
 		return true, d.forgetWithContext(ctx, record, "the V1 audit names another Worker")
@@ -1166,14 +1203,11 @@ func (m localWhitelistedLoraMaterial) Delivered(ctx context.Context) ([]byte, er
 	return m.inner.Delivered(ctx)
 }
 
-func (m localWhitelistedLoraMaterial) ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error) {
-	if m.catalog != nil {
-		return m.catalog.ResolveLoraScaleMilli(sha256Hex, scaleMilli)
-	}
+func (m localWhitelistedLoraMaterial) ResolveLoraScaleMilli(_ string, scaleMilli int64) (int64, error) {
 	if scaleMilli > 0 {
 		return scaleMilli, nil
 	}
-	return 1000, nil
+	return 0, errors.New("omitted LoRA scale_milli must be resolved from registered entry lora_whitelist, not local catalog")
 }
 
 func (m localWhitelistedLoraMaterial) Lora(ctx context.Context, sha256Hex string, maxBytes int64, dir string) error {
@@ -1233,12 +1267,17 @@ func (m localWhitelistedLoraMaterial) PrepareTaskCAS(
 		// In MM7 catalog mode, validate compatible_models & max_weight locally and
 		// always stage via m.Lora(...) without dialing remote MediaCAS/Builder stores.
 		if m.catalog != nil {
-			var workerModel string
-			if entry, err := registry.Entry(request.Model); err == nil {
-				workerModel = entry.WorkerModel
+			entry, err := registry.Entry(request.Model)
+			if err != nil {
+				return "", "", nil, false, err
 			}
+			workerModel := entry.WorkerModel
 			for _, l := range request.Loras {
-				if _, reason := m.catalog.ValidateOrderLora(l.SHA256, l.ScaleMilli, workerModel, request.Model); reason != "" {
+				scale, entryReason := entry.ResolveAndValidateOrderLora(l.SHA256, l.ScaleMilli, request.Model, workerModel)
+				if entryReason != "" {
+					return "", "", nil, false, fmt.Errorf("order LoRA %s rejected by registered entry whitelist (%s)", l.SHA256, entryReason)
+				}
+				if _, reason := m.catalog.ValidateOrderLora(l.SHA256, scale, workerModel, request.Model); reason != "" {
 					return "", "", nil, false, fmt.Errorf("order LoRA %s rejected by local MM7 catalog (%s)", l.SHA256, reason)
 				}
 			}

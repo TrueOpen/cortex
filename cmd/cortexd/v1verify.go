@@ -130,6 +130,27 @@ func newV1Judge(cfg config.Config, rt *daemon.Runtime) (v1JudgeHolder, error) {
 	}
 	j := &daemon.V1Judge{Keeper: keeper, Profiles: profiles, Tokenizer: billing.Tokenizer != nil,
 		OrderWorkUnits: daemon.V1VerifyChain{Keeper: keeper}.ServesWorkUnits(), ChatTemplate: v1ChatTemplate(v, rt)}
+	primary := cfg.Verifier.Audit.Checker
+	if primary.Enabled() && strings.TrimSpace(primary.RegistryFile) != "" {
+		var registries []imgvid.Registry
+		for _, c := range append([]config.CheckerConfig{primary}, cfg.Verifier.Audit.MoreCheckers...) {
+			reg, rErr := daemon.LoadDiffusionRegistry(c.RegistryFile, c.RegistrySHA256)
+			if rErr != nil {
+				return v1JudgeHolder{}, rErr
+			}
+			registries = append(registries, reg)
+		}
+		j.StepRegistration = func(registrationHash string) bool {
+			for _, reg := range registries {
+				if _, _, rErr := reg.VerifyRegistrationHash(registrationHash); rErr == nil {
+					return true
+				}
+			}
+			return false
+		}
+	} else {
+		j.StepRegistration = func(string) bool { return false }
+	}
 	if billing.Spec != nil {
 		j.BillingSpec = func(modelID string, version uint32) bool {
 			_, ok := billing.Spec(modelID, version)

@@ -16,6 +16,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/evidence"
+	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
@@ -712,6 +713,9 @@ func (r *TaskRunner) reportStoppedResponsibility(role, taskID string, taskHash c
 // evidence that retrying is useless, and treating it as one would turn a Nexus
 // blip into a permanently stopped task.
 func autoHaltReason(err error) (code, reason string) {
+	if errors.Is(err, imgvid.ErrMM7ContentPolicyRefused) || imgvid.IsContentPolicyRefusal(err) {
+		return "CONTENT_POLICY_REFUSED", err.Error()
+	}
 	if errors.Is(err, ErrASRPaidDurationCapExceeded) || IsInputRefusal(err) {
 		return "ASR_PAID_DURATION_CAP_EXCEEDED", err.Error()
 	}

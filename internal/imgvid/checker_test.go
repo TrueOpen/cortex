@@ -2,6 +2,7 @@ package imgvid
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -229,4 +230,77 @@ echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null}'`)
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("the checker's child %d survived the deadline", pid)
+}
+
+// TestDecideVerifiesRegistrationHashAndExportsCLIEnvPins verifies F-3 / H-2:
+// Decide verifies on-chain registration_hash == "0x" + recomputed_local_entry_model_id,
+// fails closed with ErrRegistrationNotHeld on mismatch, and passes
+// CORTEX_EXPECTED_REGISTRATION_HASH and CORTEX_EXPECTED_REGISTRY_SHA256 to the checker CLI.
+func TestDecideVerifiesRegistrationHashAndExportsCLIEnvPins(t *testing.T) {
+	rawReg := []byte(`{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("12", 32) + `",
+  "models": {
+    "image-a": {
+      "kind": "image",
+      "calls_per_step": 2,
+      "guidance_milli_min": 5000,
+      "guidance_milli_max": 10000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 30, "batch_cap": 1, "work_units": 100}]
+    }
+  }
+}`)
+	registry, err := ParseRegistry(rawReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryModelID, err := ModelID(registry.EnvClassID, registry.Models["image-a"])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	envDump := filepath.Join(t.TempDir(), "pinned.env")
+	checker := fakeChecker(t, `printf '%s|%s\n' "$CORTEX_EXPECTED_REGISTRATION_HASH" "$CORTEX_EXPECTED_REGISTRY_SHA256" > `+envDump+`
+echo '{"request_id":"`+validRequestID+`","vote":"PASS","kind":null,"sampled":[3,27],"replay":{"3":true,"27":true}}'`)
+	checker.RegistrySHA256 = registry.SHA256
+
+	inBytes := []byte(`{"prompt":"a cat","negative_prompt":"","seed":"42","guidance_milli":7500}`)
+	opBytes := []byte("verified-opening")
+	outBytes := []byte("verified-output")
+	task := PanelTask{
+		TaskID:           validRequestID,
+		RegistrationHash: entryModelID,
+		WorkUnits:        100,
+		TaskType:         ImageGeneration,
+		Positions:        [2]uint64{3, 12},
+		InputHash:        sha256.Sum256(inBytes),
+		OpeningHash:      sha256.Sum256(opBytes),
+		OpeningSizeBytes: uint64(len(opBytes)),
+		OutputHash:       sha256.Sum256(outBytes),
+	}
+
+	// 1. Mismatched registration_hash fails closed with ErrRegistrationNotHeld without running checker!
+	badTask := task
+	badTask.RegistrationHash = "0x" + strings.Repeat("ee", 32)
+	if _, err := Decide(context.Background(), badTask, registry, fakeMaterial{input: inBytes, opening: opBytes, delivered: outBytes}, fileStore{t.TempDir()}, checker); !errors.Is(err, ErrRegistrationNotHeld) {
+		t.Fatalf("expected ErrRegistrationNotHeld on mismatched registration_hash, got %v", err)
+	}
+	if _, statErr := os.Stat(envDump); !os.IsNotExist(statErr) {
+		t.Fatal("checker subprocess must not run when registration_hash mismatches")
+	}
+
+	// 2. Valid registration_hash passes and exports CORTEX_EXPECTED_REGISTRATION_HASH=0x<entry_model_id>
+	// and CORTEX_EXPECTED_REGISTRY_SHA256=<reg_sha256> to the subprocess!
+	vote, err := Decide(context.Background(), task, registry, fakeMaterial{input: inBytes, opening: opBytes, delivered: outBytes}, fileStore{t.TempDir()}, checker)
+	if err != nil || vote.Verdict != Passed {
+		t.Fatalf("Decide valid registration_hash: vote=%+v err=%v", vote, err)
+	}
+	gotEnvRaw, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEnv := "0x" + entryModelID + "|" + registry.SHA256
+	if strings.TrimSpace(string(gotEnvRaw)) != wantEnv {
+		t.Fatalf("subprocess pinning env = %q, want %q", strings.TrimSpace(string(gotEnvRaw)), wantEnv)
+	}
 }

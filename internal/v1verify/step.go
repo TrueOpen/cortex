@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/TrueOpen/wire/dispatch"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -132,15 +133,16 @@ func (m bundleMaterial) PrepareTaskCAS(ctx context.Context, taskID string, regis
 	return c.PrepareTaskCAS(ctx, taskID, registry, request)
 }
 
-// ResolveLoraScaleMilli implements imgvid.LoraScaleResolver when m.extra supports it.
+// ResolveLoraScaleMilli rejects unresolved 0 scale_milli: omitted LoRA weights
+// are resolved exclusively from the registered Entry's lora_whitelist (中-3).
 func (m bundleMaterial) ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error) {
-	if r, ok := m.extra.(imgvid.LoraScaleResolver); ok {
-		return r.ResolveLoraScaleMilli(sha256Hex, scaleMilli)
-	}
 	if scaleMilli > 0 {
 		return scaleMilli, nil
 	}
-	return 1000, nil
+	if r, ok := m.extra.(imgvid.LoraScaleResolver); ok {
+		return r.ResolveLoraScaleMilli(sha256Hex, scaleMilli)
+	}
+	return 0, errors.New("omitted LoRA scale_milli must be resolved from registered entry lora_whitelist")
 }
 
 func imgvidTaskType(t sharedv1.TaskType) (imgvid.TaskType, error) {
@@ -174,10 +176,18 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if err != nil {
 		return Sample{}, fmt.Errorf("locked profile: %w", err)
 	}
-	registration := profile.Profile.DiffusionRegistrationHash()
+	registration := strings.TrimSpace(profile.Profile.DiffusionRegistrationHash())
 	if registration == "" {
 		return Sample{}, fmt.Errorf("the task's profile names no step checker registration")
 	}
+	cleanReg := strings.ToLower(strings.TrimPrefix(registration, "0x"))
+	if len(cleanReg) != 64 {
+		return Sample{}, fmt.Errorf("the task's profile has invalid registration_hash %q", registration)
+	}
+	if _, err := hex.DecodeString(cleanReg); err != nil {
+		return Sample{}, fmt.Errorf("the task's profile has non-hex registration_hash %q: %w", registration, err)
+	}
+	registration = "0x" + cleanReg
 	seedOf := c.Seed
 	if seedOf == nil {
 		seedOf = StepSeed
@@ -190,8 +200,14 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	if err != nil {
 		return Sample{}, err
 	}
-	input, _ := in.Bundle.Get("input.bin")
-	delivered, _ := in.Bundle.Get("output.bin")
+	input, hasInput := in.Bundle.Get("input.bin")
+	if !hasInput {
+		return Sample{}, errors.New("checked bundle carries no input.bin")
+	}
+	delivered, hasDelivered := in.Bundle.Get("output.bin")
+	if IsMediaOutput(f.TaskType) && !hasDelivered {
+		return Sample{}, errors.New("checked media bundle carries no output.bin")
+	}
 	opening, ok := in.Bundle.Get(OpeningFileName)
 	if !ok {
 		return Sample{}, fmt.Errorf("%w: the bundle carries no %s", ErrWorkerEvidenceInvalid, OpeningFileName)
@@ -214,7 +230,7 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	}
 	task := imgvid.PanelTask{TaskID: hex.EncodeToString(in.TaskID[:]), RegistrationHash: registration, WorkUnits: work,
 		TaskType: taskType, Positions: positions, InputHash: sha256.Sum256(input), OpeningHash: sha256.Sum256(opening),
-		OpeningSizeBytes: uint64(len(opening)), AnchorRoot: anchorRoot}
+		OpeningSizeBytes: uint64(len(opening)), AnchorRoot: anchorRoot, MM7DeadlineFunc: in.MM7DeadlineFunc}
 	copy(task.OutputHash[:], r.GetOutputHash())
 	m := bundleMaterial{input: input, opening: opening, delivered: delivered}
 	if c.Extra != nil {

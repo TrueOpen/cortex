@@ -57,11 +57,23 @@ func TestLiveGPUCortexP1E2E(t *testing.T) {
 		t.Fatalf("LoadMM7LoraCatalog: %v", err)
 	}
 
+	var mtlsCfg *MM7MTLSConfig
+	if caFile := strings.TrimSpace(os.Getenv("CORTEX_LIVE_P1_MTLS_CA_FILE")); caFile != "" {
+		mtlsCfg = &MM7MTLSConfig{
+			CAFile:         caFile,
+			PubkeyHash:     strings.TrimSpace(os.Getenv("CORTEX_LIVE_P1_MTLS_PUBKEY_HASH")),
+			ClientCertFile: strings.TrimSpace(os.Getenv("CORTEX_LIVE_P1_MTLS_CLIENT_CERT_FILE")),
+			ClientKeyFile:  strings.TrimSpace(os.Getenv("CORTEX_LIVE_P1_MTLS_CLIENT_KEY_FILE")),
+			ServerName:     strings.TrimSpace(os.Getenv("CORTEX_LIVE_P1_MTLS_SERVER_NAME")),
+		}
+	}
 	client := &MM7LoopbackClient{
-		BaseURL:      workerURL,
-		Secret:       secret,
-		LoraCatalog:  cat,
-		FetchTimeout: 120 * time.Second,
+		BaseURL:                        workerURL,
+		Secret:                         secret,
+		MTLS:                           mtlsCfg,
+		LoraCatalog:                    cat,
+		FetchTimeout:                   120 * time.Second,
+		AllowInsecurePlainHTTPForTests: mtlsCfg == nil && strings.HasPrefix(workerURL, "http://"),
 	}
 
 	ready, err := client.Readyz(ctx)

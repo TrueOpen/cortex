@@ -193,6 +193,7 @@ func newDiffusionJudge(cfg config.Config, rt *daemon.Runtime) (*auditduty.Diffus
 func newChecker(c config.CheckerConfig) *imgvid.Checker {
 	checker := imgvid.NewChecker(c.Program, c.Args, c.RegistryDir, c.WorkDir)
 	checker.Estimate = imgvid.CheckEstimate{Base: time.Duration(c.CheckTimeBaseMS) * time.Millisecond, WorkFactor: c.CheckTimeWorkFactor}
+	checker.RegistrySHA256 = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.RegistrySHA256), "0x"))
 	return checker
 }
 

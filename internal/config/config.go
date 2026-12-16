@@ -240,15 +240,19 @@ type DiffusionConfig struct {
 	// to ServiceURL for unmapped models (R3-12 M-1).
 	MM7ModelServiceURLs MM7ModelURLMap `yaml:"mm7_model_service_urls"`
 	// MM7MTLSCAFile, MM7MTLSPubkeyHash, MM7MTLSClientCertFile, MM7MTLSClientKeyFile,
-	// and MM7MTLSServerName configure optional TLS 1.3 mutual authentication to the
-	// local llm-multimodal-worker loopback/bridge endpoint (D-9).
+	// and MM7MTLSServerName configure mandatory TLS 1.3 mutual authentication with
+	// pinned server SPKI SHA-256 to the local llm-multimodal-worker loopback/bridge
+	// endpoint when mm7_loopback is true (D-9, F-2 / H-3).
 	MM7MTLSCAFile         string `yaml:"mm7_mtls_ca_file"`
 	MM7MTLSPubkeyHash     string `yaml:"mm7_mtls_pubkey_hash"`
 	MM7MTLSClientCertFile string `yaml:"mm7_mtls_client_cert_file"`
 	MM7MTLSClientKeyFile  string `yaml:"mm7_mtls_client_key_file"`
 	MM7MTLSServerName     string `yaml:"mm7_mtls_server_name"`
+	// MM7AllowInsecurePlainHTTPForTests permits plaintext http:// without mTLS on
+	// mm7_loopback in non-real modes only. Hard-rejected when mode is real (F-2 / H-3).
+	MM7AllowInsecurePlainHTTPForTests bool `yaml:"mm7_allow_insecure_plain_http_for_tests"`
 	// MM7MaxOpeningBytes and MM7MaxStageBundleBytes optionally override the stage
-	// opening (default 88 MiB for P1) and stage tar bundle (default 152 MiB for P1)
+	// opening (default 176 MiB for P1) and stage tar bundle (default 237 MiB for P1)
 	// read bounds (E-2).
 	MM7MaxOpeningBytes     int64 `yaml:"mm7_max_opening_bytes"`
 	MM7MaxStageBundleBytes int64 `yaml:"mm7_max_stage_bundle_bytes"`
@@ -369,17 +373,28 @@ func (c DiffusionConfig) Validate() error {
 	if c.MM7MaxStageBundleBytes < 0 {
 		return fmt.Errorf("diffusion.mm7_max_stage_bundle_bytes must be non-negative, got %d", c.MM7MaxStageBundleBytes)
 	}
+	if c.MM7AllowInsecurePlainHTTPForTests && !c.MM7Loopback {
+		return fmt.Errorf("diffusion.mm7_allow_insecure_plain_http_for_tests requires diffusion.mm7_loopback")
+	}
 	mtlsConfigured := strings.TrimSpace(c.MM7MTLSCAFile) != "" ||
 		strings.TrimSpace(c.MM7MTLSPubkeyHash) != "" ||
 		strings.TrimSpace(c.MM7MTLSClientCertFile) != "" ||
 		strings.TrimSpace(c.MM7MTLSClientKeyFile) != "" ||
 		strings.TrimSpace(c.MM7MTLSServerName) != ""
-	if mtlsConfigured {
-		if !c.MM7Loopback {
-			return fmt.Errorf("diffusion.mm7_mtls_* requires diffusion.mm7_loopback")
+	mtlsRequired := c.MM7Loopback && !c.MM7AllowInsecurePlainHTTPForTests
+	if mtlsConfigured && !c.MM7Loopback {
+		return fmt.Errorf("diffusion.mm7_mtls_* requires diffusion.mm7_loopback")
+	}
+	if mtlsRequired || mtlsConfigured {
+		if strings.TrimSpace(c.MM7MTLSCAFile) == "" ||
+			strings.TrimSpace(c.MM7MTLSPubkeyHash) == "" ||
+			strings.TrimSpace(c.MM7MTLSClientCertFile) == "" ||
+			strings.TrimSpace(c.MM7MTLSClientKeyFile) == "" {
+			return fmt.Errorf("diffusion mm7_loopback requires TLS 1.3 mTLS with mm7_mtls_ca_file, mm7_mtls_pubkey_hash, mm7_mtls_client_cert_file, and mm7_mtls_client_key_file")
 		}
-		if strings.TrimSpace(c.MM7MTLSCAFile) == "" || strings.TrimSpace(c.MM7MTLSClientCertFile) == "" || strings.TrimSpace(c.MM7MTLSClientKeyFile) == "" {
-			return fmt.Errorf("diffusion mTLS requires mm7_mtls_ca_file, mm7_mtls_client_cert_file, and mm7_mtls_client_key_file")
+		normPin := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(c.MM7MTLSPubkeyHash), "sha256:"), "0x"))
+		if !hex64.MatchString(normPin) {
+			return fmt.Errorf("diffusion.mm7_mtls_pubkey_hash must be 64 hex characters")
 		}
 	}
 	if c.GenerateTimeoutWorkFactor < 0 || c.GenerateTimeoutWorkFactor > 1000 {
@@ -403,8 +418,12 @@ func (c DiffusionConfig) Validate() error {
 		return fmt.Errorf("diffusion.mm7_model_service_urls requires diffusion.mm7_loopback")
 	}
 	if c.MM7Loopback {
-		if _, _, err := imgvid.ValidateMM7LoopbackURL(c.ServiceURL, c.MM7AllowedCIDRs); err != nil {
+		svcParsed, _, err := imgvid.ValidateMM7LoopbackURL(c.ServiceURL, c.MM7AllowedCIDRs)
+		if err != nil {
 			return fmt.Errorf("diffusion.service_url: %w", err)
+		}
+		if (mtlsRequired || mtlsConfigured) && svcParsed.Scheme != "https" {
+			return fmt.Errorf("diffusion.service_url must use https:// when mm7_loopback mTLS is active, got %q", c.ServiceURL)
 		}
 		keys := make([]string, 0, len(modelURLs))
 		for k := range modelURLs {
@@ -415,8 +434,12 @@ func (c DiffusionConfig) Validate() error {
 			if strings.TrimSpace(k) == "" {
 				return fmt.Errorf("diffusion.mm7_model_service_urls must not contain an empty model key")
 			}
-			if _, _, err := imgvid.ValidateMM7LoopbackURL(modelURLs[k], c.MM7AllowedCIDRs); err != nil {
+			mParsed, _, err := imgvid.ValidateMM7LoopbackURL(modelURLs[k], c.MM7AllowedCIDRs)
+			if err != nil {
 				return fmt.Errorf("diffusion.mm7_model_service_urls[%q]: %w", k, err)
+			}
+			if (mtlsRequired || mtlsConfigured) && mParsed.Scheme != "https" {
+				return fmt.Errorf("diffusion.mm7_model_service_urls[%q] must use https:// when mm7_loopback mTLS is active, got %q", k, modelURLs[k])
 			}
 		}
 	}
@@ -2215,6 +2238,9 @@ func (c *Config) Validate() error {
 	// than an override smuggled past a real-mode config.
 	if c.UsesRealDependencies() {
 		if c.Mode == ModeReal {
+			if c.Diffusion.MM7AllowInsecurePlainHTTPForTests {
+				problems = append(problems, "diffusion.mm7_allow_insecure_plain_http_for_tests must be false in real mode")
+			}
 			if c.Nexus.AllowInsecureDescriptor {
 				problems = append(problems, "nexus.allow_insecure_descriptor must be false in real mode")
 			}

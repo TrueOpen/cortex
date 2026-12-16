@@ -34,6 +34,11 @@ type Ability struct {
 	// package C round 5).
 	TemplateChecked    bool
 	TemplateReadsClock bool
+	// StepRegistrationChecked and StepRegistrationHeld verify that a step-sampled
+	// profile's on-chain registration_hash matches "0x" + recomputed_local_entry_model_id
+	// in this node's pinned step checker registry (F-3 / H-2).
+	StepRegistrationChecked bool
+	StepRegistrationHeld    bool
 }
 
 // ErrNotJudgeable is a profile this node cannot judge in V1.
@@ -66,6 +71,9 @@ func Judgeable(p chainclient.CurrentProfileSnapshot, a Ability) error {
 	case p.RuntimeClass == chainclient.RuntimeClassDiffusionStepSample || p.RuntimeClass == chainclient.RuntimeClassIVC4:
 		if !a.StepSeed {
 			return fail("the chain does not record the panel's step_seed")
+		}
+		if a.StepRegistrationChecked && !a.StepRegistrationHeld {
+			return fail("its on-chain registration_hash does not match any entry in this node's pinned step checker registry")
 		}
 		return nil
 	case p.RuntimeClass == chainclient.RuntimeClassCausalLMPrefillLogprobs:

@@ -2,6 +2,8 @@ package imgvid
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -298,6 +300,10 @@ type Registry struct {
 	EnvClassID string                     `json:"env_class_id"`
 	EnvClass   json.RawMessage            `json:"env_class"`
 	Models     map[string]json.RawMessage `json:"models"`
+	// SHA256 is the lowercase 64-hex SHA-256 digest of the raw registry.json
+	// bytes loaded by ParseRegistry, forwarded via CORTEX_EXPECTED_REGISTRY_SHA256
+	// when invoking the checker subprocess (F-3 / H-2).
+	SHA256 string `json:"-"`
 }
 
 // RegistryFormat is the only format this reader accepts.
@@ -307,10 +313,14 @@ const RegistryFormat = "ivc-registry-1"
 type Entry struct {
 	// Kind is "image", "video" or "speech". An entry without one is an image or video entry, told apart by its
 	// specs' frames, as before the member existed.
-	Kind             string   `json:"kind"`
-	Engine           string   `json:"engine,omitempty"`
-	WorkerModel      string   `json:"worker_model,omitempty"`
-	FaceDetailer     bool     `json:"face_detailer,omitempty"`
+	Kind                  string          `json:"kind"`
+	Engine                string          `json:"engine,omitempty"`
+	WorkerModel           string          `json:"worker_model,omitempty"`
+	ModelNumber           string          `json:"model_number,omitempty"`
+	Dtype                 string          `json:"dtype,omitempty"`
+	AnchorTreeVersion     string          `json:"anchor_tree_version,omitempty"`
+	P1Thresholds          json.RawMessage `json:"p1_thresholds,omitempty"`
+	FaceDetailer          bool            `json:"face_detailer,omitempty"`
 	Strength              *float64 `json:"strength,omitempty"`
 	StrengthMilli         uint64   `json:"strength_milli,omitempty"`
 	MaxSteps              uint64   `json:"max_steps,omitempty"`
@@ -331,8 +341,154 @@ type Entry struct {
 	// OrderInput is the order_input block of an entry whose orders carry reference images
 	// (wire ANCHOR_DIFFUSION_REFERENCE_IMAGES_V1); nil for the base four-member input.
 	OrderInput *OrderInputSpec `json:"order_input"`
+	// LoraWhitelist and RegisteredLoraWhitelist hold the registered per-LoRA
+	// metadata (default_scale_milli, max_scale_milli, compatible_models) inside
+	// the registry entry, from which omitted order LoRA weights are resolved
+	// exclusively without any local-catalog or 1000 fallback (中-3).
+	LoraWhitelist           EntryLoraWhitelist `json:"lora_whitelist,omitempty"`
+	RegisteredLoraWhitelist EntryLoraWhitelist `json:"registered_lora_whitelist,omitempty"`
 	// SamplesPerFrame is, for a text-form speech entry, the number of sample frames one model frame decodes to.
 	SamplesPerFrame uint64 `json:"samples_per_frame"`
+}
+
+// EntryLoraWhitelistItem is one registered LoRA item in an Entry's lora_whitelist (中-3).
+type EntryLoraWhitelistItem struct {
+	LoraID            string   `json:"lora_id,omitempty"`
+	SHA256            string   `json:"sha256"`
+	DefaultScaleMilli int64    `json:"default_scale_milli,omitempty"`
+	MaxScaleMilli     int64    `json:"max_scale_milli,omitempty"`
+	CompatibleModels  []string `json:"compatible_models,omitempty"`
+}
+
+// EntryLoraWhitelist decodes either a JSON array of EntryLoraWhitelistItem or a
+// JSON object mapping sha256/lora_id to EntryLoraWhitelistItem.
+type EntryLoraWhitelist []EntryLoraWhitelistItem
+
+func (w *EntryLoraWhitelist) UnmarshalJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*w = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []EntryLoraWhitelistItem
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		if list == nil {
+			list = []EntryLoraWhitelistItem{}
+		}
+		*w = EntryLoraWhitelist(list)
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var m map[string]EntryLoraWhitelistItem
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return err
+		}
+		out := make([]EntryLoraWhitelistItem, 0, len(m))
+		for k, v := range m {
+			if strings.TrimSpace(v.SHA256) == "" && IsLoraHash(strings.ToLower(strings.TrimSpace(k))) {
+				v.SHA256 = strings.ToLower(strings.TrimSpace(k))
+			} else if strings.TrimSpace(v.LoraID) == "" {
+				v.LoraID = strings.TrimSpace(k)
+			}
+			out = append(out, v)
+		}
+		*w = EntryLoraWhitelist(out)
+		return nil
+	}
+	return errors.New("entry lora_whitelist must be a JSON array or object")
+}
+
+// HasLoraWhitelist reports whether the entry explicitly declares a lora_whitelist
+// (or registered_lora_whitelist), even when that list is empty.
+func (e Entry) HasLoraWhitelist() bool {
+	return e.LoraWhitelist != nil || e.RegisteredLoraWhitelist != nil
+}
+
+// EffectiveLoraWhitelist returns the entry's registered LoRA whitelist items.
+func (e Entry) EffectiveLoraWhitelist() []EntryLoraWhitelistItem {
+	if len(e.LoraWhitelist) > 0 || e.LoraWhitelist != nil {
+		return e.LoraWhitelist
+	}
+	return e.RegisteredLoraWhitelist
+}
+
+// ResolveAndValidateOrderLora validates sha256Hex and scaleMilli against the
+// registered Entry's lora_whitelist and resolves an omitted scaleMilli (0)
+// EXCLUSIVELY from the registered Entry's default_scale_milli — never from a
+// local catalog or hardcoded 1000 fallback (中-3).
+func (e Entry) ResolveAndValidateOrderLora(sha256Hex string, scaleMilli int64, modelNames ...string) (int64, string) {
+	normSHA := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !IsLoraHash(normSHA) {
+		return 0, ReasonLoraHashFormat
+	}
+	if e.HasLoraWhitelist() {
+		var matched *EntryLoraWhitelistItem
+		wl := e.EffectiveLoraWhitelist()
+		for i := range wl {
+			if strings.ToLower(strings.TrimSpace(wl[i].SHA256)) == normSHA {
+				matched = &wl[i]
+				break
+			}
+		}
+		if matched == nil {
+			return 0, "lora_not_whitelisted"
+		}
+		if len(matched.CompatibleModels) > 0 {
+			var cands []string
+			for _, m := range modelNames {
+				if t := strings.TrimSpace(m); t != "" {
+					cands = append(cands, t)
+				}
+			}
+			if wm := strings.TrimSpace(e.WorkerModel); wm != "" {
+				cands = append(cands, wm)
+			}
+			if len(cands) > 0 {
+				comp := false
+				for _, allowed := range matched.CompatibleModels {
+					a := strings.TrimSpace(allowed)
+					for _, c := range cands {
+						if a == c {
+							comp = true
+							break
+						}
+					}
+					if comp {
+						break
+					}
+				}
+				if !comp {
+					return 0, "lora_model_incompatible"
+				}
+			}
+		}
+		if scaleMilli == 0 {
+			if matched.DefaultScaleMilli <= 0 {
+				return 0, "lora_default_scale_missing"
+			}
+			scaleMilli = matched.DefaultScaleMilli
+		}
+		if scaleMilli <= 0 {
+			return 0, ReasonLoraScaleRange
+		}
+		if matched.MaxScaleMilli > 0 && scaleMilli > matched.MaxScaleMilli {
+			return 0, "lora_weight_exceeds_max"
+		}
+	} else if scaleMilli <= 0 {
+		return 0, "lora_default_scale_missing"
+	}
+	if e.OrderInput != nil && e.OrderInput.Lora != nil {
+		if e.OrderInput.Lora.ScaleMilliMin > 0 && scaleMilli < e.OrderInput.Lora.ScaleMilliMin {
+			return 0, ReasonLoraScaleRange
+		}
+		if e.OrderInput.Lora.ScaleMilliMax > 0 && scaleMilli > e.OrderInput.Lora.ScaleMilliMax {
+			return 0, ReasonLoraScaleRange
+		}
+	}
+	return scaleMilli, ""
 }
 
 // IsSpeech reports whether the entry is a speech entry.
@@ -344,6 +500,51 @@ func (e Entry) IsIVC4() bool { return e.Profile == "ivc4" }
 // IsTranscribe reports whether the entry is an ADR-0047 SPEECH_TRANSCRIBE_V1 ASR entry.
 func (e Entry) IsTranscribe() bool {
 	return e.IsSpeech() && ((e.Speech != nil && e.Speech.Input == SpeechInputTranscribeV1) || e.Engine == "transcribe" || e.Transcribe != nil)
+}
+
+// AnchorTreeVersionP1V21 identifies the P1 V2.1 0x06 raw-order-input-digest anchor tree.
+const AnchorTreeVersionP1V21 = "ivc1_p1_v21"
+
+// IsP1V21 reports whether the entry uses the P1 V2.1 0x06 anchor tree and IVOP1V21
+// opening contract (中-1). Legacy M13/M15/speech/video entries return false.
+func (e Entry) IsP1V21() bool {
+	if e.IsSpeech() || e.IsIVC4() || strings.EqualFold(strings.TrimSpace(e.Kind), "video") {
+		return false
+	}
+	if strings.TrimSpace(e.AnchorTreeVersion) == AnchorTreeVersionP1V21 {
+		return true
+	}
+	trimmedThresholds := bytes.TrimSpace(e.P1Thresholds)
+	if len(trimmedThresholds) > 0 && !bytes.Equal(trimmedThresholds, []byte("null")) {
+		return true
+	}
+	if !e.FaceDetailer && e.CallsPerStep == 2 &&
+		(strings.EqualFold(strings.TrimSpace(e.WorkerModel), "illustrious-xl") ||
+			strings.EqualFold(strings.TrimSpace(e.ModelNumber), "M14")) {
+		return true
+	}
+	return false
+}
+
+// IsMM7 reports whether the entry is an MM7 image or speech entry (as opposed
+// to Video ivcw/ivc4 or legacy non-MM7 ivc), used to scope MM7 wall-clock
+// checker deadlines without altering Text or Video verification (F-4 / 中-4).
+func (e Entry) IsMM7() bool {
+	if e.IsIVC4() || strings.EqualFold(strings.TrimSpace(e.Kind), "video") {
+		return false
+	}
+	for _, s := range e.Specs {
+		if s.Frames != nil {
+			return false
+		}
+	}
+	if e.IsP1V21() || strings.TrimSpace(e.WorkerModel) != "" {
+		return true
+	}
+	if e.IsSpeech() && e.Speech != nil && isMM7SpeechForm(e.Speech.Input) {
+		return true
+	}
+	return false
 }
 
 // Spec is one registered size. A spec without work_units is not open, and frames is null for an image.
@@ -387,13 +588,18 @@ func ParseRegistry(raw []byte) (Registry, error) {
 	if len(registry.Models) == 0 {
 		return Registry{}, errors.New("IVC registry has no entries")
 	}
+	sum := sha256.Sum256(raw)
+	registry.SHA256 = hex.EncodeToString(sum[:])
 	return registry, nil
 }
 
 // EntryForRegistration is the name of the entry whose recomputed model id is the profile's registration_hash (§3).
 // No entry, or more than one, hashing to it leaves the profile without an entry.
 func (r Registry) EntryForRegistration(registrationHash string) (string, error) {
-	want := strings.ToLower(strings.TrimPrefix(registrationHash, "0x"))
+	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(registrationHash), "0x"))
+	if len(want) != 64 || !isLowerHex(want) {
+		return "", fmt.Errorf("registration_hash %q is not 64 hex characters", registrationHash)
+	}
 	var hits []string
 	for name, entry := range r.Models {
 		id, err := ModelID(r.EnvClassID, entry)
@@ -408,6 +614,25 @@ func (r Registry) EntryForRegistration(registrationHash string) (string, error) 
 		return "", fmt.Errorf("the registry has %d entries whose model id is %s, want exactly one", len(hits), want)
 	}
 	return hits[0], nil
+}
+
+// VerifyRegistrationHash verifies that registrationHash is a valid 64-hex digest
+// matching "0x" + recomputed_local_entry_model_id for a unique entry in r,
+// returning the entry name and canonical "0x"-prefixed registration hash (F-3 / H-2).
+func (r Registry) VerifyRegistrationHash(registrationHash string) (string, string, error) {
+	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(registrationHash), "0x"))
+	entryName, err := r.EntryForRegistration(registrationHash)
+	if err != nil {
+		return "", "", err
+	}
+	recomputed, err := ModelID(r.EnvClassID, r.Models[entryName])
+	if err != nil {
+		return "", "", fmt.Errorf("recompute model id of entry %q: %w", entryName, err)
+	}
+	if "0x"+recomputed != "0x"+want {
+		return "", "", fmt.Errorf("on-chain registration_hash 0x%s != recomputed entry %q model_id 0x%s", want, entryName, recomputed)
+	}
+	return entryName, "0x" + recomputed, nil
 }
 
 // Entry decodes the members of one entry read outside the checker.

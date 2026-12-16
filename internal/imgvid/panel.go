@@ -63,6 +63,11 @@ type PanelTask struct {
 	// is UNAVAILABLE, a vote cast in time. Zero lets the fetch run to ctx's
 	// deadline.
 	FetchDeadline time.Time
+	// MM7DeadlineFunc, when set by V1 StepComputer, computes a wall-clock
+	// deadline from remaining chain blocks and measured block time strictly
+	// for MM7 image/speech step checkers (populating CORTEX_CHECKER_DEADLINE_UNIX)
+	// while leaving Video (ivcw/ivc4) and legacy ivc pure height-bounded (F-4 / 中-4).
+	MM7DeadlineFunc func(ctx context.Context) (time.Time, bool)
 }
 
 // Material is the member's access to the three files of a task. Each returns
@@ -165,7 +170,8 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	// and must not vote on it, so the round is left without its vote rather
 	// than turned into a REQUEST_INVALID abstention that would blame the
 	// dispatch Builder and hide the member's own miss.
-	if _, err := registry.EntryForRegistration(task.RegistrationHash); err != nil {
+	entryName, canonicalRegHash, err := registry.VerifyRegistrationHash(task.RegistrationHash)
+	if err != nil {
 		return Vote{}, fmt.Errorf("%w: %v", ErrRegistrationNotHeld, err)
 	}
 	// 1. The input decides what was asked. Without it the member cannot build
@@ -192,10 +198,16 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		}
 		return Vote{}, err
 	}
+	if request.Model != entryName {
+		return Vote{}, fmt.Errorf("%w: resolved model %q != verified entry %q", ErrRegistrationNotHeld, request.Model, entryName)
+	}
 	// 3. The storage checked the opening's hash when the Worker uploaded it,
 	// so an opening the member cannot obtain, or whose bytes are not the ones
 	// recorded, is the Worker's own material: UNAVAILABLE, never a REJECT.
 	opening, err := material.Opening(fetchCtx)
+	if local := (*localIOError)(nil); errors.As(err, &local) || errors.Is(err, ErrOwnMaterial) {
+		return Vote{}, err
+	}
 	if err != nil && stopped() != nil {
 		return Vote{}, stopped()
 	}
@@ -204,22 +216,19 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 	}
 	// 3a. Private MediaCAS assets (voice_prompt_sha256, audio_sha256, and/or
 	// private TVP1 LoRAs) and public LoRA files, fetched before replay.
+	// Omitted LoRA weights were already resolved exclusively from the registered
+	// Entry's lora_whitelist inside BuildRequest (中-3); never substitute local
+	// catalog defaults or a hardcoded 1000 fallback.
 	casDir := ""
 	loraDir := ""
 	needsVoiceCAS := request.Speech != nil && request.Speech.VoicePromptSHA256 != ""
 	needsAudioCAS := request.Transcribe != nil && request.Transcribe.AudioSHA256 != ""
 	needsLoRA := len(request.Loras) > 0
 	if needsLoRA {
-		if resolver, ok := material.(LoraScaleResolver); ok {
-			resolved := make([]LoraRef, len(request.Loras))
-			for i, l := range request.Loras {
-				scale, rErr := resolver.ResolveLoraScaleMilli(l.SHA256, l.ScaleMilli)
-				if rErr != nil {
-					return Vote{}, rErr
-				}
-				resolved[i] = LoraRef{SHA256: l.SHA256, ScaleMilli: scale}
+		for _, l := range request.Loras {
+			if l.ScaleMilli <= 0 {
+				return abstain(ReasonRequestInvalid)
 			}
-			request.Loras = resolved
 		}
 	}
 	if needsVoiceCAS || needsAudioCAS || needsLoRA {
@@ -260,15 +269,15 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		loraDir = dir
 	}
 
+	entry, eErr := registry.Entry(request.Model)
+	if eErr != nil {
+		return Vote{}, eErr
+	}
 	// A speech or transcription checker does not map recorded positions to image/video denoising steps.
 	// Image/video diffusion maps positions against effective_denoise_steps (E-3).
 	steps := []uint64{}
 	effectiveDenoiseSteps := request.Steps
 	if request.Speech == nil && request.Transcribe == nil {
-		entry, eErr := registry.Entry(request.Model)
-		if eErr != nil {
-			return Vote{}, eErr
-		}
 		_, effSteps, effErr := EffectiveDenoiseSteps(entry, request)
 		if effErr != nil || effSteps < 2 {
 			return abstain(ReasonRequestInvalid)
@@ -298,22 +307,39 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		InputFile: inputPath, InputSHA: hex.EncodeToString(task.InputHash[:]),
 		OrderLoras: orderLoras,
 		Opening:    openingPath, OpeningSHA: hex.EncodeToString(task.OpeningHash[:]),
-		ReceiptFileSHA: hex.EncodeToString(task.OutputHash[:]),
-		Steps:          steps, Positions: []uint64{task.Positions[0], task.Positions[1]},
-		Label: task.TaskID, LoraDir: loraDir, CASDir: casDir,
+		ReceiptFileSHA:           hex.EncodeToString(task.OutputHash[:]),
+		Steps:                    steps, Positions: []uint64{task.Positions[0], task.Positions[1]},
+		Label:                    task.TaskID, LoraDir: loraDir, CASDir: casDir,
+		ExpectedRegistrationHash: canonicalRegHash,
+		ExpectedRegistrySHA256:   registry.SHA256,
 	}
 	// A delivered file the Builders do not serve does not stop checks 4 to 7:
 	// the checker runs without it and abstains for GATEWAY_FILE only after the
 	// step, frame and receipt hash checks have passed. Only a file matching
-	// output_hash is handed over.
-	if delivered, err := material.Delivered(fetchCtx); err == nil && sha256.Sum256(delivered) == task.OutputHash {
+	// output_hash is handed over. A local verifier disk read error on Delivered
+	// is this member's own fault (中-8: never hidden or blamed on miner).
+	delivered, delivErr := material.Delivered(fetchCtx)
+	if local := (*localIOError)(nil); errors.As(delivErr, &local) || errors.Is(delivErr, ErrOwnMaterial) {
+		return Vote{}, delivErr
+	}
+	if delivErr == nil && sha256.Sum256(delivered) == task.OutputHash {
 		path, err := store.Put(task.TaskID+".bin", delivered)
 		if err != nil {
 			return Vote{}, err
 		}
 		verifyTask.Delivered = path
 	}
-	result, err := checker.Verify(ctx, request.Model, verifyTask)
+	verifyCtx := ctx
+	if task.TaskType != VideoGeneration && task.MM7DeadlineFunc != nil && (entry.IsMM7() || checker.IsMM7()) {
+		if dl, ok := task.MM7DeadlineFunc(ctx); ok {
+			if existing, hasExisting := ctx.Deadline(); !hasExisting || dl.Before(existing) {
+				var verifyCancel context.CancelFunc
+				verifyCtx, verifyCancel = context.WithDeadline(ctx, dl)
+				defer verifyCancel()
+			}
+		}
+	}
+	result, err := checker.Verify(verifyCtx, request.Model, verifyTask)
 	if err != nil {
 		return Vote{}, err
 	}
@@ -324,6 +350,12 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		// (another directory, a full disk, a file cleared before the replay). That
 		// is the member's failure: no vote, never UNAVAILABLE against the Worker.
 		return Vote{}, fmt.Errorf("%w: the checker could not read this member's own verified copies: %s", ErrOwnMaterial, result.Reason)
+	}
+	if result.Vote == "ABSTAIN" && result.Kind == "gateway_file" && verifyTask.Delivered != "" && verifyTask.CASDir == "" {
+		// When this member itself verified and wrote verifyTask.Delivered locally
+		// (and no external MediaCAS directory is involved), a checker reporting
+		// gateway_file failed to read this member's own local copy (中-8).
+		return Vote{}, fmt.Errorf("%w: the checker could not read this member's own verified delivered copy: %s", ErrOwnMaterial, result.Reason)
 	}
 	if request.Speech != nil || request.Transcribe != nil {
 		return SpeechPanelVote(result, task.Positions)
@@ -433,8 +465,9 @@ func PanelVote(result VerifyResult, positions [2]uint64, steps uint64) (Vote, er
 	vote := Vote{Verdict: outcome, Positions: make([]PositionVerdict, 0, 2)}
 	for i, position := range positions {
 		verdict := Passed
+		isReplayKind := result.Kind == replayKind || result.Kind == replayKindDenoise
 		switch {
-		case outcome == WorkerFailed && result.Kind != replayKind:
+		case outcome == WorkerFailed && !isReplayKind:
 			// A REJECT decided by any check other than the replay (the
 			// opening, its structure, the frames or the delivered file)
 			// judged neither position, even when the replay ran and matched
@@ -467,9 +500,14 @@ func abstain(kind string) (Vote, error) {
 	return Vote{Verdict: NoConsensus, AbstainReason: reason}, nil
 }
 
-// replayKind is the checker kind of a REJECT decided by the two sampled
-// steps, the only REJECT whose positions are judged one by one (§7 check 5).
-const replayKind = "steps"
+// replayKind ("steps") and replayKindDenoise ("denoise", emitted by embedded P1
+// verifier with per-step Replay entries) are the checker kinds of a REJECT
+// decided by the two sampled steps (§7 check 5, 低-6). When Replay is empty
+// (e.g. ivc4 video trajectory denoise), !reached marks both positions NO_VERDICT.
+const (
+	replayKind        = "steps"
+	replayKindDenoise = "denoise"
+)
 
 // ReasonRequestInvalid is the checker kind whose abstain reason is
 // REQUEST_INVALID, reused for the two refusals a member makes before the

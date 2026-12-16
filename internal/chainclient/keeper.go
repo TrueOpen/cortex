@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/identity"
 	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
@@ -83,6 +85,71 @@ func (c *KeeperABCIClient) readCommittedHeight(ctx context.Context) (uint64, err
 		return 0, fmt.Errorf("Keeper abci_info response missing a committed block height")
 	}
 	return height, nil
+}
+
+// BlockTime reads the CometBFT block header timestamp at height (1-indexed)
+// via /header?height=<h> (falling back to /block?height=<h> if /header is not
+// served), so V1 MM7 step verification can measure real on-chain block cadence
+// instead of assuming 1s/block (F-4 / 中-4).
+func (c *KeeperABCIClient) BlockTime(ctx context.Context, height uint64) (time.Time, error) {
+	if height == 0 {
+		return time.Time{}, errors.New("block header height must be >= 1")
+	}
+	wantH := strconv.FormatUint(height, 10)
+	params := url.Values{"height": {wantH}}
+
+	parseHeader := func(hdr struct {
+		Height string `json:"height"`
+		Time   string `json:"time"`
+	}) (time.Time, error) {
+		if h := strings.TrimSpace(hdr.Height); h != "" && h != wantH {
+			return time.Time{}, fmt.Errorf("Keeper header height %q != requested %s", h, wantH)
+		}
+		rawTime := strings.TrimSpace(hdr.Time)
+		if rawTime == "" {
+			return time.Time{}, errors.New("Keeper block header missing time")
+		}
+		ts, err := time.Parse(time.RFC3339Nano, rawTime)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parse Keeper block header time %q: %w", rawTime, err)
+		}
+		return ts, nil
+	}
+
+	var hdrRPC cometRPCResponse
+	if err := c.getRPC(ctx, "/header", params, &hdrRPC); err == nil && hdrRPC.Error == nil {
+		var result struct {
+			Header struct {
+				Height string `json:"height"`
+				Time   string `json:"time"`
+			} `json:"header"`
+		}
+		if err := json.Unmarshal(hdrRPC.Result, &result); err == nil {
+			if ts, pErr := parseHeader(result.Header); pErr == nil {
+				return ts, nil
+			}
+		}
+	}
+
+	var blkRPC cometRPCResponse
+	if err := c.getRPC(ctx, "/block", params, &blkRPC); err != nil {
+		return time.Time{}, err
+	}
+	if blkRPC.Error != nil {
+		return time.Time{}, fmt.Errorf("Keeper block RPC error %d: %s", blkRPC.Error.Code, blkRPC.Error.Message)
+	}
+	var blkResult struct {
+		Block struct {
+			Header struct {
+				Height string `json:"height"`
+				Time   string `json:"time"`
+			} `json:"header"`
+		} `json:"block"`
+	}
+	if err := json.Unmarshal(blkRPC.Result, &blkResult); err != nil {
+		return time.Time{}, fmt.Errorf("decode Keeper block result: %w", err)
+	}
+	return parseHeader(blkResult.Block.Header)
 }
 
 func (c *KeeperABCIClient) Params(ctx context.Context) (ParamsSnapshot, error) {

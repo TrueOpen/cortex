@@ -83,6 +83,13 @@ type Fetcher interface {
 	Fetch(ctx context.Context, holder string, taskID [32]byte) (Download, error)
 }
 
+// BlockTimeReader is an optional Chain extension returning the committed block
+// header timestamp at height (1-indexed), used to measure the real on-chain
+// block interval for MM7 checker deadlines when Config.BlockInterval is 0 (F-4 / 中-4).
+type BlockTimeReader interface {
+	BlockTime(ctx context.Context, height uint64) (time.Time, error)
+}
+
 // ComputeInput is one checked material and its chain facts.
 type ComputeInput struct {
 	ChainID  string
@@ -91,6 +98,14 @@ type ComputeInput struct {
 	Facts    Facts
 	View     *taskv1.V1AuditMaterialViewV1
 	Bundle   auditmaterial.Bundle
+	// CurrentHeight and ComputeLimit record the chain height and attempt limit
+	// height (seat deadline minus ReportMarginBlocks) at which Compute started.
+	CurrentHeight uint64
+	ComputeLimit  uint64
+	// MM7DeadlineFunc lazily computes a wall-clock deadline for MM7 step
+	// checkers ONLY, leaving TextComputer and Video step checkers pure
+	// height-bounded via Engine.untilHeight (F-4 / 中-4).
+	MM7DeadlineFunc func(ctx context.Context) (time.Time, bool)
 }
 
 // Computer recomputes the sample of a checked material. It returns an error
@@ -151,11 +166,15 @@ type Config struct {
 	MaxBundleBytes     uint64
 	PollEvery          time.Duration
 	ReconcileEvery     time.Duration
-	// BlockInterval converts the blocks left to a seat's commit or verdict
-	// deadline (less ReportMarginBlocks) into a wall-clock context deadline for
-	// step checkers (populating CORTEX_CHECKER_DEADLINE_UNIX, R3-13 M-10).
-	// Zero uses DefaultBlockInterval (1s).
+	// BlockInterval optionally overrides the block time used to compute a
+	// wall-clock deadline (CORTEX_CHECKER_DEADLINE_UNIX) strictly for MM7 step
+	// checkers. Zero measures the real block interval from on-chain block
+	// header timestamps (BlockTimeReader, h vs max(1, h-20)) or observed chain
+	// heights, never cancelling Text or non-MM7 Video verification by wall clock
+	// and never assuming 1s/block (F-4 / 中-4).
 	BlockInterval time.Duration
+	// Now optionally overrides time.Now for deterministic deadline unit tests.
+	Now func() time.Time
 	// ClosedRetentionBlocks keeps a closed record for diagnostics.
 	ClosedRetentionBlocks uint64
 	// MaxDownloads bounds the downloads running at once, and
@@ -203,6 +222,13 @@ type Engine struct {
 	// stopped: the path was stopped (role lock switched away from VERIFIER);
 	// chain events are no longer taken.
 	stopped atomic.Bool
+
+	blockClockMu   sync.Mutex
+	blockTimes     map[uint64]time.Time
+	firstObsHeight uint64
+	firstObsAt     time.Time
+	lastObsHeight  uint64
+	lastObsAt      time.Time
 }
 
 // Stop makes the engine take no more chain events; Run is ended by its
@@ -741,12 +767,29 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 	}
 	defer func() { <-e.sem }()
 	nowHeight := height
-	if h, herr := e.chain.Height(ctx); herr == nil && h > nowHeight {
-		nowHeight = h
+	if h, herr := e.chain.Height(ctx); herr == nil && h > 0 {
+		e.observeHeight(h)
+		if h > nowHeight {
+			nowHeight = h
+		}
+	} else if nowHeight > 0 {
+		e.observeHeight(nowHeight)
 	}
 	computeLimit := attemptLimit(nowHeight, deadline, e.cfg.ReportMarginBlocks)
-	computeCtx, computeCancel := e.computeDeadlineContext(ctx, nowHeight, computeLimit)
-	sample, err := e.compute.Compute(computeCtx, ComputeInput{ChainID: e.cfg.ChainID, TaskID: id, Verifier: e.cfg.Operator, Facts: facts, View: view, Bundle: bundle})
+	computeCtx, computeCancel := e.untilHeight(ctx, computeLimit)
+	sample, err := e.compute.Compute(computeCtx, ComputeInput{
+		ChainID:       e.cfg.ChainID,
+		TaskID:        id,
+		Verifier:      e.cfg.Operator,
+		Facts:         facts,
+		View:          view,
+		Bundle:        bundle,
+		CurrentHeight: nowHeight,
+		ComputeLimit:  computeLimit,
+		MM7DeadlineFunc: func(dctx context.Context) (time.Time, bool) {
+			return e.MM7ComputeDeadline(dctx, nowHeight, computeLimit)
+		},
+	})
 	computeCancel()
 	if err != nil {
 		if (errors.Is(err, ErrWorkerEvidenceForged) || errors.Is(err, ErrInputNotRendered)) &&
@@ -794,41 +837,113 @@ func attemptLimit(height, deadline, margin uint64) uint64 {
 
 const minAttemptBlocks = 3
 
-// DefaultBlockInterval is the block time assumed when Config.BlockInterval is
-// unset, converting a seat's remaining blocks (seat deadline minus
-// ReportMarginBlocks) into a wall-clock context deadline for external checkers.
-const DefaultBlockInterval = time.Second
+func (e *Engine) now() time.Time {
+	if e != nil && e.cfg.Now != nil {
+		return e.cfg.Now()
+	}
+	return time.Now()
+}
 
-func (e *Engine) blockInterval() time.Duration {
+func (e *Engine) observeHeight(height uint64) {
+	if height == 0 {
+		return
+	}
+	now := e.now()
+	e.blockClockMu.Lock()
+	defer e.blockClockMu.Unlock()
+	if e.firstObsHeight == 0 || height < e.firstObsHeight {
+		e.firstObsHeight = height
+		e.firstObsAt = now
+		e.lastObsHeight = height
+		e.lastObsAt = now
+		return
+	}
+	if height > e.lastObsHeight {
+		e.lastObsHeight = height
+		e.lastObsAt = now
+	}
+}
+
+func (e *Engine) cachedBlockTime(ctx context.Context, bt BlockTimeReader, height uint64) (time.Time, error) {
+	e.blockClockMu.Lock()
+	if e.blockTimes != nil {
+		if ts, ok := e.blockTimes[height]; ok {
+			e.blockClockMu.Unlock()
+			return ts, nil
+		}
+	}
+	e.blockClockMu.Unlock()
+
+	ts, err := bt.BlockTime(ctx, height)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	e.blockClockMu.Lock()
+	if e.blockTimes == nil || len(e.blockTimes) >= 128 {
+		e.blockTimes = make(map[uint64]time.Time, 32)
+	}
+	e.blockTimes[height] = ts
+	e.blockClockMu.Unlock()
+	return ts, nil
+}
+
+// measureMM7BlockInterval returns the configured BlockInterval when > 0, or
+// measures the real block interval from on-chain block header timestamps
+// (currentHeight vs max(1, currentHeight-20)) or observed chain height cadence
+// when Config.BlockInterval == 0, falling back to Config.BlockInterval only
+// when < 2 blocks exist on chain — never assuming 1s/block (F-4 / 中-4).
+func (e *Engine) measureMM7BlockInterval(ctx context.Context, currentHeight uint64) time.Duration {
 	if e.cfg.BlockInterval > 0 {
 		return e.cfg.BlockInterval
 	}
-	return DefaultBlockInterval
+	if currentHeight >= 2 {
+		if bt, ok := e.chain.(BlockTimeReader); ok {
+			prevH := uint64(1)
+			if currentHeight > 20 {
+				prevH = currentHeight - 20
+			}
+			tCur, errCur := e.cachedBlockTime(ctx, bt, currentHeight)
+			tPrev, errPrev := e.cachedBlockTime(ctx, bt, prevH)
+			if errCur == nil && errPrev == nil && tCur.After(tPrev) {
+				if measured := tCur.Sub(tPrev) / time.Duration(currentHeight-prevH); measured > 0 {
+					return measured
+				}
+			}
+		}
+	}
+	e.blockClockMu.Lock()
+	firstH, firstAt, lastH, lastAt := e.firstObsHeight, e.firstObsAt, e.lastObsHeight, e.lastObsAt
+	e.blockClockMu.Unlock()
+	if lastH > firstH && lastAt.After(firstAt) {
+		if measured := lastAt.Sub(firstAt) / time.Duration(lastH-firstH); measured > 0 {
+			return measured
+		}
+	}
+	return e.cfg.BlockInterval
 }
 
-// computeDeadlineContext bounds e.compute.Compute by both the chain height
-// limit (seat deadline minus ReportMarginBlocks) and the corresponding
-// wall-clock deadline so external step checkers always receive
-// CORTEX_CHECKER_DEADLINE_UNIX (R3-13 M-10).
-func (e *Engine) computeDeadlineContext(ctx context.Context, currentHeight, limit uint64) (context.Context, context.CancelFunc) {
-	heightCtx, heightCancel := e.untilHeight(ctx, limit)
+// MM7ComputeDeadline computes the wall-clock deadline for MM7 step checkers
+// from (limit - currentHeight) * measuredBlockInterval (F-4 / 中-4).
+// It returns (_, false) when limit == 0 or no block interval is available
+// (e.g., BlockInterval == 0 and < 2 blocks exist on chain).
+func (e *Engine) MM7ComputeDeadline(ctx context.Context, currentHeight, limit uint64) (time.Time, bool) {
 	if limit == 0 {
-		return heightCtx, heightCancel
+		return time.Time{}, false
+	}
+	interval := e.measureMM7BlockInterval(ctx, currentHeight)
+	if interval <= 0 {
+		return time.Time{}, false
 	}
 	blocksLeft := uint64(1)
 	if limit > currentHeight {
 		blocksLeft = limit - currentHeight
 	}
-	interval := e.blockInterval()
 	budget := time.Duration(math.MaxInt64)
-	if interval > 0 && blocksLeft <= uint64(math.MaxInt64/int64(interval)) {
+	if blocksLeft <= uint64(math.MaxInt64/int64(interval)) {
 		budget = max(time.Duration(blocksLeft)*interval, time.Second)
 	}
-	deadlineCtx, deadlineCancel := context.WithTimeout(heightCtx, budget)
-	return deadlineCtx, func() {
-		deadlineCancel()
-		heightCancel()
-	}
+	return e.now().Add(budget), true
 }
 
 // LocalRetryBlocks spaces the tries of a task after this node's own failure
@@ -857,9 +972,12 @@ func (e *Engine) untilHeight(ctx context.Context, limit uint64) (context.Context
 		t := time.NewTicker(e.cfg.PollEvery)
 		defer t.Stop()
 		for {
-			if h, err := e.chain.Height(attempt); err == nil && h >= limit {
-				cancel()
-				return
+			if h, err := e.chain.Height(attempt); err == nil {
+				e.observeHeight(h)
+				if h >= limit {
+					cancel()
+					return
+				}
 			}
 			select {
 			case <-attempt.Done():

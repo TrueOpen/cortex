@@ -442,6 +442,9 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return err
 		}
+		if s.Seed >= 1<<63 {
+			return &InputError{ReasonSeedRange}
+		}
 		*r = Request{Model: s.Model, RequestID: s.RequestID, Seed: s.Seed,
 			Speech: &SpeechRequest{MaxUnits: s.MaxUnits, Phonemes: s.Phonemes, Voice: s.Voice}}
 		return nil
@@ -449,6 +452,9 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	var d diffusionRequestJSON
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return err
+	}
+	if d.Seed >= 1<<63 {
+		return &InputError{ReasonSeedRange}
 	}
 	*r = Request{Model: d.Model, Width: d.Width, Height: d.Height, Frames: d.Frames, Steps: d.Steps, N: d.N, RequestID: d.RequestID,
 		Prompt: d.Prompt, Seed: d.Seed, Guidance: d.Guidance, StrengthMilli: d.StrengthMilli}

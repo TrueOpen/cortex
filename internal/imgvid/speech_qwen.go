@@ -881,6 +881,9 @@ func unmarshalQwenRequest(raw []byte) (Request, error) {
 	if err := json.Unmarshal(raw, &q); err != nil {
 		return Request{}, err
 	}
+	if q.Seed >= 1<<63 {
+		return Request{}, &InputError{ReasonSeedRange}
+	}
 	speech := &SpeechRequest{
 		MaxUnits: q.MaxUnits, Text: q.Text, Language: q.Language, Voice: q.Voice,
 		Instruct: q.Instruct, SpeedMilli: q.SpeedMilli, VoicePromptSHA256: q.VoicePromptSHA256,

@@ -72,8 +72,9 @@ func TestValidateMM7LoopbackURLAndRedirectProtection(t *testing.T) {
 	defer redirector.Close()
 
 	redirectClient := &MM7LoopbackClient{
-		BaseURL: redirector.URL,
-		Secret:  "mm7-super-secret-token-012345",
+		BaseURL:                        redirector.URL,
+		Secret:                         "mm7-super-secret-token-012345",
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	if err := redirectClient.PinStage(context.Background(), strings.Repeat("b", 64)); !errors.Is(err, ErrMM7RedirectRefused) {
 		t.Fatalf("expected ErrMM7RedirectRefused, got %v", err)
@@ -310,8 +311,9 @@ func TestMM7LoopbackTwoPhaseStageExactBytesAndMultiPNG(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &MM7LoopbackClient{
-		BaseURL: srv.URL,
-		Secret:  "mm7-test-secret-0123456789",
+		BaseURL:                        srv.URL,
+		Secret:                         "mm7-test-secret-0123456789",
+		AllowInsecurePlainHTTPForTests: true,
 	}
 
 	// 1. Multi-image n=2 + exact OpeningSizeBytes from x-trueopen-ivc-commitment-bytes + two-phase GET/DELETE.
@@ -609,7 +611,7 @@ func TestMM7AddendumOrderIDReadCapGuidanceSpeechReferenceRolesAndLoraCatalog(t *
 	}))
 	defer srv.Close()
 
-	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-test-secret-0123456789"}
+	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-test-secret-0123456789", AllowInsecurePlainHTTPForTests: true}
 	rz, err := cl.Readyz(context.Background())
 	if err != nil || !rz.OK || !rz.Models["flux-dev-fp8"] || !rz.Models["cosyvoice2-0.5b"] {
 		t.Fatalf("Readyz failed: %+v err=%v", rz, err)

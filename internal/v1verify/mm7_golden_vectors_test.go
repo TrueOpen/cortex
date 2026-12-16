@@ -10,11 +10,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
@@ -499,43 +504,253 @@ func TestMM7GoldenVectors(t *testing.T) {
 	}
 }
 
-// TestComputeDeadlineContextSetsSeatMarginWallClockDeadline verifies R3-13 M-10:
-// computeDeadlineContext sets a wall-clock context deadline equal to
-// (seat deadline - ReportMarginBlocks - currentHeight) * BlockInterval so
-// external step checkers always receive CORTEX_CHECKER_DEADLINE_UNIX.
-func TestComputeDeadlineContextSetsSeatMarginWallClockDeadline(t *testing.T) {
-	e := &Engine{
-		cfg: Config{
-			ReportMarginBlocks: 15,
-			BlockInterval:      2 * time.Second,
-			PollEvery:          500 * time.Millisecond,
-		},
-		chain: deadlineHeightChain{h: 100},
-	}
-	limit := attemptLimit(100, 135, e.cfg.ReportMarginBlocks) // 135 - 15 = 120 (20 blocks = 40s)
-	if limit != 120 {
-		t.Fatalf("attemptLimit=%d, want 120", limit)
-	}
-	start := time.Now()
-	cctx, cancel := e.computeDeadlineContext(context.Background(), 100, limit)
-	defer cancel()
+// TestMM7ComputeDeadlineFromMeasuredBlockTimeAndZeroImpactOnTextAndVideo verifies F-4 / 中-4:
+//  1. Engine removes the blanket wall-clock WithTimeout so Text and Video (ivcw)
+//     verification keep 100% pure height-bounded cancellation and are NEVER
+//     cancelled early when blocks take 2.5s/block.
+//  2. MM7 step checkers receive accurate CORTEX_CHECKER_DEADLINE_UNIX computed
+//     from measured on-chain block header timestamps (e.g., 1.15s/block when
+//     Config.BlockInterval == 0), falling back without assuming 1s/block when
+//     < 2 blocks exist on chain.
+func TestMM7ComputeDeadlineFromMeasuredBlockTimeAndZeroImpactOnTextAndVideo(t *testing.T) {
+	t80 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	t100 := t80.Add(20 * 1150 * time.Millisecond) // 1.15s/block across heights 80..100
+	fixedNow := time.Date(2026, 12, 16, 10, 0, 1, 0, time.UTC)
 
-	dl, ok := cctx.Deadline()
-	if !ok {
-		t.Fatal("expected computeDeadlineContext to attach a wall-clock Deadline for CORTEX_CHECKER_DEADLINE_UNIX")
+	chain := &deadlineHeightChain{
+		times: map[uint64]time.Time{
+			1:   t80.Add(-79 * 1150 * time.Millisecond),
+			80:  t80,
+			100: t100,
+		},
 	}
-	remaining := dl.Sub(start)
-	if remaining < 38*time.Second || remaining > 42*time.Second {
-		t.Fatalf("expected ~40s checker deadline budget (20 blocks * 2s), got %v", remaining)
+	chain.h.Store(100)
+
+	// (a) When BlockInterval == 0 and < 2 blocks exist on chain, never assume 1s/block!
+	eGenesis := &Engine{
+		cfg:   Config{ReportMarginBlocks: 15, BlockInterval: 0, Now: func() time.Time { return fixedNow }},
+		chain: chain,
+	}
+	if _, ok := eGenesis.MM7ComputeDeadline(context.Background(), 1, 21); ok {
+		t.Fatal("expected < 2 blocks with BlockInterval == 0 to report no synthetic 1s/block deadline")
+	}
+
+	// (b) When BlockInterval == 0 at height 100, measure (t100 - t80) / 20 = 1.15s/block!
+	// 20 remaining blocks (limit 120 - height 100) => 20 * 1.15s = 23s (NOT 20s!).
+	eMeasured := &Engine{
+		cfg:   Config{ReportMarginBlocks: 15, BlockInterval: 0, PollEvery: 50 * time.Millisecond, Now: func() time.Time { return fixedNow }},
+		chain: chain,
+	}
+	limit := attemptLimit(100, 135, eMeasured.cfg.ReportMarginBlocks) // 120
+	dl, ok := eMeasured.MM7ComputeDeadline(context.Background(), 100, limit)
+	if !ok || dl.Sub(fixedNow) != 23*time.Second {
+		t.Fatalf("measured MM7ComputeDeadline budget = %v (ok=%v), want exact 23s (20 * 1.15s)", dl.Sub(fixedNow), ok)
+	}
+
+	// (c) Configured BlockInterval override (2s/block => 40s) still works for MM7.
+	eConfigured := &Engine{
+		cfg:   Config{ReportMarginBlocks: 15, BlockInterval: 2 * time.Second, Now: func() time.Time { return fixedNow }},
+		chain: chain,
+	}
+	dlCfg, okCfg := eConfigured.MM7ComputeDeadline(context.Background(), 100, limit)
+	if !okCfg || dlCfg.Sub(fixedNow) != 40*time.Second {
+		t.Fatalf("configured MM7ComputeDeadline budget = %v (ok=%v), want 40s", dlCfg.Sub(fixedNow), okCfg)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// (d) Verify Text & Video (ivcw) do NOT get cancelled early when blocks take 2.5s/block,
+	// whereas MM7 step checker receives accurate CORTEX_CHECKER_DEADLINE_UNIX from measured 1.15s/block!
+	slowBlockChain := &deadlineHeightChain{
+		times: map[uint64]time.Time{
+			80:  t80,
+			100: t80.Add(20 * 2500 * time.Millisecond), // 2.5s/block!
+		},
+	}
+	slowBlockChain.h.Store(100)
+	eSlow := &Engine{
+		cfg:   Config{ReportMarginBlocks: 3, BlockInterval: 0, PollEvery: 50 * time.Millisecond},
+		chain: slowBlockChain,
+	}
+	// Only 1 block remaining before limit (limit = 101, height stays at 100 because 1 block takes 2.5s).
+	// Under the old blanket 1s/block WithTimeout, any Compute taking > 1.0s was killed at 1.0s!
+	tightCtx, tightCancel := eSlow.untilHeight(context.Background(), 101)
+	defer tightCancel()
+	if _, hasDL := tightCtx.Deadline(); hasDL {
+		t.Fatal("Engine.untilHeight must NOT attach any wall-clock Deadline to Text or Video computeCtx")
+	}
+
+	// Simulate Text Compute taking 1.3s while height stays 100 (< 101 at 2.5s/block): MUST NOT cancel!
+	select {
+	case <-time.After(1300 * time.Millisecond):
+	case <-tightCtx.Done():
+		t.Fatalf("Text compute context cancelled early before chain reached limit height: %v", tightCtx.Err())
+	}
+
+	// Build a registry with both a Video entry (ivcw) and an MM7 P1 entry (illustrious-xl),
+	// and run StepComputer -> Decide -> real child process script for both!
+	rawReg := []byte(`{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("6e", 32) + `",
+  "models": {
+    "wan-video": {
+      "kind": "video",
+      "calls_per_step": 2,
+      "guidance_milli_min": 5000,
+      "guidance_milli_max": 5000,
+      "specs": [{"width": 832, "height": 480, "frames": 17, "steps": 20, "batch_cap": 1, "work_units": 500}]
+    },
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "anchor_tree_version": "ivc1_p1_v21",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 420}]
+    }
+  }
+}`)
+	reg, err := imgvid.ParseRegistry(rawReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vidRegHash, err := imgvid.ModelID(reg.EnvClassID, reg.Models["wan-video"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm7RegHash, err := imgvid.ModelID(reg.EnvClassID, reg.Models["illustrious-xl"])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vidIn := stepInput(t, addr(t, 0xC1), sharedv1.TaskType_TASK_TYPE_VIDEO_GENERATION)
+	vidTaskHex := hex.EncodeToString(vidIn.TaskID[:])
+	dir := t.TempDir()
+	vidEnvFile := filepath.Join(dir, "video_deadline.env")
+	vidScript := filepath.Join(dir, "ivcw")
+	// Video checker sleeps 1.2s (> old 1.0s blanket timeout when 1 block left at 2.5s/block) and records CORTEX_CHECKER_DEADLINE_UNIX.
+	if err := os.WriteFile(vidScript, []byte("#!/bin/sh\nprintf '%s' \"$CORTEX_CHECKER_DEADLINE_UNIX\" > "+vidEnvFile+"\nsleep 1.2\n"+
+		"echo '{\"request_id\":\""+vidTaskHex+"\",\"vote\":\"PASS\",\"kind\":null}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	vidChecker := imgvid.NewChecker(vidScript, nil, dir, filepath.Join(dir, "vid-work"))
+	vidChecker.RegistrySHA256 = reg.SHA256
+
+	vidOrderBytes := []byte(`{"prompt":"waves","negative_prompt":"","seed":"7","guidance_milli":5000}`)
+	vidOutBytes := []byte("mp4-bytes")
+	vidOutSum := sha256.Sum256(vidOutBytes)
+	vidIn.Facts.Receipt.GeneratedTokenCount = 500
+	vidIn.Facts.Receipt.OutputHash = vidOutSum[:]
+	vidIn.Bundle.Files[0].Data = vidOrderBytes
+	vidIn.Bundle.Files[1].Data = vidOutBytes
+	vidIn.CurrentHeight = 100
+	vidIn.ComputeLimit = 101
+	vidIn.MM7DeadlineFunc = func(dctx context.Context) (time.Time, bool) {
+		// Even if a short 200ms deadline were returned here, Video MUST ignore MM7DeadlineFunc!
+		return time.Now().Add(200 * time.Millisecond), true
+	}
+
+	vidStore := testPanelFileStore{dir: filepath.Join(dir, "vid-store")}
+	vidStep := StepComputer{
+		Profiles: stepProfiles{regHash: vidRegHash},
+		Seed:     seedFixed,
+		Decide: func(cctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
+			return imgvid.Decide(cctx, task, reg, m, vidStore, vidChecker)
+		},
+	}
+	if _, err := vidStep.Compute(tightCtx, vidIn); err != nil {
+		t.Fatalf("Video Compute was cancelled or failed at 2.5s/block: %v", err)
+	}
+	vidEnvRaw, err := os.ReadFile(vidEnvFile)
+	if err != nil || strings.TrimSpace(string(vidEnvRaw)) != "" {
+		t.Fatalf("Video checker must NOT receive CORTEX_CHECKER_DEADLINE_UNIX, got %q (err=%v)", vidEnvRaw, err)
+	}
+
+	// Now run MM7 P1 entry with BlockInterval == 0 and measured 1.15s/block (20 blocks = 23s):
+	// checker MUST receive accurate CORTEX_CHECKER_DEADLINE_UNIX (~now + 23s)!
+	mm7In := stepInput(t, addr(t, 0xC2), sharedv1.TaskType_TASK_TYPE_IMAGE_GENERATION)
+	mm7TaskHex := hex.EncodeToString(mm7In.TaskID[:])
+	mm7EnvFile := filepath.Join(dir, "mm7_deadline.env")
+	mm7Script := filepath.Join(dir, "mm7_v1_cli.py")
+	if err := os.WriteFile(mm7Script, []byte("#!/bin/sh\nprintf '%s' \"$CORTEX_CHECKER_DEADLINE_UNIX\" > "+mm7EnvFile+"\n"+
+		"echo '{\"request_id\":\""+mm7TaskHex+"\",\"vote\":\"PASS\",\"kind\":null}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mm7Checker := imgvid.NewChecker(mm7Script, nil, dir, filepath.Join(dir, "mm7-work"))
+	mm7Checker.RegistrySHA256 = reg.SHA256
+
+	eRealClock := &Engine{
+		cfg:   Config{ReportMarginBlocks: 15, BlockInterval: 0, PollEvery: 50 * time.Millisecond},
+		chain: chain, // 1.15s/block measured from BlockTime(100) - BlockTime(80)
+	}
+	mm7OrderBytes := []byte(`{"prompt":"1girl","negative_prompt":"","seed":"7","guidance_milli":7000}`)
+	mm7OutBytes := []byte("png-bytes")
+	mm7OutSum := sha256.Sum256(mm7OutBytes)
+	mm7In.Facts.Receipt.GeneratedTokenCount = 420
+	mm7In.Facts.Receipt.OutputHash = mm7OutSum[:]
+	mm7In.Bundle.Files[0].Data = mm7OrderBytes
+	mm7In.Bundle.Files[1].Data = mm7OutBytes
+	mm7In.CurrentHeight = 100
+	mm7In.ComputeLimit = 120 // 20 blocks * 1.15s = 23s
+	mm7In.MM7DeadlineFunc = func(dctx context.Context) (time.Time, bool) {
+		return eRealClock.MM7ComputeDeadline(dctx, 100, 120)
+	}
+
+	mm7Store := testPanelFileStore{dir: filepath.Join(dir, "mm7-store")}
+	mm7Step := StepComputer{
+		Profiles: stepProfiles{regHash: mm7RegHash},
+		Seed:     seedFixed,
+		Decide: func(cctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
+			return imgvid.Decide(cctx, task, reg, m, mm7Store, mm7Checker)
+		},
+	}
+	before := time.Now()
+	if _, err := mm7Step.Compute(context.Background(), mm7In); err != nil {
+		t.Fatalf("MM7 Compute failed: %v", err)
+	}
+	mm7EnvRaw, err := os.ReadFile(mm7EnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotUnix, err := strconv.ParseInt(strings.TrimSpace(string(mm7EnvRaw)), 10, 64)
+	if err != nil {
+		t.Fatalf("expected integer CORTEX_CHECKER_DEADLINE_UNIX for MM7, got %q: %v", mm7EnvRaw, err)
+	}
+	wantUnix := before.Add(23 * time.Second).Unix()
+	if gotUnix < wantUnix-1 || gotUnix > wantUnix+2 {
+		t.Fatalf("MM7 CORTEX_CHECKER_DEADLINE_UNIX = %d, want ~%d (now + 23s from measured 1.15s/block, NOT now + 20s)", gotUnix, wantUnix)
 	}
 }
 
-type deadlineHeightChain struct{ h uint64 }
+type testPanelFileStore struct{ dir string }
 
-func (c deadlineHeightChain) Height(context.Context) (uint64, error) { return c.h, nil }
-func (c deadlineHeightChain) View(context.Context, [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
+func (s testPanelFileStore) Put(name string, content []byte) (string, error) {
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(s.dir, name)
+	return p, os.WriteFile(p, content, 0o600)
+}
+
+type deadlineHeightChain struct {
+	h     atomic.Uint64
+	times map[uint64]time.Time
+}
+
+func (c *deadlineHeightChain) Height(context.Context) (uint64, error) { return c.h.Load(), nil }
+func (c *deadlineHeightChain) BlockTime(_ context.Context, height uint64) (time.Time, error) {
+	ts, ok := c.times[height]
+	if !ok {
+		return time.Time{}, chainclient.ErrNotFound
+	}
+	return ts, nil
+}
+func (c *deadlineHeightChain) View(context.Context, [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
 	return nil, ErrTaskNotFound
 }
-func (c deadlineHeightChain) Facts(context.Context, [32]byte) (Facts, error) {
+func (c *deadlineHeightChain) Facts(context.Context, [32]byte) (Facts, error) {
 	return Facts{}, ErrTaskNotFound
 }

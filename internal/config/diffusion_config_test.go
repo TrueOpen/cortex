@@ -265,7 +265,30 @@ func TestCheckerIsReadByTheV1VerifierPath(t *testing.T) {
 }
 
 func TestDiffusionMM7LoopbackValidation(t *testing.T) {
-	mm7Block := `  service_url: http://127.0.0.1:18090
+	mtlsBlock := `  service_url: https://127.0.0.1:18090
+  mm7_loopback: true
+  registry_path: /etc/cortex/ivc/registry.json
+  registry_sha256: ` + strings.Repeat("a", 64) + `
+  state_dir: /var/lib/cortex/diffusion
+  mm7_loopback_secret_file: /etc/cortex/ivc/loopback.secret
+  mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+  mm7_mtls_ca_file: /etc/cortex/ivc/mtls/ca.pem
+  mm7_mtls_pubkey_hash: ` + strings.Repeat("b", 64) + `
+  mm7_mtls_client_cert_file: /etc/cortex/ivc/mtls/client.pem
+  mm7_mtls_client_key_file: /etc/cortex/ivc/mtls/client.key
+  mm7_mtls_server_name: mm7-worker.internal
+`
+	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, mtlsBlock), nil)
+	if err != nil {
+		t.Fatalf("valid mTLS mm7_loopback config: %v", err)
+	}
+	if !cfg.Diffusion.MM7Loopback || cfg.Diffusion.MM7LoopbackSecretFile != "/etc/cortex/ivc/loopback.secret" ||
+		cfg.Diffusion.MM7MTLSPubkeyHash != strings.Repeat("b", 64) {
+		t.Fatalf("unexpected mm7 diffusion config: %+v", cfg.Diffusion)
+	}
+
+	// Plain HTTP without mTLS must be rejected by default (F-2 / H-3).
+	plainWithoutEscape := `  service_url: http://127.0.0.1:18090
   mm7_loopback: true
   registry_path: /etc/cortex/ivc/registry.json
   registry_sha256: ` + strings.Repeat("a", 64) + `
@@ -273,35 +296,60 @@ func TestDiffusionMM7LoopbackValidation(t *testing.T) {
   mm7_loopback_secret_file: /etc/cortex/ivc/loopback.secret
   mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
 `
-	cfg, err := LoadFileWithOverrides(validWithDiffusion(t, mm7Block), nil)
-	if err != nil {
-		t.Fatalf("valid mm7_loopback config: %v", err)
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, plainWithoutEscape), nil); err == nil ||
+		!strings.Contains(err.Error(), "mTLS") {
+		t.Fatalf("expected plain HTTP mm7_loopback without escape hatch to fail mTLS validation, got %v", err)
 	}
-	if !cfg.Diffusion.MM7Loopback || cfg.Diffusion.MM7LoopbackSecretFile != "/etc/cortex/ivc/loopback.secret" {
-		t.Fatalf("unexpected mm7 diffusion config: %+v", cfg.Diffusion)
+
+	// Missing mm7_mtls_pubkey_hash must be rejected.
+	noPin := strings.Replace(mtlsBlock, "  mm7_mtls_pubkey_hash: "+strings.Repeat("b", 64)+"\n", "", 1)
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, noPin), nil); err == nil ||
+		!strings.Contains(err.Error(), "mm7_mtls_pubkey_hash") {
+		t.Fatalf("expected missing mm7_mtls_pubkey_hash to fail validation, got %v", err)
+	}
+
+	// Explicit test-only escape hatch permits plain HTTP in fake/integration mode,
+	// and is hard-rejected in real mode!
+	mm7TestPlainBlock := plainWithoutEscape + "  mm7_allow_insecure_plain_http_for_tests: true\n"
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, mm7TestPlainBlock), nil); err != nil {
+		t.Fatalf("fake-mode mm7_allow_insecure_plain_http_for_tests refused: %v", err)
+	}
+	realCfg := validRealConfig()
+	realCfg.ModelManagement.Transport, realCfg.ModelManagement.Endpoint = "", ""
+	realCfg.Diffusion = DiffusionConfig{
+		ServiceURL:                        "http://127.0.0.1:18090",
+		MM7Loopback:                       true,
+		MM7AllowInsecurePlainHTTPForTests: true,
+		RegistryPath:                      "/etc/cortex/ivc/registry.json",
+		RegistrySHA256:                    strings.Repeat("a", 64),
+		StateDir:                          "/var/lib/cortex/diffusion",
+		MM7LoopbackSecretFile:             "/etc/cortex/ivc/loopback.secret",
+	}
+	if err := realCfg.Validate(); err == nil || !strings.Contains(err.Error(), "mm7_allow_insecure_plain_http_for_tests must be false in real mode") {
+		t.Fatalf("expected real mode to hard-reject mm7_allow_insecure_plain_http_for_tests, got %v", err)
 	}
 
 	// Non-loopback and DNS hostname service_url values must be rejected in mm7_loopback mode.
 	for _, badURL := range []string{
-		"http://203.0.113.10:18090",
-		"http://192.168.1.50:18090",
-		"http://worker.example.com:18090",
-		"http://localhost:18090",
+		"https://203.0.113.10:18090",
+		"https://192.168.1.50:18090",
+		"https://worker.example.com:18090",
+		"https://localhost:18090",
 	} {
-		bad := strings.Replace(mm7Block, "http://127.0.0.1:18090", badURL, 1)
+		bad := strings.Replace(mtlsBlock, "https://127.0.0.1:18090", badURL, 1)
 		if _, err := LoadFileWithOverrides(validWithDiffusion(t, bad), nil); err == nil {
 			t.Fatalf("mm7_loopback accepted untrusted service_url %q", badURL)
 		}
 	}
 
-	// Explicit mm7_allowed_cidrs permits an isolated Docker bridge IP.
-	dockerBridge := strings.Replace(mm7Block, "http://127.0.0.1:18090", "http://172.17.0.1:18090\n  mm7_allowed_cidrs: 172.17.0.1/32", 1)
+	// Explicit mm7_allowed_cidrs permits an isolated Docker bridge IP over mTLS https://.
+	dockerBridge := strings.Replace(mtlsBlock, "https://127.0.0.1:18090", "https://172.17.0.1:18090\n  mm7_allowed_cidrs: 172.17.0.1/32", 1)
 	if _, err := LoadFileWithOverrides(validWithDiffusion(t, dockerBridge), nil); err != nil {
 		t.Fatalf("mm7_allowed_cidrs Docker bridge IP refused: %v", err)
 	}
 
-	// Per-model loopback URL mapping (R3-12 M-1) keeps DiffusionConfig comparable and rejects untrusted URLs.
-	withModelURLs := mm7Block + "  mm7_model_service_urls:\n    flux-dev-fp8: http://127.0.0.1:8001\n    piper-zh-cn-huayan: http://127.0.0.1:8010\n"
+	// Per-model loopback URL mapping (R3-12 M-1) keeps DiffusionConfig comparable and requires https:// + loopback.
+	withModelURLs := mtlsBlock + "  mm7_model_service_urls:\n    flux-dev-fp8: https://127.0.0.1:8001\n    piper-zh-cn-huayan: https://127.0.0.1:8010\n"
 	cfgMapped, err := LoadFileWithOverrides(validWithDiffusion(t, withModelURLs), nil)
 	if err != nil {
 		t.Fatalf("valid mm7_model_service_urls: %v", err)
@@ -310,11 +358,232 @@ func TestDiffusionMM7LoopbackValidation(t *testing.T) {
 		t.Fatal("expected non-zero comparable DiffusionConfig")
 	}
 	entries, err := cfgMapped.Diffusion.MM7ModelServiceURLs.Entries()
-	if err != nil || entries["flux-dev-fp8"] != "http://127.0.0.1:8001" || entries["piper-zh-cn-huayan"] != "http://127.0.0.1:8010" {
+	if err != nil || entries["flux-dev-fp8"] != "https://127.0.0.1:8001" || entries["piper-zh-cn-huayan"] != "https://127.0.0.1:8010" {
 		t.Fatalf("unexpected mm7_model_service_urls entries: %v err=%v", entries, err)
 	}
-	badModelURLs := mm7Block + "  mm7_model_service_urls:\n    flux-dev-fp8: http://203.0.113.99:8001\n"
+	plainModelURLs := mtlsBlock + "  mm7_model_service_urls:\n    flux-dev-fp8: http://127.0.0.1:8001\n"
+	if _, err := LoadFileWithOverrides(validWithDiffusion(t, plainModelURLs), nil); err == nil {
+		t.Fatal("expected plain HTTP mm7_model_service_urls entry under mTLS to fail validation")
+	}
+	badModelURLs := mtlsBlock + "  mm7_model_service_urls:\n    flux-dev-fp8: https://203.0.113.99:8001\n"
 	if _, err := LoadFileWithOverrides(validWithDiffusion(t, badModelURLs), nil); err == nil {
 		t.Fatal("expected non-loopback mm7_model_service_urls entry to fail validation")
+	}
+}
+
+// TestP1LaunchCortexdExampleConfigsKnownFields parses full realistic real-mode
+// cortexd YAML configurations for 1 P1 MM7 Worker and 3 Reference Verifiers
+// through LoadFileWithOverrides (which sets yaml.Decoder.KnownFields(true) and
+// runs Config.Validate()), guarding against any invalid or unknown YAML keys (F-2 / H-3).
+func TestP1LaunchCortexdExampleConfigsKnownFields(t *testing.T) {
+	const modelID = "c2e5065e9dda862ec6970d2c54765ad9414f22fe7ae82cf94dae6825828129c1"
+	const regSHA = "7a1d28c25400865d410953c51f5ef5bf3a9668ef772f65cb45318bd5bd198229"
+	const spkiSHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	workerYAML := `mode: real
+chain_id: trueopen-localnet-1
+admin:
+  uds_path: /run/cortex/worker/admin.sock
+model_management:
+  max_concurrency: 1
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+keeper:
+  api_url: https://keeper.devnet.trueopen.xyz
+  poll_interval_ms: 1000
+  max_lag_blocks: 20
+  read_behind_blocks: 1
+task_execution:
+  input_resolver: nexus
+  retry_delay_ms: 5000
+  max_retry_delay_ms: 60000
+  max_retry_attempts: 12
+artifacts:
+  root: /var/lib/cortex/worker/artifacts
+  retention_policy_version: retention-v1
+  minimum_retention_blocks: 100800
+store:
+  path: /var/lib/cortex/worker/store.db
+signer:
+  uri: file:///etc/cortex/worker/service_keys.json
+  password_file: /etc/cortex/worker/service_keys.password
+local_identity:
+  operator_address: trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe
+  service_key_ref: worker-service-key-1
+  model_service_id: illustrious-xl-p1-worker-1
+  supported_model_profiles:
+    - ` + modelID + `@1=diffusion_image_v1
+tx:
+  enabled: true
+  fee_denom: utrueopen
+  gas_limit: 500000
+  gas_price: "0.025"
+  max_fee_amount: 50000
+  max_attempts: 3
+  poll_attempts: 20
+health:
+  bind: 127.0.0.1:18081
+dispatch:
+  builders:
+    - trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe
+    - trueopen1wltmkp6cpvulh9ya7z0hhw0cpgwsvsdccd5man
+  evidence_retention_blocks: 201600
+  handraise:
+    heartbeat_ms: 10000
+    ttl_ms: 30000
+    min_change_interval_ms: 500
+  min_price_bid:
+    "` + modelID + `@1": 1000
+  stream:
+    keepalive_ms: 15000
+    max_missed: 3
+  receipt_rescue_margin_blocks: 5
+  omission:
+    roster_grace_blocks: 20
+    challenge_margin_blocks: 5
+diffusion:
+  service_url: https://127.0.0.1:18443
+  mm7_loopback: true
+  mm7_allowed_cidrs: 172.28.0.0/16
+  registry_path: /etc/cortex/ivc/registry.json
+  registry_sha256: ` + regSHA + `
+  state_dir: /var/lib/cortex/worker/diffusion
+  mm7_loopback_secret_file: /etc/cortex/worker/loopback.secret
+  mm7_bearer_token_file: /etc/cortex/worker/worker_bearer.token
+  mm7_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+  mm7_mtls_ca_file: /etc/cortex/worker/mtls/ca.pem
+  mm7_mtls_pubkey_hash: ` + spkiSHA + `
+  mm7_mtls_client_cert_file: /etc/cortex/worker/mtls/client.pem
+  mm7_mtls_client_key_file: /etc/cortex/worker/mtls/client.key
+  mm7_mtls_server_name: mm7-worker.internal
+  generate_timeout_ms: 360000
+  opening_poll_ms: 2000
+audit_material:
+  enabled: true
+  key_dir: /mnt/trueopen-ramfs/audit-keys
+  key_service_listen: 0.0.0.0:19443
+  key_service_endpoint: https://worker-p1.devnet.trueopen.xyz:19443
+  poll_interval_ms: 2000
+  rescue_margin_blocks: 60
+`
+	workerCfg, err := LoadFileWithOverrides(writeConfig(t, workerYAML), nil)
+	if err != nil {
+		t.Fatalf("P1 Worker YAML failed KnownFields/Validate: %v", err)
+	}
+	if !workerCfg.DiffusionOnly() || !workerCfg.Diffusion.MM7Loopback || !workerCfg.AuditMaterial.Enabled {
+		t.Fatalf("unexpected parsed P1 Worker config: diffusionOnly=%v mm7=%v auditMat=%v",
+			workerCfg.DiffusionOnly(), workerCfg.Diffusion.MM7Loopback, workerCfg.AuditMaterial.Enabled)
+	}
+
+	// Plain HTTP or mm7_allow_insecure_plain_http_for_tests in real mode Worker YAML must fail!
+	plainWorkerYAML := strings.Replace(workerYAML, "https://127.0.0.1:18443", "http://127.0.0.1:18443\n  mm7_allow_insecure_plain_http_for_tests: true", 1)
+	if _, err := LoadFileWithOverrides(writeConfig(t, plainWorkerYAML), nil); err == nil {
+		t.Fatal("expected real-mode Worker YAML with plain HTTP / escape hatch to be rejected")
+	}
+
+	refOperators := []string{
+		"trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe",
+		"trueopen1wltmkp6cpvulh9ya7z0hhw0cpgwsvsdccd5man",
+		"trueopen1n76x6eelp8s6nx737vnmp29rdme7peaypql50k",
+	}
+	for i, opAddr := range refOperators {
+		seat := string(rune('1' + i))
+		refYAML := `mode: real
+chain_id: trueopen-localnet-1
+admin:
+  uds_path: /run/cortex/ref-verifier-` + seat + `/admin.sock
+node:
+  rpc_endpoint: http://127.0.0.1:26657
+  rest_endpoint: http://127.0.0.1:1317
+keeper:
+  api_url: https://keeper.devnet.trueopen.xyz
+  poll_interval_ms: 1000
+  max_lag_blocks: 20
+  read_behind_blocks: 1
+task_execution:
+  input_resolver: nexus
+  retry_delay_ms: 5000
+  max_retry_delay_ms: 60000
+  max_retry_attempts: 12
+artifacts:
+  root: /var/lib/cortex/ref-verifier-` + seat + `/artifacts
+  retention_policy_version: retention-v1
+  minimum_retention_blocks: 100800
+store:
+  path: /var/lib/cortex/ref-verifier-` + seat + `/store.db
+signer:
+  uri: file:///etc/cortex/ref-verifier-` + seat + `/service_keys.json
+  password_file: /etc/cortex/ref-verifier-` + seat + `/service_keys.password
+local_identity:
+  operator_address: ` + opAddr + `
+  service_key_ref: ref-verifier-` + seat + `-service-key
+  supported_model_profiles:
+    - ` + modelID + `@1=diffusion_image_v1
+tx:
+  enabled: true
+  fee_denom: utrueopen
+  gas_limit: 1500000
+  gas_price: "0.025"
+  max_fee_amount: 100000
+  max_attempts: 3
+  poll_attempts: 20
+health:
+  bind: 127.0.0.1:1818` + seat + `
+dispatch:
+  builders:
+    - trueopen1crqu9s7ychrv0jxfet9uenwwelgdr5knutsmxe
+    - trueopen1wltmkp6cpvulh9ya7z0hhw0cpgwsvsdccd5man
+  evidence_retention_blocks: 201600
+  handraise:
+    heartbeat_ms: 10000
+    ttl_ms: 30000
+    min_change_interval_ms: 500
+  min_price_bid:
+    "` + modelID + `@1": 1000
+  stream:
+    keepalive_ms: 15000
+    max_missed: 3
+  receipt_rescue_margin_blocks: 5
+  omission:
+    roster_grace_blocks: 20
+    challenge_margin_blocks: 5
+verifier:
+  audit:
+    enabled: true
+    only: true
+    spool_dir: /var/lib/cortex/ref-verifier-` + seat + `/spool
+    checker:
+      program: /usr/bin/python3
+      args:
+        - /opt/trueopen/worker/scripts/embedded_verify_cli.py
+        - --uds
+        - /run/trueopen/ivc/verify.sock
+      registry_dir: /etc/cortex/ivc
+      work_dir: /var/lib/cortex/ref-verifier-` + seat + `/work
+      registry_file: /etc/cortex/ivc/registry.json
+      registry_sha256: ` + regSHA + `
+v1_verify:
+  enabled: true
+  reference: true
+  reference_operator_key_file: /etc/cortex/ref-verifier-` + seat + `/operator.keystore.json
+  reference_operator_password_file: /etc/cortex/ref-verifier-` + seat + `/operator.password
+  max_concurrent: 2
+  poll_interval_ms: 2000
+  local_lora_dir: /opt/trueopen/loras
+  local_lora_catalog_path: /etc/cortex/ivc/lora_catalog.yaml
+`
+		refCfg, rErr := LoadFileWithOverrides(writeConfig(t, refYAML), nil)
+		if rErr != nil {
+			t.Fatalf("Ref Verifier %s YAML failed KnownFields/Validate: %v", seat, rErr)
+		}
+		if !refCfg.AuditOnly() || !refCfg.V1Verify.Enabled || !refCfg.V1Verify.Reference {
+			t.Fatalf("unexpected Ref Verifier %s config: auditOnly=%v v1=%+v", seat, refCfg.AuditOnly(), refCfg.V1Verify)
+		}
+		// Mis-nested verifier.checker (instead of verifier.audit.checker) must fail KnownFields(true)!
+		badNest := strings.Replace(refYAML, "    checker:\n", "  checker:\n", 1)
+		if _, err := LoadFileWithOverrides(writeConfig(t, badNest), nil); err == nil {
+			t.Fatalf("Ref Verifier %s accepted unknown field verifier.checker", seat)
+		}
 	}
 }

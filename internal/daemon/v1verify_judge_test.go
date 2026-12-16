@@ -109,4 +109,26 @@ func TestV1JudgeReadinessAndSupportGate(t *testing.T) {
 	if _, err := svc.ModelSupport(ctx, modelregistry.SupportRequest{ModelID: image, Supported: true}); err == nil || !strings.Contains(err.Error(), "v1_verify") {
 		t.Fatalf("the admin support intent passes the gate: %v", err)
 	}
+
+	// F-3 / H-2: diffusion profile registration_hash must match pinned local registry entry.
+	diffID := strings.Repeat("d", 64)
+	var dp chainclient.CurrentModelProfileSnapshot
+	dp.Profile.ModelID, dp.Profile.RuntimeClass, dp.Profile.TaskTypes = diffID, chainclient.RuntimeClassDiffusionStepSample, []string{"TASK_TYPE_IMAGE_GENERATION"}
+	dp.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence = []chainclient.CurrentInferEvidenceRequirementSnapshot{{
+		EvidenceKind:     5,
+		RegistrationHash: strings.Repeat("e1", 32),
+	}}
+	diffKeeper := judgeKeeper{v1Keeper: v1Keeper{profiles: map[string]chainclient.CurrentModelProfileSnapshot{diffID: dp}}, billingErr: chainclient.ErrNotFound}
+	diffJudge := V1Judge{
+		Keeper:           diffKeeper,
+		Profiles:         []config.ModelProfileRef{{ModelID: diffID, ProfileVersion: 1}},
+		StepRegistration: func(reg string) bool { return reg == "0x"+strings.Repeat("f2", 32) },
+	}
+	if err := diffJudge.Readiness(ctx); err == nil || !strings.Contains(err.Error(), "registration_hash") {
+		t.Fatalf("expected mismatched diffusion registration_hash to fail V1Judge readiness, got %v", err)
+	}
+	diffJudge.StepRegistration = func(reg string) bool { return strings.TrimPrefix(reg, "0x") == strings.Repeat("e1", 32) }
+	if err := diffJudge.Readiness(ctx); err != nil {
+		t.Fatalf("expected matching diffusion registration_hash to pass V1Judge readiness, got %v", err)
+	}
 }

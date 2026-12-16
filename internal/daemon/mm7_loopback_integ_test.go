@@ -377,8 +377,9 @@ func TestMM7TwoPhaseStagePrepareFailureRetryAndKeyStoreDelete(t *testing.T) {
 
 	chain := newMM7FakeV1Chain()
 	mm7Client := &imgvid.MM7LoopbackClient{
-		BaseURL: srv.URL,
-		Secret:  testMM7LoopbackSecret,
+		BaseURL:                        srv.URL,
+		Secret:                         testMM7LoopbackSecret,
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		MM7Loopback: mm7Client,
@@ -941,9 +942,10 @@ func TestMM7R37RestartTTLBoundaryDroppedGetContainerAlarmR38Retry409AndR311R312(
 				"flux-dev-fp8":       imgSrv.URL,
 				"piper-zh-cn-huayan": ttsSrv.URL,
 			},
-			Secret:                    secret,
-			LoraCatalog:               cat,
-			AllowTestRecomputeBackend: true,
+			Secret:                         secret,
+			LoraCatalog:                    cat,
+			AllowTestRecomputeBackend:      true,
+			AllowInsecurePlainHTTPForTests: true,
 		}
 		w, wErr := NewDiffusionWorker(DiffusionWorkerConfig{
 			MM7Loopback:        cl,
@@ -1103,7 +1105,7 @@ func TestMM7R37RestartTTLBoundaryDroppedGetContainerAlarmR38Retry409AndR311R312(
 	dw2.OnV1AuditMaterialDone(ctx, restartHex)
 
 	// --- R3-7(c): TTL Boundary Concurrent Pin vs Sweep Lock ---
-	boundaryCl := &imgvid.MM7LoopbackClient{BaseURL: imgSrv.URL, Secret: testMM7LoopbackSecret}
+	boundaryCl := &imgvid.MM7LoopbackClient{BaseURL: imgSrv.URL, Secret: testMM7LoopbackSecret, AllowInsecurePlainHTTPForTests: true}
 	for trial := 0; trial < 24; trial++ {
 		bSum := sha256.Sum256([]byte(fmt.Sprintf("r3-7c-ttl-boundary-%d", trial)))
 		bHex := hex.EncodeToString(bSum[:])
@@ -1921,9 +1923,10 @@ func startRealMM7UvicornProcess(
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	probeClient := &imgvid.MM7LoopbackClient{
-		BaseURL:     baseURL,
-		Secret:      testMM7LoopbackSecret,
-		BearerToken: bearerToken,
+		BaseURL:                        baseURL,
+		Secret:                         testMM7LoopbackSecret,
+		BearerToken:                    bearerToken,
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1985,8 +1988,9 @@ func startRealMM7VerifierService(
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	probe := &imgvid.MM7LoopbackClient{
-		BaseURL: baseURL,
-		Secret:  testMM7LoopbackSecret,
+		BaseURL:                        baseURL,
+		Secret:                         testMM7LoopbackSecret,
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -2302,9 +2306,11 @@ func TestMM7LoopbackCrossProcessIntegration(t *testing.T) {
 			"kokoro-82m":      piperURL,
 			"fish-speech-1.5": ttsURL,
 		},
-		Secret:      testMM7LoopbackSecret,
-		BearerToken: "mm7-test-bearer",
-		LoraCatalog: loraCatalog,
+		Secret:                         testMM7LoopbackSecret,
+		BearerToken:                    "mm7-test-bearer",
+		LoraCatalog:                    loraCatalog,
+		AllowTestRecomputeBackend:      true,
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	imgWorker, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		MM7Loopback: imgClient,
@@ -2926,8 +2932,9 @@ func TestMM7LoopbackCrossProcessIntegration(t *testing.T) {
 			Model: "flux-dev-fp8", Width: 256, Height: 256, Steps: 4, RequestID: reqID, Prompt: "sec-test", Seed: 11, Guidance: 3.5,
 		}
 		badSecretClient := &imgvid.MM7LoopbackClient{
-			BaseURL: imgURL,
-			Secret:  "wrong-loopback-secret-0123456789",
+			BaseURL:                        imgURL,
+			Secret:                         "wrong-loopback-secret-0123456789",
+			AllowInsecurePlainHTTPForTests: true,
 		}
 		_, err = badSecretClient.Generate(ctx, registry, req, imgvid.ImageGeneration, 5*time.Second)
 		if !errors.As(err, &svcErr) || svcErr.Status != http.StatusForbidden || !strings.Contains(svcErr.Message, "ivc_loopback_unauthorized") {

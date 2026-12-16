@@ -79,6 +79,9 @@ var (
 	ErrMM7RedirectRefused = errors.New("mm7 loopback client refuses HTTP redirects")
 	// ErrMM7SecretInvalid refuses an empty or short loopback shared secret.
 	ErrMM7SecretInvalid = errors.New("mm7 loopback shared secret must be at least 16 characters")
+	// ErrMM7ContentPolicyRefused marks an HTTP 451 content safety policy refusal
+	// from the local worker so TaskRunner halts immediately without retrying (中-2).
+	ErrMM7ContentPolicyRefused = errors.New("mm7 content policy refused (HTTP 451)")
 )
 
 // ValidateMM7OrderID checks the canonical 64-lowercase-hex order ID rule
@@ -243,29 +246,14 @@ func (c *MM7LoraCatalog) ResolveLoraID(sha256Hex string) (string, bool) {
 	return entry.LoraID, true
 }
 
-// DefaultLoraScaleMilli computes the default scale_milli of a catalog entry as
-// uint32(math.Round(entry.DefaultWeight * 1000)) when DefaultWeight > 0, or 1000 otherwise (D-10).
-func DefaultLoraScaleMilli(entry MM7LoraCatalogEntry) int64 {
-	if entry.DefaultWeight > 0 {
-		return int64(uint32(math.Round(entry.DefaultWeight * 1000.0)))
-	}
-	return 1000
-}
-
-// ResolveLoraScaleMilli resolves an omitted/defaulted LoRA scale_milli (0) to
-// uint32(math.Round(entry.DefaultWeight * 1000)) from the catalog (D-10).
-func (c *MM7LoraCatalog) ResolveLoraScaleMilli(sha256Hex string, scaleMilli int64) (int64, error) {
+// ResolveLoraScaleMilli rejects an unresolved 0 scale_milli: omitted order LoRA
+// weights MUST be resolved exclusively from the registered Entry's lora_whitelist,
+// never from the local catalog or a hardcoded 1000 fallback (中-3).
+func (c *MM7LoraCatalog) ResolveLoraScaleMilli(_ string, scaleMilli int64) (int64, error) {
 	if scaleMilli > 0 {
 		return scaleMilli, nil
 	}
-	if c == nil {
-		return 0, errors.New("mm7 lora catalog is required to resolve default LoRA scale")
-	}
-	entry, ok := c.Lookup(sha256Hex)
-	if !ok {
-		return 0, fmt.Errorf("LoRA %s is not in local mm7 lora catalog", sha256Hex)
-	}
-	return DefaultLoraScaleMilli(entry), nil
+	return 0, errors.New("omitted LoRA scale_milli must be resolved from registered entry lora_whitelist, not local catalog")
 }
 
 // SHA256sForModel returns the sorted whitelisted LoRA SHA-256 digests in the catalog
@@ -341,11 +329,8 @@ func (c *MM7LoraCatalog) ValidateOrderLora(sha256Hex string, scaleMilli int64, m
 	if !compatible {
 		return MM7LoraCatalogEntry{}, "lora_model_incompatible"
 	}
-	if scaleMilli == 0 {
-		scaleMilli = DefaultLoraScaleMilli(entry)
-	}
 	if scaleMilli <= 0 {
-		return MM7LoraCatalogEntry{}, "lora_weight_exceeds_max"
+		return MM7LoraCatalogEntry{}, "lora_default_scale_missing"
 	}
 	if entry.MaxWeight > 0 {
 		maxScaleMilli := int64(math.Round(entry.MaxWeight * 1000.0))
@@ -495,8 +480,8 @@ func readOwnerOnlyFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 // BuildTLSConfig loads the CA bundle, verifies ClientKeyFile has owner-only permissions
-// (mode & 0077 == 0), loads the client X.509 keypair, enforces MinVersion TLS 1.3,
-// and optionally pins the server's SubjectPublicKeyInfo SHA-256 digest.
+// (mode & 0077 == 0), loads the client X.509 keypair, enforces TLS 1.3, and pins the
+// server's SubjectPublicKeyInfo SHA-256 digest (F-2 / H-3).
 func (m *MM7MTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 	if !m.Enabled() {
 		return nil, nil
@@ -504,8 +489,9 @@ func (m *MM7MTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 	caPath := strings.TrimSpace(m.CAFile)
 	certPath := strings.TrimSpace(m.ClientCertFile)
 	keyPath := strings.TrimSpace(m.ClientKeyFile)
-	if caPath == "" || certPath == "" || keyPath == "" {
-		return nil, errors.New("mm7 mTLS requires ca_file, client_cert_file, and client_key_file")
+	rawPin := strings.TrimSpace(m.PubkeyHash)
+	if caPath == "" || certPath == "" || keyPath == "" || rawPin == "" {
+		return nil, errors.New("mm7 mTLS requires ca_file, pubkey_hash, client_cert_file, and client_key_file")
 	}
 	caPEM, err := os.ReadFile(caPath)
 	if err != nil {
@@ -530,16 +516,12 @@ func (m *MM7MTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 	}
 
 	var wantSPKI [32]byte
-	hasSPKIPin := false
-	if rawPin := strings.TrimSpace(m.PubkeyHash); rawPin != "" {
-		norm := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(rawPin, "sha256:"), "0x"))
-		decoded, hErr := hex.DecodeString(norm)
-		if hErr != nil || len(decoded) != 32 {
-			return nil, fmt.Errorf("mm7 mTLS pubkey_hash %q must be 64 hex characters", rawPin)
-		}
-		copy(wantSPKI[:], decoded)
-		hasSPKIPin = true
+	norm := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(rawPin, "sha256:"), "0x"))
+	decoded, hErr := hex.DecodeString(norm)
+	if hErr != nil || len(decoded) != 32 {
+		return nil, fmt.Errorf("mm7 mTLS pubkey_hash %q must be 64 hex characters", rawPin)
 	}
+	copy(wantSPKI[:], decoded)
 
 	tlsCfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -548,18 +530,16 @@ func (m *MM7MTLSConfig) BuildTLSConfig() (*tls.Config, error) {
 		Certificates: []tls.Certificate{clientCert},
 		ServerName:   strings.TrimSpace(m.ServerName),
 	}
-	if hasSPKIPin {
-		pinCopy := wantSPKI
-		tlsCfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
-			if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
-				return errors.New("mm7 mTLS peer presented no verified certificate chain")
-			}
-			got := sha256.Sum256(verifiedChains[0][0].RawSubjectPublicKeyInfo)
-			if got != pinCopy {
-				return fmt.Errorf("mm7 mTLS server SPKI sha256 %x != pinned %x", got, pinCopy)
-			}
-			return nil
+	pinCopy := wantSPKI
+	tlsCfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
+		if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
+			return errors.New("mm7 mTLS peer presented no verified certificate chain")
 		}
+		got := sha256.Sum256(verifiedChains[0][0].RawSubjectPublicKeyInfo)
+		if got != pinCopy {
+			return fmt.Errorf("mm7 mTLS server SPKI sha256 %x != pinned %x", got, pinCopy)
+		}
+		return nil
 	}
 	return tlsCfg, nil
 }
@@ -581,9 +561,10 @@ type MM7LoopbackClient struct {
 	GenerateTimeout           time.Duration
 	FetchTimeout              time.Duration
 	MaxFileBytes              int64
-	MaxOpeningBytes           int64
-	MaxStageBundleBytes       int64
-	AllowTestRecomputeBackend bool
+	MaxOpeningBytes                int64
+	MaxStageBundleBytes            int64
+	AllowTestRecomputeBackend      bool
+	AllowInsecurePlainHTTPForTests bool
 }
 
 // ForModel returns a shallow copy of c routed to the per-model service URL when
@@ -641,7 +622,11 @@ func (c *MM7LoopbackClient) ValidateConfig() (*url.URL, []*net.IPNet, string, er
 		return nil, nil, "", err
 	}
 	mtlsEnabled := c.MTLS != nil && c.MTLS.Enabled()
-	if mtlsEnabled && parsed.Scheme != "https" {
+	if !c.AllowInsecurePlainHTTPForTests && !mtlsEnabled {
+		return nil, nil, "", fmt.Errorf("%w: mm7 loopback requires TLS 1.3 mTLS + pinned pubkey_hash by default", ErrMM7UntrustedEndpoint)
+	}
+	requireHTTPS := mtlsEnabled || !c.AllowInsecurePlainHTTPForTests
+	if requireHTTPS && parsed.Scheme != "https" {
 		return nil, nil, "", fmt.Errorf("%w: mm7 mTLS requires https:// service_url, got %q", ErrMM7UntrustedEndpoint, c.BaseURL)
 	}
 	for modelKey, rawURL := range c.ModelBaseURLs {
@@ -652,7 +637,7 @@ func (c *MM7LoopbackClient) ValidateConfig() (*url.URL, []*net.IPNet, string, er
 		if mErr != nil {
 			return nil, nil, "", fmt.Errorf("mm7 model_service_urls[%q]: %w", modelKey, mErr)
 		}
-		if mtlsEnabled && mParsed.Scheme != "https" {
+		if requireHTTPS && mParsed.Scheme != "https" {
 			return nil, nil, "", fmt.Errorf("%w: mm7 mTLS requires https:// model_service_urls[%q], got %q", ErrMM7UntrustedEndpoint, modelKey, rawURL)
 		}
 	}
@@ -1130,6 +1115,9 @@ func (c *MM7LoopbackClient) GenerateWithInput(
 	if err := ValidateMM7OrderID(request.RequestID); err != nil {
 		return Generated{}, err
 	}
+	if request.Seed > math.MaxInt64 {
+		return Generated{}, &InputError{Reason: ReasonSeedRange}
+	}
 	entry, err := registry.Entry(request.Model)
 	if err != nil {
 		return Generated{}, err
@@ -1238,7 +1226,7 @@ func (c *MM7LoopbackClient) GenerateWithInput(
 			Height:         request.Height,
 			Steps:          request.Steps,
 			GuidanceScale:  guidanceScale,
-			Seed:           int64(request.Seed & 0x7FFFFFFFFFFFFFFF),
+			Seed:           int64(request.Seed),
 			ResponseFormat: "b64_json",
 			FaceDetailer:   entry.FaceDetailer,
 			Strength:       strength,
@@ -1274,13 +1262,13 @@ func (c *MM7LoopbackClient) GenerateWithInput(
 		if len(request.Loras) > 0 {
 			payload.Loras = make([]mm7LoraItemJSON, 0, len(request.Loras))
 			for _, l := range request.Loras {
-				catEntry, reason := target.LoraCatalog.ValidateOrderLora(l.SHA256, l.ScaleMilli, workerModel, request.Model)
+				scaleMilli, entryReason := entry.ResolveAndValidateOrderLora(l.SHA256, l.ScaleMilli, request.Model, workerModel)
+				if entryReason != "" {
+					return Generated{}, &RequestError{Reason: entryReason}
+				}
+				catEntry, reason := target.LoraCatalog.ValidateOrderLora(l.SHA256, scaleMilli, workerModel, request.Model)
 				if reason != "" {
 					return Generated{}, &RequestError{Reason: reason}
-				}
-				scaleMilli := l.ScaleMilli
-				if scaleMilli == 0 {
-					scaleMilli = DefaultLoraScaleMilli(catEntry)
 				}
 				payload.Loras = append(payload.Loras, mm7LoraItemJSON{
 					LoraID: catEntry.LoraID,
@@ -1425,7 +1413,7 @@ func (c *MM7LoopbackClient) GenerateWithInput(
 		clear(stagedOpening)
 		return Generated{}, fmt.Errorf("mm7 staged commitment length %d != %s header %d", openingSizeBytes, HeaderMM7CommitmentBytes, declaredHeaderBytes)
 	}
-	if sErr := validateMM7OpeningBeforeSign(stagedOpening, taskType, request.RequestID, workerModel, request.Model, request.Seed); sErr != nil {
+	if sErr := validateMM7OpeningBeforeSign(stagedOpening, taskType, request.RequestID, workerModel, request.Model, entry.Dtype, request.Seed); sErr != nil {
 		clear(stagedOpening)
 		return Generated{}, fmt.Errorf("mm7 pre-sign opening structure check failed: %w", sErr)
 	}
@@ -1490,9 +1478,11 @@ func unpackMM7ImageResponseBody(body []byte, wantN int, maxBytes int64) ([]byte,
 	return packedFile, nil
 }
 
-func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, workerModel, entryName string, seed uint64) error {
-	maskedSeed := seed & 0x7FFFFFFFFFFFFFFF
-	// V2.1 P1 single-file binary opening: b"IVOP1V21" (8B) || u32_be(header_len) (4B) || header_json || bf16_le tensors (E-2).
+func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, workerModel, entryName, expectedDtype string, seed uint64) error {
+	if seed > math.MaxInt64 {
+		return fmt.Errorf("mm7 order seed %d exceeds 63-bit signed range", seed)
+	}
+	// V2.1 P1 single-file binary opening: b"IVOP1V21" (8B) || u32_be(header_len) (4B) || header_json || tensor bytes (E-2, 低-8).
 	if bytes.HasPrefix(raw, []byte(MM7MagicIVOP1V21)) {
 		if taskType != ImageGeneration {
 			return errors.New("IVOP1V21 binary opening is valid for image generation only")
@@ -1505,11 +1495,15 @@ func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, worker
 			return fmt.Errorf("IVOP1V21 header_len %d out of bounds for opening size %d", hdrLen, len(raw))
 		}
 		var binHdr struct {
-			OrderID   string  `json:"order_id"`
-			RequestID string  `json:"request_id"`
-			ModelID   string  `json:"model_id"`
-			Model     string  `json:"model"`
-			Seed      *uint64 `json:"seed"`
+			OrderID     string  `json:"order_id"`
+			RequestID   string  `json:"request_id"`
+			ModelID     string  `json:"model_id"`
+			Model       string  `json:"model"`
+			TensorDtype string  `json:"tensor_dtype"`
+			Seed        *uint64 `json:"seed"`
+			Images      []struct {
+				Seed *uint64 `json:"seed"`
+			} `json:"images"`
 		}
 		if err := json.Unmarshal(raw[12:12+hdrLen], &binHdr); err != nil {
 			return fmt.Errorf("invalid IVOP1V21 header_json: %w", err)
@@ -1525,10 +1519,29 @@ func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, worker
 		if gotModel == "" {
 			gotModel = strings.TrimSpace(binHdr.Model)
 		}
-		if gotModel != "" && gotModel != workerModel && gotModel != entryName {
+		if gotModel == "" || (gotModel != workerModel && gotModel != entryName) {
 			return fmt.Errorf("IVOP1V21 model_id %q != expected %q", gotModel, workerModel)
 		}
-		if binHdr.Seed != nil && *binHdr.Seed != seed && *binHdr.Seed != maskedSeed {
+		gotDtype := strings.ToLower(strings.TrimSpace(binHdr.TensorDtype))
+		if gotDtype != "fp32" && gotDtype != "bf16" {
+			return fmt.Errorf("IVOP1V21 tensor_dtype %q must be \"fp32\" or \"bf16\"", binHdr.TensorDtype)
+		}
+		if wantDtype := strings.ToLower(strings.TrimSpace(expectedDtype)); wantDtype != "" && gotDtype != wantDtype {
+			return fmt.Errorf("IVOP1V21 tensor_dtype %q != registered entry dtype %q", gotDtype, wantDtype)
+		}
+		if len(binHdr.Images) == 0 && binHdr.Seed == nil {
+			return errors.New("IVOP1V21 header_json missing seed (images[].seed or seed)")
+		}
+		for i, img := range binHdr.Images {
+			if img.Seed == nil {
+				return fmt.Errorf("IVOP1V21 images[%d] missing seed", i)
+			}
+			wantImgSeed := (seed + uint64(i)) & math.MaxInt64
+			if *img.Seed != wantImgSeed {
+				return fmt.Errorf("IVOP1V21 images[%d].seed %d != expected %d", i, *img.Seed, wantImgSeed)
+			}
+		}
+		if binHdr.Seed != nil && *binHdr.Seed != seed {
 			return fmt.Errorf("IVOP1V21 seed %d != order seed %d", *binHdr.Seed, seed)
 		}
 		return nil
@@ -1552,7 +1565,7 @@ func validateMM7OpeningBeforeSign(raw []byte, taskType TaskType, orderID, worker
 	if strings.TrimSpace(hdr.ModelID) == "" || (hdr.ModelID != workerModel && hdr.ModelID != entryName) {
 		return fmt.Errorf("opening model_id %q != expected %q", hdr.ModelID, workerModel)
 	}
-	if hdr.Seed == nil || (*hdr.Seed != seed && *hdr.Seed != maskedSeed) {
+	if hdr.Seed == nil || *hdr.Seed != seed {
 		return fmt.Errorf("opening seed missing or does not match order seed %d", seed)
 	}
 	switch taskType {
@@ -1681,7 +1694,7 @@ func (c *MM7LoopbackClient) PinStage(ctx context.Context, orderID string) error 
 
 // ReadStage calls GET /internal/ivc/stage/{order_id} on llm-multimodal-worker.
 // Under the two-phase stage IPC contract (R2 A7 & R3-7), GET is non-destructive and
-// idempotent, bounded to MaxMM7StageReadBytes (64 MiB, R3-13 L-4) and
+// idempotent, bounded by DefaultMM7P1MaxOpeningBytes (176 MiB, E-2) and
 // MM7DefaultFetchTimeout (10s, R3-13 M-5). Both x-trueopen-ivc-commitment-sha256
 // and SHA-256(body) == expectedSHA256 are verified.
 func (c *MM7LoopbackClient) ReadStage(ctx context.Context, orderID string, expectedSHA256 [32]byte) ([]byte, error) {
@@ -1721,8 +1734,8 @@ func (c *MM7LoopbackClient) ReadStage(ctx context.Context, orderID string, expec
 // llm-multimodal-worker to recover (input, output, opening) from the worker's
 // host-tmpfs stage after a cortexd restart or bounded RAM cache eviction (R3-7, E-2).
 // Prefers streaming application/x-tar (input.bin, output.bin, anchor-opening.ivo)
-// with incremental SHA-256 verification bounded by MaxStageBundleBytes (default 152 MiB)
-// and MaxOpeningBytes (default 88 MiB), keeping a JSON base64 fallback only when
+// with incremental SHA-256 verification bounded by MaxStageBundleBytes (default 237 MiB)
+// and MaxOpeningBytes (default 176 MiB), keeping a JSON base64 fallback only when
 // the server responds with Content-Type: application/json.
 func (c *MM7LoopbackClient) ReadStageBundle(
 	ctx context.Context,
@@ -2173,7 +2186,7 @@ func MM7AnchorTree(entry Entry, request Request, file []byte, commitmentSHA256 [
 		return [32]byte{}, nil, 0, fmt.Errorf("mm7 leaf count %d out of supported bounds", leafCount)
 	}
 	leaves := make([][32]byte, int(leafCount))
-	if !entry.IsSpeech() {
+	if entry.IsP1V21() {
 		inDigest := sha256.Sum256(nil)
 		if len(inputSHA256) > 0 {
 			inDigest = inputSHA256[0]

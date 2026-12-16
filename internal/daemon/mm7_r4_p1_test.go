@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -22,8 +23,11 @@ import (
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/store"
+	"github.com/TrueOpen/cortex/internal/store/layout"
 	"github.com/TrueOpen/cortex/internal/worker"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -88,7 +92,12 @@ func TestMM7PendingDeletesPersistOfflineRestartAndAutoClear(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/images/generations":
 			oid := r.Header.Get(imgvid.HeaderMM7OrderID)
-			hdrJSON, _ := json.Marshal(map[string]any{"order_id": oid, "model_id": "illustrious-xl", "seed": 42})
+			hdrJSON, _ := json.Marshal(map[string]any{
+				"order_id":     oid,
+				"model_id":     "illustrious-xl",
+				"tensor_dtype": "fp32",
+				"images":       []map[string]any{{"seed": 42}},
+			})
 			var op []byte
 			op = append(op, imgvid.MM7MagicIVOP1V21...)
 			op = binary.BigEndian.AppendUint32(op, uint32(len(hdrJSON)))
@@ -185,9 +194,10 @@ func TestMM7PendingDeletesPersistOfflineRestartAndAutoClear(t *testing.T) {
 	newWorker := func() *DiffusionWorker {
 		w, wErr := NewDiffusionWorker(DiffusionWorkerConfig{
 			MM7Loopback: &imgvid.MM7LoopbackClient{
-				BaseURL:      baseURL,
-				Secret:       testMM7LoopbackSecret,
-				FetchTimeout: 500 * time.Millisecond,
+				BaseURL:                        baseURL,
+				Secret:                         testMM7LoopbackSecret,
+				FetchTimeout:                   500 * time.Millisecond,
+				AllowInsecurePlainHTTPForTests: true,
 			},
 			Registry:  registry,
 			StateDir:  stateDir,
@@ -363,6 +373,16 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
       "specs": [
         {"width": 832, "height": 480, "frames": 17, "steps": 20, "batch_cap": 1, "work_units": 900}
       ]
+    },
+    "flux-dev-fp8": {
+      "kind": "image",
+      "worker_model": "flux-dev-fp8",
+      "calls_per_step": 1,
+      "guidance_milli_min": 3500,
+      "guidance_milli_max": 3500,
+      "specs": [
+        {"width": 1024, "height": 1024, "frames": null, "steps": 20, "batch_cap": 1, "work_units": 500}
+      ]
     }
   }
 }`
@@ -375,6 +395,7 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 	}
 	p1RegHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
 	vidRegHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["wan-video"])
+	nonP1ImgRegHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["flux-dev-fp8"])
 	modelIDHex := strings.Repeat("99", 32)
 
 	chain := &mm7FakeEnvClassChain{
@@ -385,9 +406,10 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 	}
 	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		MM7Loopback: &imgvid.MM7LoopbackClient{
-			BaseURL:     srv.URL,
-			Secret:      testMM7LoopbackSecret,
-			LoraCatalog: cat,
+			BaseURL:                        srv.URL,
+			Secret:                         testMM7LoopbackSecret,
+			LoraCatalog:                    cat,
+			AllowInsecurePlainHTTPForTests: true,
 			// AllowTestRecomputeBackend intentionally left FALSE (production default)!
 		},
 		Registry: registry,
@@ -421,9 +443,12 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 		t.Fatalf("expected healthy P1 ServesProfile to pass: %v", err)
 	}
 
-	// 2. E-7: Video profile remains strictly refused!
+	// 2. E-7 & 中-1: Video profile AND non-P1 image profile are strictly refused on P1 loopback!
 	if err := dw.ServesProfile(makeSnap(vidRegHash)); err == nil || !strings.Contains(err.Error(), "video") {
 		t.Fatalf("E-7: expected video profile refusal, got %v", err)
+	}
+	if err := dw.ServesProfile(makeSnap(nonP1ImgRegHash)); err == nil || !strings.Contains(err.Error(), "non-P1") {
+		t.Fatalf("中-1: expected non-P1 image profile refusal on P1 loopback, got %v", err)
 	}
 
 	// 3. Each readyz violation fails closed!
@@ -559,9 +584,10 @@ func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
 
 	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		MM7Loopback: &imgvid.MM7LoopbackClient{
-			BaseURL:      srv.URL,
-			Secret:       testMM7LoopbackSecret,
-			FetchTimeout: time.Second,
+			BaseURL:                        srv.URL,
+			Secret:                         testMM7LoopbackSecret,
+			FetchTimeout:                   time.Second,
+			AllowInsecurePlainHTTPForTests: true,
 		},
 		Registry: registry,
 		StateDir: t.TempDir(),
@@ -585,8 +611,8 @@ func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
 	if genErr == nil {
 		t.Fatal("expected HTTP 451 order refusal error, got nil")
 	}
-	if !imgvid.IsServiceRefusal(genErr) || !imgvid.IsContentPolicyRefusal(genErr) {
-		t.Fatalf("expected IsServiceRefusal & IsContentPolicyRefusal for HTTP 451, got %v", genErr)
+	if !imgvid.IsServiceRefusal(genErr) || !imgvid.IsContentPolicyRefusal(genErr) || !errors.Is(genErr, imgvid.ErrMM7ContentPolicyRefused) {
+		t.Fatalf("expected IsServiceRefusal, IsContentPolicyRefusal & ErrMM7ContentPolicyRefused for HTTP 451, got %v", genErr)
 	}
 	if builderclient.IsRetryable(genErr) {
 		t.Fatalf("E-16: HTTP 451 must NOT be wrapped as retryable, got %v", genErr)
@@ -596,5 +622,202 @@ func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
 	}
 	if len(dw.PendingMM7Deletes()) != 0 {
 		t.Fatalf("expected empty pending deletes after successful stage DELETE, got %+v", dw.PendingMM7Deletes())
+	}
+
+	// 中-2: Verify TaskRunner halts immediately on HTTP 451 (AutoHalted=true,
+	// HaltCode="CONTENT_POLICY_REFUSED", RetryCount=0, stage DELETEd) instead of
+	// retrying 120 times!
+	_, db := haltTestStore(t)
+	runnerOrderID := strings.Repeat("d4", 32)
+	taskHash := codec.HashBytes([]byte("mm7-451-autohalt-task"))
+	seedInferTask(ctx, t, db, taskHash, store.InferTask{TaskID: runnerOrderID, SessionID: "sess-451", Stage: "queued"})
+
+	var execCalls atomic.Int32
+	runner := NewTaskRunner(TaskRunnerConfig{
+		Store:            db,
+		RetryDelay:       time.Nanosecond,
+		MaxRetryAttempts: 120,
+		InferExecutor: inferExecutorFunc(func(rctx context.Context, _ codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
+			execCalls.Add(1)
+			_, rErr := dw.Generator(regHash).GenerateDiffusion(rctx, worker.DiffusionTask{
+				TaskID:    task.TaskID,
+				SessionID: strings.Repeat("33", 32),
+				Input:     []byte(`{"prompt":"blocked by classifier","negative_prompt":"","seed":"99","guidance_milli":7000}`),
+				Generation: nodewire.GenerationContext{
+					TaskType: 5,
+					Params:   nodewire.GenerationParamsV1{MaxOutputTokens: 750},
+				},
+			})
+			return task, false, rErr
+		}),
+	})
+	for range 5 {
+		if err := runner.RunOnce(ctx); err != nil {
+			t.Fatalf("TaskRunner.RunOnce: %v", err)
+		}
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("中-2: expected TaskRunner to call worker once on HTTP 451 (never retry 120x), got %d calls", execCalls.Load())
+	}
+	if deleteCount.Load() != 2 || lastDeletedID.Load() != runnerOrderID {
+		t.Fatalf("中-2: expected immediate stage DELETE for %s, got deleteCount=%d last=%v", runnerOrderID, deleteCount.Load(), lastDeletedID.Load())
+	}
+	rec, err := layout.GetInferRecord(ctx, db, layout.StoredHash(taskHash))
+	if err != nil {
+		t.Fatalf("GetInferRecord: %v", err)
+	}
+	if !rec.AutoHalted || rec.HaltCode != "CONTENT_POLICY_REFUSED" || rec.RetryCount != 0 {
+		t.Fatalf("中-2: expected AutoHalted=true HaltCode=CONTENT_POLICY_REFUSED RetryCount=0, got %#v", rec)
+	}
+}
+
+type countingV1AuditChain struct {
+	*mm7FakeV1Chain
+	v1Queries atomic.Int32
+}
+
+func (c *countingV1AuditChain) V1AuditMaterial(ctx context.Context, taskID []byte) (*taskv1.V1AuditMaterialViewV1, error) {
+	c.v1Queries.Add(1)
+	return c.mm7FakeV1Chain.V1AuditMaterial(ctx, taskID)
+}
+
+// TestMM7R5Low7StepV1AuditTaskGatedToMM7AndUnpinnedStageTTLCleanup verifies 低-7:
+//  1. Non-MM7 Video DiffusionWorker nodes emit ZERO V1AuditMaterial chain queries per tick.
+//  2. MM7 tasks with AuditKnown == false on chain still trigger RecordTTL cleanup
+//     (destroying the unpinned worker stage via DELETE and removing the local record)
+//     once RecordTTL expires.
+func TestMM7R5Low7StepV1AuditTaskGatedToMM7AndUnpinnedStageTTLCleanup(t *testing.T) {
+	ctx := context.Background()
+	rawReg := `{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("77", 32) + `",
+  "models": {
+    "wan-video": {
+      "kind": "video",
+      "calls_per_step": 1,
+      "specs": [{"width": 832, "height": 480, "frames": 17, "steps": 20, "batch_cap": 1, "work_units": 500}]
+    },
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "anchor_tree_version": "ivc1_p1_v21",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 750}]
+    }
+  }
+}`
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "registry.json")
+	_ = os.WriteFile(regPath, []byte(rawReg), 0o600)
+	regSum := sha256.Sum256([]byte(rawReg))
+	registry, err := LoadDiffusionRegistry(regPath, hex.EncodeToString(regSum[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-MM7 Video worker: Step must NOT query V1AuditMaterial!
+	videoChain := &countingV1AuditChain{mm7FakeV1Chain: newMM7FakeV1Chain()}
+	vidStateDir := filepath.Join(dir, "video-state")
+	vidWorker, err := NewDiffusionWorker(DiffusionWorkerConfig{
+		Service:       &imgvid.Service{BaseURL: "http://127.0.0.1:18999"},
+		Registry:      registry,
+		StateDir:      vidStateDir,
+		PublicBaseURL: "https://video.example/ivc",
+		Operator:      "trueopen1videoworker",
+		Chain:         videoChain,
+		RecordTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vidTaskID := strings.Repeat("e1", 32)
+	if err := vidWorker.tasks.putIfAbsent(diffusionTaskRecord{
+		TaskID:      vidTaskID,
+		Model:       "wan-video",
+		RecordedAt:  time.Now().UTC(),
+		MM7Loopback: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vidWorker.Step(ctx); err != nil {
+		t.Fatalf("video worker Step: %v", err)
+	}
+	if got := videoChain.v1Queries.Load(); got != 0 {
+		t.Fatalf("低-7: expected 0 V1AuditMaterial chain queries on non-MM7 Video node, got %d", got)
+	}
+
+	// 2. MM7 worker with AuditKnown == false: once RecordTTL expires, stage is DELETEd and record removed!
+	var deletedIDs sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/") {
+			oid := strings.TrimPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/")
+			deletedIDs.Store(oid, true)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"order_id":"` + oid + `","destroyed":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	mm7Chain := &countingV1AuditChain{mm7FakeV1Chain: newMM7FakeV1Chain()}
+	mm7TaskID := strings.Repeat("e2", 32)
+	mm7Chain.setView(mm7TaskID, &taskv1.V1AuditMaterialViewV1{AuditKnown: false})
+
+	mm7Worker, err := NewDiffusionWorker(DiffusionWorkerConfig{
+		MM7Loopback: &imgvid.MM7LoopbackClient{
+			BaseURL:                        srv.URL,
+			Secret:                         testMM7LoopbackSecret,
+			AllowInsecurePlainHTTPForTests: true,
+		},
+		Registry:  registry,
+		StateDir:  filepath.Join(dir, "mm7-state"),
+		Operator:  "trueopen1mm7worker",
+		Chain:     mm7Chain,
+		RecordTTL: 10 * time.Minute,
+		Now:       nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm7Worker.tasks.putIfAbsent(diffusionTaskRecord{
+		TaskID:      mm7TaskID,
+		Model:       "illustrious-xl",
+		RecordedAt:  curNow,
+		MM7Loopback: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before RecordTTL: record stays, stage is NOT deleted yet.
+	if err := mm7Worker.Step(ctx); err != nil {
+		t.Fatalf("mm7 Step before TTL: %v", err)
+	}
+	if _, deleted := deletedIDs.Load(mm7TaskID); deleted {
+		t.Fatal("stage must not be deleted before RecordTTL expires while AuditKnown == false")
+	}
+
+	// Advance past RecordTTL with AuditKnown still false: stage MUST be DELETEd and record forgotten!
+	clockMu.Lock()
+	curNow = curNow.Add(11 * time.Minute)
+	clockMu.Unlock()
+	if err := mm7Worker.Step(ctx); err != nil {
+		t.Fatalf("mm7 Step after TTL: %v", err)
+	}
+	if _, deleted := deletedIDs.Load(mm7TaskID); !deleted {
+		t.Fatal("低-7: expected unpinned worker stage DELETE after RecordTTL when AuditKnown == false")
+	}
+	if _, rErr := mm7Worker.tasks.get(mm7TaskID); !errors.Is(rErr, os.ErrNotExist) {
+		t.Fatalf("低-7: expected diffusionTaskRecord to be forgotten after RecordTTL, got err=%v", rErr)
 	}
 }

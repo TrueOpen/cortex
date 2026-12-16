@@ -166,6 +166,9 @@ func IsServiceRefusal(err error) bool {
 // (Unavailable For Legal Reasons) content safety refusal returned by the
 // worker's prompt guard or output safety classifier (E-16).
 func IsContentPolicyRefusal(err error) bool {
+	if errors.Is(err, ErrMM7ContentPolicyRefused) {
+		return true
+	}
 	var service *ServiceError
 	return errors.As(err, &service) && service.Status == http.StatusUnavailableForLegalReasons
 }

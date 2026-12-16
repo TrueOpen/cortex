@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/TrueOpen/wire/auditmaterial"
@@ -18,12 +19,18 @@ import (
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
-type stepProfiles struct{}
+type stepProfiles struct {
+	regHash string
+}
 
-func (stepProfiles) CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error) {
+func (s stepProfiles) CurrentModelProfile(context.Context, string, string) (chainclient.CurrentModelProfileSnapshot, error) {
 	var p chainclient.CurrentModelProfileSnapshot
 	p.Profile.RuntimeClass = chainclient.RuntimeClassDiffusionStepSample
-	p.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence = []chainclient.CurrentInferEvidenceRequirementSnapshot{{RegistrationHash: "ab"}}
+	reg := s.regHash
+	if reg == "" {
+		reg = strings.Repeat("ab", 32)
+	}
+	p.Profile.VerificationProfile.EvidenceSchema.RequiredInferEvidence = []chainclient.CurrentInferEvidenceRequirementSnapshot{{RegistrationHash: reg}}
 	return p, nil
 }
 
@@ -67,7 +74,8 @@ func TestStepComputerUsesSharedPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, _ := StepPositions(testStepSeed, sha256.Sum256([]byte("image task")))
-	if got[0].Positions != want || got[1].Positions != want || got[0].RegistrationHash != "ab" || got[0].WorkUnits != 420 {
+	wantReg := "0x" + strings.Repeat("ab", 32)
+	if got[0].Positions != want || got[1].Positions != want || got[0].RegistrationHash != wantReg || got[0].WorkUnits != 420 {
 		t.Fatalf("every Verifier must check the same positions: %+v", got)
 	}
 	if len(a.PrimaryMetrics) != 2 || a.PrimaryMetrics[0] != StepSlotPass || a.PrimaryMetrics[1] != StepSlotReject {
@@ -212,5 +220,67 @@ func TestStepPositionsMatchTheWireVectors(t *testing.T) {
 	seed := bytes.Repeat([]byte{9}, 32)
 	if got, err := StepSeed(&taskv1.V1AuditMaterialViewV1{Panel: &taskv1.V1PanelAssignmentState{StepSeed: seed}}); err != nil || !bytes.Equal(got, seed) {
 		t.Fatalf("the panel's step_seed (CHAINFIX1 A): %x %v", got, err)
+	}
+}
+
+// TestStepComputerRegistrationHashMismatchFailsClosedLocally verifies F-3 / H-2:
+// an invalid, empty, or unregistered on-chain registration_hash fails closed as a
+// local verifier fault (err != nil && !errors.Is(err, ErrWorkerEvidenceInvalid)),
+// never blaming the Worker.
+func TestStepComputerRegistrationHashMismatchFailsClosedLocally(t *testing.T) {
+	rawReg := []byte(`{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("6e", 32) + `",
+  "models": {
+    "illustrious-xl": {
+      "kind": "image",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 420}]
+    }
+  }
+}`)
+	registry, err := imgvid.ParseRegistry(rawReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recomputedID, err := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var checkerCalled bool
+	decide := func(ctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
+		if _, _, vErr := registry.VerifyRegistrationHash(task.RegistrationHash); vErr != nil {
+			return imgvid.Vote{}, vErr
+		}
+		checkerCalled = true
+		return imgvid.Vote{Verdict: imgvid.Passed, Positions: []imgvid.PositionVerdict{
+			{Position: task.Positions[0], Verdict: imgvid.Passed},
+			{Position: task.Positions[1], Verdict: imgvid.Passed},
+		}}, nil
+	}
+
+	for name, badReg := range map[string]string{
+		"short hex":          "0xab",
+		"non-hex 64":         "0x" + strings.Repeat("zz", 32),
+		"unregistered entry": "0x" + strings.Repeat("ff", 32),
+	} {
+		c := StepComputer{Decide: decide, Profiles: stepProfiles{regHash: badReg}, Seed: seedFixed}
+		_, cErr := c.Compute(context.Background(), stepInput(t, addr(t, 0xB1), sharedv1.TaskType_TASK_TYPE_IMAGE_GENERATION))
+		if cErr == nil || errors.Is(cErr, ErrWorkerEvidenceInvalid) {
+			t.Fatalf("%s (%q): expected local verifier fault (never ErrWorkerEvidenceInvalid), got %v", name, badReg, cErr)
+		}
+	}
+	if checkerCalled {
+		t.Fatal("checker must never run when registration_hash mismatches local registry")
+	}
+
+	// Matching "0x" + recomputed_local_entry_model_id succeeds!
+	cOK := StepComputer{Decide: decide, Profiles: stepProfiles{regHash: recomputedID}, Seed: seedFixed}
+	sample, okErr := cOK.Compute(context.Background(), stepInput(t, addr(t, 0xB1), sharedv1.TaskType_TASK_TYPE_IMAGE_GENERATION))
+	if okErr != nil || !checkerCalled || len(sample.PrimaryMetrics) != 2 || sample.PrimaryMetrics[0] != 0 {
+		t.Fatalf("matching registration_hash failed: err=%v called=%v sample=%+v", okErr, checkerCalled, sample)
 	}
 }

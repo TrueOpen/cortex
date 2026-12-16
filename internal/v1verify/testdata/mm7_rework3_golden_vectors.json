@@ -547,9 +547,9 @@
       "output_file_path_hex": [
         "89e779a6f0d201fffbe96875f1080d92046c838e3e1d022ba5893cb9b12beebd",
         "8dcd7d5fab18f08be28719bd85b669b0ec7ae2edcdf991f0133ec9caa4a30c98",
-        "eaf39d65200972d6d1f3dcb160983aa19cea20864298093acb5b904b8bb6b90c"
+        "82fb1b132a95d289c3f4ed2af2f24564885f8f8f29a2c5bb4cc058f52085ccad"
       ],
-      "anchor_root_hex": "b3198949a3c00b0478ae189cff1b781135746560b6e5c9b61cc4fe935571b6db"
+      "anchor_root_hex": "8e32d9e81e76a1622d20b382c513098a9dfbe6d0da2956a04a0439b97fd6c461"
     },
     {
       "name": "image_n2_multipng_steps24_calls1",
@@ -565,9 +565,9 @@
       "output_file_path_hex": [
         "8b368fcc9f5f746fea07a42bb35bd1d0ead0677cbb9b196032aed8dbac963b03",
         "3bc8eb6add27a2f559fe86cc365ddbddb20f3aaf02df61bfdfa772e287ce6c01",
-        "eaf39d65200972d6d1f3dcb160983aa19cea20864298093acb5b904b8bb6b90c"
+        "82fb1b132a95d289c3f4ed2af2f24564885f8f8f29a2c5bb4cc058f52085ccad"
       ],
-      "anchor_root_hex": "4fc1e44aec845c63ec79fceea9659e879494c1f0706a8402bd2a6ad6d254908d"
+      "anchor_root_hex": "ca905dcb8e01339a41f21178640003eef6557761f07fd962b2847878e499e15f"
     },
     {
       "name": "speech_24khz_250frames_chunk100",

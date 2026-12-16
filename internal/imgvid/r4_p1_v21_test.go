@@ -23,6 +23,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -70,7 +71,8 @@ func buildTestIVOP1V21(orderID, modelID string, seed uint64, tensorBytes []byte)
 	hdrMap := map[string]any{
 		"order_id":        orderID,
 		"model_id":        modelID,
-		"seed":            seed,
+		"tensor_dtype":    "fp32",
+		"images":          []map[string]any{{"seed": seed}},
 		"committed_loras": []any{},
 	}
 	hdrJSON, _ := json.Marshal(hdrMap)
@@ -156,11 +158,17 @@ func TestP1MM7AnchorTreeV21GoldenVectors(t *testing.T) {
 				t.Fatalf("last_leaf_0x04_hex got %x (%v), want %s", fileLeaf, err, tc.LastLeaf0x04Hex)
 			}
 
-			entry := Entry{Kind: "image", CallsPerStep: tc.CallsPerStep}
+			entry := Entry{Kind: "image", AnchorTreeVersion: AnchorTreeVersionP1V21, CallsPerStep: tc.CallsPerStep}
 			req := Request{Model: "illustrious-xl", RequestID: tc.RequestID, Steps: tc.Steps}
 			root, filePath, leafCount, err := MM7AnchorTree(entry, req, fileBytes, opSum, inSum)
 			if err != nil {
 				t.Fatalf("MM7AnchorTree: %v", err)
+			}
+			// 中-1: Non-P1 image entries (e.g. legacy M13 flux-dev-fp8) MUST keep the legacy non-0x06 anchor tree!
+			nonP1Entry := Entry{Kind: "image", WorkerModel: "flux-dev-fp8", CallsPerStep: tc.CallsPerStep}
+			nonP1Root, _, _, nonP1Err := MM7AnchorTree(nonP1Entry, Request{Model: "flux-dev-fp8", RequestID: tc.RequestID, Steps: tc.Steps}, fileBytes, opSum, inSum)
+			if nonP1Err != nil || nonP1Root == root {
+				t.Fatalf("expected non-P1 entry to keep non-0x06 anchor root (!= P1 0x06 root %x), got %x err=%v", root, nonP1Root, nonP1Err)
 			}
 			if leafCount != tc.LeafCount {
 				t.Fatalf("leafCount got %d, want %d", leafCount, tc.LeafCount)
@@ -538,7 +546,7 @@ func TestP1OrderParamsNegativePromptNullVsEmptyStrengthGuidanceMaskAndLoraCatalo
 
 	catPath := filepath.Join(dir, "lora_catalog.yaml")
 	catYAML := fmt.Sprintf(
-		"lora_root: %s\nloras:\n  - lora_id: illu-style\n    filename: illustrious-style.safetensors\n    sha256: %s\n    compatible_models: [\"illustrious-xl\"]\n    default_weight: 0.85\n    max_weight: 1.50\n",
+		"lora_root: %s\nloras:\n  - lora_id: illu-style\n    filename: illustrious-style.safetensors\n    sha256: %s\n    compatible_models: [\"illustrious-xl\"]\n    default_weight: 0.99\n    max_weight: 1.50\n",
 		dir, loraHex,
 	)
 	if err := os.WriteFile(catPath, []byte(catYAML), 0o600); err != nil {
@@ -548,20 +556,22 @@ func TestP1OrderParamsNegativePromptNullVsEmptyStrengthGuidanceMaskAndLoraCatalo
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Default scale must be uint32(math.Round(0.85 * 1000)) == 850, NOT 1000!
-	defScale, err := cat.ResolveLoraScaleMilli(loraHex, 0)
-	if err != nil || defScale != 850 {
-		t.Fatalf("ResolveLoraScaleMilli got (%d, %v), want 850", defScale, err)
+	// 中-3: Local catalog MUST NEVER supply a default scale when scale_milli == 0!
+	if _, err := cat.ResolveLoraScaleMilli(loraHex, 0); err == nil {
+		t.Fatal("expected MM7LoraCatalog.ResolveLoraScaleMilli(0) to reject unresolved 0 scale_milli")
+	}
+	if _, reason := cat.ValidateOrderLora(loraHex, 0, "illustrious-xl"); reason != "lora_default_scale_missing" {
+		t.Fatalf("expected catalog ValidateOrderLora(scale=0) to reject with lora_default_scale_missing, got %q", reason)
 	}
 	// Real compatible_models check: empty modelNames or non-matching model must fail!
-	if _, reason := cat.ValidateOrderLora(loraHex, 0); reason != "lora_model_incompatible" {
+	if _, reason := cat.ValidateOrderLora(loraHex, 850); reason != "lora_model_incompatible" {
 		t.Fatalf("expected empty modelNames to fail compatible_models check, got %q", reason)
 	}
-	if _, reason := cat.ValidateOrderLora(loraHex, 0, "flux-dev-fp8"); reason != "lora_model_incompatible" {
+	if _, reason := cat.ValidateOrderLora(loraHex, 850, "flux-dev-fp8"); reason != "lora_model_incompatible" {
 		t.Fatalf("expected incompatible model to fail, got %q", reason)
 	}
-	if _, reason := cat.ValidateOrderLora(loraHex, 0, "illustrious-xl"); reason != "" {
-		t.Fatalf("expected compatible model with omitted scale (->850) to pass, got %q", reason)
+	if _, reason := cat.ValidateOrderLora(loraHex, 850, "illustrious-xl"); reason != "" {
+		t.Fatalf("expected compatible model with resolved scale 850 to pass, got %q", reason)
 	}
 
 	// Catalog entry with empty compatible_models must ALSO fail ValidateOrderLora (never skip!).
@@ -588,11 +598,20 @@ func TestP1OrderParamsNegativePromptNullVsEmptyStrengthGuidanceMaskAndLoraCatalo
 
 	wuTxt, wuEdit, wuLora := uint64(100), uint64(120), uint64(140)
 	entry := Entry{
-		Kind:          "image",
-		WorkerModel:   "illustrious-xl",
-		CallsPerStep:  2,
-		MaxSteps:      50,
-		StrengthMilli: 750,
+		Kind:              "image",
+		WorkerModel:       "illustrious-xl",
+		AnchorTreeVersion: AnchorTreeVersionP1V21,
+		Dtype:             "fp32",
+		CallsPerStep:      2,
+		MaxSteps:          50,
+		StrengthMilli:     750,
+		LoraWhitelist: EntryLoraWhitelist{{
+			LoraID:            "illu-style",
+			SHA256:            loraHex,
+			DefaultScaleMilli: 850,
+			MaxScaleMilli:     1500,
+			CompatibleModels:  []string{"illustrious-xl"},
+		}},
 		OrderInput: &OrderInputSpec{
 			Form:                    RefInputForm,
 			GuidanceMilliMin:        7000,
@@ -677,7 +696,7 @@ func TestP1OrderParamsNegativePromptNullVsEmptyStrengthGuidanceMaskAndLoraCatalo
 	}))
 	defer srv.Close()
 
-	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-test-secret-0123456789", LoraCatalog: cat}
+	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-test-secret-0123456789", LoraCatalog: cat, AllowInsecurePlainHTTPForTests: true}
 
 	// Case A: negative_prompt: null -> worker JSON carries `"negative_prompt":null`
 	nullIn := []byte(`{"prompt":"1girl","negative_prompt":null,"seed":"1","guidance_milli":7000,"reference_images":[],"loras":[]}`)
@@ -708,17 +727,37 @@ func TestP1OrderParamsNegativePromptNullVsEmptyStrengthGuidanceMaskAndLoraCatalo
 		t.Fatalf("worker /images/edits request did not carry default strength 0.75: %s", lastWorkerRawBody)
 	}
 
-	// Case C: omitted scale_milli on LoRA -> resolved to default_weight 0.85 (850), NOT 1.0 (1000)!
+	// Case C (中-3): omitted scale_milli on LoRA -> resolved EXCLUSIVELY from registered
+	// Entry.LoraWhitelist (default_scale_milli=850 => 0.85), ignoring local catalog's
+	// default_weight=0.99 and never falling back to 1.0 (1000)!
 	loraIn := []byte(`{"prompt":"1girl","negative_prompt":"","seed":"1","guidance_milli":7000,"reference_images":[],"loras":[{"sha256":"` + loraHex + `"}]}`)
 	loraReq, err := BuildRequest(reg, regHash, wuLora, ImageGeneration, taskID, loraIn)
 	if err != nil {
 		t.Fatalf("BuildRequest omitted LoRA scale: %v", err)
 	}
+	if len(loraReq.Loras) != 1 || loraReq.Loras[0].ScaleMilli != 850 {
+		t.Fatalf("expected BuildRequest to resolve omitted LoRA scale_milli to 850 from registered Entry, got %+v", loraReq.Loras)
+	}
 	if _, err := cl.GenerateWithInput(context.Background(), reg, loraReq, loraIn, ImageGeneration, 5*time.Second); err != nil {
 		t.Fatalf("GenerateWithInput default LoRA scale: %v", err)
 	}
 	if !bytes.Contains(lastWorkerRawBody, []byte(`"weight":0.85`)) {
-		t.Fatalf("expected worker LoRA weight 0.85 from default_weight, got: %s", lastWorkerRawBody)
+		t.Fatalf("expected worker LoRA weight 0.85 from registered Entry.LoraWhitelist (not catalog 0.99 or 1.0), got: %s", lastWorkerRawBody)
+	}
+
+	// Unwhitelisted LoRA SHA or missing default_scale_milli in registered Entry fails BuildRequest cleanly!
+	unlistedSHA := strings.Repeat("ef", 32)
+	unlistedIn := []byte(`{"prompt":"1girl","negative_prompt":"","seed":"1","guidance_milli":7000,"reference_images":[],"loras":[{"sha256":"` + unlistedSHA + `","scale_milli":800}]}`)
+	if _, err := BuildRequest(reg, regHash, wuLora, ImageGeneration, taskID, unlistedIn); err == nil || !strings.Contains(err.Error(), "lora_not_whitelisted") {
+		t.Fatalf("expected unlisted LoRA SHA to fail BuildRequest with lora_not_whitelisted, got %v", err)
+	}
+	noDefEntry := entry
+	noDefEntry.LoraWhitelist = EntryLoraWhitelist{{LoraID: "illu-style", SHA256: loraHex, MaxScaleMilli: 1500, CompatibleModels: []string{"illustrious-xl"}}}
+	noDefRaw, _ := json.Marshal(noDefEntry)
+	noDefReg, _ := ParseRegistry([]byte(`{"format":"ivc-registry-1","env_class_id":"` + envID + `","models":{"illustrious-xl":` + string(noDefRaw) + `}}`))
+	noDefHash, _ := ModelID(envID, noDefRaw)
+	if _, err := BuildRequest(noDefReg, noDefHash, wuLora, ImageGeneration, taskID, loraIn); err == nil || !strings.Contains(err.Error(), "lora_default_scale_missing") {
+		t.Fatalf("expected omitted scale without entry default_scale_milli to fail with lora_default_scale_missing, got %v", err)
 	}
 }
 
@@ -877,10 +916,19 @@ func TestMM7MutualTLS13RealServerClientCertPinningAndKeyPermissions(t *testing.T
 		t.Fatalf("expected SPKI pin mismatch error, got %v", err)
 	}
 
-	// 5. Client without mTLS cert fails TLS 1.3 RequireAndVerifyClientCert handshake!
-	noCertClient := &MM7LoopbackClient{
-		BaseURL: ts.URL,
+	// 5. Client without mTLS is rejected by default (both https:// without mTLS and plain http://),
+	// and even with AllowInsecurePlainHTTPForTests fails TLS 1.3 RequireAndVerifyClientCert handshake!
+	plainNoMTLS := &MM7LoopbackClient{
+		BaseURL: "http://127.0.0.1:18090",
 		Secret:  "mm7-mtls-secret-0123456789",
+	}
+	if _, _, _, err := plainNoMTLS.ValidateConfig(); !errors.Is(err, ErrMM7UntrustedEndpoint) {
+		t.Fatalf("expected plain HTTP without escape hatch to fail ValidateConfig with ErrMM7UntrustedEndpoint, got %v", err)
+	}
+	noCertClient := &MM7LoopbackClient{
+		BaseURL:                        ts.URL,
+		Secret:                         "mm7-mtls-secret-0123456789",
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	if _, err := noCertClient.Readyz(context.Background()); err == nil {
 		t.Fatal("expected unauthenticated TLS client to fail mTLS handshake")
@@ -903,7 +951,7 @@ func TestMM7MutualTLS13RealServerClientCertPinningAndKeyPermissions(t *testing.T
 // TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds verifies E-2:
 // streaming application/x-tar ReadStageBundle (input.bin, output.bin, anchor-opening.ivo)
 // with incremental SHA-256 verification, configurable MaxOpeningBytes / MaxStageBundleBytes,
-// and CI assertion that maximum legal P1 order size < registered 88 MiB / 152 MiB bounds.
+// and CI assertion that maximum legal P1 order size < registered 176 MiB / 237 MiB bounds.
 func TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds(t *testing.T) {
 	// CI max legal P1 order budget assertion (E-2: n<=4, 1536x1536, ref<=10 MiB, S<=50):
 	const (
@@ -954,7 +1002,7 @@ func TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-tar-secret-0123456789"}
+	cl := &MM7LoopbackClient{BaseURL: srv.URL, Secret: "mm7-tar-secret-0123456789", AllowInsecurePlainHTTPForTests: true}
 	entry := Entry{Kind: "image", CallsPerStep: 2}
 
 	gotIn, gotOut, gotOpen, err := cl.ReadStageBundle(context.Background(), orderID, entry, inSum, outSum, openSum)
@@ -967,9 +1015,10 @@ func TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds(t *testing.T) {
 
 	// Over-limit MaxStageBundleBytes fails closed while streaming!
 	tightClient := &MM7LoopbackClient{
-		BaseURL:             srv.URL,
-		Secret:              "mm7-tar-secret-0123456789",
-		MaxStageBundleBytes: int64(len(goodTar) - 128),
+		BaseURL:                        srv.URL,
+		Secret:                         "mm7-tar-secret-0123456789",
+		MaxStageBundleBytes:            int64(len(goodTar) - 128),
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	if _, _, _, err := tightClient.ReadStageBundle(context.Background(), orderID, entry, inSum, outSum, openSum); err == nil {
 		t.Fatal("expected over-limit tar bundle to fail closed")
@@ -977,9 +1026,10 @@ func TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds(t *testing.T) {
 
 	// Over-limit MaxOpeningBytes fails closed!
 	tightOpenClient := &MM7LoopbackClient{
-		BaseURL:         srv.URL,
-		Secret:          "mm7-tar-secret-0123456789",
-		MaxOpeningBytes: int64(len(openBytes) - 1),
+		BaseURL:                        srv.URL,
+		Secret:                         "mm7-tar-secret-0123456789",
+		MaxOpeningBytes:                int64(len(openBytes) - 1),
+		AllowInsecurePlainHTTPForTests: true,
 	}
 	if _, _, _, err := tightOpenClient.ReadStageBundle(context.Background(), orderID, entry, inSum, outSum, openSum); err == nil {
 		t.Fatal("expected over-limit anchor-opening.ivo in tar bundle to fail closed")
@@ -994,5 +1044,150 @@ func TestMM7StreamingTarReadStageBundleAndP1MaxLegalOrderBounds(t *testing.T) {
 	}))
 	if _, _, _, err := cl.ReadStageBundle(context.Background(), orderID, entry, inSum, outSum, openSum); err == nil {
 		t.Fatal("expected tar bundle with >3 files to fail closed")
+	}
+}
+
+type localDiskErrMaterial struct {
+	fakeMaterial
+	openErr  error
+	delivErr error
+}
+
+func (m localDiskErrMaterial) Opening(ctx context.Context) ([]byte, error) {
+	if m.openErr != nil {
+		return nil, m.openErr
+	}
+	return m.fakeMaterial.Opening(ctx)
+}
+
+func (m localDiskErrMaterial) Delivered(ctx context.Context) ([]byte, error) {
+	if m.delivErr != nil {
+		return nil, m.delivErr
+	}
+	return m.fakeMaterial.Delivered(ctx)
+}
+
+// TestR5Medium8AndLow3_6_8Fixes verifies AUDIT_R5 中-8, 低-3, 低-6, and 低-8:
+//  - 中-8: local verifier disk errors on Opening or Delivered return local errors
+//    (never OpeningUnavailable blaming the miner), and local disappearance of a
+//    verified Delivered file returns ErrOwnMaterial.
+//  - 低-3: 63-bit seed bound (<= math.MaxInt64) enforced across Request JSON,
+//    MM7LoopbackClient.GenerateWithInput, and validateMM7OpeningBeforeSign.
+//  - 低-6: PanelVote maps both kind="steps" and kind="denoise" (with Replay) to
+//    per-position step failure verdicts.
+//  - 低-8: validateMM7OpeningBeforeSign checks real IVOP1V21 header fields
+//    (order_id, model_id, tensor_dtype, images[].seed / seed) and triggers on mismatch.
+func TestR5Medium8AndLow3_6_8Fixes(t *testing.T) {
+	// 1. 低-6: PanelVote per-position mapping for both "steps" and "denoise".
+	for _, kind := range []string{"steps", "denoise"} {
+		vote, err := PanelVote(VerifyResult{
+			Vote:    "FAIL",
+			Kind:    kind,
+			Sampled: []uint64{3, 27},
+			Replay:  map[string]bool{"3": true, "27": false},
+		}, [2]uint64{3, 12}, 30)
+		if err != nil || vote.Verdict != WorkerFailed || len(vote.Positions) != 2 ||
+			vote.Positions[0].Verdict != Passed || vote.Positions[1].Verdict != WorkerFailed {
+			t.Fatalf("PanelVote(%q) = %+v, %v; want [Passed, WorkerFailed]", kind, vote, err)
+		}
+	}
+	// Empty Replay on "denoise" (e.g. ivc4 video trajectory summary) keeps [NoConsensus, NoConsensus].
+	emptyDenoise, err := PanelVote(VerifyResult{Vote: "FAIL", Kind: "denoise"}, [2]uint64{3, 12}, 30)
+	if err != nil || emptyDenoise.Positions[0].Verdict != NoConsensus || emptyDenoise.Positions[1].Verdict != NoConsensus {
+		t.Fatalf("PanelVote(denoise empty Replay) = %+v, %v; want [NoConsensus, NoConsensus]", emptyDenoise, err)
+	}
+
+	// 2. 低-3 & 低-8: 63-bit seed enforcement & real IVOP1V21 header self-check.
+	oid := strings.Repeat("a1", 32)
+	makeIVO := func(hdr map[string]any) []byte {
+		b, _ := json.Marshal(hdr)
+		out := append([]byte(MM7MagicIVOP1V21), 0, 0, 0, 0)
+		binary.BigEndian.PutUint32(out[8:12], uint32(len(b)))
+		return append(append(out, b...), 1, 2, 3, 4)
+	}
+	goodIVO := makeIVO(map[string]any{
+		"order_id":     oid,
+		"model_id":     "illustrious-xl",
+		"tensor_dtype": "fp32",
+		"images":       []map[string]any{{"seed": uint64(100)}, {"seed": uint64(101)}},
+	})
+	if err := validateMM7OpeningBeforeSign(goodIVO, ImageGeneration, oid, "illustrious-xl", "illustrious-xl", "fp32", 100); err != nil {
+		t.Fatalf("valid IVOP1V21 failed pre-sign check: %v", err)
+	}
+	for name, badHdr := range map[string]map[string]any{
+		"wrong_order_id":   {"order_id": strings.Repeat("b2", 32), "model_id": "illustrious-xl", "tensor_dtype": "fp32", "images": []map[string]any{{"seed": 100}}},
+		"missing_model_id": {"order_id": oid, "tensor_dtype": "fp32", "images": []map[string]any{{"seed": 100}}},
+		"wrong_model_id":   {"order_id": oid, "model_id": "flux-dev-fp8", "tensor_dtype": "fp32", "images": []map[string]any{{"seed": 100}}},
+		"missing_dtype":    {"order_id": oid, "model_id": "illustrious-xl", "images": []map[string]any{{"seed": 100}}},
+		"bad_dtype_fp16":   {"order_id": oid, "model_id": "illustrious-xl", "tensor_dtype": "fp16", "images": []map[string]any{{"seed": 100}}},
+		"mismatch_dtype":   {"order_id": oid, "model_id": "illustrious-xl", "tensor_dtype": "bf16", "images": []map[string]any{{"seed": 100}}},
+		"missing_seed":     {"order_id": oid, "model_id": "illustrious-xl", "tensor_dtype": "fp32"},
+		"wrong_img0_seed":  {"order_id": oid, "model_id": "illustrious-xl", "tensor_dtype": "fp32", "images": []map[string]any{{"seed": 999}}},
+		"wrong_img1_seed":  {"order_id": oid, "model_id": "illustrious-xl", "tensor_dtype": "fp32", "images": []map[string]any{{"seed": 100}, {"seed": 999}}},
+	} {
+		if err := validateMM7OpeningBeforeSign(makeIVO(badHdr), ImageGeneration, oid, "illustrious-xl", "illustrious-xl", "fp32", 100); err == nil {
+			t.Fatalf("%s: expected validateMM7OpeningBeforeSign to reject malformed IVOP1V21 header", name)
+		}
+	}
+	if err := validateMM7OpeningBeforeSign(goodIVO, ImageGeneration, oid, "illustrious-xl", "illustrious-xl", "fp32", uint64(math.MaxInt64)+1); err == nil {
+		t.Fatal("expected seed > math.MaxInt64 to fail validateMM7OpeningBeforeSign")
+	}
+	var badReq Request
+	if err := json.Unmarshal([]byte(`{"model":"illustrious-xl","width":1024,"height":1024,"steps":24,"request_id":"`+oid+`","prompt":"a","negative_prompt":"","seed":9223372036854775808,"guidance":7}`), &badReq); err == nil {
+		t.Fatal("expected Request.UnmarshalJSON to reject seed >= 2^63")
+	}
+
+	// 3. 中-8: Local verifier disk failure on Opening or Delivered never returns OpeningUnavailable!
+	rawReg := []byte(`{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("44", 32) + `",
+  "models": {
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "anchor_tree_version": "ivc1_p1_v21",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 100}]
+    }
+  }
+}`)
+	reg, err := ParseRegistry(rawReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regHash, _ := ModelID(reg.EnvClassID, reg.Models["illustrious-xl"])
+	inBytes := []byte(`{"prompt":"cat","negative_prompt":"","seed":"7","guidance_milli":7000}`)
+	opBytes := []byte("opening-bytes")
+	outBytes := []byte("delivered-bytes")
+	task := PanelTask{
+		TaskID:           validRequestID,
+		RegistrationHash: regHash,
+		WorkUnits:        100,
+		TaskType:         ImageGeneration,
+		Positions:        [2]uint64{1, 2},
+		InputHash:        sha256.Sum256(inBytes),
+		OpeningHash:      sha256.Sum256(opBytes),
+		OpeningSizeBytes: uint64(len(opBytes)),
+		OutputHash:       sha256.Sum256(outBytes),
+	}
+	checker := fakeChecker(t, `echo '{"request_id":"`+validRequestID+`","vote":"ABSTAIN","kind":"gateway_file"}'`)
+
+	if vote, err := Decide(context.Background(), task, reg, localDiskErrMaterial{
+		fakeMaterial: fakeMaterial{input: inBytes, opening: opBytes, delivered: outBytes},
+		openErr:      &localIOError{err: errors.New("disk I/O error reading local opening")},
+	}, fileStore{t.TempDir()}, checker); err == nil || vote.Verdict == OpeningUnavailable {
+		t.Fatalf("expected local disk error on Opening to return error (not OpeningUnavailable), got vote=%+v err=%v", vote, err)
+	}
+	if vote, err := Decide(context.Background(), task, reg, localDiskErrMaterial{
+		fakeMaterial: fakeMaterial{input: inBytes, opening: opBytes, delivered: outBytes},
+		delivErr:     &localIOError{err: errors.New("disk I/O error reading local delivered")},
+	}, fileStore{t.TempDir()}, checker); err == nil {
+		t.Fatalf("expected local disk error on Delivered to return error, got vote=%+v", vote)
+	}
+	// When Delivered was verified & written locally by Decide, checker returning ABSTAIN+gateway_file is ErrOwnMaterial!
+	if _, err := Decide(context.Background(), task, reg, fakeMaterial{input: inBytes, opening: opBytes, delivered: outBytes}, fileStore{t.TempDir()}, checker); !errors.Is(err, ErrOwnMaterial) {
+		t.Fatalf("expected ErrOwnMaterial when checker reports gateway_file on locally written Delivered, got %v", err)
 	}
 }

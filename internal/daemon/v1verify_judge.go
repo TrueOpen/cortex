@@ -35,6 +35,10 @@ type V1Judge struct {
 	// the profile's input with (the manifest-pinned file, or the operator's
 	// override for an engine started with its own template).
 	ChatTemplate func(ctx context.Context, profile chainclient.CurrentModelProfileSnapshot) (string, error)
+	// StepRegistration, when non-nil, reports whether this node's pinned step
+	// checker registry holds an entry whose recomputed model_id matches the
+	// on-chain profile's DiffusionRegistrationHash() (F-3 / H-2).
+	StepRegistration func(registrationHash string) bool
 }
 
 // billingQuery is nil when the chain serves the billing attestation query
@@ -59,6 +63,13 @@ func (j V1Judge) Profile(ctx context.Context, modelID string, version uint32) er
 	}
 	a := v1verify.Ability{StepSeed: v1verify.StepSeedServed(), OrderWorkUnits: j.OrderWorkUnits, Tokenizer: j.Tokenizer,
 		BillingSpec: j.BillingSpec != nil && j.BillingSpec(modelID, version)}
+	if snap.Profile.RuntimeClass == chainclient.RuntimeClassDiffusionStepSample ||
+		snap.Profile.RuntimeClass == chainclient.RuntimeClassIVC4 {
+		if j.StepRegistration != nil {
+			a.StepRegistrationChecked = true
+			a.StepRegistrationHeld = j.StepRegistration(snap.Profile.DiffusionRegistrationHash())
+		}
+	}
 	if snap.Profile.RuntimeClass == chainclient.RuntimeClassCausalLMPrefillLogprobs {
 		a.BillingQuery = j.billingQuery(ctx) == nil
 		if j.ChatTemplate != nil {

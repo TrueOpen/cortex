@@ -450,7 +450,15 @@ func AssembleRefRequest(registry Registry, registrationHash string, workUnits ui
 		if uint64(len(input.Loras)) != spec.Loras {
 			return Request{}, &RequestError{ReasonLoraCount}
 		}
-		request.Loras = append([]LoraRef{}, input.Loras...)
+		resolved := make([]LoraRef, len(input.Loras))
+		for i, l := range input.Loras {
+			scale, reason := entry.ResolveAndValidateOrderLora(l.SHA256, l.ScaleMilli, request.Model, entry.WorkerModel)
+			if reason != "" {
+				return Request{}, &RequestError{Reason: reason}
+			}
+			resolved[i] = LoraRef{SHA256: l.SHA256, ScaleMilli: scale}
+		}
+		request.Loras = resolved
 	}
 	if _, effDenoise, effErr := EffectiveDenoiseSteps(entry, request); effErr != nil || effDenoise < 2 {
 		return Request{}, &RequestError{ReasonEffectiveStepsTooFew}

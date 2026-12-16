@@ -60,6 +60,21 @@ func (c V1VerifyChain) Height(ctx context.Context) (uint64, error) {
 	return c.Keeper.CommittedHeight(ctx)
 }
 
+// BlockTimeKeeper is an optional V1VerifyKeeper extension serving committed
+// block header timestamps at height (F-4 / 中-4).
+type BlockTimeKeeper interface {
+	BlockTime(ctx context.Context, height uint64) (time.Time, error)
+}
+
+// BlockTime implements v1verify.BlockTimeReader when Keeper supports BlockTime.
+func (c V1VerifyChain) BlockTime(ctx context.Context, height uint64) (time.Time, error) {
+	bt, ok := c.Keeper.(BlockTimeKeeper)
+	if !ok {
+		return time.Time{}, errors.New("Keeper client does not serve block header timestamps")
+	}
+	return bt.BlockTime(ctx, height)
+}
+
 func (c V1VerifyChain) View(ctx context.Context, taskID [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
 	view, err := c.Keeper.V1AuditMaterial(ctx, taskID[:])
 	if errors.Is(err, chainclient.ErrNotFound) {
