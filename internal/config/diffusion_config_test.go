@@ -586,4 +586,24 @@ v1_verify:
 			t.Fatalf("Ref Verifier %s accepted unknown field verifier.checker", seat)
 		}
 	}
+
+	if launchDir := strings.TrimSpace(os.Getenv("P1_LAUNCH_DIR")); launchDir != "" {
+		exDir := filepath.Join(launchDir, "cortexd-1worker-3ref.example")
+		wCfg, wErr := LoadFileWithOverrides(filepath.Join(exDir, "worker-01.yaml"), nil)
+		if wErr != nil {
+			t.Fatalf("real deploy worker-01.yaml failed LoadFileWithOverrides (KnownFields+Validate): %v", wErr)
+		}
+		if !wCfg.DiffusionOnly() || !wCfg.Diffusion.MM7Loopback {
+			t.Fatalf("real deploy worker-01.yaml unexpected flags: diffusionOnly=%v mm7=%v", wCfg.DiffusionOnly(), wCfg.Diffusion.MM7Loopback)
+		}
+		for _, rn := range []string{"ref-verifier-01.yaml", "ref-verifier-02.yaml", "ref-verifier-03.yaml"} {
+			rCfg, rErr := LoadFileWithOverrides(filepath.Join(exDir, rn), nil)
+			if rErr != nil {
+				t.Fatalf("real deploy %s failed LoadFileWithOverrides (KnownFields+Validate): %v", rn, rErr)
+			}
+			if !rCfg.AuditOnly() || !rCfg.V1Verify.Enabled || !rCfg.V1Verify.Reference {
+				t.Fatalf("real deploy %s unexpected flags: auditOnly=%v v1=%+v", rn, rCfg.AuditOnly(), rCfg.V1Verify)
+			}
+		}
+	}
 }
