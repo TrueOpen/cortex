@@ -155,10 +155,19 @@ func IsLoraUnavailable(err error) bool {
 }
 
 // IsServiceRefusal reports whether err is the service refusing the request
-// itself (a 4xx), which asking again cannot change.
+// itself (a 4xx, including HTTP 451 content safety policy refusal under E-16),
+// which asking again cannot change.
 func IsServiceRefusal(err error) bool {
 	var service *ServiceError
 	return errors.As(err, &service) && !service.Temporary()
+}
+
+// IsContentPolicyRefusal reports whether err is an HTTP 451
+// (Unavailable For Legal Reasons) content safety refusal returned by the
+// worker's prompt guard or output safety classifier (E-16).
+func IsContentPolicyRefusal(err error) bool {
+	var service *ServiceError
+	return errors.As(err, &service) && service.Status == http.StatusUnavailableForLegalReasons
 }
 
 // ServiceCommitment is the service's answer to /v1/generate: what it committed

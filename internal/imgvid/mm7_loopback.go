@@ -54,8 +54,8 @@ const (
 	MaxMM7BatchImages                = 16
 	MaxMM7HeaderInputBytes           = 16 << 10
 	MaxMM7StageReadBytes             = 64 << 20
-	DefaultMM7P1MaxOpeningBytes      = 88 << 20
-	DefaultMM7P1MaxStageBundleBytes  = 152 << 20
+	DefaultMM7P1MaxOpeningBytes      = 176 << 20
+	DefaultMM7P1MaxStageBundleBytes  = 237 << 20
 	MaxMM7StageBundleFiles           = 3
 	MM7DefaultFetchTimeout           = 10 * time.Second
 	MM7DeferredOpeningSizeEstimate   = 4096

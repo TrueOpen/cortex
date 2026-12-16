@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/imgvid"
 	"github.com/TrueOpen/cortex/internal/nodewire"
@@ -406,7 +407,7 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 		s.VerificationProfile.EvidenceSchema.RequiredInferEvidence = []chainclient.CurrentInferEvidenceRequirementSnapshot{{
 			EvidenceKind:            int32(nodewire.EvidenceKindWorkerAnchorOpening),
 			CommitmentSchemaVersion: 3,
-			MaxEncodedSizeBytes:     chainclient.NewUint64String(88 << 20),
+			MaxEncodedSizeBytes:     chainclient.NewUint64String(176 << 20),
 			RegistrationHash:        regHash,
 		}}
 		return s
@@ -499,5 +500,101 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 	chain.mu.Unlock()
 	if err := dw.ServesProfile(makeSnap(p1RegHash)); err != nil {
 		t.Fatalf("expected ServesProfile to succeed once OperatorEnvClass matches again: %v", err)
+	}
+}
+
+// TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry verifies E-16:
+// When the worker's prompt guard or output safety classifier returns HTTP 451
+// (Unavailable For Legal Reasons), cortexd maps it to a permanent non-retryable
+// order refusal (not builderclient.IsRetryable) AND immediately deletes any
+// staged material on the worker.
+func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
+	ctx := context.Background()
+	var deleteCount atomic.Int32
+	var lastDeletedID atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/images/generations":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnavailableForLegalReasons) // 451
+			_, _ = w.Write([]byte(`{"error":{"code":"content_policy_violation","message":"blocked by safety classifier"}}`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/"):
+			oid := strings.TrimPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/")
+			deleteCount.Add(1)
+			lastDeletedID.Store(oid)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"order_id":"` + oid + `","destroyed":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	regJSON := `{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("55", 32) + `",
+  "models": {
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [
+        {"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 750}
+      ]
+    }
+  }
+}`
+	regDir := t.TempDir()
+	regPath := filepath.Join(regDir, "registry.json")
+	_ = os.WriteFile(regPath, []byte(regJSON), 0o600)
+	regSum := sha256.Sum256([]byte(regJSON))
+	registry, err := LoadDiffusionRegistry(regPath, hex.EncodeToString(regSum[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
+
+	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
+		MM7Loopback: &imgvid.MM7LoopbackClient{
+			BaseURL:      srv.URL,
+			Secret:       testMM7LoopbackSecret,
+			FetchTimeout: time.Second,
+		},
+		Registry: registry,
+		StateDir: t.TempDir(),
+		Operator: "trueopen1worker",
+		Chain:    newMM7FakeV1Chain(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	orderID := strings.Repeat("c3", 32)
+	_, genErr := dw.Generator(regHash).GenerateDiffusion(ctx, worker.DiffusionTask{
+		TaskID:    orderID,
+		SessionID: strings.Repeat("22", 32),
+		Input:     []byte(`{"prompt":"blocked","negative_prompt":"","seed":"99","guidance_milli":7000}`),
+		Generation: nodewire.GenerationContext{
+			TaskType: 5,
+			Params:   nodewire.GenerationParamsV1{MaxOutputTokens: 750},
+		},
+	})
+	if genErr == nil {
+		t.Fatal("expected HTTP 451 order refusal error, got nil")
+	}
+	if !imgvid.IsServiceRefusal(genErr) || !imgvid.IsContentPolicyRefusal(genErr) {
+		t.Fatalf("expected IsServiceRefusal & IsContentPolicyRefusal for HTTP 451, got %v", genErr)
+	}
+	if builderclient.IsRetryable(genErr) {
+		t.Fatalf("E-16: HTTP 451 must NOT be wrapped as retryable, got %v", genErr)
+	}
+	if deleteCount.Load() != 1 || lastDeletedID.Load() != orderID {
+		t.Fatalf("E-16: expected immediate stage DELETE for %s (count=1), got count=%d id=%v", orderID, deleteCount.Load(), lastDeletedID.Load())
+	}
+	if len(dw.PendingMM7Deletes()) != 0 {
+		t.Fatalf("expected empty pending deletes after successful stage DELETE, got %+v", dw.PendingMM7Deletes())
 	}
 }

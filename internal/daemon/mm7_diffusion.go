@@ -649,6 +649,19 @@ func (g diffusionGenerator) generateMM7Loopback(
 			return worker.DiffusionDelivery{}, builderclient.Retryable(err)
 		}
 		if imgvid.IsServiceRefusal(err) || IsInputRefusal(err) {
+			// E-16: HTTP 451 (prompt guard / output safety classifier interception) and any
+			// permanent 4xx order refusal (non-409) before a receipt is recorded must be
+			// treated as a non-retryable order rejection AND immediately clean up any
+			// pre-staged input or intercepted worker stage so tmpfs never leaks.
+			if errors.Is(recErr, os.ErrNotExist) {
+				why := "order_refused"
+				if imgvid.IsContentPolicyRefusal(err) {
+					why = "content_policy_451"
+					d.log.Info("mm7 worker rejected order under content safety policy (HTTP 451); deleting staged material",
+						"task_id", request.RequestID, "model", request.Model, "error", err)
+				}
+				d.DestroyMM7StageForModel(ctx, request.RequestID, request.Model, why)
+			}
 			return worker.DiffusionDelivery{}, err
 		}
 		return worker.DiffusionDelivery{}, builderclient.Retryable(err)
@@ -887,11 +900,21 @@ func (d *DiffusionWorker) OnV1AuditMaterialSealed(_ context.Context, taskID stri
 // (D-9), removes the pending entry ONLY on HTTP 200 or 404, and retries failed DELETEs
 // in the background with exponential backoff (2s..60s) across worker outages and cortexd restarts.
 func (d *DiffusionWorker) DestroyMM7Stage(ctx context.Context, taskID, why string) {
+	d.DestroyMM7StageForModel(ctx, taskID, "", why)
+}
+
+// DestroyMM7StageForModel deletes the worker stage for taskID using explicitModel
+// when known (e.g. an HTTP 451 order refusal before any task record is written, E-16),
+// falling back to mm7ModelForTask(norm) otherwise.
+func (d *DiffusionWorker) DestroyMM7StageForModel(ctx context.Context, taskID, explicitModel, why string) {
 	if d == nil {
 		return
 	}
 	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(taskID), "0x"))
-	modelName := d.mm7ModelForTask(norm)
+	modelName := strings.TrimSpace(explicitModel)
+	if modelName == "" {
+		modelName = d.mm7ModelForTask(norm)
+	}
 	alreadyDestroyed := false
 	d.mm7Mu.Lock()
 	if art, ok := d.mm7Cache[norm]; ok {
