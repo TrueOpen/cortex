@@ -65,9 +65,12 @@ type PanelTask struct {
 	FetchDeadline time.Time
 	// MM7DeadlineFunc, when set by V1 StepComputer, computes a wall-clock
 	// deadline from remaining chain blocks and measured block time strictly
-	// for MM7 image/speech step checkers (populating CORTEX_CHECKER_DEADLINE_UNIX)
-	// while leaving Video (ivcw/ivc4) and legacy ivc pure height-bounded (F-4 / 中-4).
-	MM7DeadlineFunc func(ctx context.Context) (time.Time, bool)
+	// for MM7 image/speech step checkers (populating CORTEX_CHECKER_DEADLINE_UNIX),
+	// while MM7UntilHeightFunc bounds MM7 recompute by computeLimit height.
+	// Neither function is ever applied to TextComputer or non-MM7 Video (ivcw/ivc4)
+	// tasks, preserving 0ee8a0f non-height-cancelled Compute semantics (R6-C4).
+	MM7DeadlineFunc    func(ctx context.Context) (time.Time, bool)
+	MM7UntilHeightFunc func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // Material is the member's access to the three files of a task. Each returns
@@ -330,12 +333,19 @@ func Decide(ctx context.Context, task PanelTask, registry Registry, material Mat
 		verifyTask.Delivered = path
 	}
 	verifyCtx := ctx
-	if task.TaskType != VideoGeneration && task.MM7DeadlineFunc != nil && (entry.IsMM7() || checker.IsMM7()) {
-		if dl, ok := task.MM7DeadlineFunc(ctx); ok {
-			if existing, hasExisting := ctx.Deadline(); !hasExisting || dl.Before(existing) {
-				var verifyCancel context.CancelFunc
-				verifyCtx, verifyCancel = context.WithDeadline(ctx, dl)
-				defer verifyCancel()
+	if task.TaskType != VideoGeneration && (entry.IsMM7() || checker.IsMM7()) {
+		if task.MM7UntilHeightFunc != nil {
+			var heightCancel context.CancelFunc
+			verifyCtx, heightCancel = task.MM7UntilHeightFunc(verifyCtx)
+			defer heightCancel()
+		}
+		if task.MM7DeadlineFunc != nil {
+			if dl, ok := task.MM7DeadlineFunc(verifyCtx); ok {
+				if existing, hasExisting := verifyCtx.Deadline(); !hasExisting || dl.Before(existing) {
+					var verifyCancel context.CancelFunc
+					verifyCtx, verifyCancel = context.WithDeadline(verifyCtx, dl)
+					defer verifyCancel()
+				}
 			}
 		}
 	}

@@ -754,3 +754,194 @@ func (c *deadlineHeightChain) View(context.Context, [32]byte) (*taskv1.V1AuditMa
 func (c *deadlineHeightChain) Facts(context.Context, [32]byte) (Facts, error) {
 	return Facts{}, ErrTaskNotFound
 }
+
+type heightCrossingComputer struct {
+	fn func(ctx context.Context, in ComputeInput) (Sample, error)
+}
+
+func (c heightCrossingComputer) Compute(ctx context.Context, in ComputeInput) (Sample, error) {
+	return c.fn(ctx, in)
+}
+
+// TestR6C4NonMM7ComputeNotCancelledAtComputeLimit verifies G-4 / R6-C4:
+//  1. Text (non-MM7 Engine.Step -> Compute) is NOT cancelled when chain height
+//     crosses computeLimit (deadline - ReportMarginBlocks) mid-Compute, matching
+//     0ee8a0f:internal/v1verify/engine.go:737 and committing cleanly inside the
+//     report-margin blocks;
+//  2. Video (StepComputer -> imgvid.Decide -> ivcw) is NOT cancelled when chain
+//     height crosses computeLimit mid-Verify;
+//  3. MM7 P1 (StepComputer -> imgvid.Decide -> mm7_v1_cli.py) IS cancelled by
+//     MM7UntilHeightFunc once chain height reaches computeLimit.
+func TestR6C4NonMM7ComputeNotCancelledAtComputeLimit(t *testing.T) {
+	// 1. End-to-end Engine.Step on non-MM7 Text duty: PrimaryCommitDeadlineHeight = 200,
+	// ReportMarginBlocks = 10 -> computeLimit = 190. During Compute, chain height jumps
+	// from 185 to 195 (> 190, < 200). Compute ctx MUST NOT cancel!
+	f := newFixture(t)
+	f.chain.mu.Lock()
+	f.chain.height = 185
+	f.chain.mu.Unlock()
+
+	var observedComputeErr error
+	customCompute := heightCrossingComputer{
+		fn: func(ctx context.Context, in ComputeInput) (Sample, error) {
+			if in.ComputeLimit != 190 {
+				t.Fatalf("expected ComputeLimit=190 (200-10), got %d", in.ComputeLimit)
+			}
+			f.chain.mu.Lock()
+			f.chain.height = 195 // crosses computeLimit=190 while still < deadline=200!
+			f.chain.mu.Unlock()
+			time.Sleep(80 * time.Millisecond)
+			observedComputeErr = ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return Sample{}, err
+			}
+			return f.compute.sample, nil
+		},
+	}
+	e, err := New(
+		Config{
+			ChainID:            testChain,
+			Operator:           f.me,
+			FetchRetry:         3,
+			ReportAfterBlocks:  4,
+			ReportMarginBlocks: 10,
+			RevealWarnBlocks:   30,
+			PollEvery:          15 * time.Millisecond,
+		},
+		f.chain,
+		f.fetch,
+		customCompute,
+		fakeIdentity{},
+		f.tx,
+		NewRecords(f.kv, func(err error) bool { return errors.Is(err, errMemNotFound) }),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.engine = e
+	f.track()
+	f.step()
+	if observedComputeErr != nil {
+		t.Fatalf("R6-C4: non-MM7 Text Compute ctx was cancelled at computeLimit: %v", observedComputeErr)
+	}
+	if got := f.record().Stage; got != StageCommitted {
+		t.Fatalf("R6-C4: expected non-MM7 Text task to reach StageCommitted in margin blocks, got %s", got)
+	}
+	if len(f.tx.commits) != 1 {
+		t.Fatalf("R6-C4: expected 1 commit submitted in margin blocks, got %d", len(f.tx.commits))
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. Video (ivcw) vs MM7 (P1) when chain height crosses computeLimit mid-Verify!
+	rawReg := []byte(`{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("7f", 32) + `",
+  "models": {
+    "wan-video": {
+      "kind": "video",
+      "calls_per_step": 2,
+      "guidance_milli_min": 5000,
+      "guidance_milli_max": 5000,
+      "specs": [{"width": 832, "height": 480, "frames": 17, "steps": 20, "batch_cap": 1, "work_units": 500}]
+    },
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "anchor_tree_version": "ivc1_p1_v21",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [{"width": 1024, "height": 1024, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 750}]
+    }
+  }
+}`)
+	reg, err := imgvid.ParseRegistry(rawReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vidRegHash, _ := imgvid.ModelID(reg.EnvClassID, reg.Models["wan-video"])
+	mm7RegHash, _ := imgvid.ModelID(reg.EnvClassID, reg.Models["illustrious-xl"])
+
+	hChain := &deadlineHeightChain{}
+	hChain.h.Store(185)
+	hEngine := &Engine{
+		cfg:   Config{ReportMarginBlocks: 10, PollEvery: 15 * time.Millisecond},
+		chain: hChain,
+	}
+
+	dir := t.TempDir()
+	// Video checker sleeps 200ms while chain jumps to 195 (>= computeLimit 190): MUST SUCCEED!
+	vidIn := stepInput(t, addr(t, 0xD1), sharedv1.TaskType_TASK_TYPE_VIDEO_GENERATION)
+	vidTaskHex := hex.EncodeToString(vidIn.TaskID[:])
+	vidScript := filepath.Join(dir, "ivcw")
+	if err := os.WriteFile(vidScript, []byte("#!/bin/sh\nsleep 0.2\necho '{\"request_id\":\""+vidTaskHex+"\",\"vote\":\"PASS\",\"kind\":null}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	vidChecker := imgvid.NewChecker(vidScript, nil, dir, filepath.Join(dir, "vid-work"))
+	vidChecker.RegistrySHA256 = reg.SHA256
+	vidOut := []byte("mp4-bytes")
+	vidOutSum := sha256.Sum256(vidOut)
+	vidIn.Facts.Receipt.GeneratedTokenCount = 500
+	vidIn.Facts.Receipt.OutputHash = vidOutSum[:]
+	vidIn.Bundle.Files[0].Data = []byte(`{"prompt":"waves","negative_prompt":"","seed":"7","guidance_milli":5000}`)
+	vidIn.Bundle.Files[1].Data = vidOut
+	vidIn.CurrentHeight = 185
+	vidIn.ComputeLimit = 190
+	vidIn.MM7UntilHeightFunc = func(dctx context.Context) (context.Context, context.CancelFunc) {
+		return hEngine.untilHeight(dctx, 190)
+	}
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		hChain.h.Store(195) // crosses computeLimit=190 while ivcw is sleeping!
+	}()
+	vidStep := StepComputer{
+		Profiles: stepProfiles{regHash: vidRegHash},
+		Seed:     seedFixed,
+		Decide: func(cctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
+			return imgvid.Decide(cctx, task, reg, m, testPanelFileStore{dir: filepath.Join(dir, "vid-store")}, vidChecker)
+		},
+	}
+	if _, err := vidStep.Compute(context.Background(), vidIn); err != nil {
+		t.Fatalf("R6-C4: Video ivcw Compute was wrongly cancelled when height crossed computeLimit: %v", err)
+	}
+
+	// MM7 P1 checker sleeps 2s while chain is already at 195 (>= computeLimit 190): MUST CANCEL promptly!
+	mm7In := stepInput(t, addr(t, 0xD2), sharedv1.TaskType_TASK_TYPE_IMAGE_GENERATION)
+	mm7TaskHex := hex.EncodeToString(mm7In.TaskID[:])
+	mm7Script := filepath.Join(dir, "mm7_v1_cli.py")
+	if err := os.WriteFile(mm7Script, []byte("#!/bin/sh\nsleep 2\necho '{\"request_id\":\""+mm7TaskHex+"\",\"vote\":\"PASS\",\"kind\":null}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mm7Checker := imgvid.NewChecker(mm7Script, nil, dir, filepath.Join(dir, "mm7-work"))
+	mm7Checker.RegistrySHA256 = reg.SHA256
+	mm7Out := []byte("png-bytes")
+	mm7OutSum := sha256.Sum256(mm7Out)
+	mm7In.Facts.Receipt.GeneratedTokenCount = 750
+	mm7In.Facts.Receipt.OutputHash = mm7OutSum[:]
+	mm7In.Bundle.Files[0].Data = []byte(`{"prompt":"1girl","negative_prompt":"","seed":"7","guidance_milli":7000}`)
+	mm7In.Bundle.Files[1].Data = mm7Out
+	mm7In.CurrentHeight = 185
+	mm7In.ComputeLimit = 190
+	mm7In.MM7UntilHeightFunc = func(dctx context.Context) (context.Context, context.CancelFunc) {
+		return hEngine.untilHeight(dctx, 190)
+	}
+	mm7Step := StepComputer{
+		Profiles: stepProfiles{regHash: mm7RegHash},
+		Seed:     seedFixed,
+		Decide: func(cctx context.Context, task imgvid.PanelTask, m imgvid.Material) (imgvid.Vote, error) {
+			return imgvid.Decide(cctx, task, reg, m, testPanelFileStore{dir: filepath.Join(dir, "mm7-store")}, mm7Checker)
+		},
+	}
+	t0 := time.Now()
+	if _, err := mm7Step.Compute(context.Background(), mm7In); err == nil {
+		t.Fatal("expected MM7 Compute to cancel once chain height >= computeLimit")
+	}
+	if elapsed := time.Since(t0); elapsed > 1200*time.Millisecond {
+		t.Fatalf("MM7 Compute cancellation took too long (%v)", elapsed)
+	}
+}

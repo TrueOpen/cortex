@@ -70,10 +70,36 @@ func TestMM7PendingDeletesPersistOfflineRestartAndAutoClear(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	baseURL := "http://" + addr
 
+	regJSON := `{
+  "format": "ivc-registry-1",
+  "env_class_id": "` + strings.Repeat("44", 32) + `",
+  "models": {
+    "illustrious-xl": {
+      "kind": "image",
+      "worker_model": "illustrious-xl",
+      "calls_per_step": 2,
+      "guidance_milli_min": 7000,
+      "guidance_milli_max": 7000,
+      "specs": [
+        {"width": 512, "height": 512, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 100}
+      ]
+    }
+  }
+}`
+	regDir := t.TempDir()
+	regPath := filepath.Join(regDir, "registry.json")
+	_ = os.WriteFile(regPath, []byte(regJSON), 0o600)
+	regSum := sha256.Sum256([]byte(regJSON))
+	registry, err := LoadDiffusionRegistry(regPath, hex.EncodeToString(regSum[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
+
 	var (
-		mu          sync.Mutex
-		stages      = map[string][]byte{}
-		deleteHits  atomic.Int32
+		mu         sync.Mutex
+		stages     = map[string][]byte{}
+		deleteHits atomic.Int32
 	)
 	outPNG := buildCanonicalRGB8PNG(32, 32)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,11 +110,13 @@ func TestMM7PendingDeletesPersistOfflineRestartAndAutoClear(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == imgvid.MM7ReadyzPath:
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":                      true,
-				"models":                  []string{"illustrious-xl"},
-				"recompute_backend":       "production_gpu",
-				"guidance_milli_by_model": map[string]int64{"illustrious-xl": 7000},
-				"accepting_ivc_orders":    true,
+				"ok":                            true,
+				"models":                        []string{"illustrious-xl"},
+				"recompute_backend":             "production_gpu",
+				"guidance_milli_by_model":       map[string]int64{"illustrious-xl": 7000},
+				"accepting_ivc_orders":          true,
+				"startup_lora_warmup_completed": true,
+				"registration_hash":             "0x" + regHash,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/images/generations":
 			oid := r.Header.Get(imgvid.HeaderMM7OrderID)
@@ -150,31 +178,6 @@ func TestMM7PendingDeletesPersistOfflineRestartAndAutoClear(t *testing.T) {
 	}
 
 	srv1 := startServer()
-	regJSON := `{
-  "format": "ivc-registry-1",
-  "env_class_id": "` + strings.Repeat("44", 32) + `",
-  "models": {
-    "illustrious-xl": {
-      "kind": "image",
-      "worker_model": "illustrious-xl",
-      "calls_per_step": 2,
-      "guidance_milli_min": 7000,
-      "guidance_milli_max": 7000,
-      "specs": [
-        {"width": 512, "height": 512, "frames": null, "steps": 24, "batch_cap": 1, "work_units": 100}
-      ]
-    }
-  }
-}`
-	regDir := t.TempDir()
-	regPath := filepath.Join(regDir, "registry.json")
-	_ = os.WriteFile(regPath, []byte(regJSON), 0o600)
-	regSum := sha256.Sum256([]byte(regJSON))
-	registry, err := LoadDiffusionRegistry(regPath, hex.EncodeToString(regSum[:]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	regHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
 
 	stateDir := t.TempDir()
 	var clockMu sync.Mutex
@@ -397,6 +400,10 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 	vidRegHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["wan-video"])
 	nonP1ImgRegHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["flux-dev-fp8"])
 	modelIDHex := strings.Repeat("99", 32)
+	mu.Lock()
+	readyBody["startup_lora_warmup_completed"] = true
+	readyBody["registration_hash"] = "0x" + p1RegHash
+	mu.Unlock()
 
 	chain := &mm7FakeEnvClassChain{
 		mm7FakeV1Chain:  newMM7FakeV1Chain(),
@@ -455,12 +462,14 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 	setAndProbe := func(mut func(map[string]any)) error {
 		mu.Lock()
 		readyBody = map[string]any{
-			"ok":                      true,
-			"models":                  []string{"illustrious-xl"},
-			"recompute_backend":       "production_gpu",
-			"guidance_milli_by_model": map[string]int64{"illustrious-xl": 7000},
-			"lora_whitelist_sha256s":  []string{loraSHA},
-			"accepting_ivc_orders":    true,
+			"ok":                            true,
+			"models":                        []string{"illustrious-xl"},
+			"recompute_backend":             "production_gpu",
+			"guidance_milli_by_model":       map[string]int64{"illustrious-xl": 7000},
+			"lora_whitelist_sha256s":        []string{loraSHA},
+			"accepting_ivc_orders":          true,
+			"startup_lora_warmup_completed": true,
+			"registration_hash":             "0x" + p1RegHash,
 		}
 		mut(readyBody)
 		mu.Unlock()
@@ -493,6 +502,26 @@ func TestMM7ServesProfileFailClosedAndOperatorEnvClassOnChain(t *testing.T) {
 		m["backpressure_reason"] = "verify_backlog_high"
 	}); err == nil || !strings.Contains(err.Error(), "accepting_ivc_orders=false") {
 		t.Fatalf("expected accepting_ivc_orders=false backpressure pause, got %v", err)
+	}
+	if err := setAndProbe(func(m map[string]any) {
+		m["startup_lora_warmup_completed"] = false
+	}); err == nil || !strings.Contains(err.Error(), "startup_lora_warmup_completed") {
+		t.Fatalf("R6-W1: expected startup_lora_warmup_completed=false rejection, got %v", err)
+	}
+	if err := setAndProbe(func(m map[string]any) {
+		delete(m, "startup_lora_warmup_completed")
+	}); err == nil || !strings.Contains(err.Error(), "startup_lora_warmup_completed") {
+		t.Fatalf("R6-W1: expected missing startup_lora_warmup_completed rejection, got %v", err)
+	}
+	if err := setAndProbe(func(m map[string]any) {
+		m["registration_hash"] = "0x" + strings.Repeat("aa", 32)
+	}); err == nil || !strings.Contains(err.Error(), "registration_hash") {
+		t.Fatalf("R6-W1: expected mismatched registration_hash rejection, got %v", err)
+	}
+	if err := setAndProbe(func(m map[string]any) {
+		delete(m, "registration_hash")
+	}); err == nil || !strings.Contains(err.Error(), "registration_hash") {
+		t.Fatalf("R6-W1: expected missing registration_hash rejection, got %v", err)
 	}
 	if err := setAndProbe(func(map[string]any) {}); err != nil {
 		t.Fatalf("expected ServesProfile recovery once backpressure clears: %v", err)
@@ -538,24 +567,6 @@ func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
 	var deleteCount atomic.Int32
 	var lastDeletedID atomic.Value
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/images/generations":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnavailableForLegalReasons) // 451
-			_, _ = w.Write([]byte(`{"error":{"code":"content_policy_violation","message":"blocked by safety classifier"}}`))
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/"):
-			oid := strings.TrimPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/")
-			deleteCount.Add(1)
-			lastDeletedID.Store(oid)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"order_id":"` + oid + `","destroyed":true}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
 	regJSON := `{
   "format": "ivc-registry-1",
   "env_class_id": "` + strings.Repeat("55", 32) + `",
@@ -581,6 +592,35 @@ func TestMM7R4P1HTTP451OrderRefusalDeletesStageWithoutRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	regHash, _ := imgvid.ModelID(registry.EnvClassID, registry.Models["illustrious-xl"])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == imgvid.MM7ReadyzPath:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                            true,
+				"models":                        []string{"illustrious-xl"},
+				"recompute_backend":             "production_gpu",
+				"guidance_milli_by_model":       map[string]int64{"illustrious-xl": 7000},
+				"accepting_ivc_orders":          true,
+				"startup_lora_warmup_completed": true,
+				"registration_hash":             "0x" + regHash,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/generations":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnavailableForLegalReasons) // 451
+			_, _ = w.Write([]byte(`{"error":{"code":"content_policy_violation","message":"blocked by safety classifier"}}`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/"):
+			oid := strings.TrimPrefix(r.URL.Path, imgvid.MM7StageRoutePrefix+"/")
+			deleteCount.Add(1)
+			lastDeletedID.Store(oid)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"order_id":"` + oid + `","destroyed":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
 
 	dw, err := NewDiffusionWorker(DiffusionWorkerConfig{
 		MM7Loopback: &imgvid.MM7LoopbackClient{

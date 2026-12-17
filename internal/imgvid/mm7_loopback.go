@@ -838,14 +838,17 @@ func (c *MM7LoopbackClient) Healthz(ctx context.Context) error {
 // MM7URLReadyz holds the detailed readiness and capability state reported by one
 // authenticated MM7 worker URL on GET /internal/ivc/readyz (D-9, E-1, E-5, E-8).
 type MM7URLReadyz struct {
-	OK                   bool
-	Models               map[string]bool
-	RecomputeBackend     string
-	GuidanceMilliByModel map[string]int64
-	LoraWhitelistSHA256s map[string]bool
-	HasLoraWhitelist     bool
-	AcceptingIVCOrders   bool
-	BackpressureReason   string
+	OK                            bool
+	Models                        map[string]bool
+	RecomputeBackend              string
+	GuidanceMilliByModel          map[string]int64
+	LoraWhitelistSHA256s          map[string]bool
+	HasLoraWhitelist              bool
+	AcceptingIVCOrders            bool
+	BackpressureReason            string
+	StartupLoraWarmupCompleted    bool
+	HasStartupLoraWarmupCompleted bool
+	RegistrationHash              string
 }
 
 // MM7ReadyzStatus reports the authenticated readiness and served model set across
@@ -882,16 +885,18 @@ func (c *MM7LoopbackClient) Readyz(ctx context.Context) (MM7ReadyzStatus, error)
 			return MM7ReadyzStatus{}, err
 		}
 		var snap struct {
-			OK                   *bool             `json:"ok"`
-			Status               string            `json:"status"`
-			Hung                 bool              `json:"hung"`
-			Reason               string            `json:"reason"`
-			BackpressureReason   string            `json:"backpressure_reason"`
-			Models               []json.RawMessage `json:"models"`
-			RecomputeBackend     string            `json:"recompute_backend"`
-			GuidanceMilliByModel map[string]int64  `json:"guidance_milli_by_model"`
-			LoraWhitelistSHA256s *[]string         `json:"lora_whitelist_sha256s"`
-			AcceptingIVCOrders   *bool             `json:"accepting_ivc_orders"`
+			OK                         *bool             `json:"ok"`
+			Status                     string            `json:"status"`
+			Hung                       bool              `json:"hung"`
+			Reason                     string            `json:"reason"`
+			BackpressureReason         string            `json:"backpressure_reason"`
+			Models                     []json.RawMessage `json:"models"`
+			RecomputeBackend           string            `json:"recompute_backend"`
+			GuidanceMilliByModel       map[string]int64  `json:"guidance_milli_by_model"`
+			LoraWhitelistSHA256s       *[]string         `json:"lora_whitelist_sha256s"`
+			AcceptingIVCOrders         *bool             `json:"accepting_ivc_orders"`
+			StartupLoraWarmupCompleted *bool             `json:"startup_lora_warmup_completed"`
+			RegistrationHash           string            `json:"registration_hash"`
 		}
 		if err := json.Unmarshal(body, &snap); err != nil {
 			return MM7ReadyzStatus{}, fmt.Errorf("decode mm7 %s (%s): %w", MM7ReadyzPath, baseURL, err)
@@ -947,16 +952,28 @@ func (c *MM7LoopbackClient) Readyz(ctx context.Context) (MM7ReadyzStatus, error)
 		if bpReason == "" {
 			bpReason = strings.TrimSpace(snap.Reason)
 		}
+		warmupDone := false
+		hasWarmupDone := snap.StartupLoraWarmupCompleted != nil
+		if snap.StartupLoraWarmupCompleted != nil {
+			warmupDone = *snap.StartupLoraWarmupCompleted
+		}
+		regHashNorm := strings.ToLower(strings.TrimSpace(snap.RegistrationHash))
+		if regHashNorm != "" && !strings.HasPrefix(regHashNorm, "0x") {
+			regHashNorm = "0x" + regHashNorm
+		}
 		out.ByURL[baseURL] = perURL
 		out.URLDetails[baseURL] = MM7URLReadyz{
-			OK:                   true,
-			Models:               perURL,
-			RecomputeBackend:     strings.TrimSpace(snap.RecomputeBackend),
-			GuidanceMilliByModel: guidanceMap,
-			LoraWhitelistSHA256s: loraSet,
-			HasLoraWhitelist:     hasLoraSet,
-			AcceptingIVCOrders:   accepting,
-			BackpressureReason:   bpReason,
+			OK:                            true,
+			Models:                        perURL,
+			RecomputeBackend:              strings.TrimSpace(snap.RecomputeBackend),
+			GuidanceMilliByModel:          guidanceMap,
+			LoraWhitelistSHA256s:          loraSet,
+			HasLoraWhitelist:              hasLoraSet,
+			AcceptingIVCOrders:            accepting,
+			BackpressureReason:            bpReason,
+			StartupLoraWarmupCompleted:    warmupDone,
+			HasStartupLoraWarmupCompleted: hasWarmupDone,
+			RegistrationHash:              regHashNorm,
 		}
 	}
 	return out, nil

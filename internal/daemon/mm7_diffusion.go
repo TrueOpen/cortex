@@ -511,6 +511,11 @@ func (d *DiffusionWorker) servesMM7Profile(profile chainclient.CurrentProfileSna
 			}
 		}
 	}
+	if entry.IsP1V21() {
+		if err := d.verifyMM7P1ReadyzFields(targetURL, targetClient, name, entry, urlStatus); err != nil {
+			return err
+		}
+	}
 	if envReader, ok := d.cfg.Chain.(chainclient.OperatorEnvClassReader); ok {
 		if op := strings.TrimSpace(d.cfg.Operator); op != "" && strings.TrimSpace(profile.ModelID) != "" {
 			if modelIDBytes, mErr := decodeHexHash32(profile.ModelID); mErr == nil {
@@ -524,6 +529,64 @@ func (d *DiffusionWorker) servesMM7Profile(profile chainclient.CurrentProfileSna
 		}
 	}
 	return nil
+}
+
+func (d *DiffusionWorker) verifyMM7P1ReadyzFields(
+	targetURL string,
+	targetClient *imgvid.MM7LoopbackClient,
+	entryName string,
+	_ imgvid.Entry,
+	urlStatus imgvid.MM7URLReadyz,
+) error {
+	wantRegHex, err := imgvid.ModelID(d.cfg.Registry.EnvClassID, d.cfg.Registry.Models[entryName])
+	if err != nil {
+		return fmt.Errorf("recompute registered model_id for P1 entry %q: %w", entryName, err)
+	}
+	wantReg0x := "0x" + strings.ToLower(strings.TrimSpace(wantRegHex))
+	if !targetClient.AllowTestRecomputeBackend || urlStatus.HasStartupLoraWarmupCompleted {
+		if !urlStatus.HasStartupLoraWarmupCompleted || !urlStatus.StartupLoraWarmupCompleted {
+			return fmt.Errorf("local mm7 worker %s has not completed P1 startup LoRA warmup (startup_lora_warmup_completed=%v, present=%v)",
+				targetURL, urlStatus.StartupLoraWarmupCompleted, urlStatus.HasStartupLoraWarmupCompleted)
+		}
+	}
+	if !targetClient.AllowTestRecomputeBackend || urlStatus.RegistrationHash != "" {
+		if urlStatus.RegistrationHash != wantReg0x {
+			return fmt.Errorf("local mm7 worker %s readyz registration_hash %q != expected %q",
+				targetURL, urlStatus.RegistrationHash, wantReg0x)
+		}
+	}
+	return nil
+}
+
+func (d *DiffusionWorker) checkMM7P1PreDispatchReadyz(
+	ctx context.Context,
+	targetClient *imgvid.MM7LoopbackClient,
+	entryName string,
+	entry imgvid.Entry,
+) error {
+	if !entry.IsP1V21() {
+		return nil
+	}
+	targetURL := targetClient.BaseURL
+	d.mm7Mu.Lock()
+	ready := d.mm7Ready
+	d.mm7Mu.Unlock()
+	if !ready.OK {
+		if err := d.Probe(ctx); err != nil {
+			return fmt.Errorf("mm7 P1 pre-dispatch readyz probe failed: %w", err)
+		}
+		d.mm7Mu.Lock()
+		ready = d.mm7Ready
+		d.mm7Mu.Unlock()
+	}
+	urlStatus, hasURL := ready.URLDetails[targetURL]
+	if !hasURL {
+		return fmt.Errorf("local mm7 worker %s missing P1 readyz details before dispatch", targetURL)
+	}
+	if !urlStatus.AcceptingIVCOrders {
+		return fmt.Errorf("local mm7 worker %s paused new IVC orders (accepting_ivc_orders=false, reason=%q)", targetURL, urlStatus.BackpressureReason)
+	}
+	return d.verifyMM7P1ReadyzFields(targetURL, targetClient, entryName, entry, urlStatus)
 }
 
 func (d *DiffusionWorker) checkMM7CatalogLoras(request imgvid.Request) error {
@@ -642,6 +705,10 @@ func (g diffusionGenerator) generateMM7Loopback(
 				auditmaterial.ZeroBytes(outBytes)
 			}
 		}
+	}
+
+	if err := d.checkMM7P1PreDispatchReadyz(ctx, client, request.Model, entry); err != nil {
+		return worker.DiffusionDelivery{}, err
 	}
 
 	timeout := d.generateTimeout(ctx, task.WorkUnits(), recorded)

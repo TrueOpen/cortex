@@ -230,7 +230,8 @@ func (c StepComputer) Compute(ctx context.Context, in ComputeInput) (Sample, err
 	}
 	task := imgvid.PanelTask{TaskID: hex.EncodeToString(in.TaskID[:]), RegistrationHash: registration, WorkUnits: work,
 		TaskType: taskType, Positions: positions, InputHash: sha256.Sum256(input), OpeningHash: sha256.Sum256(opening),
-		OpeningSizeBytes: uint64(len(opening)), AnchorRoot: anchorRoot, MM7DeadlineFunc: in.MM7DeadlineFunc}
+		OpeningSizeBytes: uint64(len(opening)), AnchorRoot: anchorRoot,
+		MM7DeadlineFunc: in.MM7DeadlineFunc, MM7UntilHeightFunc: in.MM7UntilHeightFunc}
 	copy(task.OutputHash[:], r.GetOutputHash())
 	m := bundleMaterial{input: input, opening: opening, delivered: delivered}
 	if c.Extra != nil {

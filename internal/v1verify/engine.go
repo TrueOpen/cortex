@@ -102,10 +102,12 @@ type ComputeInput struct {
 	// height (seat deadline minus ReportMarginBlocks) at which Compute started.
 	CurrentHeight uint64
 	ComputeLimit  uint64
-	// MM7DeadlineFunc lazily computes a wall-clock deadline for MM7 step
-	// checkers ONLY, leaving TextComputer and Video step checkers pure
-	// height-bounded via Engine.untilHeight (F-4 / 中-4).
-	MM7DeadlineFunc func(ctx context.Context) (time.Time, bool)
+	// MM7DeadlineFunc and MM7UntilHeightFunc bound step-checker recomputation
+	// strictly for MM7 image/speech step checkers ONLY, leaving TextComputer
+	// and non-MM7 Video (ivcw) Compute calls un-cancelled by computeLimit
+	// height or wall-clock, identical to 0ee8a0f (R6-C4).
+	MM7DeadlineFunc    func(ctx context.Context) (time.Time, bool)
+	MM7UntilHeightFunc func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // Computer recomputes the sample of a checked material. It returns an error
@@ -776,8 +778,7 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		e.observeHeight(nowHeight)
 	}
 	computeLimit := attemptLimit(nowHeight, deadline, e.cfg.ReportMarginBlocks)
-	computeCtx, computeCancel := e.untilHeight(ctx, computeLimit)
-	sample, err := e.compute.Compute(computeCtx, ComputeInput{
+	sample, err := e.compute.Compute(ctx, ComputeInput{
 		ChainID:       e.cfg.ChainID,
 		TaskID:        id,
 		Verifier:      e.cfg.Operator,
@@ -789,8 +790,10 @@ func (e *Engine) obtainSample(ctx context.Context, rec *Record, id [32]byte, vie
 		MM7DeadlineFunc: func(dctx context.Context) (time.Time, bool) {
 			return e.MM7ComputeDeadline(dctx, nowHeight, computeLimit)
 		},
+		MM7UntilHeightFunc: func(dctx context.Context) (context.Context, context.CancelFunc) {
+			return e.untilHeight(dctx, computeLimit)
+		},
 	})
-	computeCancel()
 	if err != nil {
 		if (errors.Is(err, ErrWorkerEvidenceForged) || errors.Is(err, ErrInputNotRendered)) &&
 			stage == taskv1.V1DataUnavailableStageV1_V1_DATA_UNAVAILABLE_STAGE_V1_REFERENCE {

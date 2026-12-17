@@ -50,12 +50,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_model_profile as bmp  # noqa: E402
 
 DIFFUSION_MANIFEST_DOMAIN = "TRUEOPEN_DIFFUSION_MODEL_MANIFEST_V1"
+DIFFUSION_COMPONENT_SCHEMA_DOMAIN = "TRUEOPEN_DIFFUSION_COMPONENT_SCHEMA_V1"
 RUNTIME_CLASS = "DIFFUSION_STEP_SAMPLE_V1"
 EVIDENCE_KIND_WORKER_ANCHOR_OPENING = 5
 TASK_TYPE_NUM = {"IMAGE_GENERATION": 5, "VIDEO_GENERATION": 7, "SPEECH_GENERATION": 8}
 MODALITY = {"IMAGE_GENERATION": "IMAGE", "VIDEO_GENERATION": "VIDEO", "SPEECH_GENERATION": "AUDIO"}
+OUTPUT_FORMAT = {"IMAGE_GENERATION": "PNG", "VIDEO_GENERATION": "MP4", "SPEECH_GENERATION": "WAV"}
 SPEECH_OUTPUT_COMPONENT = "AUDIO/WAV"
 REQUIRED_CAPABILITIES = ["IVC_ENV_CLASS_MATCH", "IVC_CHALLENGE_ALL_OPEN_SPECS"]
+
+
+def compute_diffusion_component_schema_hash(task_types: list[str]) -> str:
+    """Compute ProfileState.schema_hash per wire docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md section 2.1."""
+    ordered = sorted(task_types, key=TASK_TYPE_NUM.__getitem__)
+    is_speech = ordered == ["SPEECH_GENERATION"]
+    input_spec = "ANCHOR_SPEECH_GENERATION_V1_S3" if is_speech else "ANCHOR_DIFFUSION_STEP_SAMPLING_V1_S4_2"
+    component_schema = {
+        "input": {
+            "encoding": "UTF-8",
+            "format": "JSON",
+            "required": True,
+            "spec": input_spec,
+        },
+        "outputs": [
+            {
+                "format": OUTPUT_FORMAT[t],
+                "modality": MODALITY[t],
+                "task_type": t,
+            }
+            for t in ordered
+        ],
+    }
+    return bmp.h_v1(DIFFUSION_COMPONENT_SCHEMA_DOMAIN, bmp.canonical_json_bytes(component_schema))
 TOKENIZER_NAMES = {"tokenizer.json", "tokenizer.model", "vocab.json", "merges.txt", "spiece.model", "sentencepiece.bpe.model"}
 TOKENIZER_CONFIG_NAMES = {"tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"}
 DEFAULTS = dict(initial_output_price=2000, min_order_value=100000, verify_ratio_bps=1000, min_stake_amount=1000000,
@@ -295,10 +321,7 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         if hasattr(bmp, "compute_model_id") else None
     if isinstance(model_id, tuple):
         model_id = model_id[0]
-    schema_hash = args.schema_hash or bmp.PLACEHOLDER_SCHEMA_HASH
-    if not args.schema_hash:
-        warnings.append("schema_hash is a placeholder: the merged input/output component schema hash has no published producer"
-                        + (f" (a speech profile's covers one JSON input and one {SPEECH_OUTPUT_COMPONENT} output component)" if speech else ""))
+    schema_hash = args.schema_hash or compute_diffusion_component_schema_hash(task_types)
     for k, v in DEFAULTS.items():
         if getattr(args, k) == v:
             warnings.append(f"{k} is the default {v}: review before registering")
@@ -378,6 +401,7 @@ def selftest(vector_path: Path) -> int:
     ok &= bmp.canonical_json_bytes(out["chain_projection"]) == bmp.canonical_json_bytes(doc["projection"])
     ok &= out["chain_projection_hash"] == "0x" + vec["TRUEOPEN_MODEL_CHAIN_PROJECTION_V3"]["digest_hex"]
     ok &= out["registration_digest"] == "0x" + vec["TRUEOPEN_MODEL_REGISTRATION_DIGEST_V3"]["digest_hex"]
+    ok &= compute_diffusion_component_schema_hash(["IMAGE_GENERATION"]) == "0x030219a8b91b26197f17fda5f49a89aeb2a5822da15e08131b2d208f3f2b1b53"
     print("selftest against", vector_path.name, "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
