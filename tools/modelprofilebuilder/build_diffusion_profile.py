@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -321,7 +322,16 @@ def build(args: argparse.Namespace) -> tuple[dict, dict, list[str]]:
         if hasattr(bmp, "compute_model_id") else None
     if isinstance(model_id, tuple):
         model_id = model_id[0]
-    schema_hash = args.schema_hash or compute_diffusion_component_schema_hash(task_types)
+    raw_schema_hash = (getattr(args, "schema_hash", None) or "").strip()
+    if not raw_schema_hash:
+        raise SystemExit(
+            "--schema-hash is required (no implicit default schema_hash; pass 0x030219a8... for IMAGE_GENERATION or 0x9999... for legacy video)"
+        )
+    if not re.fullmatch(r"0x[0-9a-f]{64}", raw_schema_hash) or raw_schema_hash == bmp.EMPTY_BYTES32:
+        raise SystemExit(f"--schema-hash must be non-zero 0x + 64 lowercase hex characters, got {raw_schema_hash!r}")
+    schema_hash = raw_schema_hash
+    if schema_hash == bmp.PLACEHOLDER_SCHEMA_HASH:
+        warnings.append(f"schema_hash is the placeholder {bmp.PLACEHOLDER_SCHEMA_HASH}: use only when reproducing legacy video v1")
     for k, v in DEFAULTS.items():
         if getattr(args, k) == v:
             warnings.append(f"{k} is the default {v}: review before registering")
@@ -402,6 +412,8 @@ def selftest(vector_path: Path) -> int:
     ok &= out["chain_projection_hash"] == "0x" + vec["TRUEOPEN_MODEL_CHAIN_PROJECTION_V3"]["digest_hex"]
     ok &= out["registration_digest"] == "0x" + vec["TRUEOPEN_MODEL_REGISTRATION_DIGEST_V3"]["digest_hex"]
     ok &= compute_diffusion_component_schema_hash(["IMAGE_GENERATION"]) == "0x030219a8b91b26197f17fda5f49a89aeb2a5822da15e08131b2d208f3f2b1b53"
+    ok &= compute_diffusion_component_schema_hash(["VIDEO_GENERATION"]) == "0xfe68d88c2291d818a924e104a35590716cd46e92adc67fbbc2d38b39f68d8de7"
+    ok &= compute_diffusion_component_schema_hash(["SPEECH_GENERATION"]) == "0x8cb814c2cac993b3d77f9edb9bb6e30cd5eab093b27aef2f01a7e9f26811af9a"
     print("selftest against", vector_path.name, "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -428,7 +440,8 @@ def selftest_speech() -> int:
         (Path(tmp) / "registry.json").write_bytes(checker_canonical(reg))
         args = argparse.Namespace(registry=str(Path(tmp) / "registry.json"), entry="speech", snapshot=str(snap), verify_files=True,
                                   chain_id="trueopen-test-1", proposer_address="trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
-                                  schema_hash="", manifest_uri="", registry_uri="", display_name="", license_ref="",
+                                  schema_hash=compute_diffusion_component_schema_hash(["SPEECH_GENERATION"]),
+                                  manifest_uri="", registry_uri="", display_name="", license_ref="",
                                   engine_version="imgvid-check", max_opening_bytes=1 << 20, profile_version=1,
                                   previous_profile_version=0, config_file="", tokenizer_file=None, **DEFAULTS)
         manifest, summary, _ = build(args)
@@ -492,7 +505,8 @@ def selftest_comfy() -> int:
 
         args = argparse.Namespace(registry=write(sec, "registry.json"), entry="wan", snapshot=str(models), verify_files=True,
                                   chain_id="trueopen-test-1", proposer_address="trueopen1rfjz7r3u8t65teavh5utquj3kwvsj983p3jclz",
-                                  schema_hash="", manifest_uri="", registry_uri="https://example.com/registry.json", display_name="",
+                                  schema_hash=bmp.PLACEHOLDER_SCHEMA_HASH, manifest_uri="",
+                                  registry_uri="https://example.com/registry.json", display_name="",
                                   license_ref="", engine_version="imgvid-check", max_opening_bytes=52428800, profile_version=1,
                                   previous_profile_version=0, config_file="", tokenizer_file=None, **DEFAULTS)
         manifest, summary, _ = build(args)
@@ -525,6 +539,14 @@ def selftest_comfy() -> int:
                 ok = False
             except SystemExit:
                 pass
+        # refused: missing/empty/zero schema_hash (H-2 / R7-M5: no implicit default schema_hash)
+        for bad_sh in ("", bmp.EMPTY_BYTES32, "not-a-hash"):
+            a_sh = argparse.Namespace(**vars(args)); a_sh.schema_hash = bad_sh
+            try:
+                build(a_sh)
+                ok = False
+            except SystemExit:
+                pass
         (models / "vae/vae.safetensors").write_bytes(b"other")
         try:
             build(args)
@@ -550,7 +572,7 @@ def main() -> int:
     ap.add_argument("--display-name", default=""); ap.add_argument("--license-ref", default="")
     ap.add_argument("--engine-version", default="imgvid-check")
     ap.add_argument("--max-opening-bytes", type=int, help="at least the largest opening file of the entry's open specs")
-    ap.add_argument("--schema-hash", default="")
+    ap.add_argument("--schema-hash", default="", help="required 0x + 64 lowercase hex schema_hash (no implicit default; e.g. 0x030219a8... for IMAGE_GENERATION or 0x9999... for legacy video)")
     ap.add_argument("--verify-files", action="store_true", help="hash every file of the snapshot against the registry")
     for k, v in DEFAULTS.items():
         ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
@@ -562,7 +584,7 @@ def main() -> int:
         return selftest_speech()
     if a.selftest_comfy:
         return selftest_comfy()
-    for need in ("registry", "entry", "chain_id", "proposer_address", "max_opening_bytes", "output_dir"):
+    for need in ("registry", "entry", "chain_id", "proposer_address", "max_opening_bytes", "schema_hash", "output_dir"):
         if getattr(a, need) in (None, ""):
             ap.error(f"--{need.replace('_', '-')} is required")
     manifest, summary, warnings = build(a)

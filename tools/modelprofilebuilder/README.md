@@ -202,13 +202,13 @@ requirement with `registration_hash`.
   --chain-id trueopen-testnet-1 --proposer-address trueopen1... \
   --registry-uri https://.../registry.json \
   --max-opening-bytes 16777216 \
+  --schema-hash 0x030219a8b91b26197f17fda5f49a89aeb2a5822da15e08131b2d208f3f2b1b53 \
   --manifest-uri "" --output-dir out/sdxl
 ```
 
-`--max-opening-bytes` must cover the largest opening file of the entry's open
-specs (imgvid-check docs: SDXL ~7.9 MB, Sana ~2.6 MB, Wan 1.3B 480p ~108 MB,
-720p ~580 MB). Placeholders that print a warning: `schema_hash` (no published
-producer, as for text), `manifest_uri` on the first pass, and every economic
+`--schema-hash` is **required** (there is no implicit default `schema_hash`, preventing silent profile drift when regenerating existing models): pass `0x030219a8b91b26197f17fda5f49a89aeb2a5822da15e08131b2d208f3f2b1b53` for `IMAGE_GENERATION` (`wire/docs/ANCHOR_DIFFUSION_STEP_SAMPLING_V1.md` §2.1), or `0x9999999999999999999999999999999999999999999999999999999999999999` when reproducing the legacy `trueopen-testnet-1` Wan 2.2 Video v1 profile (documented legacy exception). `--max-opening-bytes` must cover the largest opening file of the entry's open
+specs (imgvid-check docs: SDXL ~7.9 MB, Illustrious-XL 1024p n=4 fp32 ~26.1 MB, Sana ~2.6 MB, Wan 1.3B 480p ~108 MB,
+720p ~580 MB). Values that print a warning: placeholder `schema_hash` (`0x99…99`), `manifest_uri` on the first pass, and every economic
 value left at its default (prices, stake, resource tier, timeouts,
 registration fee).
 
@@ -244,6 +244,7 @@ of a 480p 6-step Wan 2.2 order is about 50.3 MB.
   --chain-id <chain-id> --proposer-address trueopen1... \
   --registry-uri https://.../registry.json \
   --max-opening-bytes 52428800 --registration-fee-amount 1000000 \
+  --schema-hash 0x9999999999999999999999999999999999999999999999999999999999999999 \
   --manifest-uri "" --output-dir out/wan22-i2v-a14b
 ```
 
