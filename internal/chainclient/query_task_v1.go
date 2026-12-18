@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
-	"strings"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
@@ -90,7 +89,7 @@ func snapshotFromTerminalTask(sessionID string, requestedTaskID []byte, terminal
 	return TaskSnapshot{
 		Status: TaskStatusTerminal, UpdatedHeight: NewUint64String(terminal.CompactedHeight), CurrentContract: true,
 		Assignment: AssignmentSnapshot{SessionID: gotSession, TaskID: hex.EncodeToString(terminal.TaskId), OrderSequence: NewUint64String(terminal.OrderSequence), ModelID: hex.EncodeToString(terminal.ModelId), ProfileVersion: NewProfileVersion(terminal.ProfileVersion), SelectedWorker: terminal.GetWinnerWorker(), TaskReceiptFactsSnapshot: TaskReceiptFactsSnapshot{AcceptedTaskHash: ProtoBytes32(terminal.TaskHash), GenerationParamsDigest: ProtoBytes32(terminal.GenerationParamsDigest), ProfileExecutionSnapshotHash: ProtoBytes32(terminal.ProfileExecutionSnapshotHash)}},
-		Settlement: SettlementSnapshot{TaskVerdict: strings.TrimPrefix(terminal.Verdict.String(), "TASK_VERDICT_"), SettlementHeight: NewUint64String(terminal.SettlementHeight)},
+		Settlement: SettlementSnapshot{TaskVerdict: NormalizeTaskVerdict(terminal.Verdict.String()), SettlementHeight: NewUint64String(terminal.SettlementHeight)},
 	}, nil
 }
 
