@@ -1,0 +1,25 @@
+# comfy-guard: the ComfyUI address of the network path (ivcw Worker and reference Verifiers) on a machine whose
+# ComfyUI also serves a direct, multi-family video worker. See README.md, "comfy-guard".
+# Install:  cp comfy_guard.py /opt/hybrid-gate/ ; cp <your config> /etc/hybrid-gate/comfy-guard.json
+#           cp comfy-guard.service /etc/systemd/system/ ; systemctl daemon-reload ; systemctl enable --now comfy-guard
+[Unit]
+Description=comfy-guard (network graphs yield the shared ComfyUI to the direct video worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hybrid-gate/comfy_guard.py --config /etc/hybrid-gate/comfy-guard.json
+Restart=always
+RestartSec=2
+# Loopback HTTP, plus `systemctl show` / `journalctl -u <direct worker>` to read its last comfy_model_swap line:
+# the service user must be allowed to read that unit's journal (root, or a member of systemd-journal).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RuntimeDirectory=comfy-guard
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target
