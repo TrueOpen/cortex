@@ -727,6 +727,42 @@ type DispatchConfig struct {
 	ReceiptRescueMarginBlocks uint64                 `yaml:"receipt_rescue_margin_blocks"`
 	Omission                  DispatchOmissionConfig `yaml:"omission"`
 	AnchorAdmission           AnchorAdmissionConfig  `yaml:"anchor_admission"`
+	IntakeGate                IntakeGateConfig       `yaml:"intake_gate"`
+}
+
+// DefaultIntakeGateMaxAgeS is how old the intake signal may be before it
+// counts as absent. The reference probe (deploy/hybrid-gate) rewrites the
+// signal every 2 s: seven late or lost writes are ridden out, and a probe
+// that wrote "accept" and then died stops admitting within 15 s.
+const DefaultIntakeGateMaxAgeS = 15
+
+// IntakeGateConfig is the node-wide intake gate: an operator-side probe says
+// in File whether this node may take new orders now (for a GPU shared with
+// traffic that does not come through the network). While the signal says no,
+// is missing, unreadable or older than MaxAgeS, the node drains: it withdraws
+// its standing handraise and refuses offers NO_CAPACITY. Accepted orders,
+// audit material and Verifier duty are not affected. Unset, there is no gate.
+type IntakeGateConfig struct {
+	// File is the probe's signal: a JSON object
+	// {"accept": bool, "reason": string, "updated": unix seconds}. It is read
+	// at every offer and handraise pass, so a change needs no restart.
+	File string `yaml:"file"`
+	// MaxAgeS bounds the age of "updated"; 0 takes DefaultIntakeGateMaxAgeS.
+	// Keep it at three or more of the probe's write periods. Its upper bound
+	// is what a dead probe may cost: for up to MaxAgeS the node goes on
+	// admitting on the last "accept".
+	MaxAgeS uint64 `yaml:"max_age_s"`
+}
+
+// Enabled reports whether the gate is configured.
+func (g IntakeGateConfig) Enabled() bool { return strings.TrimSpace(g.File) != "" }
+
+// MaxAge is the oldest signal the gate still trusts.
+func (g IntakeGateConfig) MaxAge() time.Duration {
+	if g.MaxAgeS == 0 {
+		return DefaultIntakeGateMaxAgeS * time.Second
+	}
+	return time.Duration(g.MaxAgeS) * time.Second
 }
 
 // DefaultAnchorAdmissionMaxAgeS is how old the anchor sidecar's admission
@@ -884,6 +920,9 @@ func (d DispatchConfig) problems() []string {
 	}
 	if d.AnchorAdmission.MaxAgeS > maxAnchorAdmissionMaxAgeS {
 		problems = append(problems, fmt.Sprintf("dispatch.anchor_admission.max_age_s must be at most %d", maxAnchorAdmissionMaxAgeS))
+	}
+	if d.IntakeGate.MaxAgeS > maxAnchorAdmissionMaxAgeS {
+		problems = append(problems, fmt.Sprintf("dispatch.intake_gate.max_age_s must be at most %d", maxAnchorAdmissionMaxAgeS))
 	}
 	if d.AnchorAdmission.ReserveTTLS > maxAnchorAdmissionMaxAgeS {
 		problems = append(problems, fmt.Sprintf("dispatch.anchor_admission.reserve_ttl_s must be at most %d", maxAnchorAdmissionMaxAgeS))
@@ -1797,6 +1836,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_DISPATCH_BUILDERS":                  "dispatch_builders",
 	"CORTEX_ANCHOR_ADMISSION_FILE":              "anchor_admission_file",
 	"CORTEX_ANCHOR_ADMISSION_MAX_AGE_S":         "anchor_admission_max_age_s",
+	"CORTEX_INTAKE_GATE_FILE":                   "intake_gate_file",
+	"CORTEX_INTAKE_GATE_MAX_AGE_S":              "intake_gate_max_age_s",
 	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
 	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
 	"CORTEX_ASR_ENFORCE_PAID_DURATION_CAP":      "asr_enforce_paid_duration_cap",
@@ -1990,6 +2031,14 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Dispatch.AnchorAdmission.MaxAgeS = parsed
+	case "intake_gate_file":
+		cfg.Dispatch.IntakeGate.File = value
+	case "intake_gate_max_age_s":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Dispatch.IntakeGate.MaxAgeS = parsed
 	case "billing_attach_token_metadata":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {

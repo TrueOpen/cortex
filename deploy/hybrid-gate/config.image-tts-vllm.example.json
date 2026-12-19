@@ -1,0 +1,42 @@
+{
+  "out_file": "/run/hybrid-gate/intake.json",
+  "poll_interval_s": 2,
+  "idle_resume_s": 120,
+  "http_timeout_s": 1.5,
+  "pause_file": "/run/hybrid-gate/pause",
+  "status_log_every_s": 0,
+  "signals": [
+    {
+      "name": "image",
+      "type": "worker_healthz",
+      "url": "http://127.0.0.1:8002/healthz",
+      "bearer_file": "/etc/hybrid-gate/image_worker_api_key",
+      "network_orders": {"url": "http://127.0.0.1:18321/metrics"},
+      "verifier_readyz": {
+        "url": "unix:/run/trueopen-ivc-verifier/image.sock:/internal/ivc/verifier/readyz",
+        "header_files": {"x-trueopen-ivc-token": "/etc/trueopen/secrets/trueopen_ivc_verifier_token"}
+      }
+    },
+    {
+      "name": "tts",
+      "type": "worker_healthz",
+      "url": "http://127.0.0.1:8020/healthz",
+      "bearer_file": "/etc/hybrid-gate/tts_worker_api_key"
+    },
+    {
+      "name": "vllm",
+      "type": "vllm_metrics",
+      "url": "http://127.0.0.1:8000/metrics",
+      "enabled": true,
+      "max_running": 0,
+      "max_waiting": 0
+    },
+    {
+      "name": "vram",
+      "type": "vram_floor",
+      "enabled": false,
+      "gpu_index": 0,
+      "min_free_mib": 9000
+    }
+  ]
+}

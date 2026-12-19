@@ -1,0 +1,26 @@
+# hybrid-gate: writes cortexd's intake signal (dispatch.intake_gate.file).
+# Install:  cp hybrid_gate.py /opt/hybrid-gate/ ; cp <your config> /etc/hybrid-gate/config.json
+#           cp hybrid-gate.service /etc/systemd/system/ ; systemctl daemon-reload ; systemctl enable --now hybrid-gate
+[Unit]
+Description=hybrid-gate (pause network orders while the direct API is busy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hybrid-gate/hybrid_gate.py --config /etc/hybrid-gate/config.json
+# /run/hybrid-gate/intake.json is the signal; tmpfs, recreated at boot.
+RuntimeDirectory=hybrid-gate
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=2
+# Read-only probe: loopback HTTP GETs and (optionally) nvidia-smi.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/run/hybrid-gate
+
+[Install]
+WantedBy=multi-user.target

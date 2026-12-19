@@ -430,6 +430,9 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 			st = *want
 		case handraiseWithdraw:
 			st = handraiseState{Member: last.State.Member, AuthNonce: last.State.AuthNonce}
+			if drained, ok := g.drainWithdrawal(last.State); ok {
+				st = drained
+			}
 			if g.authKnown {
 				st.AuthNonce = g.authNonce
 			}

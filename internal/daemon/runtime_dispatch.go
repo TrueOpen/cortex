@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/TrueOpen/cortex/internal/auditduty"
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -57,11 +58,15 @@ func (r *Runtime) DispatchSigner() dispatchwire.DigestSigner {
 }
 
 // runtimeHandraiseLocal is the plane's HandraiseLocal; capacity comes from
-// the lease ledger (WithLeaseSlots). No drain controls exist (S9 Q10).
+// the lease ledger (WithLeaseSlots). The one drain control is the operator's
+// intake gate (dispatch.intake_gate): node-wide, never per profile. Without
+// it nothing drains (S9 Q10).
 type runtimeHandraiseLocal struct{ rt *Runtime }
 
-func (l runtimeHandraiseLocal) WorkloadReady(context.Context) bool          { return l.rt.LastWorkloadReady() }
-func (l runtimeHandraiseLocal) Draining() (bool, map[HandraiseProfile]bool) { return false, nil }
+func (l runtimeHandraiseLocal) WorkloadReady(context.Context) bool { return l.rt.LastWorkloadReady() }
+func (l runtimeHandraiseLocal) Draining() (bool, map[HandraiseProfile]bool) {
+	return l.rt.IntakeGate().Draining(), nil
+}
 
 // FreeSlots reports only readiness: the count is the lease ledger's, which
 // WithLeaseSlots consults only when this says ok. Answering false here would
@@ -91,6 +96,39 @@ func (r *Runtime) AnchorAdmission() *AnchorAdmission {
 		r.anchorAdmission = NewAnchorAdmission(r.cfg.Dispatch.AnchorAdmission, nil, slog.Default())
 	})
 	return r.anchorAdmission
+}
+
+// IntakeGate is the operator's node-wide intake gate, shared by the dispatch
+// plane and /metrics; nil when dispatch.intake_gate.file is unset.
+func (r *Runtime) IntakeGate() *IntakeGate {
+	if r == nil {
+		return nil
+	}
+	r.intakeGateOnce.Do(func() {
+		r.intakeGate = NewIntakeGate(r.cfg.Dispatch.IntakeGate, nil, slog.Default())
+	})
+	return r.intakeGate
+}
+
+// BindEngineGenerations publishes the diffusion Worker's count of generation
+// requests out to its engine on /metrics.
+func (r *Runtime) BindEngineGenerations(n *atomic.Int64) {
+	if r != nil && n != nil {
+		r.engineGenerations.Store(n)
+	}
+}
+
+// EngineGenerations is how many generation requests this node has out to its
+// diffusion engine now; ok is false when no diffusion Worker runs here.
+func (r *Runtime) EngineGenerations() (n int64, ok bool) {
+	if r == nil {
+		return 0, false
+	}
+	c := r.engineGenerations.Load()
+	if c == nil {
+		return 0, false
+	}
+	return c.Load(), true
 }
 
 // PanelCapacity is the count of this node's open panel duties that holds back

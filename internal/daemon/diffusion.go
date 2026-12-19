@@ -91,6 +91,11 @@ type DiffusionWorker struct {
 	consecutiveCAS401     atomic.Int64
 	casProtocolLogged     atomic.Bool
 
+	// engineGenerations counts the generation requests out to the engine now
+	// (EngineGenerations): what a probe subtracts from the engine's own load
+	// to tell network orders from the engine's other traffic.
+	engineGenerations atomic.Int64
+
 	// materialRoom, when the V1 audit material plane is on, is narrowed to
 	// a delivered task's material size (C4 N5).
 	materialRoom atomic.Pointer[AuditMaterialRoom]
@@ -438,6 +443,10 @@ func generateBound(timeouts imgvid.GenerateTimeouts, workUnits, height, inferDea
 }
 
 // --- offers -----------------------------------------------------------------
+
+// EngineGenerations is the live count of generation requests this Worker has
+// out to its engine.
+func (d *DiffusionWorker) EngineGenerations() *atomic.Int64 { return &d.engineGenerations }
 
 // ServesProfile is nil when this node can serve a diffusion profile: the
 // pinned registry has exactly one entry whose model id is the profile's
@@ -852,6 +861,10 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		}
 		workerLoraReadDir = g.d.cfg.LoraDir
 	}
+	// From here the order is the engine's: its request is out until this
+	// attempt returns.
+	g.d.engineGenerations.Add(1)
+	defer g.d.engineGenerations.Add(-1)
 	if g.d.isMM7Loopback() {
 		delivery, mErr := g.generateMM7Loopback(ctx, task, request, kind, recorded)
 		if mErr == nil {

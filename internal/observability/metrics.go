@@ -28,6 +28,11 @@ type NodeState struct {
 	DispatchAnswers   []DispatchAnswerRow
 	// AnchorAdmission is nil unless dispatch.anchor_admission.file is set.
 	AnchorAdmission *AnchorAdmissionState
+	// IntakeGate is nil unless dispatch.intake_gate.file is set.
+	IntakeGate *IntakeGateState
+	// EngineGenerationsInFlight is the diffusion Worker's generation requests
+	// out to its engine now; nil when no diffusion Worker runs here.
+	EngineGenerationsInFlight *int64
 	// PanelDuties is nil unless the audit capability is on.
 	PanelDuties *PanelDutiesState
 	// ProfileTokenizers is one row per configured text profile of a local
@@ -74,6 +79,14 @@ type AnchorAdmissionState struct {
 	Slots, Reserved, Free int
 }
 
+// IntakeGateState is the operator's intake gate: whether its signal, read at
+// scrape, lets new orders in, and how often it closed or opened since the
+// process started.
+type IntakeGateState struct {
+	Accepting bool
+	Changes   uint64
+}
+
 // DispatchAnswerRow counts retained tickets one Builder sent this node by
 // how they were answered (S4 Q16); side is "builder" for a CD §5.1 2a
 // Builder-side reject, which does not count toward this node's reject rate.
@@ -111,6 +124,9 @@ var (
 	anchorSlotsDesc     = prometheus.NewDesc("cortex_anchor_admission_slots", "Audit slots the anchor sidecar grants this node beyond the tasks it already accounts for; absent while the sidecar publishes none.", nil, nil)
 	anchorReservedDesc  = prometheus.NewDesc("cortex_anchor_admission_reserved_slots", "Audit slots held by accepted tickets the sidecar does not account for yet.", nil, nil)
 	anchorFreeDesc      = prometheus.NewDesc("cortex_anchor_admission_free_slots", "Audit slots not held: what the node may still accept under a Profile requiring WORKER_ANCHOR_OPENING.", nil, nil)
+	intakeAcceptingDesc = prometheus.NewDesc("cortex_intake_gate_accepting", "1 when the operator's intake signal lets this node take new orders, 0 while the node drains; absent when no gate is configured.", nil, nil)
+	intakeChangesDesc   = prometheus.NewDesc("cortex_intake_gate_changes_total", "Times the intake gate closed or opened, since process start.", nil, nil)
+	engineInFlightDesc  = prometheus.NewDesc("cortex_diffusion_engine_generations_in_flight", "Generation requests of network orders this node has out to its diffusion engine now; absent when no diffusion Worker runs here.", nil, nil)
 	scrapeErrorDesc     = prometheus.NewDesc("cortex_node_state_scrape_error", "The node state could not be read.", nil, nil)
 	panelOpenDesc       = prometheus.NewDesc("cortex_panel_open_duties", "Open panel duties: assigned rounds not committed yet plus hand-raised rounds not drawn yet; absent when the audit capability is off.", nil, nil)
 	panelMaxDesc        = prometheus.NewDesc("cortex_panel_max_open_duties", "verifier.audit.max_open_panel_duties in effect.", nil, nil)
@@ -140,7 +156,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -194,6 +210,13 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 			gauge(anchorReservedDesc, float64(a.Reserved))
 			gauge(anchorFreeDesc, float64(a.Free))
 		}
+	}
+	if g := state.IntakeGate; g != nil {
+		gauge(intakeAcceptingDesc, boolGauge(g.Accepting))
+		ch <- prometheus.MustNewConstMetric(intakeChangesDesc, prometheus.CounterValue, float64(g.Changes))
+	}
+	if n := state.EngineGenerationsInFlight; n != nil {
+		gauge(engineInFlightDesc, float64(*n))
 	}
 	if p := state.PanelDuties; p != nil {
 		gauge(panelOpenDesc, float64(p.Open))
