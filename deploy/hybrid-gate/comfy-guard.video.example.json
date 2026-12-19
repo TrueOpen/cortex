@@ -1,0 +1,20 @@
+{
+  "listen": "127.0.0.1:8189",
+  "comfy_url": "http://127.0.0.1:8188",
+  "resident_family": "wan",
+  "resident_markers": ["wan2.2_i2v_"],
+  "free_floor_mib": 72000,
+  "free_timeout_s": 30,
+  "submit_budget_s": 45,
+  "hold_s": 1800,
+  "preempt_after_s": 4,
+  "poll_interval_s": 1,
+  "state_file": "/run/comfy-guard/state.json",
+  "direct_worker": {
+    "healthz_url": "http://127.0.0.1:8100/healthz"
+  },
+  "swap_log": {
+    "type": "journal",
+    "unit": "video-worker"
+  }
+}

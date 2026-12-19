@@ -1,0 +1,28 @@
+{
+  "out_file": "/run/hybrid-gate/intake.json",
+  "poll_interval_s": 2,
+  "idle_resume_s": 120,
+  "http_timeout_s": 1.5,
+  "pause_file": "/run/hybrid-gate/pause",
+  "signals": [
+    {
+      "name": "video",
+      "type": "worker_healthz",
+      "url": "http://127.0.0.1:8100/healthz"
+    },
+    {
+      "name": "comfy_family",
+      "type": "json_flag",
+      "url": "http://127.0.0.1:8189/guard/state",
+      "busy_field": "hold",
+      "max_age_s": 10,
+      "report_fields": ["belief", "direct_idle_s"]
+    },
+    {
+      "name": "vllm",
+      "type": "vllm_metrics",
+      "url": "http://127.0.0.1:18000/metrics",
+      "enabled": true
+    }
+  ]
+}

@@ -304,5 +304,48 @@ class FileTest(unittest.TestCase):
         self.assertIn("verifier_readyz", tts)
 
 
+GUARD = "http://127.0.0.1:8189/guard/state"
+
+
+class JsonFlagTest(unittest.TestCase):
+    def probe(self, body, now=1000.0, **extra):
+        sig = {"name": "comfy_family", "type": "json_flag", "url": GUARD}
+        sig.update(extra)
+        return hg.probe_json_flag(sig, 1.0, FakeHTTP({GUARD: body}), now=lambda: now)
+
+    def test_flag_decides(self):
+        self.assertEqual(self.probe({"hold": True, "belief": "ltx"}), (True, {"hold": True}))
+        self.assertEqual(self.probe({"hold": False, "belief": "wan"}, report_fields=["belief"]),
+                         (False, {"hold": False, "belief": "wan"}))
+        self.assertEqual(self.probe({"closed": True}, busy_field="closed"), (True, {"closed": True}))
+
+    def test_unreadable_is_an_error_not_idle(self):
+        for body in ({"belief": "ltx"}, {"hold": "yes"}, {"hold": 1}, "not json", (503, "down")):
+            with self.assertRaises(hg.ProbeError):
+                self.probe(body)
+
+    def test_stale_document_is_an_error(self):
+        fresh = {"hold": False, "updated": 995.0}
+        self.assertEqual(self.probe(fresh, max_age_s=10)[0], False)
+        with self.assertRaises(hg.ProbeError):
+            self.probe({"hold": False, "updated": 900.0}, max_age_s=10)
+        with self.assertRaises(hg.ProbeError):
+            self.probe({"hold": False}, max_age_s=10)
+
+    def test_gate_closes_while_guard_holds_or_is_down(self):
+        cfg = {"http_timeout_s": 1.0, "signals": [
+            {"name": "video", "type": "worker_healthz", "url": IMG},
+            {"name": "comfy_family", "type": "json_flag", "url": GUARD}]}
+        idle = {"status": "ok", "busy": False, "queue_depth": 0}
+        reasons, _ = hg.poll_once(cfg, FakeHTTP({IMG: idle, GUARD: {"hold": False}}))
+        self.assertEqual(reasons, [])
+        reasons, _ = hg.poll_once(cfg, FakeHTTP({IMG: idle, GUARD: {"hold": True}}))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("comfy_family: busy", reasons[0])
+        reasons, values = hg.poll_once(cfg, FakeHTTP({IMG: idle}))  # guard not running
+        self.assertIn("comfy_family: unreadable", reasons[0])
+        self.assertIn("error", values["comfy_family"])
+
+
 if __name__ == "__main__":
     unittest.main()
