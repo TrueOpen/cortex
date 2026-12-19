@@ -1,0 +1,20 @@
+{
+  "out_file": "/run/hybrid-gate/intake.json",
+  "poll_interval_s": 2,
+  "idle_resume_s": 120,
+  "http_timeout_s": 1.5,
+  "pause_file": "/run/hybrid-gate/pause",
+  "signals": [
+    {
+      "name": "tts",
+      "type": "worker_healthz",
+      "url": "http://127.0.0.1:8020/healthz",
+      "bearer_file": "/etc/trueopen/tts-secrets/worker_api_key",
+      "network_orders": {"url": "http://127.0.0.1:18331/metrics"},
+      "verifier_readyz": {
+        "url": "http://127.0.0.1:8020/internal/ivc/verifier/readyz",
+        "header_files": {"x-trueopen-ivc-token": "/etc/trueopen/tts-secrets/trueopen_ivc_verifier_token"}
+      }
+    }
+  ]
+}

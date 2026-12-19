@@ -72,9 +72,20 @@ set `busy` too. With `verifier_readyz` set, a single running job that is not a
 network generation is read as verification while the verifier reports pending
 tasks. Set `verify_is_busy: true` there to count it as busy instead.
 
+The on-chain TTS engine is the same case as the image worker: one process
+serves direct `/audio/speech` requests, network orders and the embedded
+verifier. Give its signal both `network_orders` and `verifier_readyz`
+(`config.tts-onchain.example.json`). With `network_orders` alone the gate
+closes on the Worker's own work: once a sampled order is delivered, the
+re-computation for the Verifiers sets `busy` while cortexd has nothing in
+flight, the probe reads it as a direct request, and the model is delisted for
+`idle_resume_s` with no direct traffic at all (seen on testnet with the
+reference Verifiers on the Worker's host).
+
 Where the direct worker is its **own process** (the video worker next to
-`ivcw`, both submitting to one ComfyUI; the TTS worker), its `/healthz` counts
-direct requests only: leave `network_orders` out.
+`ivcw`, both submitting to one ComfyUI; a TTS worker that takes no network
+orders), its `/healthz` counts direct requests only: leave `network_orders`
+out.
 
 URLs are `http://…`, `https://…` or `unix:<socket path>:<request path>`.
 `bearer_file` and `header_files` read credentials from files (never put a
