@@ -53,6 +53,7 @@ Every switch is one log line: time, new state, reason, the signal values.
 | `worker_healthz` | llm-multimodal-worker `GET /healthz` (`busy`, `queue_depth`) | direct load > 0 |
 | `vllm_metrics` | vLLM `GET /metrics` | `vllm:num_requests_running` > `max_running` or `vllm:num_requests_waiting` > `max_waiting` (both default 0) |
 | `vram_floor` | `nvidia-smi` | free memory < `min_free_mib` |
+| `json_flag` | any `GET` that answers a JSON object | `busy_field` (default `hold`) is `true`. Anything but a boolean, or with `max_age_s` an `updated` time older than that, is an error (gate closed). `report_fields` copies fields into the signal's values. Used for comfy-guard's `/guard/state`. |
 
 Set `"enabled": false` on a signal to leave it out (for example to stop
 counting the text vLLM as busy).
@@ -116,9 +117,55 @@ Check: `journalctl -u hybrid-gate -f`, `cat /run/hybrid-gate/intake.json`, and
 cortexd's `/metrics`: `cortex_intake_gate_accepting`,
 `cortex_intake_gate_changes_total`.
 
+## comfy-guard (video: one ComfyUI shared with a multi-family direct worker)
+
+`comfy_guard.py` is a second, optional service for machines where the direct
+video worker serves several model families from the ComfyUI that `ivcw` also
+submits to. The direct worker frees the card itself when it changes family and
+waits 30 s for the memory; a network graph that is running at that moment makes
+the customer's request fail (measured), and a network graph leaves the direct
+worker with a wrong idea of what is loaded.
+
+The guard is a loopback proxy in front of ComfyUI for the **network path only**
+(`ivcw worker` and every `ivcw` reference seat: `--comfy-url http://127.0.0.1:8189`
+or `IVCW_COMFY_URL`). The direct worker's path is not touched. It forwards
+everything as is, and around `POST /prompt` it frees the card before and after
+when the direct worker holds another family, never submits into the direct
+worker's swap wait, and interrupts its own running graph when the direct worker
+starts waiting for memory (`preempt_after_s`, 0 = never). Its `hold` flag keeps
+the Worker's intake closed for `hold_s` after the direct worker last used
+another family (`config.video-guard.example.json`).
+
+```
+install -m 0755 comfy_guard.py /opt/hybrid-gate/
+install -m 0644 comfy-guard.video.example.json /etc/hybrid-gate/comfy-guard.json   # then edit
+install -m 0644 comfy-guard.service /etc/systemd/system/
+python3 /opt/hybrid-gate/comfy_guard.py --config /etc/hybrid-gate/comfy-guard.json --once   # belief, hold, free memory
+systemctl daemon-reload && systemctl enable --now comfy-guard
+curl -s 127.0.0.1:8189/guard/state
+```
+
+| key | meaning |
+|---|---|
+| `resident_family`, `resident_markers` | the family the network path submits, as the direct worker logs it (`to=wan`), and the substrings of its diffusion model file names (`unet_name`) |
+| `swap_log` | where the direct worker logs `comfy_model_swap`: `{"type":"journal","unit":"video-worker"}` or `{"type":"file","path":…}` |
+| `direct_worker.healthz_url` | the direct worker's `/healthz` (`busy`, `queue_depth`) |
+| `free_floor_mib`, `free_timeout_s` | same meaning and values as the direct worker's `WORKER_COMFY_SWAP_FREE_MIB` and its 30 s |
+| `submit_budget_s` | longest the guard holds a `POST /prompt` before answering 503; below the caller's HTTP timeout (ivcw: 60 s) |
+| `hold_s` | how long after the direct worker last used another family the Worker takes no orders |
+| `preempt_after_s` | direct worker busy this long with no graph of its own while ours runs = it waits for memory; ours is interrupted |
+
+What it costs the network side: a graph that runs while another family is the
+direct worker's pays one cold load (the card is emptied before and after); a
+preempted or refused graph is a failed network job. With the `hold` signal in
+the gate both are limited to orders already accepted and to reference seats.
+
+Guard down = the network path cannot reach ComfyUI (jobs fail) and the gate
+closes (`json_flag` unreadable); the direct path does not notice.
+
 ## Tests
 
-`python3 -m unittest -v test_hybrid_gate` (standard library only).
+`python3 -m unittest -v test_hybrid_gate test_comfy_guard` (standard library only).
 
 ## Limits
 

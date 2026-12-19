@@ -240,10 +240,39 @@ def probe_vram_floor(cfg: Dict[str, Any], timeout: float, get=http_get,
     return free < int(cfg["min_free_mib"]), {"free_mib": free, "min_free_mib": int(cfg["min_free_mib"])}
 
 
+def probe_json_flag(cfg: Dict[str, Any], timeout: float, get=http_get,
+                    now: Callable[[], float] = time.time) -> Tuple[bool, Dict[str, Any]]:
+    """A JSON document published by another local component (comfy-guard's /guard/state): busy while
+    doc[busy_field] is true. With max_age_s, a document whose `updated` is older is unreadable (the publisher
+    is stuck), which closes the gate unless on_error is "idle"."""
+    _, body = get(cfg["url"], timeout, _headers(cfg))
+    field = cfg.get("busy_field", "hold")
+    try:
+        doc = json.loads(body.decode("utf-8", "replace"))
+        flag = doc[field]
+    except Exception as exc:
+        raise ProbeError(f"no {field!r} in {cfg['url']} ({type(exc).__name__})") from None
+    if not isinstance(flag, bool):
+        raise ProbeError(f"{field!r} is not a boolean")
+    values: Dict[str, Any] = {field: flag}
+    for key in cfg.get("report_fields") or []:
+        values[key] = doc.get(key)
+    max_age = cfg.get("max_age_s")
+    if max_age is not None:
+        updated = doc.get("updated")
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            raise ProbeError("no numeric 'updated' to check max_age_s against")
+        age = now() - float(updated)
+        if age > float(max_age):
+            raise ProbeError(f"stale: updated {int(age)}s ago")
+    return flag, values
+
+
 PROBES: Dict[str, Callable[..., Tuple[bool, Dict[str, Any]]]] = {
     "worker_healthz": probe_worker_healthz,
     "vllm_metrics": probe_vllm_metrics,
     "vram_floor": probe_vram_floor,
+    "json_flag": probe_json_flag,
 }
 
 

@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Unit tests for comfy_guard.py (standard library only):  python3 -m unittest -v test_comfy_guard"""
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import comfy_guard as cg
+
+COMFY = "http://comfy"
+HEALTHZ = "http://direct/healthz"
+WAN_GRAPH = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"}},
+             "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"}},
+             "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors"}}}
+LTX_GRAPH = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ltx25_uncensored_v1.1-int8.safetensors"}}}
+TI2V_GRAPH = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan2.2_ti2v_5B_fp16.safetensors"}}}
+SIZE_MIB = {"wan": 34000, "ltx": 35000, "ti2v5b": 17000}
+
+
+def family_of(graph):
+    name = graph["1"]["inputs"]["unet_name"]
+    return "wan" if "wan2.2_i2v_" in name else "ltx" if "ltx" in name else "ti2v5b"
+
+
+class FakeWorld:
+    """ComfyUI as the guard sees it (queue, /free flag acted on between graphs only, weights that stay on the card
+    until freed) plus the direct worker's /healthz. Time moves only when the guard sleeps; one tick = one second."""
+
+    def __init__(self, loaded=(), free_works=True):
+        self.t = 1000.0
+        self.loaded = set(loaded)
+        self.pending = []      # [prompt_id, graph, seconds to run]
+        self.running = None
+        self.flag = False
+        self.free_works = free_works
+        self.direct = {"busy": False, "queue_depth": 0}
+        self.stacked = []      # every time a family was loaded on top of another one
+        self.freed_at = []
+        self.posts = []
+        self.n = 0
+        self.script = {}       # time -> callable, to make the direct worker do things mid-wait
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        steps = max(1, int(round(s / 0.5)))
+        for _ in range(steps):
+            self.t += 0.5
+            for at in sorted(k for k in self.script if k <= self.t):
+                self.script.pop(at)()
+            self.tick(0.5)
+
+    def tick(self, dt):
+        if self.running is not None:
+            self.running[2] -= dt
+            if self.running[2] <= 0:
+                self.running = None
+        if self.running is None:
+            if self.flag:  # ComfyUI acts on /free between graphs, before the next queued one
+                self.flag = False
+                if self.free_works:
+                    self.loaded.clear()
+                    self.freed_at.append(self.t)
+            if self.pending:
+                self.running = self.pending.pop(0)
+                fam = family_of(self.running[1])
+                if self.loaded - {fam}:
+                    self.stacked.append((fam, sorted(self.loaded)))
+                self.loaded.add(fam)
+
+    def enqueue(self, graph, seconds=10.0):
+        self.n += 1
+        pid = f"p{self.n}"
+        self.pending.append([pid, graph, seconds])
+        return pid
+
+    def call(self, method, url, body=None, headers=None, timeout=0):
+        if url == HEALTHZ:
+            return 200, {}, json.dumps(dict(self.direct, status="ok")).encode()
+        path = url[len(COMFY):]
+        if method == "GET" and path == "/system_stats":
+            free = 81000 - sum(SIZE_MIB[f] for f in self.loaded)
+            return 200, {}, json.dumps({"devices": [{"vram_free": free * 1024 * 1024}]}).encode()
+        if method == "GET" and path == "/queue":
+            run = [[0, self.running[0], self.running[1]]] if self.running else []
+            return 200, {}, json.dumps({"queue_running": run,
+                                        "queue_pending": [[0, p[0], p[1]] for p in self.pending]}).encode()
+        if method == "POST" and path == "/free":
+            self.posts.append(("free", self.t))
+            self.flag = True
+            return 200, {}, b""
+        if method == "POST" and path == "/interrupt":
+            pid = json.loads(body).get("prompt_id")
+            self.posts.append(("interrupt", self.t, pid))
+            if self.running is not None and self.running[0] == pid:
+                self.running = None
+            return 200, {}, b""
+        if method == "POST" and path == "/queue":
+            gone = set(json.loads(body).get("delete") or [])
+            self.posts.append(("delete", self.t, sorted(gone)))
+            self.pending = [p for p in self.pending if p[0] not in gone]
+            return 200, {}, b""
+        if method == "POST" and path == "/prompt":
+            graph = json.loads(body)["prompt"]
+            pid = self.enqueue(graph)
+            self.posts.append(("prompt", self.t))
+            return 200, {"Content-Type": "application/json"}, json.dumps({"prompt_id": pid, "number": self.n}).encode()
+        return 404, {}, b"{}"
+
+
+def make_guard(world, belief, **over):
+    cfg = dict(cg.DEFAULTS)
+    cfg.update({"comfy_url": COMFY, "direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "file", "path": "/x"}})
+    cfg.update(over)
+    holder = {"belief": belief}
+    guard = cg.Guard(cfg, call=world.call, belief=lambda: holder["belief"], now=world.now, sleep=world.sleep)
+    guard.holder = holder
+    return guard
+
+
+def submit(guard, graph=WAN_GRAPH):
+    status, _, body = guard.submit(json.dumps({"prompt": graph, "client_id": "ivcw"}).encode(), {})
+    return status, json.loads(body)
+
+
+class inline_threads:
+    """Run the guard's free-after on the caller's thread, so that it moves on the fake clock."""
+
+    def __enter__(self):
+        self.real = threading.Thread
+        threading.Thread = lambda target, args=(), daemon=None: type("T", (), {"start": lambda s: target(*args)})()
+
+    def __exit__(self, *exc):
+        threading.Thread = self.real
+
+
+def settle(guard, world, seconds=60):
+    """Let the graph run and the free-after thread (if any) finish."""
+    for _ in range(int(seconds * 2)):
+        world.sleep(0.5)
+    for th in threading.enumerate():
+        if th is not threading.current_thread() and th.daemon and th.name.startswith("Thread"):
+            th.join(timeout=0.01)
+
+
+class DecisionTest(unittest.TestCase):
+    def test_same_family_resident_is_left_alone(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        status, doc = submit(guard)
+        self.assertEqual(status, 200)
+        self.assertEqual([p[0] for p in world.posts], ["prompt"])
+        self.assertFalse(guard.needs_free_after("wan"))
+        self.assertEqual(guard.counters["free_before"], 0)
+
+    def test_other_family_resident_is_freed_before(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = make_guard(world, "ltx")
+        with inline_threads():
+            status, _ = submit(guard)
+        self.assertEqual(status, 200)
+        self.assertEqual([p[0] for p in world.posts][:2], ["free", "prompt"])
+        self.assertEqual(world.stacked, [], "our family must never be loaded on top of the direct worker's")
+        self.assertEqual(guard.counters["free_before"], 1)
+        self.assertEqual(world.loaded, set(), "and the card is handed back empty")
+
+    def test_other_family_believed_resident_is_freed_after_before_next_graph(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = make_guard(world, "ltx")
+        cg_free_after = guard.free_after
+        done = []
+        guard.free_after = lambda pid: done.append(cg_free_after(pid))
+        # the direct worker, still believing ltx is resident, queues an ltx graph right behind ours
+        world.script[world.t + 4.0] = lambda: world.enqueue(LTX_GRAPH, 5.0)
+        with inline_threads():
+            status, _ = submit(guard)
+        self.assertEqual(status, 200)
+        self.assertEqual(done, [True])
+        world.sleep(10.0)
+        self.assertEqual(world.stacked, [], "the direct worker's graph must find an empty card")
+        self.assertEqual(world.loaded, {"ltx"}, "and its model is not thrown away by a second /free")
+        frees = [t for kind, t in world.posts if kind == "free"]
+        prompt_t = [t for kind, t in world.posts if kind == "prompt"][0]
+        self.assertEqual(len(frees), 2)
+        self.assertLess(frees[0], prompt_t)
+        self.assertGreater(frees[1], prompt_t, "the after-flag is raised once our graph is running, not before")
+        self.assertEqual(guard.counters["free_after"], 1)
+        self.assertFalse(guard.state()["owned"])
+
+    def test_lost_flag_is_raised_again(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = make_guard(world, "ltx")
+        guard.before_prompt()
+        pid = world.enqueue(WAN_GRAPH, 5.0)
+        real_tick, dropped = world.tick, []
+
+        def tick(dt):  # ComfyUI forgets the first flag raised while our graph runs
+            if world.flag and world.running is not None and not dropped:
+                world.flag = False
+                dropped.append(world.t)
+            real_tick(dt)
+        world.tick = tick
+        self.assertTrue(guard.free_after(pid))
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(world.loaded, set())
+        self.assertEqual(guard.counters["free_after_failed"], 0)
+
+    def test_fresh_direct_worker_frees_leftovers_once_and_keeps_our_model(self):
+        world = FakeWorld(loaded={"ltx"})  # left from before the direct worker restarted
+        guard = make_guard(world, cg.BELIEF_NONE)
+        self.assertEqual(submit(guard)[0], 200)
+        settle(guard, world, 15)
+        self.assertEqual(submit(guard)[0], 200)
+        settle(guard, world, 15)
+        self.assertEqual([p[0] for p in world.posts], ["free", "prompt", "prompt"])
+        self.assertEqual(world.stacked, [])
+        self.assertEqual(world.loaded, {"wan"}, "no reload between our own graphs")
+
+    def test_direct_activity_ends_ownership(self):
+        world = FakeWorld()
+        guard = make_guard(world, cg.BELIEF_NONE)
+        self.assertEqual(submit(guard)[0], 200)
+        self.assertTrue(guard.state()["owned"])
+        world.direct["busy"] = True
+        guard.poll()
+        self.assertFalse(guard.state()["owned"])
+        world.direct["busy"] = False
+        guard.holder["belief"] = "ltx"
+        guard.poll()
+        self.assertFalse(guard.state()["owned"])
+
+    def test_unreadable_log_is_treated_as_another_family(self):
+        world = FakeWorld(loaded={"ti2v5b"})
+        guard = make_guard(world, cg.BELIEF_UNKNOWN)
+        self.assertTrue(guard.needs_free_after(cg.BELIEF_UNKNOWN))
+        self.assertEqual(guard.before_prompt(), cg.BELIEF_UNKNOWN)
+        self.assertEqual(guard.counters["free_before"], 1)
+
+    def test_empty_card_needs_no_free(self):
+        world = FakeWorld()
+        guard = make_guard(world, "ltx")
+        guard.before_prompt()
+        self.assertEqual(world.posts, [])
+
+    def test_never_slips_into_the_direct_workers_swap_wait(self):
+        world = FakeWorld(loaded={"wan"})
+        world.direct["busy"] = True   # busy, nothing in ComfyUI yet: it posted /free and is waiting for memory
+        guard = make_guard(world, "wan")
+        status, doc = submit(guard)
+        self.assertEqual(status, 503)
+        self.assertEqual(doc["error"]["type"], "comfy_guard_refused")
+        self.assertEqual([p for p in world.posts if p[0] == "prompt"], [])
+        self.assertGreaterEqual(world.t - 1000.0, 45.0)
+        self.assertLess(world.t - 1000.0, 60.0, "must answer before the caller's own 60 s timeout")
+        self.assertEqual(guard.counters["refused"], 1)
+
+    def test_queues_behind_a_direct_job_of_the_same_family(self):
+        world = FakeWorld(loaded={"wan"})
+        world.direct["busy"] = True
+        world.enqueue(WAN_GRAPH, 20.0)
+        world.tick(0.0)
+        guard = make_guard(world, "wan")
+        t0 = world.t
+        self.assertEqual(submit(guard)[0], 200)
+        self.assertEqual(world.t, t0, "no wait: first in, first out as without a guard")
+
+    def test_waits_for_a_direct_job_of_another_family_then_frees(self):
+        world = FakeWorld(loaded={"ltx"})
+        world.direct["busy"] = True
+        world.enqueue(LTX_GRAPH, 10.0)
+        world.tick(0.0)
+        world.script[world.t + 11.0] = lambda: world.direct.update(busy=False)
+        guard = make_guard(world, "ltx")
+        self.assertEqual(guard.before_prompt(), "ltx")
+        self.assertGreaterEqual(world.t - 1000.0, 11.0)
+        self.assertEqual(world.loaded, set())
+        self.assertEqual(guard.counters["free_before"], 1)
+
+    def test_refuses_when_memory_does_not_come_back(self):
+        world = FakeWorld(loaded={"ltx"}, free_works=False)
+        guard = make_guard(world, "ltx")
+        status, _ = submit(guard)
+        self.assertEqual(status, 503)
+        self.assertEqual([p for p in world.posts if p[0] == "prompt"], [])
+
+    def test_refuses_when_direct_worker_is_unreadable(self):
+        world = FakeWorld()
+        guard = make_guard(world, "wan")
+
+        def broken(method, url, body=None, headers=None, timeout=0):
+            if url == HEALTHZ:
+                raise OSError("refused")
+            return world.call(method, url, body, headers, timeout)
+        guard.call = broken
+        self.assertEqual(submit(guard)[0], 503)
+
+    def test_graph_classification(self):
+        guard = make_guard(FakeWorld(), "wan")
+        self.assertTrue(guard.graph_is_resident(WAN_GRAPH))
+        self.assertFalse(guard.graph_is_resident(LTX_GRAPH))
+        self.assertFalse(guard.graph_is_resident(TI2V_GRAPH), "TI2V-5B is a Wan 2.2 model but another family")
+        self.assertFalse(guard.graph_is_resident({}), "a graph that names no diffusion model is not ours")
+        mixed = dict(WAN_GRAPH, **{"9": {"inputs": {"unet_name": "ltx25.safetensors"}}})
+        self.assertFalse(guard.graph_is_resident(mixed))
+
+
+class PreemptTest(unittest.TestCase):
+    def start_ours(self, world, guard, seconds=60.0):
+        status, doc = submit(guard)
+        self.assertEqual(status, 200)
+        world.pending[-1][2] = seconds
+        world.tick(0.0)
+        return doc["prompt_id"]
+
+    def test_direct_swap_wait_stops_our_graph(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        pid = self.start_ours(world, guard)
+        guard.poll()
+        self.assertEqual(guard.counters["preempted"], 0)
+        world.direct["busy"] = True          # a direct LTX job: /free posted, waiting for memory, no graph yet
+        world.flag = True
+        for _ in range(3):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0, "not before preempt_after_s")
+        for _ in range(3):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 1)
+        self.assertIn(("interrupt", pid), [(p[0], p[2]) for p in world.posts if p[0] == "interrupt"])
+        self.assertEqual(world.loaded, set(), "ComfyUI honours the direct worker's /free as soon as ours stops")
+        self.assertLess(world.t - 1000.0, 15.0, "well inside the direct worker's 30 s")
+        guard.poll(); world.sleep(5.0); guard.poll()
+        self.assertEqual(guard.counters["preempted"], 1, "once")
+
+    def test_direct_job_of_our_family_queues_behind_ours(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        self.start_ours(world, guard)
+        world.direct["busy"] = True
+        world.enqueue(WAN_GRAPH, 20.0)       # the direct worker's own graph is in ComfyUI's queue
+        for _ in range(10):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0)
+        self.assertEqual([p for p in world.posts if p[0] in ("interrupt", "delete")], [])
+
+    def test_short_gap_before_the_direct_graph_arrives_is_tolerated(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        self.start_ours(world, guard)
+        world.direct["busy"] = True
+        guard.poll(); world.sleep(1.0); guard.poll(); world.sleep(1.0)
+        world.enqueue(WAN_GRAPH, 20.0)
+        for _ in range(8):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0)
+
+    def test_pending_graphs_of_ours_are_withdrawn_too_and_foreign_ones_never_touched(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        first = self.start_ours(world, guard)
+        second = submit(guard)[1]["prompt_id"]
+        world.direct["busy"] = True
+        for _ in range(6):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 2)
+        self.assertEqual([p[2] for p in world.posts if p[0] == "delete"], [[second]])
+        self.assertEqual([p[2] for p in world.posts if p[0] == "interrupt"], [first])
+
+    def test_nothing_of_ours_running_nothing_happens(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = make_guard(world, "ltx")
+        world.direct["busy"] = True
+        world.enqueue(LTX_GRAPH, 30.0); world.tick(0.0)
+        for _ in range(8):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0)
+
+    def test_can_be_switched_off(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan", preempt_after_s=0)
+        self.start_ours(world, guard)
+        world.direct["busy"] = True
+        for _ in range(8):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0)
+
+
+class HoldTest(unittest.TestCase):
+    def test_hold_while_another_family_was_used_recently(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = make_guard(world, "ltx", hold_s=600)
+        self.assertTrue(guard.poll()["hold"], "starts as if the direct worker had just been busy")
+        world.t += 601
+        self.assertFalse(guard.poll()["hold"])
+        world.direct["busy"] = True
+        self.assertTrue(guard.poll()["hold"])
+        world.direct["busy"] = False
+        world.t += 300
+        self.assertTrue(guard.poll()["hold"])
+
+    def test_no_hold_for_our_family_or_a_fresh_worker(self):
+        for belief in ("wan", cg.BELIEF_NONE):
+            guard = make_guard(FakeWorld(), belief)
+            self.assertFalse(guard.poll()["hold"], belief)
+        self.assertTrue(make_guard(FakeWorld(), cg.BELIEF_UNKNOWN).poll()["hold"])
+
+    def test_unreadable_healthz_counts_as_activity(self):
+        world = FakeWorld()
+        guard = make_guard(world, "ltx", hold_s=10)
+        world.t += 100
+        guard.call = lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
+        doc = guard.poll()
+        self.assertTrue(doc["hold"])
+        self.assertTrue(doc["direct_busy"])
+
+
+JSON_SWAP = ('{"event": "comfy_model_swap", "previous": "wan", "to": "ltx", "wait_ms": 2014, "vram_free_mib": 81021, '
+             '"level": "info", "ts": "2026-12-17T09:30:48Z"}')
+
+
+class BeliefTest(unittest.TestCase):
+    def test_parse_swap_line(self):
+        self.assertEqual(cg.parse_swap_line(JSON_SWAP), "ltx")
+        self.assertEqual(cg.parse_swap_line("Dec 17 host uvicorn[1]: " + JSON_SWAP), "ltx")
+        self.assertEqual(cg.parse_swap_line("2026-12-17 [info] comfy_model_swap previous=ltx to=wan wait_ms=8045"), "wan")
+        self.assertIsNone(cg.parse_swap_line('{"event": "video_generated", "model": "lightricks/ltx-2.5"}'))
+        self.assertIsNone(cg.parse_swap_line('{"event": "comfy_swap_failed", "to": "ltx"}'))
+
+    def test_last_swap_wins_and_a_restart_forgets(self):
+        to_wan = JSON_SWAP.replace('"to": "ltx"', '"to": "wan"')
+        self.assertEqual(cg.belief_from_lines([]), cg.BELIEF_NONE)
+        self.assertEqual(cg.belief_from_lines([JSON_SWAP, "x", to_wan]), "wan")
+        self.assertEqual(cg.belief_from_lines([to_wan, JSON_SWAP]), "ltx")
+        marker = "INFO:     Application startup complete."
+        self.assertEqual(cg.belief_from_lines([JSON_SWAP, marker], marker), cg.BELIEF_NONE)
+        self.assertEqual(cg.belief_from_lines([JSON_SWAP, marker, to_wan], marker), "wan")
+
+    def test_file_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "worker.log")
+            cfg = {"type": "file", "path": path}
+            self.assertEqual(cg.belief_from_file(cfg), cg.BELIEF_UNKNOWN, "no log, no knowledge")
+            with open(path, "w") as fh:
+                fh.write("INFO:     Application startup complete.\n")
+            self.assertEqual(cg.belief_from_file(cfg), cg.BELIEF_NONE)
+            with open(path, "a") as fh:
+                fh.write(JSON_SWAP + "\n")
+            self.assertEqual(cg.belief_from_file(cfg), "ltx")
+            with open(path, "a") as fh:
+                fh.write("INFO:     Application startup complete.\n")
+            self.assertEqual(cg.belief_from_file(cfg), cg.BELIEF_NONE)
+
+    def test_journal_source(self):
+        cfg = {"type": "journal", "unit": "video-worker"}
+
+        def runner(pid, first, swaps, rc=0):
+            def run(cmd):
+                if cmd[0] == "systemctl":
+                    return pid + "\n"
+                self.assertIn(f"_PID={pid}", cmd)
+                if "-g" not in cmd:
+                    return first
+                if rc:
+                    raise subprocess.CalledProcessError(rc, cmd, output="")
+                return swaps
+            return run
+        self.assertEqual(cg.belief_from_journal(cfg, runner("4242", "started\n", JSON_SWAP + "\n")), "ltx")
+        self.assertEqual(cg.belief_from_journal(cfg, runner("4242", "started\n", "", rc=1)), cg.BELIEF_NONE,
+                         "the worker started and has not swapped yet")
+        self.assertEqual(cg.belief_from_journal(cfg, runner("0", "", "")), cg.BELIEF_NONE, "no direct worker running")
+        self.assertEqual(cg.belief_from_journal(cfg, runner("4242", "", JSON_SWAP)), cg.BELIEF_UNKNOWN,
+                         "journal not readable")
+        self.assertEqual(cg.belief_from_journal(cfg, runner("4242", "started\n", "", rc=2)), cg.BELIEF_UNKNOWN)
+        self.assertEqual(cg.belief_from_journal(cfg, runner("", "", "")), cg.BELIEF_UNKNOWN)
+
+        def boom(cmd):
+            raise FileNotFoundError("systemctl")
+        self.assertEqual(cg.belief_from_journal(cfg, boom), cg.BELIEF_UNKNOWN)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_shipped_example_loads(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        cfg = cg.load_config(os.path.join(here, "comfy-guard.video.example.json"))
+        self.assertEqual(cfg["resident_family"], "wan")
+        self.assertLess(cfg["submit_budget_s"], 60, "ivcw gives POST /prompt 60 s")
+
+    def test_rejects_incomplete_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            def load(doc):
+                path = os.path.join(d, "c.json")
+                json.dump(doc, open(path, "w"))
+                return cg.load_config(path)
+            good = {"direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "journal", "unit": "video-worker"}}
+            self.assertEqual(load(good)["free_floor_mib"], 72000)
+            for bad in ({"swap_log": {"type": "journal", "unit": "u"}},
+                        {"direct_worker": {"healthz_url": HEALTHZ}},
+                        {"direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "journal"}},
+                        {"direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "file"}},
+                        dict(good, free_floor_mib=0)):
+                with self.assertRaises(SystemExit):
+                    load(bad)
+
+
+class ProxyTest(unittest.TestCase):
+    """The real proxy against a real (fake) ComfyUI over loopback."""
+
+    def setUp(self):
+        seen = self.seen = []
+
+        class Comfy(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def _do(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                seen.append((self.command, self.path, body, self.headers.get("Content-Type")))
+                path = self.path.split("?")[0]
+                if path == "/system_stats":
+                    out, code = json.dumps({"devices": [{"vram_free": 81000 * 1024 * 1024}]}).encode(), 200
+                elif path == "/queue":
+                    out, code = b'{"queue_running": [], "queue_pending": []}', 200
+                elif path == "/prompt":
+                    out, code = b'{"prompt_id": "abc", "number": 7}', 200
+                elif path == "/missing":
+                    out, code = b'{"error": "nope"}', 404
+                else:
+                    out, code = json.dumps({"echo": self.path, "len": len(body)}).encode(), 200
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            do_GET = do_POST = do_DELETE = _do
+
+        self.comfy = ThreadingHTTPServer(("127.0.0.1", 0), Comfy)
+        threading.Thread(target=self.comfy.serve_forever, daemon=True).start()
+        cfg = dict(cg.DEFAULTS)
+        cfg.update({"comfy_url": f"http://127.0.0.1:{self.comfy.server_address[1]}",
+                    "direct_worker": {"healthz_url": f"http://127.0.0.1:{self.comfy.server_address[1]}/healthz"},
+                    "swap_log": {"type": "file", "path": "/nonexistent"}})
+        self.guard = cg.Guard(cfg, belief=lambda: "wan")
+        self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), cg.make_handler(self.guard))
+        threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.proxy.server_address[1]}"
+
+    def tearDown(self):
+        self.proxy.shutdown()
+        self.comfy.shutdown()
+
+    def req(self, method, path, body=None, ctype=None):
+        r = urllib.request.Request(self.base + path, data=body, method=method,
+                                   headers={"Content-Type": ctype} if ctype else {})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    def test_everything_but_prompt_passes_through_untouched(self):
+        self.assertEqual(self.req("GET", "/history/abc?max_items=3"),
+                         (200, json.dumps({"echo": "/history/abc?max_items=3", "len": 0}).encode()))
+        blob = os.urandom(70000)
+        status, body = self.req("POST", "/upload/image", blob, "multipart/form-data; boundary=xyz")
+        self.assertEqual((status, json.loads(body)["len"]), (200, 70000))
+        self.assertEqual(self.seen[-1][2], blob)
+        self.assertEqual(self.seen[-1][3], "multipart/form-data; boundary=xyz")
+        self.assertEqual(self.req("GET", "/missing")[0], 404)
+        self.assertEqual(self.req("POST", "/free", b'{"unload_models": true}', "application/json")[0], 200)
+
+    def test_prompt_is_forwarded_byte_for_byte(self):
+        graph = json.dumps({"prompt": WAN_GRAPH, "client_id": "ivcw/x"}).encode()
+        status, body = self.req("POST", "/prompt", graph, "application/json")
+        self.assertEqual((status, json.loads(body)), (200, {"prompt_id": "abc", "number": 7}))
+        sent = [s for s in self.seen if s[1] == "/prompt"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][2], graph)
+
+    def test_state_endpoint(self):
+        self.guard.poll()
+        status, body = self.req("GET", "/guard/state")
+        doc = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual((doc["belief"], doc["hold"]), ("wan", False))
+        self.assertIn("updated", doc)
+
+    def test_upstream_down_is_a_502(self):
+        self.comfy.shutdown()
+        self.comfy.server_close()
+        self.assertEqual(self.req("GET", "/system_stats")[0], 502)
+
+
+if __name__ == "__main__":
+    unittest.main()
