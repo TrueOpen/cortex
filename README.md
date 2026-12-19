@@ -212,6 +212,8 @@ the corresponding flag always has higher precedence.
 | `CORTEX_DISPATCH_BUILDERS` | `--dispatch-builders` | `dispatch.builders` |
 | `CORTEX_ANCHOR_ADMISSION_FILE` | `--anchor-admission-file` | `dispatch.anchor_admission.file` |
 | `CORTEX_ANCHOR_ADMISSION_MAX_AGE_S` | `--anchor-admission-max-age-s` | `dispatch.anchor_admission.max_age_s` |
+| `CORTEX_INTAKE_GATE_FILE` | `--intake-gate-file` | `dispatch.intake_gate.file` |
+| `CORTEX_INTAKE_GATE_MAX_AGE_S` | `--intake-gate-max-age-s` | `dispatch.intake_gate.max_age_s` |
 
 ### Model ids
 

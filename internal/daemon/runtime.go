@@ -135,6 +135,15 @@ type Runtime struct {
 	anchorAdmissionOnce sync.Once
 	anchorAdmission     *AnchorAdmission
 
+	// intakeGate is the operator's intake gate (dispatch.intake_gate), built
+	// on first use.
+	intakeGateOnce sync.Once
+	intakeGate     *IntakeGate
+
+	// engineGenerations is the diffusion Worker's count of generation
+	// requests out to its engine; nil until a diffusion Worker binds it.
+	engineGenerations atomic.Pointer[atomic.Int64]
+
 	// auditMaterialRoom is the late-bound V1 audit material room (C4 N5),
 	// shared by the dispatch plane, the diffusion worker and the plane.
 	auditMaterialRoom AuditMaterialRoom

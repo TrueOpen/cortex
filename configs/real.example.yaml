@@ -301,6 +301,17 @@ dispatch:
   #   file: /var/lib/cortex/anchor_admission.json
   #   max_age_s: 45
   #   reserve_ttl_s: 1800
+  # Intake gate: a node-wide "take no new order" switch for a GPU shared with
+  # traffic that does not come through the network (a direct API). A local
+  # probe (deploy/hybrid-gate) writes {"accept": bool, "reason": "...",
+  # "updated": unix seconds}; while it says no, is missing or older than
+  # max_age_s (default 15), the node drains: it withdraws its standing
+  # handraise and refuses offers NO_CAPACITY. The file is read at every offer
+  # and handraise pass, so a change needs no restart. Accepted orders, audit
+  # material and Verifier duty are not affected. Unset: no gate.
+  # intake_gate:
+  #   file: /run/hybrid-gate/intake.json
+  #   max_age_s: 15
 health:
   bind: 127.0.0.1:8081
 

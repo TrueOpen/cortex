@@ -129,6 +129,7 @@ func newDiffusionWorker(cfg config.Config, rt *daemon.Runtime) (*daemon.Diffusio
 	// diffusion_service gates a diffusion-only node's workload, and is
 	// reported on a mixed node.
 	rt.SetDiffusionProbe(worker)
+	rt.BindEngineGenerations(worker.EngineGenerations())
 	// The service may still be loading its model; its absence is reported,
 	// and a task that reaches it before it answers is retried.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -146,6 +146,8 @@ type daemonFlags struct {
 	dispatchBuilders             string
 	anchorAdmissionFile          string
 	anchorAdmissionMaxAgeS       string
+	intakeGateFile               string
+	intakeGateMaxAgeS            string
 	billingAttachTokenMetadata   bool
 	inlineOutputMaxBytes         string
 	asrEnforcePaidDurationCap    bool
@@ -201,6 +203,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"dispatch-builders":               "dispatch_builders",
 				"anchor-admission-file":           "anchor_admission_file",
 				"anchor-admission-max-age-s":      "anchor_admission_max_age_s",
+				"intake-gate-file":                "intake_gate_file",
+				"intake-gate-max-age-s":           "intake_gate_max_age_s",
 				"billing-attach-token-metadata":   "billing_attach_token_metadata",
 				"inline-output-max-bytes":         "inline_output_max_bytes",
 				"asr-enforce-paid-duration-cap":   "asr_enforce_paid_duration_cap",
@@ -273,6 +277,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.dispatchBuilders, "dispatch-builders", "", "comma-separated Builder operators to keep a standing handraise with (dispatch.builders)")
 	flags.StringVar(&values.anchorAdmissionFile, "anchor-admission-file", "", "anchor sidecar admission signal; while it refuses, is missing or stale, no task is taken under a Profile requiring WORKER_ANCHOR_OPENING (dispatch.anchor_admission.file)")
 	flags.StringVar(&values.anchorAdmissionMaxAgeS, "anchor-admission-max-age-s", "", "oldest anchor admission signal still trusted, in seconds; 0 takes the default of 45, three write periods of the anchor sidecar (dispatch.anchor_admission.max_age_s)")
+	flags.StringVar(&values.intakeGateFile, "intake-gate-file", "", "operator intake signal; while it says no, is missing or stale, the node drains and takes no new order (dispatch.intake_gate.file)")
+	flags.StringVar(&values.intakeGateMaxAgeS, "intake-gate-max-age-s", "", "oldest intake signal still trusted, in seconds; 0 takes the default of 15 (dispatch.intake_gate.max_age_s)")
 	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
 	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
 	flags.BoolVar(&values.asrEnforcePaidDurationCap, "asr-enforce-paid-duration-cap", false, "enforce paid duration budget cap on ASR inputs and attach measured_audio_duration_ms (diffusion.enforce_asr_paid_duration_cap)")
@@ -527,6 +533,12 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		if a, ok := rt.AnchorAdmission().Status(); ok {
 			state.AnchorAdmission = &observability.AnchorAdmissionState{Accepting: a.Accepting, RefusedOffers: a.RefusedOffers,
 				Limited: a.Limited, Slots: a.Slots, Reserved: a.Reserved, Free: a.Free}
+		}
+		if g, ok := rt.IntakeGate().Status(); ok {
+			state.IntakeGate = &observability.IntakeGateState{Accepting: g.Accepting, Changes: g.Changes}
+		}
+		if n, ok := rt.EngineGenerations(); ok {
+			state.EngineGenerationsInFlight = &n
 		}
 		if c := rt.PanelCapacity(); c != nil {
 			p := c.State()
