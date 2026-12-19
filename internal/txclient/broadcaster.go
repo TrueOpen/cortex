@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -25,6 +26,18 @@ const (
 	// minimum-gas-prices.
 	CodeInsufficientFee   uint32 = 13
 	CodeInsufficientFunds uint32 = 34
+	// CodeTxInMempoolCache is the SDK's ErrTxInMempoolCache: the node already holds these bytes.
+	CodeTxInMempoolCache uint32 = 19
+)
+
+// ErrInclusionTimeout and ErrConfirmationTimeout end a Submit whose transaction was broadcast but
+// not seen included, or included but not seen confirmed by the Keeper, within the poll window
+// (PollAttempts × PollInterval). Neither says the transaction failed: a node behind the chain head
+// shows an included transaction only once it has caught up. The Broadcaster keeps such a
+// transaction and a later Submit of the same message takes it up again (see pending.go).
+var (
+	ErrInclusionTimeout    = errors.New("transaction inclusion timeout")
+	ErrConfirmationTimeout = errors.New("Keeper confirmation timeout")
 )
 
 type Signer interface {
@@ -226,6 +239,10 @@ type BroadcasterConfig struct {
 
 type Broadcaster struct {
 	cfg BroadcasterConfig
+
+	pendingMu  sync.Mutex
+	pending    map[codec.Hash]pendingTx
+	pendingSeq uint64
 }
 
 func NewBroadcaster(cfg BroadcasterConfig) *Broadcaster {
@@ -306,6 +323,13 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	}
 
 	payloadDigest := codec.HashWithDomain("TRUEOPEN_TXCLIENT_REQUEST_V1", []byte(req.TaskID), []byte(req.Kind), req.Payload)
+	// A transaction of this very message that an earlier Submit broadcast and never saw end is
+	// taken up again before anything new is signed.
+	if p, ok := b.pendingFor(payloadDigest); ok {
+		if obs, done, err := b.resumePending(ctx, req, payloadDigest, p); done {
+			return obs, err
+		}
+	}
 	sequence := uint64(0)
 	requestedSequence := req.AccountSequence
 	useRequestedSequence := requestedSequence != 0
@@ -422,7 +446,8 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			if err := b.record(ctx, req, obs, LifecycleBroadcast, 0, ""); err != nil {
 				return obs, err
 			}
-			return b.waitForInclusionAndConfirmation(ctx, req, obs)
+			b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
+			return b.awaitPending(ctx, req, payloadDigest, obs)
 		case retryableBroadcastCode(result.Code):
 			lastRejected = obs
 			sequence = 0
@@ -624,7 +649,7 @@ func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req R
 		}
 	}
 	if included.Height == 0 {
-		return obs, fmt.Errorf("transaction inclusion timeout for %s", obs.TxHash)
+		return obs, fmt.Errorf("%w for %s", ErrInclusionTimeout, obs.TxHash)
 	}
 	if !strings.EqualFold(strings.TrimSpace(included.TxHash), strings.TrimSpace(obs.TxHash)) {
 		return obs, fmt.Errorf("included transaction hash mismatch")
@@ -671,7 +696,7 @@ func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req R
 			return obs, err
 		}
 	}
-	return obs, fmt.Errorf("Keeper confirmation timeout for %s", obs.TxHash)
+	return obs, fmt.Errorf("%w for %s", ErrConfirmationTimeout, obs.TxHash)
 }
 
 func (b *Broadcaster) record(ctx context.Context, req Request, obs Observation, state LifecycleState, height uint64, reason string) error {
