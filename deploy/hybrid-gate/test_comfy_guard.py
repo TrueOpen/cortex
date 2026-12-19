@@ -466,6 +466,7 @@ class BeliefTest(unittest.TestCase):
                 self.assertIn(f"_PID={pid}", cmd)
                 if "-g" not in cmd:
                     return first
+                self.assertEqual(cmd[cmd.index("-n") + 1], "1", "one match only: the order of several is not portable")
                 if rc:
                     raise subprocess.CalledProcessError(rc, cmd, output="")
                 return swaps

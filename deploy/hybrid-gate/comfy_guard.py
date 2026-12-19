@@ -143,7 +143,9 @@ def belief_from_journal(cfg: Dict[str, Any], run: Callable[[List[str]], str] = _
     except Exception:
         return BELIEF_UNKNOWN
     try:
-        out = run(base + ["-g", SWAP_EVENT, "-n", str(int(cfg.get("lines", 20)))])
+        # Exactly one line: with -g, journalctl -n N prints the last N matches newest first on some systemd
+        # versions (255) and oldest first on others; the single newest match is the same either way.
+        out = run(base + ["-g", SWAP_EVENT, "-n", "1"])
     except subprocess.CalledProcessError as exc:
         # journalctl -g exits 1 when nothing matches; the journal itself was just read above
         return BELIEF_NONE if exc.returncode == 1 else BELIEF_UNKNOWN
