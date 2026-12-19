@@ -46,6 +46,17 @@ the file after `dispatch.intake_gate.max_age_s` (default 15 s) and drains.
 
 Every switch is one log line: time, new state, reason, the signal values.
 
+`http_timeout_s` (default 6) bounds one read of one engine. Keep it above the
+slowest answer a healthy engine gives under load: an image engine that is
+generating while its embedded verifier re-computes can hold `/healthz` for
+seconds, and a read that times out counts as unreadable, which closes the gate
+for a full `idle_resume_s` (at 1.5 s this delisted an idle testnet Worker for
+120 s). Two bounds from the other side: a direct request is noticed at most
+one read later than with a fast engine, and one poll round (every read of
+every signal, in sequence) should stay inside cortexd's
+`dispatch.intake_gate.max_age_s`, or cortexd takes the file for stale and
+drains until the next write.
+
 ## Signals
 
 | type | reads | busy when |
