@@ -291,6 +291,18 @@ class FileTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     load(bad)
 
+    def test_shipped_example_configs_load(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        names = sorted(n for n in os.listdir(here) if n.startswith("config.") and n.endswith(".example.json"))
+        self.assertIn("config.tts-onchain.example.json", names)
+        for name in names:
+            cfg = hg.load_config(os.path.join(here, name))
+            self.assertTrue(cfg["signals"], name)
+        # a worker that serves direct requests, network orders and its verifier in one process needs both
+        tts = hg.load_config(os.path.join(here, "config.tts-onchain.example.json"))["signals"][0]
+        self.assertIn("network_orders", tts)
+        self.assertIn("verifier_readyz", tts)
+
 
 if __name__ == "__main__":
     unittest.main()
