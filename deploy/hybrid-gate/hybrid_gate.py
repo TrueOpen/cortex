@@ -39,7 +39,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 DEFAULTS: Dict[str, Any] = {
     "poll_interval_s": 2.0,
     "idle_resume_s": 120.0,
-    "http_timeout_s": 1.5,
+    # One read of one engine. An engine that is generating and verifying at
+    # once can take seconds to answer /healthz; a timeout below that reads
+    # "unreadable" and closes the gate for a whole idle_resume_s (seen on
+    # testnet at 1.5 s: 120 s closed, nine orders refused, no direct traffic).
+    "http_timeout_s": 6.0,
     "pause_file": "",
     "status_log_every_s": 0,
 }
@@ -370,6 +374,8 @@ def load_config(path: str) -> Dict[str, Any]:
             raise SystemExit("config: on_error is \"busy\" or \"idle\"")
     if float(cfg["poll_interval_s"]) <= 0 or float(cfg["idle_resume_s"]) < 0:
         raise SystemExit("config: poll_interval_s must be > 0 and idle_resume_s >= 0")
+    if float(cfg["http_timeout_s"]) <= 0:
+        raise SystemExit("config: http_timeout_s must be > 0")
     return cfg
 
 

@@ -2,7 +2,7 @@
   "out_file": "/run/hybrid-gate/intake.json",
   "poll_interval_s": 2,
   "idle_resume_s": 120,
-  "http_timeout_s": 1.5,
+  "http_timeout_s": 6,
   "pause_file": "/run/hybrid-gate/pause",
   "status_log_every_s": 0,
   "signals": [

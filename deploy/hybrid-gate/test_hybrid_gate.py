@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for hybrid_gate.py (standard library only):  python3 -m unittest -v test_hybrid_gate"""
+import http.server
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 
 import hybrid_gate as hg
@@ -282,11 +285,16 @@ class FileTest(unittest.TestCase):
             ok = load({"out_file": "/run/x.json", "signals": [{"type": "vllm_metrics", "url": VLLM}]})
             self.assertEqual(ok["idle_resume_s"], 120.0)
             self.assertEqual(ok["poll_interval_s"], 2.0)
+            self.assertEqual(ok["http_timeout_s"], 6.0)
+            kept = load({"out_file": "/run/x.json", "http_timeout_s": 2.5,
+                         "signals": [{"type": "vllm_metrics", "url": VLLM}]})
+            self.assertEqual(kept["http_timeout_s"], 2.5)
             for bad in ({"signals": [{"type": "vllm_metrics", "url": VLLM}]},
                         {"out_file": "/x", "signals": []},
                         {"out_file": "/x", "signals": [{"type": "nope", "url": "u"}]},
                         {"out_file": "/x", "signals": [{"type": "worker_healthz"}]},
                         {"out_file": "/x", "signals": [{"type": "vram_floor"}]},
+                        {"out_file": "/x", "http_timeout_s": 0, "signals": [{"type": "vllm_metrics", "url": VLLM}]},
                         {"out_file": "/x", "signals": [{"type": "vllm_metrics", "url": VLLM, "on_error": "maybe"}]}):
                 with self.assertRaises(SystemExit):
                     load(bad)
@@ -298,10 +306,73 @@ class FileTest(unittest.TestCase):
         for name in names:
             cfg = hg.load_config(os.path.join(here, name))
             self.assertTrue(cfg["signals"], name)
+            # no shipped example may go back under the default read timeout
+            self.assertGreaterEqual(float(cfg["http_timeout_s"]), hg.DEFAULTS["http_timeout_s"], name)
         # a worker that serves direct requests, network orders and its verifier in one process needs both
         tts = hg.load_config(os.path.join(here, "config.tts-onchain.example.json"))["signals"][0]
         self.assertIn("network_orders", tts)
         self.assertIn("verifier_readyz", tts)
+
+
+class _SlowHealthz(http.server.BaseHTTPRequestHandler):
+    delay_s = 0.0
+
+    def do_GET(self):  # noqa: N802
+        time.sleep(self.delay_s)
+        body = json.dumps({"busy": False, "queue_depth": 0}).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass  # the client gave up first
+
+    def log_message(self, *_args):
+        pass
+
+
+class HttpTimeoutTest(unittest.TestCase):
+    """An engine that answers /healthz late is slow, not gone."""
+
+    def test_default_is_six_seconds_and_reaches_every_read(self):
+        self.assertEqual(hg.DEFAULTS["http_timeout_s"], 6.0)
+        seen = []
+
+        def get(url, timeout, headers=None, ok_statuses=(200,)):
+            seen.append((url, timeout))
+            body = cortexd(0) if url == CTX else json.dumps({"busy": False, "queue_depth": 0})
+            return 200, body.encode()
+
+        reasons, _ = hg.poll_once({"signals": [image_signal(verifier_readyz={"url": VER})]}, get)
+        self.assertEqual(reasons, [])
+        self.assertTrue(seen)
+        self.assertEqual({t for _, t in seen}, {6.0})
+        seen.clear()
+        hg.poll_once({"http_timeout_s": 2.5, "signals": [image_signal()]}, get)
+        self.assertEqual({t for _, t in seen}, {2.5})
+
+    def test_slow_healthz_is_read_inside_the_timeout_and_unreadable_past_it(self):
+        handler = type("H", (_SlowHealthz,), {"delay_s": 0.5})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/healthz"
+            signals = [{"name": "image", "type": "worker_healthz", "url": url}]
+            # the shipped default: the late answer is read, the gate stays open
+            reasons, values = hg.poll_once({"signals": signals})
+            self.assertEqual(reasons, [])
+            self.assertIs(values["image"]["busy"], False)
+            self.assertNotIn("error", values["image"])
+            # a timeout under the engine's answer time is the false close
+            reasons, values = hg.poll_once({"http_timeout_s": 0.1, "signals": signals})
+            self.assertEqual(len(reasons), 1)
+            self.assertIn("image: unreadable", reasons[0])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 GUARD = "http://127.0.0.1:8189/guard/state"
