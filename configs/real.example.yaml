@@ -139,7 +139,9 @@ tx:
   # Must match the target chain's genesis business_denom.
   fee_denom: uusdc
   max_attempts: 5
-  poll_attempts: 30
+  # Looks (one per keeper.poll_interval_ms) for a broadcast transaction before the wait is given
+  # up. 300 = 5 min at 1 s: the window must cover how far the node can lag behind the chain head.
+  poll_attempts: 300
   gas_limit: 250000
   # fee_denom per gas; at least the chain's minimum-gas-prices (mainnet runbook: 0.005uusdc).
   # Set: a transaction pays gas x gas_price (rounded up, within max_fee_amount). Empty: pays max_fee_amount.

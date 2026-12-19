@@ -1270,12 +1270,23 @@ func (t PeerTLSConfig) Enabled() bool {
 	return strings.TrimSpace(t.CAFile) != "" || strings.TrimSpace(t.PubkeyHash) != ""
 }
 
+// DefaultTxPollAttempts is tx.poll_attempts when the file leaves it out: five minutes at the
+// default keeper.poll_interval_ms of one second. The value the example configurations carried
+// before, 30, was half a minute: a public full node that ran 30 to 150 s behind the chain head
+// made every wait of a Verifier seat run out on a commit that was already in a block.
+const DefaultTxPollAttempts = 300
+
 type TxConfig struct {
 	Enabled      bool   `yaml:"enabled"`
 	MaxFeeAmount uint64 `yaml:"max_fee_amount"`
 	// FeeDenom must match the target chain's genesis business_denom.
 	FeeDenom     string `yaml:"fee_denom"`
 	MaxAttempts  int    `yaml:"max_attempts"`
+	// PollAttempts is how many times a broadcast transaction is looked up before the wait for
+	// its inclusion is given up, and again for its Keeper confirmation; one look per
+	// keeper.poll_interval_ms. Left out, it is DefaultTxPollAttempts. The window it makes must
+	// cover how far the configured node can run behind the chain head: the node shows an
+	// included transaction only once it has executed its block.
 	PollAttempts int    `yaml:"poll_attempts"`
 	GasLimit     uint64 `yaml:"gas_limit"`
 	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"): the least price a
@@ -2366,7 +2377,7 @@ func (c *Config) Validate() error {
 				}
 			}
 			if c.Tx.PollAttempts <= 0 {
-				problems = append(problems, "tx.poll_attempts is required")
+				problems = append(problems, "tx.poll_attempts must be above 0 (leave it out for the default)")
 			}
 		}
 		// Narrowed from "the whole feature is frozen" to "the deadline-risk
@@ -2482,7 +2493,7 @@ func defaults() Config {
 		},
 		Signer:     SignerConfig{ReadinessProofIntervalMS: 30000},
 		Dispatch:   DispatchConfig{Handraise: HandraiseConfig{RootHistory: DefaultHandraiseRootHistory}},
-		Tx:         TxConfig{FeeDenom: "uusdc"},
+		Tx:         TxConfig{FeeDenom: "uusdc", PollAttempts: DefaultTxPollAttempts},
 		SelfRescue: SelfRescueConfig{Enabled: false},
 		Health: HealthConfig{
 			Bind: "127.0.0.1:8081",
