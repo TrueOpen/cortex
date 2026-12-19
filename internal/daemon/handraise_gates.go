@@ -74,6 +74,34 @@ type gateResult struct {
 	open     bool           // no stop: offer() decides from the profiles
 	base     handraiseState // member, nonce and free slots of an open result
 	profiles []profileVerdict
+
+	// drainProfiles is set when the stop is the node-wide drain: the Profiles
+	// the chain facts still allow. The withdrawal keeps those of them the
+	// last handraise offered, with no free slot (see drainWithdrawal).
+	drainProfiles []HandraiseProfile
+}
+
+// drainWithdrawal is the standing handraise a draining node withdraws with:
+// the Profiles of its last offer that are still eligible, and no free slot.
+// A Builder refuses a handraise without Profiles as malformed and goes on
+// offering against the last one until it expires, and every such offer is a
+// NO_CAPACITY reject the Builder counts against the node. With its Profiles
+// and free_slot_count 0 the handraise is taken, and the node leaves the
+// Builder's rosters at the next root. It is still sent once and not
+// re-signed, so it lapses at the Builder's TTL like any withdrawal. ok is
+// false when the drain is not the stop or no offered Profile is still
+// eligible; the plain withdrawal is sent then.
+func (r gateResult) drainWithdrawal(last handraiseState) (st handraiseState, ok bool) {
+	if len(r.drainProfiles) == 0 {
+		return handraiseState{}, false
+	}
+	st = handraiseState{Member: last.Member, AuthNonce: last.AuthNonce}
+	for _, p := range last.Profiles {
+		if slices.Contains(r.drainProfiles, p) {
+			st.Profiles = append(st.Profiles, p)
+		}
+	}
+	return st, len(st.Profiles) > 0
 }
 
 // offer is what may be offered to a Builder whose last live offer was prev
@@ -186,6 +214,13 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 	drainNode, drainProfiles := g.local.Draining()
 	if drainNode {
 		res.why, res.factual = "draining", true
+		if f.memberErr == "" {
+			for _, v := range f.profiles {
+				if v.class == profileEligible {
+					res.drainProfiles = append(res.drainProfiles, v.HandraiseProfile)
+				}
+			}
+		}
 		return res
 	}
 	if f.memberErr != "" {

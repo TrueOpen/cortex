@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Unit tests for hybrid_gate.py (standard library only):  python3 -m unittest -v test_hybrid_gate"""
+import json
+import os
+import tempfile
+import unittest
+
+import hybrid_gate as hg
+
+VLLM_IDLE = """# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m"} 0.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="m"} 0.0
+vllm:prompt_tokens_total{engine="0",model_name="m"} 12345.0
+"""
+VLLM_BUSY = VLLM_IDLE.replace('num_requests_running{engine="0",model_name="m"} 0.0',
+                              'num_requests_running{engine="0",model_name="m"} 2.0')
+VLLM_WAITING = VLLM_IDLE.replace('num_requests_waiting{engine="0",model_name="m"} 0.0',
+                                 'num_requests_waiting{engine="0",model_name="m"} 1.0')
+
+
+def cortexd(n):
+    return ("# TYPE cortex_diffusion_engine_generations_in_flight gauge\n"
+            f"cortex_diffusion_engine_generations_in_flight {n}\ncortex_ready 1\n")
+
+
+class FakeHTTP:
+    """Serves scripted bodies per URL; a list is consumed one per call."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, url, timeout, headers=None, ok_statuses=(200,)):
+        self.calls.append(url)
+        if url not in self.routes:
+            raise hg.ProbeError("ConnectionRefusedError: refused")
+        body = self.routes[url]
+        if isinstance(body, list):
+            body = body.pop(0) if len(body) > 1 else body[0]
+        if isinstance(body, Exception):
+            raise body
+        status = 200
+        if isinstance(body, tuple):
+            status, body = body
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body)
+        return status, body.encode()
+
+
+IMG = "http://127.0.0.1:8002/healthz"
+CTX = "http://127.0.0.1:18311/metrics"
+VER = "http://127.0.0.1:8002/internal/ivc/verifier/readyz"
+VLLM = "http://127.0.0.1:8000/metrics"
+
+
+def image_signal(**extra):
+    sig = {"name": "image", "type": "worker_healthz", "url": IMG, "network_orders": {"url": CTX}}
+    sig.update(extra)
+    return sig
+
+
+class PromTest(unittest.TestCase):
+    def test_sum_over_label_sets_and_absent(self):
+        text = 'a{x="1"} 1\na{x="2"} 2.5\nb 7\n# a 100\na_total 9\n'
+        self.assertEqual(hg.prom_sum(text, "a"), 3.5)
+        self.assertEqual(hg.prom_sum(text, "b"), 7)
+        self.assertIsNone(hg.prom_sum(text, "c"))
+
+    def test_nan_is_not_a_sample(self):
+        self.assertIsNone(hg.prom_sum("a NaN\n", "a"))
+
+
+class WorkerHealthzTest(unittest.TestCase):
+    def probe(self, health, net, sig=None, verifier=None):
+        routes = {IMG: health, CTX: net}
+        if verifier is not None:
+            routes[VER] = verifier
+        return hg.probe_worker_healthz(sig or image_signal(), 1.0, FakeHTTP(routes))
+
+    def test_idle(self):
+        busy, vals = self.probe({"status": "ok", "busy": False, "queue_depth": 0}, cortexd(0))
+        self.assertFalse(busy)
+        self.assertEqual(vals["direct_load"], 0)
+
+    def test_direct_request_running(self):
+        busy, vals = self.probe({"busy": True, "queue_depth": 0}, cortexd(0))
+        self.assertTrue(busy)
+        self.assertEqual(vals["direct_load"], 1)
+
+    def test_network_order_running_is_not_direct(self):
+        busy, vals = self.probe({"busy": True, "queue_depth": 0}, cortexd(1))
+        self.assertFalse(busy)
+        self.assertEqual((vals["network_in_flight"], vals["direct_load"]), (1, 0))
+
+    def test_direct_request_queued_with_a_network_order(self):
+        busy, vals = self.probe({"busy": True, "queue_depth": 1}, cortexd(1))
+        self.assertTrue(busy)
+        self.assertEqual(vals["direct_load"], 1)
+
+    def test_network_order_that_starts_between_the_reads(self):
+        # cortexd said 0, then the engine shows the order, then cortexd says 1.
+        busy, _ = self.probe({"busy": True, "queue_depth": 0}, [cortexd(0), cortexd(1)])
+        self.assertFalse(busy)
+
+    def test_network_order_that_ends_between_the_reads(self):
+        busy, _ = self.probe({"busy": True, "queue_depth": 0}, [cortexd(1), cortexd(0)])
+        self.assertFalse(busy)
+
+    def test_without_network_orders_every_job_is_direct(self):
+        sig = {"name": "video", "type": "worker_healthz", "url": IMG}
+        busy, vals = hg.probe_worker_healthz(sig, 1.0, FakeHTTP({IMG: {"busy": True, "queue_depth": 0}}))
+        self.assertTrue(busy)
+        self.assertNotIn("direct_load", vals)
+
+    def test_hung_worker_503_body_is_still_read(self):
+        busy, vals = self.probe((503, {"status": "hung", "busy": True, "queue_depth": 2, "reason": "x"}), cortexd(0))
+        self.assertTrue(busy)
+        self.assertEqual(vals["status"], "hung")
+
+    def test_unreadable_worker_or_cortexd_raises(self):
+        with self.assertRaises(hg.ProbeError):
+            self.probe(hg.ProbeError("timeout"), cortexd(0))
+        with self.assertRaises(hg.ProbeError):
+            self.probe({"busy": False, "queue_depth": 0}, "cortex_ready 1\n")  # gauge absent
+        with self.assertRaises(hg.ProbeError):
+            self.probe("not json", cortexd(0))
+
+    def test_lone_job_with_pending_verification_is_not_direct(self):
+        sig = image_signal(verifier_readyz={"url": VER})
+        busy, vals = self.probe({"busy": True, "queue_depth": 0}, cortexd(0), sig,
+                                {"ok": True, "pending_verify_tasks": 1, "verify_queue_depth": 0})
+        self.assertFalse(busy)
+        self.assertEqual(vals["pending_verify"], 1)
+
+    def test_lone_job_without_pending_verification_is_direct(self):
+        sig = image_signal(verifier_readyz={"url": VER})
+        busy, _ = self.probe({"busy": True, "queue_depth": 0}, cortexd(0), sig,
+                             {"ok": True, "pending_verify_tasks": 0, "verify_queue_depth": 0})
+        self.assertTrue(busy)
+
+    def test_queued_direct_request_is_direct_whatever_the_verifier_does(self):
+        sig = image_signal(verifier_readyz={"url": VER})
+        busy, _ = self.probe({"busy": True, "queue_depth": 1}, cortexd(0), sig, {"pending_verify_tasks": 3})
+        self.assertTrue(busy)
+
+    def test_verify_is_busy_switch(self):
+        sig = image_signal(verifier_readyz={"url": VER, "verify_is_busy": True})
+        busy, _ = self.probe({"busy": True, "queue_depth": 0}, cortexd(0), sig, {"pending_verify_tasks": 1})
+        self.assertTrue(busy)
+
+
+class VllmTest(unittest.TestCase):
+    def probe(self, body, **extra):
+        sig = {"name": "vllm", "type": "vllm_metrics", "url": VLLM}
+        sig.update(extra)
+        return hg.probe_vllm_metrics(sig, 1.0, FakeHTTP({VLLM: body}))
+
+    def test_idle_running_waiting(self):
+        self.assertFalse(self.probe(VLLM_IDLE)[0])
+        self.assertTrue(self.probe(VLLM_BUSY)[0])
+        self.assertTrue(self.probe(VLLM_WAITING)[0])
+
+    def test_thresholds(self):
+        self.assertFalse(self.probe(VLLM_BUSY, max_running=2)[0])
+        self.assertTrue(self.probe(VLLM_BUSY, max_running=1)[0])
+
+    def test_missing_gauges_are_an_error_not_idle(self):
+        with self.assertRaises(hg.ProbeError):
+            self.probe("something_else 1\n")
+
+
+class VramTest(unittest.TestCase):
+    def test_floor(self):
+        sig = {"type": "vram_floor", "min_free_mib": 8000}
+        self.assertTrue(hg.probe_vram_floor(sig, 1.0, None, lambda i, t: 7999)[0])
+        self.assertFalse(hg.probe_vram_floor(sig, 1.0, None, lambda i, t: 8000)[0])
+
+
+class GateTest(unittest.TestCase):
+    def test_starts_closed_and_opens_after_a_full_idle_window(self):
+        g = hg.Gate(120, now=1000)
+        self.assertFalse(g.accept)
+        self.assertFalse(g.update([], 1000))
+        self.assertFalse(g.update([], 1119.9))
+        self.assertFalse(g.accept)
+        self.assertTrue(g.update([], 1120))
+        self.assertTrue(g.accept)
+
+    def test_busy_closes_at_once_and_restarts_the_window(self):
+        g = hg.Gate(120, now=0)
+        g.update([], 200)
+        self.assertTrue(g.accept)
+        self.assertTrue(g.update(["image: busy"], 202))
+        self.assertFalse(g.accept)
+        self.assertEqual(g.reason, "image: busy")
+        g.update([], 300)
+        self.assertFalse(g.accept)
+        g.update(["vllm: busy"], 320)   # a blip inside the window restarts it
+        g.update([], 439)
+        self.assertFalse(g.accept)
+        self.assertTrue(g.update([], 440))
+        self.assertTrue(g.accept)
+
+    def test_no_flapping_under_intermittent_load(self):
+        g = hg.Gate(120, now=0)
+        switches = 0
+        for t in range(0, 3600, 2):
+            busy = ["x"] if t % 60 == 0 else []   # a 2 s request every minute
+            switches += g.update(busy, t)
+        self.assertEqual(switches, 0)
+        self.assertFalse(g.accept)
+
+
+class PollTest(unittest.TestCase):
+    def cfg(self, **extra):
+        cfg = {"http_timeout_s": 1.0, "signals": [image_signal(), {"name": "vllm", "type": "vllm_metrics", "url": VLLM}]}
+        cfg.update(extra)
+        return cfg
+
+    def test_all_idle(self):
+        http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0), VLLM: VLLM_IDLE})
+        reasons, values = hg.poll_once(self.cfg(), http)
+        self.assertEqual(reasons, [])
+        self.assertEqual(set(values), {"image", "vllm"})
+
+    def test_any_busy_signal_is_a_reason(self):
+        http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0), VLLM: VLLM_BUSY})
+        reasons, _ = hg.poll_once(self.cfg(), http)
+        self.assertEqual(len(reasons), 1)
+        self.assertTrue(reasons[0].startswith("vllm: busy"))
+
+    def test_unreadable_signal_is_busy_by_default(self):
+        http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0)})  # vLLM refuses
+        reasons, values = hg.poll_once(self.cfg(), http)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("vllm: unreadable", reasons[0])
+        self.assertIn("error", values["vllm"])
+
+    def test_on_error_idle_and_disabled_signals(self):
+        cfg = self.cfg()
+        cfg["signals"][1]["on_error"] = "idle"
+        http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0)})
+        self.assertEqual(hg.poll_once(cfg, http)[0], [])
+        cfg = self.cfg()
+        cfg["signals"][1]["enabled"] = False   # "text vLLM counts as busy" switched off
+        http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0), VLLM: VLLM_BUSY})
+        reasons, values = hg.poll_once(cfg, http)
+        self.assertEqual(reasons, [])
+        self.assertNotIn("vllm", values)
+
+    def test_pause_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            pause = os.path.join(d, "pause")
+            http = FakeHTTP({IMG: {"busy": False, "queue_depth": 0}, CTX: cortexd(0), VLLM: VLLM_IDLE})
+            self.assertEqual(hg.poll_once(self.cfg(pause_file=pause), http)[0], [])
+            open(pause, "w").close()
+            reasons, _ = hg.poll_once(self.cfg(pause_file=pause), http)
+            self.assertIn("operator pause", reasons[0])
+
+
+class FileTest(unittest.TestCase):
+    def test_signal_file_is_what_cortexd_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "intake.json")
+            hg.write_signal(path, False, "image: busy", 1800000000.25, {"image": {"busy": True}})
+            doc = json.load(open(path))
+            self.assertIs(doc["accept"], False)
+            self.assertEqual(doc["reason"], "image: busy")
+            self.assertEqual(doc["updated"], 1800000000.25)
+            hg.write_signal(path, True, "idle 120s", 1800000002, {})
+            self.assertIs(json.load(open(path))["accept"], True)
+            self.assertEqual(os.listdir(d), ["intake.json"])  # no temp file left behind
+
+    def test_config_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            def load(doc):
+                path = os.path.join(d, "c.json")
+                json.dump(doc, open(path, "w"))
+                return hg.load_config(path)
+            ok = load({"out_file": "/run/x.json", "signals": [{"type": "vllm_metrics", "url": VLLM}]})
+            self.assertEqual(ok["idle_resume_s"], 120.0)
+            self.assertEqual(ok["poll_interval_s"], 2.0)
+            for bad in ({"signals": [{"type": "vllm_metrics", "url": VLLM}]},
+                        {"out_file": "/x", "signals": []},
+                        {"out_file": "/x", "signals": [{"type": "nope", "url": "u"}]},
+                        {"out_file": "/x", "signals": [{"type": "worker_healthz"}]},
+                        {"out_file": "/x", "signals": [{"type": "vram_floor"}]},
+                        {"out_file": "/x", "signals": [{"type": "vllm_metrics", "url": VLLM, "on_error": "maybe"}]}):
+                with self.assertRaises(SystemExit):
+                    load(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
