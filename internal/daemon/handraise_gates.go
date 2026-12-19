@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
@@ -58,6 +59,9 @@ type profileVerdict struct {
 	HandraiseProfile
 	class int
 	why   string
+	// cause is the error behind why, when there is one (logEligible reads
+	// its typed facts).
+	cause error
 	// anchor: the Profile requires WORKER_ANCHOR_OPENING, so serving it takes
 	// on an audit obligation (ADR-0040). Known only for an eligible Profile.
 	anchor bool
@@ -179,6 +183,20 @@ type handraiseGates struct {
 	// Only the evaluating goroutine touches these.
 	facts        *chainFacts
 	lastEligible string // the eligible set last logged
+	// loggedEligible: the first evaluation was logged. loggedWhy is, per
+	// Profile left out, the reason last logged and when.
+	loggedEligible bool
+	loggedWhy      map[HandraiseProfile]loggedReason
+	now            func() time.Time // nil: time.Now
+}
+
+// leftOutReasonLogInterval is the least time between two logs of a changed
+// reason for one Profile that stays left out.
+const leftOutReasonLogInterval = time.Minute
+
+type loggedReason struct {
+	why string
+	at  time.Time
 }
 
 func newHandraiseGates(operator string, chain HandraiseChainView, local HandraiseLocal, refs []config.ModelProfileRef, minBid map[string]uint64, log *slog.Logger) (*handraiseGates, error) {
@@ -235,7 +253,7 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 	copy(res.profiles, f.profiles)
 	for i := range res.profiles {
 		if drainProfiles[res.profiles[i].HandraiseProfile] {
-			res.profiles[i].class, res.profiles[i].why = profileExcluded, "draining"
+			res.profiles[i].class, res.profiles[i].why, res.profiles[i].cause = profileExcluded, "draining", nil
 			continue
 		}
 		if g.capGate != nil && res.profiles[i].class == profileEligible {
@@ -345,10 +363,10 @@ func (g *handraiseGates) readProfiles(ctx context.Context, height uint64, bond c
 		case err == nil:
 			out[i].class, out[i].anchor = profileEligible, anchor
 		case errors.As(err, &read), errors.Is(err, modelservice.ErrAnchorCommitProbeFailed):
-			out[i].class, out[i].why = profileReadFailed, err.Error()
+			out[i].class, out[i].why, out[i].cause = profileReadFailed, err.Error(), err
 			f.readFailed = true
 		default:
-			out[i].why = "H2: " + err.Error()
+			out[i].why, out[i].cause = "H2: "+err.Error(), err
 		}
 	}
 	return out
@@ -412,7 +430,21 @@ func (g *handraiseGates) applyAnchorAdmission(vs []profileVerdict, free *uint32)
 	}
 }
 
-// logEligible logs the profiles left out, only when the eligible set changes.
+// logEligible logs the profiles left out and why:
+//
+//   - at the first evaluation after start, every one of them, as a warning.
+//     A node whose only model is left out from the start has an eligible set
+//     that never changes (empty, and empty again), so the rule below alone
+//     said nothing at all, and an operator could not tell why the model was
+//     never listed (testnet: a local env_class_id that differs from the one
+//     declared on chain);
+//   - when the eligible set changes, every one of them;
+//   - when the reason of a Profile that stays left out changes, that Profile,
+//     as a warning, at most once per leftOutReasonLogInterval: the reason at
+//     the first evaluation is often a start-up one (the engine not ready
+//     yet), and the lasting one shows only later.
+//
+// A reason that is an environment class mismatch names both values.
 func (g *handraiseGates) logEligible(vs []profileVerdict) {
 	var eligible []string
 	for _, v := range vs {
@@ -421,14 +453,44 @@ func (g *handraiseGates) logEligible(vs []profileVerdict) {
 		}
 	}
 	key := strings.Join(eligible, ",")
-	if key == g.lastEligible {
-		return
+	first := !g.loggedEligible
+	changed := key != g.lastEligible
+	g.loggedEligible, g.lastEligible = true, key
+	now := time.Now
+	if g.now != nil {
+		now = g.now
 	}
-	g.lastEligible = key
+	if g.loggedWhy == nil {
+		g.loggedWhy = map[HandraiseProfile]loggedReason{}
+	}
 	for _, v := range vs {
-		if v.class != profileEligible {
-			g.log.Info("profile left out of standing handraise", "model_id", hex.EncodeToString(v.ModelID[:]),
-				"profile_version", v.Version, "why", v.why)
+		if v.class == profileEligible {
+			delete(g.loggedWhy, v.HandraiseProfile)
+			continue
+		}
+		last, seen := g.loggedWhy[v.HandraiseProfile]
+		reasonChanged := seen && last.why != v.why && now().Sub(last.at) >= leftOutReasonLogInterval
+		if !first && !changed && !reasonChanged {
+			continue
+		}
+		g.loggedWhy[v.HandraiseProfile] = loggedReason{why: v.why, at: now()}
+		args := []any{"model_id", hex.EncodeToString(v.ModelID[:]), "profile_version", v.Version, "why", v.why}
+		var envClass *chainclient.EnvClassMismatchError
+		if errors.As(v.cause, &envClass) {
+			chainValue := envClass.OnChain
+			if !envClass.Declared {
+				chainValue = "(none declared)"
+			}
+			args = append(args, "local_env_class_id", envClass.Local, "chain_env_class_id", chainValue,
+				"fix", "declare the local env_class_id on chain for this operator, or register this node with the class the chain holds")
+		}
+		switch {
+		case first:
+			g.log.Warn("profile left out of standing handraise at startup: it is not offered to any Builder", args...)
+		case reasonChanged && !changed:
+			g.log.Warn("profile still left out of standing handraise, for a new reason", args...)
+		default:
+			g.log.Info("profile left out of standing handraise", args...)
 		}
 	}
 }
