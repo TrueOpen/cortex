@@ -35,9 +35,36 @@ func (c *KeeperABCIClient) OperatorEnvClass(ctx context.Context, operatorAddress
 	return resp, nil
 }
 
+// EnvClassMismatchError is VerifyOperatorEnvClassOnChain's verdict that the
+// chain does not hold the environment class this node is registered for
+// locally. It carries both values, so a caller that leaves a model out over
+// it can name them: an operator sees which side to change.
+type EnvClassMismatchError struct {
+	Operator string
+	ModelID  []byte
+	// Local is the env_class_id of the local registry file; OnChain is the
+	// one the operator declared on chain, "" when Declared is false.
+	Local, OnChain string
+	Declared       bool
+	// AllowedForModel is meaningful only when the two ids are equal.
+	AllowedForModel bool
+}
+
+func (e *EnvClassMismatchError) Error() string {
+	switch {
+	case !e.Declared:
+		return fmt.Sprintf("operator %q has not declared an env_class_id on chain (local registry env_class_id %q)", e.Operator, e.Local)
+	case e.OnChain != e.Local:
+		return fmt.Sprintf("operator %q on-chain env_class_id %q != local registry env_class_id %q", e.Operator, e.OnChain, e.Local)
+	default:
+		return fmt.Sprintf("operator %q env_class_id %q is not allowed_for_model %x on chain", e.Operator, e.OnChain, e.ModelID)
+	}
+}
+
 // VerifyOperatorEnvClassOnChain verifies via task.v1.Query/OperatorEnvClass that
 // operatorAddress has declared wantEnvClassID on chain and that modelID (32 bytes)
 // allows that environment class (Declared && State.EnvClassId == want && AllowedForModel, E-8).
+// A chain that answers something else is an *EnvClassMismatchError.
 func VerifyOperatorEnvClassOnChain(ctx context.Context, reader OperatorEnvClassReader, operatorAddress string, modelID []byte, wantEnvClassID string) error {
 	if reader == nil {
 		return fmt.Errorf("OperatorEnvClass reader is nil")
@@ -53,15 +80,17 @@ func VerifyOperatorEnvClassOnChain(ctx context.Context, reader OperatorEnvClassR
 	if err != nil {
 		return fmt.Errorf("query OperatorEnvClass for %q: %w", operatorAddress, err)
 	}
+	mismatch := &EnvClassMismatchError{Operator: operatorAddress, ModelID: append([]byte(nil), modelID...), Local: want}
 	if !resp.GetDeclared() || resp.GetState() == nil {
-		return fmt.Errorf("operator %q has not declared an env_class_id on chain", operatorAddress)
+		return mismatch
 	}
-	got := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(resp.GetState().GetEnvClassId()), "0x"))
-	if got != want {
-		return fmt.Errorf("operator %q on-chain env_class_id %q != local registry env_class_id %q", operatorAddress, got, want)
+	mismatch.Declared = true
+	mismatch.OnChain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(resp.GetState().GetEnvClassId()), "0x"))
+	if mismatch.OnChain != want {
+		return mismatch
 	}
 	if !resp.GetAllowedForModel() {
-		return fmt.Errorf("operator %q env_class_id %q is not allowed_for_model %x on chain", operatorAddress, got, modelID)
+		return mismatch
 	}
 	return nil
 }
