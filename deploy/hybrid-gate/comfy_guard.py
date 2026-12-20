@@ -64,6 +64,14 @@ Which of the two a graph is, is read from the file its trace node names (`trace_
 `conf` is a JSON file whose `mode` is "record" for a generation and "replay" for a verification). Anything the guard
 cannot read that way is treated as a verification: left alone.
 
+A graph of ours that step 5 withdrew from ComfyUI's queue never ran, so ComfyUI keeps no history entry of it, and
+its submitter (ivcw polls `GET /history/<prompt id>`) would wait for one until its own timeout, half an hour with
+its lock held. The guard therefore answers that poll itself, with a history entry that says the graph failed
+(`status_str: "error"`, an `execution_error` of node type `comfy-guard`), once the graph is in neither ComfyUI's
+history nor its queue. And an interrupt that names no graph (`POST /interrupt` without `prompt_id`, what ivcw sends
+when it gives up on a graph) is narrowed to the running graph of ours; when what is running is not ours, it is not
+forwarded at all: the network path never stops a direct job.
+
 If the guard cannot make the card safe within `submit_budget_s` (it must answer before the caller's own HTTP
 timeout, 60 s in ivcw) it answers the graph with 503 and forwards nothing: a network job fails rather than a
 direct one. Standard library only. Configuration is one JSON file; see README.md.
@@ -116,6 +124,10 @@ KIND_GENERATION = "generation"      # an order's graph (ivcw Worker, trace mode 
 KIND_VERIFICATION = "verification"  # a reference Verifier's replay (trace mode "replay")
 KIND_UNKNOWN = "unknown"            # could not tell: handled as a verification (never interrupted by step 6)
 TRACE_MODE_KIND = {"record": KIND_GENERATION, "replay": KIND_VERIFICATION}
+
+# How long a withdrawn graph is remembered for its submitter's history poll (ivcw gives up after 1800 s).
+WITHDRAWN_KEEP_S = 3600.0
+WITHDRAWN_REASON = "withdrawn from ComfyUI's queue by comfy-guard: the direct worker needed the card"
 
 
 def log(msg: str) -> None:
@@ -278,6 +290,7 @@ class Guard:
         self.foreign = False            # ComfyUI's queue holds a graph that did not come through the guard
         self.foreign_graphs: Optional[int] = 0
         self.queue_unreadable = 0       # polls in a row
+        self.withdrawn: Dict[str, float] = {}  # prompt ids step 5 deleted from ComfyUI's queue, and when
 
     # -- probes ----------------------------------------------------------
     def comfy_free_mib(self) -> int:
@@ -396,6 +409,11 @@ class Guard:
         hdr = {"Content-Type": "application/json"}
         if pending:
             self.call("POST", self.comfy + "/queue", json.dumps({"delete": pending}).encode(), hdr, 10.0)
+            with self.state_lock:
+                horizon = self.now() - WITHDRAWN_KEEP_S
+                self.withdrawn = {pid: at for pid, at in self.withdrawn.items() if at >= horizon}
+                for pid in pending:
+                    self.withdrawn[pid] = self.now()
         for pid in running:
             self.call("POST", self.comfy + "/interrupt", json.dumps({"prompt_id": pid}).encode(), hdr, 10.0)
         with self.state_lock:
@@ -413,8 +431,8 @@ class Guard:
         preempt_after_s, a running generation graph of ours is interrupted, at once if it only starts then.
 
         Never touched: verification graphs and graphs of unknown kind (a Verifier seat's deadline), graphs of ours
-        that are only queued (withdrawing one leaves no trace in ComfyUI's history and its submitter would wait
-        for it; it is interrupted when it starts, if a direct job still waits), and everything while the direct
+        that are only queued (one behind the direct job is in nobody's way; one ahead of it is interrupted when
+        it starts, if the direct job still waits), and everything while the direct
         worker is idle (a graph posted straight to ComfyUI by a script is no customer of the direct API)."""
         after = float(self.cfg.get("preempt_after_s") or 0)
         if not self.same_family or after <= 0 or not busy:
@@ -467,6 +485,59 @@ class Guard:
         if len(confs) != 1 or None in confs:
             return KIND_UNKNOWN
         return TRACE_MODE_KIND.get(self.trace_mode(confs.pop()) or "", KIND_UNKNOWN)
+
+    def withdrawn_history(self, prompt_id: str, status: int, body: bytes) -> Optional[bytes]:
+        """The answer to `GET /history/<prompt_id>` for a graph step 5 withdrew, given ComfyUI's own answer; None
+        to pass ComfyUI's on. ComfyUI's stands while it has an entry (the delete came too late and the graph ran)
+        or still lists the graph in its queue, or when its queue cannot be read: the submitter asks again."""
+        with self.state_lock:
+            if prompt_id not in self.withdrawn:
+                return None
+        if status == 200:
+            try:
+                if prompt_id in json.loads(body):
+                    with self.state_lock:
+                        self.withdrawn.pop(prompt_id, None)
+                    return None
+            except (ValueError, TypeError):
+                return None
+        try:
+            if any(pid == prompt_id for pid, _, _ in self.queue()):
+                return None
+        except Exception:
+            return None
+        entry = {"prompt": [], "outputs": {},
+                 "status": {"status_str": "error", "completed": False, "messages": [
+                     ["execution_error", {"prompt_id": prompt_id, "node_type": "comfy-guard",
+                                          "exception_type": "withdrawn", "exception_message": WITHDRAWN_REASON}]]}}
+        return json.dumps({prompt_id: entry}).encode()
+
+    def scoped_interrupt(self, body: bytes) -> Optional[Tuple[int, Dict[str, str], bytes]]:
+        """`POST /interrupt` from the network path. One that names its graph is ComfyUI's to judge (None: pass it
+        on; ComfyUI ignores a prompt_id that is not running). One that names none would stop whatever runs, which
+        may be a direct job: it is sent on for the running graph of ours only, and not at all when there is none
+        or the queue cannot be read."""
+        try:
+            doc = json.loads(body) if body else {}
+        except ValueError:
+            doc = {}
+        if isinstance(doc, dict) and doc.get("prompt_id"):
+            return None
+        try:
+            running = [pid for pid, name, _ in self.queue() if name == "running"]
+        except Exception as exc:
+            log(f"interrupt without prompt_id not forwarded: ComfyUI queue unreadable ({type(exc).__name__})")
+            running, mine = [], []
+        else:
+            with self.state_lock:
+                mine = [pid for pid in running if pid in self.ours]
+            if not mine:
+                log(f"interrupt without prompt_id not forwarded: {len(running)} graph(s) running, none of ours")
+        hdr = {"Content-Type": "application/json"}
+        for pid in mine:
+            self.call("POST", self.comfy + "/interrupt", json.dumps({"prompt_id": pid}).encode(), hdr, 10.0)
+            log(f"interrupt without prompt_id narrowed to our running graph prompt={pid}")
+        return 200, {"Content-Type": "application/json"}, json.dumps({"comfy_guard_interrupted": mine}).encode()
 
     def state(self) -> Dict[str, Any]:
         with self.state_lock:
@@ -746,6 +817,16 @@ def make_handler(guard: Guard):
                                 json.dumps(guard.state(), separators=(",", ":")).encode())
                 elif self.command == "POST" and path == "/prompt":
                     self._reply(*guard.submit(body or b"", fwd))
+                elif self.command == "POST" and path == "/interrupt":
+                    scoped = guard.scoped_interrupt(body or b"")
+                    self._reply(*(scoped or http_call(self.command, comfy + self.path, body, fwd, timeout)))
+                elif self.command == "GET" and path.startswith("/history/") and guard.withdrawn:
+                    status, rhdr, rbody = http_call(self.command, comfy + self.path, body, fwd, timeout)
+                    failed = guard.withdrawn_history(path[len("/history/"):], status, rbody)
+                    if failed is None:
+                        self._reply(status, rhdr, rbody)
+                    else:
+                        self._reply(200, {"Content-Type": "application/json"}, failed)
                 else:
                     self._reply(*http_call(self.command, comfy + self.path, body, fwd, timeout))
             except Exception as exc:  # ComfyUI down, timeout: the caller sees a gateway error, not a hang

@@ -837,6 +837,130 @@ class SameFamilyTest(unittest.TestCase):
         self.assertEqual(guard.kinds, {})
 
 
+def ivcw_history_poll(history, pid):
+    """What ivcw's Comfy.run does with one answer to GET /history/<pid> (imgvid-check ivcw/comfy.py): None while
+    there is no entry, the entry when the graph completed, ComfyError (a RuntimeError) when it failed."""
+    h = history.get(pid)
+    if h:
+        st = h.get("status", {})
+        if st.get("status_str") == "error":
+            msgs = [m[1] for m in st.get("messages", []) if isinstance(m, list) and m[0] == "execution_error"]
+            detail = "; ".join(f"{d.get('node_type')}:{d.get('exception_type')}:{str(d.get('exception_message'))[:200]}"
+                               for d in msgs)
+            raise RuntimeError(f"execution error: {detail}")
+        if st.get("completed"):
+            return h
+    return None
+
+
+class WithdrawnTest(unittest.TestCase):
+    """A graph of ours that step 5 deleted from ComfyUI's queue: its submitter is told, and an interrupt that names
+    no graph never stops one that is not ours."""
+
+    def withdraw_one(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        first = submit(guard)[1]["prompt_id"]
+        world.pending[-1][2] = 60.0
+        world.tick(0.0)
+        second = submit(guard)[1]["prompt_id"]
+        world.direct["busy"] = True          # a direct job of another family waits for memory
+        for _ in range(6):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual([p[2] for p in world.posts if p[0] == "delete"], [[second]])
+        return world, guard, first, second
+
+    def test_the_submitter_of_a_withdrawn_graph_is_told_at_its_next_poll(self):
+        world, guard, first, second = self.withdraw_one()
+        self.assertEqual(set(guard.withdrawn), {second}, "only the graph deleted from the queue; the interrupted one "
+                                                         "has ComfyUI's own history entry")
+        self.assertIsNone(ivcw_history_poll({}, second), "ComfyUI's own answer: no entry, ever (ivcw would wait 1800 s)")
+        answer = guard.withdrawn_history(second, 200, b"{}")
+        with self.assertRaises(RuntimeError) as failed:
+            ivcw_history_poll(json.loads(answer), second)
+        self.assertEqual(str(failed.exception), "execution error: comfy-guard:withdrawn:" + cg.WITHDRAWN_REASON)
+        self.assertIsNone(guard.withdrawn_history(first, 200, b"{}"), "not withdrawn: ComfyUI's answer stands")
+        self.assertIsNone(guard.withdrawn_history("p99", 200, b"{}"))
+
+    def test_comfyuis_answer_stands_while_it_knows_the_graph(self):
+        world, guard, first, second = self.withdraw_one()
+        world.pending.append([second, WAN_GRAPH, 10.0])      # the delete came too late: ComfyUI still has it queued
+        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        world.pending.clear()
+        real = json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode()
+        self.assertIsNone(guard.withdrawn_history(second, 200, real), "it ran after all: ComfyUI's entry is passed on")
+        self.assertEqual(guard.withdrawn, {}, "and the graph is no longer taken for withdrawn")
+
+    def test_unreadable_queue_or_history_passes_comfyuis_answer_on(self):
+        world, guard, first, second = self.withdraw_one()
+        real_call = world.call
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if url.endswith("/queue"):
+                raise OSError("down")
+            return real_call(method, url, body, headers, timeout)
+        guard.call = call
+        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        guard.call = real_call
+        self.assertIsNone(guard.withdrawn_history(second, 200, b"not json"))
+        self.assertIsNotNone(guard.withdrawn_history(second, 500, b"boom"), "no entry and not queued: told")
+
+    def test_withdrawn_graphs_are_forgotten_after_an_hour(self):
+        world, guard, first, second = self.withdraw_one()
+        world.direct["busy"] = False
+        guard.poll()
+        world.t += cg.WITHDRAWN_KEEP_S + 1
+        third = submit(guard)[1]["prompt_id"]
+        world.pending[-1][2] = 60.0
+        world.tick(0.0)
+        fourth = submit(guard)[1]["prompt_id"]
+        world.direct["busy"] = True
+        for _ in range(6):
+            guard.poll(); world.sleep(1.0)
+        self.assertEqual(set(guard.withdrawn), {fourth})
+
+    def test_interrupt_without_prompt_id_is_narrowed_to_our_running_graph(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        ours = submit(guard)[1]["prompt_id"]
+        world.pending[-1][2] = 60.0
+        world.tick(0.0)
+        for body in (b"", b"{}", b"not json", b"[]", b'{"prompt_id": ""}'):
+            world.posts.clear()
+            status, _, answer = guard.scoped_interrupt(body)
+            self.assertEqual((status, json.loads(answer)), (200, {"comfy_guard_interrupted": [ours]}))
+            self.assertEqual([(p[0], p[2]) for p in world.posts], [("interrupt", ours)])
+            world.running = [ours, WAN_GRAPH, 60.0]      # the fake stopped it; run it again for the next form
+
+    def test_interrupt_without_prompt_id_does_not_stop_a_graph_that_is_not_ours(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        direct = world.enqueue(WAN_GRAPH, 60.0)
+        world.tick(0.0)
+        submit(guard)                                    # ours is queued behind the direct job
+        status, _, answer = guard.scoped_interrupt(b"")
+        self.assertEqual((status, json.loads(answer)), (200, {"comfy_guard_interrupted": []}))
+        self.assertEqual([p for p in world.posts if p[0] == "interrupt"], [])
+        self.assertEqual(world.running[0], direct)
+
+    def test_interrupt_that_names_its_graph_is_comfyuis_to_judge(self):
+        guard = make_guard(FakeWorld(), "wan")
+        self.assertIsNone(guard.scoped_interrupt(b'{"prompt_id": "p7"}'))
+
+    def test_interrupt_without_prompt_id_is_dropped_when_the_queue_is_unreadable(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if url.endswith("/queue"):
+                raise OSError("down")
+            return world.call(method, url, body, headers, timeout)
+        guard.call = call
+        status, _, answer = guard.scoped_interrupt(b"")
+        self.assertEqual((status, json.loads(answer)), (200, {"comfy_guard_interrupted": []}))
+        self.assertEqual(world.posts, [])
+
+
 class HoldTest(unittest.TestCase):
     def test_hold_while_another_family_was_used_recently(self):
         world = FakeWorld(loaded={"ltx"})
@@ -961,6 +1085,8 @@ class ProxyTest(unittest.TestCase):
 
     def setUp(self):
         seen = self.seen = []
+        test = self
+        self.queue_doc = {"queue_running": [], "queue_pending": []}
 
         class Comfy(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -974,7 +1100,7 @@ class ProxyTest(unittest.TestCase):
                 if path == "/system_stats":
                     out, code = json.dumps({"devices": [{"vram_free": 81000 * 1024 * 1024}]}).encode(), 200
                 elif path == "/queue":
-                    out, code = b'{"queue_running": [], "queue_pending": []}', 200
+                    out, code = json.dumps(test.queue_doc).encode(), 200
                 elif path == "/prompt":
                     out, code = b'{"prompt_id": "abc", "number": 7}', 200
                 elif path == "/missing":
@@ -1040,6 +1166,35 @@ class ProxyTest(unittest.TestCase):
         self.assertIn("updated", doc)
         self.assertIs(doc["foreign"], False)
         self.assertIn("foreign_graphs", doc)
+
+    def test_history_of_a_withdrawn_graph_is_answered_as_failed(self):
+        self.guard.withdrawn["gone"] = self.guard.now()
+        status, body = self.req("GET", "/history/gone")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["gone"]["status"]["status_str"], "error")
+        with self.assertRaises(RuntimeError) as failed:
+            ivcw_history_poll(json.loads(body), "gone")
+        self.assertIn("comfy-guard:withdrawn:", str(failed.exception))
+        # any other graph's history is ComfyUI's own answer
+        self.assertEqual(self.req("GET", "/history/abc"), (200, json.dumps({"echo": "/history/abc", "len": 0}).encode()))
+        # and so is the withdrawn one's while ComfyUI still lists it (the delete came too late)
+        self.queue_doc = {"queue_running": [[0, "gone", WAN_GRAPH]], "queue_pending": []}
+        self.assertEqual(self.req("GET", "/history/gone"), (200, json.dumps({"echo": "/history/gone", "len": 0}).encode()))
+
+    def test_interrupt_without_prompt_id_never_reaches_a_graph_that_is_not_ours(self):
+        interrupts = lambda: [json.loads(s[2] or b"{}") for s in self.seen if s[1] == "/interrupt"]
+        self.queue_doc = {"queue_running": [[0, "direct-1", WAN_GRAPH]], "queue_pending": []}
+        status, body = self.req("POST", "/interrupt")            # what ivcw sends when it gives up on a graph
+        self.assertEqual((status, json.loads(body)), (200, {"comfy_guard_interrupted": []}))
+        self.assertEqual(interrupts(), [], "a direct job is running: nothing is forwarded")
+        self.guard.ours.add("abc")
+        self.queue_doc = {"queue_running": [[0, "abc", WAN_GRAPH]], "queue_pending": []}
+        status, body = self.req("POST", "/interrupt", b"{}", "application/json")
+        self.assertEqual(json.loads(body), {"comfy_guard_interrupted": ["abc"]})
+        self.assertEqual(interrupts(), [{"prompt_id": "abc"}], "narrowed to the running graph of ours")
+        # an interrupt that names its graph is passed on as it is
+        self.req("POST", "/interrupt", b'{"prompt_id": "zzz"}', "application/json")
+        self.assertEqual(interrupts()[-1], {"prompt_id": "zzz"})
 
     def test_upstream_down_is_a_502(self):
         self.comfy.shutdown()
