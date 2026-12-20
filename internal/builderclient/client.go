@@ -370,7 +370,24 @@ type WorkerBillingMetaDeliverer interface {
 // to stream small multimedia outputs (<= InlineOutputMaxBytes) inline to the dispatching
 // Builder immediately upon generation without waiting for on-chain record or receipt blocks.
 type InlineMediaDeliverer interface {
-	DeliverInlineMedia(ctx context.Context, endpoint string, proof dispatch.InlineMediaDeliveryProofV1, data []byte) error
+	DeliverInlineMedia(ctx context.Context, endpoint string, delivery InlineMediaDelivery) error
+}
+
+// InlineOutputChunkSignatureHeader carries the Worker's service-key signature over
+// dispatch.OutputChunkDigest(chain_id, task_hash, dispatch_ticket_hash, seq 0, output_hash) as
+// 64 raw bytes (r||s, low-S) in hex beside the inline delivery proof. It is the statement the
+// chain's output-chunk-equivocation evidence verifies: a single-file output has one leaf whose
+// root is the file's SHA-256. It is a header of its own because the proof decoder refuses
+// unknown fields. The Builder's relay (nexus internal/inlinemedia) reads the same name.
+const InlineOutputChunkSignatureHeader = "Trueopen-Inline-Output-Chunk-Signature"
+
+// InlineMediaDelivery is one inline upload: the signed proof, the output-chunk signature that
+// goes with it and the file.
+type InlineMediaDelivery struct {
+	Proof dispatch.InlineMediaDeliveryProofV1
+	// OutputChunkSignature is 64 bytes (r||s); empty sends no signature header.
+	OutputChunkSignature []byte
+	Data                 []byte
 }
 type SubmitVerifyCommitRequest struct{ Commit nodewire.VerifyCommitV1 }
 type SubmitVerifyResultRequest struct{ Receipt nodewire.ResultReceiptV3 }

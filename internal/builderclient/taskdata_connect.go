@@ -590,18 +590,21 @@ func (c *ConnectTaskDataClient) SubmitWorkerBillingMetadata(
 // DeliverInlineMedia streams a small multimedia artifact (<= InlineOutputMaxBytes) and its
 // Worker-signed InlineMediaDeliveryProofV1 directly to the dispatching Builder immediately
 // upon generation completion with zero chain-block wait.
-func (c *ConnectTaskDataClient) DeliverInlineMedia(
-	ctx context.Context,
-	endpoint string,
-	proof dispatch.InlineMediaDeliveryProofV1,
-	data []byte,
-) error {
+//
+// Retryable (the caller may send again): a transport failure, a 5xx other than 501 (the relay
+// is busy or its key lookup timed out), and 408 (the relay gave up on a stalled or broken
+// upload without a verdict on its content). Everything else is a refusal.
+func (c *ConnectTaskDataClient) DeliverInlineMedia(ctx context.Context, endpoint string, delivery InlineMediaDelivery) error {
+	proof, data := delivery.Proof, delivery.Data
 	baseURL, err := c.dialOrigin(endpoint)
 	if err != nil {
 		return err
 	}
 	if uint64(len(data)) != proof.OutputSizeBytes {
 		return fmt.Errorf("inline media data size %d != proof output_size_bytes %d", len(data), proof.OutputSizeBytes)
+	}
+	if n := len(delivery.OutputChunkSignature); n != 0 && n != 64 {
+		return fmt.Errorf("inline media output chunk signature is %d bytes, want 64", n)
 	}
 	hdr, err := dispatch.EncodeInlineMediaProofHeader(proof)
 	if err != nil {
@@ -619,13 +622,16 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(
 	req.Header.Set(dispatch.InlineMediaProofHeader, hdr)
 	req.Header.Set(dispatch.InlineMediaOutputHashHeader, canonicalIngressHash32(proof.OutputHash))
 	req.Header.Set(dispatch.InlineMediaOutputSizeHeader, strconv.FormatUint(proof.OutputSizeBytes, 10))
+	if len(delivery.OutputChunkSignature) == 64 {
+		req.Header.Set(InlineOutputChunkSignatureHeader, hex.EncodeToString(delivery.OutputChunkSignature))
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return Retryable(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented {
+	if (resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented) || resp.StatusCode == http.StatusRequestTimeout {
 		return Retryable(fmt.Errorf("deliver inline media answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
