@@ -8,6 +8,8 @@
   "submit_budget_s": 45,
   "hold_s": 1800,
   "preempt_after_s": 4,
+  "//preempt_same_family": "false = a direct job of the network's own family waits behind a running network order (first in, first out). Production machines that put the direct API first should set true: the running order is interrupted after preempt_after_s and retried by cortexd; verification replays are never interrupted. See README.md, comfy-guard.",
+  "preempt_same_family": false,
   "poll_interval_s": 1,
   "state_file": "/run/comfy-guard/state.json",
   "direct_worker": {

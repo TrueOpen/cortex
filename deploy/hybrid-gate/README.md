@@ -164,6 +164,60 @@ most one graph later, while an interrupted graph is a failed network job. When
 ComfyUI's queue cannot be read `foreign_unreadable_polls` times in a row
 (default 3), `foreign` is published true.
 
+### Direct jobs first, within one family (`preempt_same_family`)
+
+By default a direct job of the network's own family is queued behind whatever
+ComfyUI is running: first in, first out. Behind a network video order that is
+40–70 s more for the customer (measured: 480p 41 s → 84–131 s), and a burst of
+direct jobs with an order in front of it runs into the direct worker's
+timeout. With `"preempt_same_family": true` the guard puts the direct API
+first:
+
+- while the direct worker is busy and a graph that did not come through the
+  guard has waited in ComfyUI's queue for `preempt_after_s` behind graphs of
+  ours, the running **generation** graph of ours is interrupted (`POST
+  /interrupt`, as in step 5). ivcw answers the order with an error; cortexd
+  asks again every few seconds until the task's inference deadline, and the
+  order is delivered late, without a fault (seen in production with step 5:
+  200 s instead of 60 s, settled, sampled and passed);
+- until the direct worker is idle again, the guard holds every generation
+  graph back (503 after `submit_budget_s`, like a graph of another family)
+  instead of queueing it behind the direct job. So the retried order is not
+  slipped in between two direct jobs of a burst and interrupted again: one
+  order is interrupted once per burst;
+- a **verification** graph (a reference Verifier's replay) is neither
+  interrupted nor held back by this. A replay that is interrupted makes its
+  seat try again a few blocks later and never yields a wrong verdict, but the
+  seat has a deadline the guard does not know and a replay started close to
+  it (ivcw forces it in 90 s before) would not get a second chance. A direct
+  job can therefore still wait for one replay (seconds to tens of seconds;
+  less than an order);
+- graphs of ours that are only queued are not withdrawn: a graph deleted from
+  ComfyUI's queue leaves no trace in its history, and ivcw would wait for it
+  until its own timeout. A queued generation graph that starts while a direct
+  job still waits is interrupted at once;
+- a graph posted straight to ComfyUI by a script while the direct worker is
+  idle changes nothing, as before (`foreign` closes the intake; a running
+  order is not interrupted for it): it is not a customer of the direct API.
+  While the direct worker is busy the guard cannot tell its graphs from a
+  script's, and gives way to whichever is waiting.
+
+The guard reads which kind a graph is from the file its trace nodes name
+(`trace_node_class`, default `IVCTrace`; input `conf`, a JSON file whose
+`mode` is `record` for a generation and `replay` for a verification). The
+guard's user must be able to read ivcw's work directories (with the shipped
+unit: not under `/tmp`, `PrivateTmp` hides it). A graph whose kind it cannot
+read is treated as a verification, so a guard that cannot read the files
+behaves as with the switch off; each forwarded graph is logged with its kind
+(`graph prompt=… kind=generation`), and `/guard/state` counts
+`preempted_same_family`.
+
+The switch is off by default and changes nothing then. Recommended on for
+production machines where the direct API has priority, together with the
+`comfy_foreign` signal in the gate (the intake is closed two seconds after
+the direct job arrived, so the only orders it can meet are those already
+accepted).
+
 For this every component of the network path must submit through the guard:
 a graph that `ivcw` posts to ComfyUI directly is a foreign graph and closes
 the Worker's own intake. A guard that is restarted while a network graph is
@@ -189,12 +243,15 @@ curl -s 127.0.0.1:8189/guard/state
 | `free_floor_mib`, `free_timeout_s` | same meaning and values as the direct worker's `WORKER_COMFY_SWAP_FREE_MIB` and its 30 s |
 | `submit_budget_s` | longest the guard holds a `POST /prompt` before answering 503; below the caller's HTTP timeout (ivcw: 60 s) |
 | `hold_s` | how long after the direct worker last used another family the Worker takes no orders |
-| `preempt_after_s` | direct worker busy this long with no graph of its own while ours runs = it waits for memory; ours is interrupted |
+| `preempt_after_s` | direct worker busy this long with no graph of its own while ours runs = it waits for memory; ours is interrupted. Also the wait of `preempt_same_family`. 0 = never, both |
+| `preempt_same_family` | `true`: a running generation graph of ours is interrupted for a direct job of the same family that waits behind it, and generation graphs are held back while the direct worker is busy (default `false`; see above) |
+| `trace_node_class` | node class whose `conf` input names the trace configuration the guard reads a graph's kind from (default `IVCTrace`) |
 | `foreign_unreadable_polls` | polls in a row ComfyUI's queue may be unreadable before `foreign` is published true (default 3; 0 = never) |
 
 What it costs the network side: a graph that runs while another family is the
 direct worker's pays one cold load (the card is emptied before and after); a
-preempted or refused graph is a failed network job. With the `hold` signal in
+preempted or refused graph is a failed network job (with
+`preempt_same_family`: a generation attempt that cortexd repeats). With the `hold` signal in
 the gate both are limited to orders already accepted and to reference seats.
 
 Guard down = the network path cannot reach ComfyUI (jobs fail) and the gate

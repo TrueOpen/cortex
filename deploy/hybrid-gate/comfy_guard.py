@@ -47,6 +47,21 @@ the card directly, so the Worker takes no orders until the queue has been free o
 window. A graph of ours that is already in ComfyUI is left alone: the foreign graph is queued behind it and runs
 when it ends, as a direct job of our own family does (step 5 is only for a direct job that would fail).
 
+With `preempt_same_family` (off by default) the direct worker's customers do not wait behind a network order of
+their own family either:
+
+  6. DIRECT FIRST: while the direct worker is busy and a graph that did not come through the guard has been waiting
+     in ComfyUI's queue for `preempt_after_s` with graphs of ours in it, a running GENERATION graph of ours is
+     interrupted. The order fails at ivcw and cortexd asks again; until the direct worker is idle the guard holds
+     that retry (and any other generation graph) back instead of queueing it behind the direct job, so one order
+     is interrupted once per direct burst, not once per direct job. A VERIFICATION graph (a reference Verifier's
+     replay) is never interrupted and never held back by this step: its seat has a deadline the guard does not
+     know, and it keeps today's first in, first out. Graphs of ours that are only queued are left where they are.
+
+Which of the two a graph is, is read from the file its trace node names (`trace_node_class`, ivcw's IVCTrace:
+`conf` is a JSON file whose `mode` is "record" for a generation and "replay" for a verification). Anything the guard
+cannot read that way is treated as a verification: left alone.
+
 If the guard cannot make the card safe within `submit_budget_s` (it must answer before the caller's own HTTP
 timeout, 60 s in ivcw) it answers the graph with 503 and forwards nothing: a network job fails rather than a
 direct one. Standard library only. Configuration is one JSON file; see README.md.
@@ -83,6 +98,9 @@ DEFAULTS: Dict[str, Any] = {
     "state_file": "",
     # polls in a row ComfyUI's queue may be unreadable before `foreign` is published true
     "foreign_unreadable_polls": 3,
+    # step 6: a running generation graph of ours gives way to a direct job of the same family waiting behind it
+    "preempt_same_family": False,
+    "trace_node_class": "IVCTrace",
 }
 
 SWAP_EVENT = "comfy_model_swap"
@@ -91,6 +109,11 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 
 BELIEF_NONE = "none"        # the direct worker has not loaded anything since it started: it frees the card itself
 BELIEF_UNKNOWN = "unknown"  # its log could not be read: assume the worst on both sides
+
+KIND_GENERATION = "generation"      # an order's graph (ivcw Worker, trace mode "record")
+KIND_VERIFICATION = "verification"  # a reference Verifier's replay (trace mode "replay")
+KIND_UNKNOWN = "unknown"            # could not tell: handled as a verification (never interrupted by step 6)
+TRACE_MODE_KIND = {"record": KIND_GENERATION, "replay": KIND_VERIFICATION}
 
 
 def log(msg: str) -> None:
@@ -199,6 +222,17 @@ def http_call(method: str, url: str, body: Optional[bytes] = None, headers: Opti
         return exc.code, dict(exc.headers.items()), exc.read()
 
 
+def read_trace_mode(path: str) -> Optional[str]:
+    """`mode` of the trace configuration file a graph names; None when it cannot be read."""
+    try:
+        with open(path, "rb") as fh:
+            doc = json.loads(fh.read(1 << 20).decode("utf-8", "replace"))
+        mode = doc.get("mode")
+        return mode if isinstance(mode, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class GuardError(Exception):
     """The card could not be made safe for the graph."""
 
@@ -207,7 +241,8 @@ class Guard:
     """Decisions and bookkeeping. HTTP and the belief reader are injected so the rules can be tested alone."""
 
     def __init__(self, cfg: Dict[str, Any], call=http_call, belief: Callable[[], str] = None,
-                 now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+                 now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+                 trace_mode: Callable[[str], Optional[str]] = read_trace_mode):
         self.cfg = cfg
         self.call = call
         self.belief_fn = belief or (lambda: read_belief(cfg))
@@ -223,7 +258,12 @@ class Guard:
         self.direct_busy: Optional[bool] = None
         self.last_belief = BELIEF_UNKNOWN
         self.counters = {"prompts": 0, "free_before": 0, "free_after": 0, "refused": 0, "free_after_failed": 0,
-                         "preempted": 0}
+                         "preempted": 0, "preempted_same_family": 0}
+        self.same_family = bool(cfg.get("preempt_same_family"))
+        self.trace_mode = trace_mode
+        self.kinds: Dict[str, str] = {}  # step 6 only: prompt id of ours -> KIND_*
+        self.foreign_waiting = 0        # graphs not ours that are pending (not running) in ComfyUI's queue
+        self.yield_since: Optional[float] = None
         self.ours: set = set()          # prompt ids we forwarded and that may still be in ComfyUI's queue
         self.ours_since: Dict[str, float] = {}  # when each of them was forwarded
         self.forwards = 0               # odd while a graph is being forwarded and its prompt id is not in `ours` yet
@@ -288,8 +328,10 @@ class Guard:
                 if pid not in ids and self.ours_since.get(pid, asked) < asked:
                     self.ours.discard(pid)
                     self.ours_since.pop(pid, None)
+                    self.kinds.pop(pid, None)
             mine = [(pid, name) for pid, name, _ in queue if pid in self.ours]
             foreign = [pid for pid, _, _ in queue if pid not in self.ours]
+            self.foreign_waiting = sum(1 for pid, name, _ in queue if name == "pending" and pid not in self.ours)
         return mine, foreign
 
     def note_queue(self) -> Optional[Tuple[List[Tuple[str, str]], List[str]]]:
@@ -324,7 +366,9 @@ class Guard:
         about to fail for a customer: stop ours. (A direct job of our own family queues its graph within a second
         and is never mistaken for this.) `split` is this poll's split_queue; without one nothing is decided.
 
-        A foreign graph alone is no reason to stop ours: it is in ComfyUI's queue already and runs when ours ends."""
+        A foreign graph alone is no reason to stop ours: it is in ComfyUI's queue already and runs when ours ends
+        (unless preempt_same_family says otherwise: yield_same_family, which acts only where this rule does not)."""
+        self.yield_same_family(busy, split)
         after = float(self.cfg.get("preempt_after_s") or 0)
         if after <= 0 or not busy:
             self.swap_wait_since = None
@@ -351,9 +395,71 @@ class Guard:
             for pid, _ in mine:
                 self.ours.discard(pid)
                 self.ours_since.pop(pid, None)
+                self.kinds.pop(pid, None)
         self.counters["preempted"] += len(mine)
         self.swap_wait_since = None
         log(f"PREEMPTED {len(running)} running, {len(pending)} pending graph(s): the direct worker is waiting for memory")
+
+    def yield_same_family(self, busy: bool, split: Optional[Tuple[List[Tuple[str, str]], List[str]]]) -> None:
+        """Step 6 (preempt_same_family). The direct worker is busy, a graph that is not ours waits in ComfyUI's
+        queue and graphs of ours are in it: a customer is waiting behind the network. Once that has lasted
+        preempt_after_s, a running generation graph of ours is interrupted, at once if it only starts then.
+
+        Never touched: verification graphs and graphs of unknown kind (a Verifier seat's deadline), graphs of ours
+        that are only queued (withdrawing one leaves no trace in ComfyUI's history and its submitter would wait
+        for it; it is interrupted when it starts, if a direct job still waits), and everything while the direct
+        worker is idle (a graph posted straight to ComfyUI by a script is no customer of the direct API)."""
+        after = float(self.cfg.get("preempt_after_s") or 0)
+        if not self.same_family or after <= 0 or not busy:
+            self.yield_since = None
+            return
+        if split is None:
+            return
+        mine, _ = split
+        with self.state_lock:
+            waiting = self.foreign_waiting
+            kinds = dict(self.kinds)
+        if not mine or not waiting:
+            self.yield_since = None
+            return
+        if self.yield_since is None:
+            self.yield_since = self.now()
+            return
+        if self.now() - self.yield_since < after:
+            return
+        running = [pid for pid, name in mine if name == "running" and kinds.get(pid) == KIND_GENERATION]
+        if not running:
+            return
+        hdr = {"Content-Type": "application/json"}
+        for pid in running:
+            self.call("POST", self.comfy + "/interrupt", json.dumps({"prompt_id": pid}).encode(), hdr, 10.0)
+        with self.state_lock:
+            for pid in running:
+                self.ours.discard(pid)
+                self.ours_since.pop(pid, None)
+                self.kinds.pop(pid, None)
+        self.counters["preempted"] += len(running)
+        self.counters["preempted_same_family"] += len(running)
+        log(f"PREEMPTED {len(running)} running generation graph(s): a direct job of the same family is waiting "
+            f"behind it ({waiting} graph(s) not ours pending)")
+
+    def graph_kind(self, body: bytes) -> str:
+        """Generation or verification, from the trace configuration the graph's trace nodes name. Unknown when the
+        graph has no such node, names more than one file, or the file cannot be read."""
+        try:
+            graph = json.loads(body).get("prompt")
+        except (ValueError, AttributeError):
+            return KIND_UNKNOWN
+        confs = set()
+        if isinstance(graph, dict):
+            for node in graph.values():
+                if isinstance(node, dict) and node.get("class_type") == self.cfg["trace_node_class"]:
+                    inputs = node.get("inputs")
+                    conf = inputs.get("conf") if isinstance(inputs, dict) else None
+                    confs.add(conf if isinstance(conf, str) and conf else None)
+        if len(confs) != 1 or None in confs:
+            return KIND_UNKNOWN
+        return TRACE_MODE_KIND.get(self.trace_mode(confs.pop()) or "", KIND_UNKNOWN)
 
     def state(self) -> Dict[str, Any]:
         with self.state_lock:
@@ -363,6 +469,7 @@ class Guard:
             return {"belief": belief, "resident_family": self.family, "direct_busy": self.direct_busy,
                     "direct_idle_s": round(since, 1), "hold": bool(hold), "owned": self.owned,
                     "foreign": self.foreign, "foreign_graphs": self.foreign_graphs,
+                    "preempt_same_family": self.same_family,
                     "updated": round(self.now(), 3), "counters": dict(self.counters)}
 
     # -- /free -------------------------------------------------------------
@@ -385,9 +492,12 @@ class Guard:
                 raise GuardError(f"ComfyUI did not free memory: {free} MiB free, need {self.floor}")
 
     # -- the guarded submit --------------------------------------------------
-    def before_prompt(self) -> str:
-        """Steps 1 and 2. Returns the belief the decision was made on. Raises GuardError to refuse the graph."""
+    def before_prompt(self, kind: Optional[str] = None) -> str:
+        """Steps 1 and 2. Returns the belief the decision was made on. Raises GuardError to refuse the graph.
+        With preempt_same_family a generation graph (`kind`) is not queued behind a direct job of its own family
+        either: it waits for the direct worker to be idle, like a graph of another family."""
         deadline = self.now() + float(self.cfg["submit_budget_s"])
+        hold_back = self.same_family and kind == KIND_GENERATION
         while True:
             try:
                 busy = self.direct_is_busy()
@@ -399,9 +509,12 @@ class Guard:
                 self.owned = False
                 self.last_direct_activity = self.now()
             queued = self.queue()
-            if queued and all(resident for _, _, resident in queued):
+            same = bool(queued) and all(resident for _, _, resident in queued)
+            if same and not hold_back:
                 break  # the direct job is our family and already in ComfyUI: first in, first out
             if self.now() >= deadline:
+                if same:
+                    raise GuardError("direct worker busy: direct jobs first (preempt_same_family)")
                 raise GuardError("direct worker busy with another family (or swapping)")
             self.sleep(0.5)
         belief = self.belief_fn()
@@ -500,8 +613,9 @@ class Guard:
         """POST /prompt with the guard around it. One at a time."""
         with self.prompt_lock:
             self.counters["prompts"] += 1
+            kind = self.graph_kind(body) if self.same_family else None
             try:
-                belief = self.before_prompt()
+                belief = self.before_prompt(kind)
             except GuardError as exc:
                 self.counters["refused"] += 1
                 log(f"REFUSED graph: {exc}")
@@ -523,7 +637,11 @@ class Guard:
                     if prompt_id is not None:
                         self.ours.add(str(prompt_id))
                         self.ours_since[str(prompt_id)] = self.now()
+                        if kind is not None:
+                            self.kinds[str(prompt_id)] = kind
                     self.forwards += 1
+            if kind is not None and prompt_id is not None:
+                log(f"graph prompt={prompt_id} kind={kind}")
             after = self.needs_free_after(belief) and prompt_id is not None
             with self.state_lock:
                 # after our graph the card holds our family only -- unless we are about to empty it again
@@ -665,7 +783,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     threading.Thread(target=_poller, daemon=True).start()
     log(f"start listen={cfg['listen']} comfy={guard.comfy} family={guard.family} floor={guard.floor}MiB "
-        f"swap_log={cfg['swap_log']['type']}")
+        f"swap_log={cfg['swap_log']['type']} preempt_same_family={str(guard.same_family).lower()}")
     server.serve_forever()
     log("stopped")
     return 0
