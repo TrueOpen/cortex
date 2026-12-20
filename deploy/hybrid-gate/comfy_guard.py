@@ -52,9 +52,11 @@ their own family either:
 
   6. DIRECT FIRST: while the direct worker is busy and a graph that did not come through the guard has been waiting
      in ComfyUI's queue for `preempt_after_s` with graphs of ours in it, a running GENERATION graph of ours is
-     interrupted. The order fails at ivcw and cortexd asks again; until the direct worker is idle the guard holds
-     that retry (and any other generation graph) back instead of queueing it behind the direct job, so one order
-     is interrupted once per direct burst, not once per direct job. A VERIFICATION graph (a reference Verifier's
+     interrupted. The attempt fails at ivcw; cortexd retries it with exponential backoff until the task's
+     inference deadline (README: what that costs, and the precondition for the switch). Until the direct worker
+     is idle the guard holds that retry (and any other generation graph) back instead of queueing it behind the
+     direct job, so one order is interrupted once per direct burst, not once per direct job. A held-back graph
+     waits without the submit lock: a replay that arrives meanwhile is not delayed by it. A VERIFICATION graph (a reference Verifier's
      replay) is never interrupted and never held back by this step: its seat has a deadline the guard does not
      know, and it keeps today's first in, first out. Graphs of ours that are only queued are left where they are.
 
@@ -235,6 +237,11 @@ def read_trace_mode(path: str) -> Optional[str]:
 
 class GuardError(Exception):
     """The card could not be made safe for the graph."""
+
+
+class _DirectBusy(Exception):
+    """before_prompt, for a graph that is held back while the direct worker is busy: it is busy (again). The
+    caller lets go of prompt_lock and waits outside it."""
 
 
 class Guard:
@@ -492,12 +499,39 @@ class Guard:
                 raise GuardError(f"ComfyUI did not free memory: {free} MiB free, need {self.floor}")
 
     # -- the guarded submit --------------------------------------------------
-    def before_prompt(self, kind: Optional[str] = None) -> str:
-        """Steps 1 and 2. Returns the belief the decision was made on. Raises GuardError to refuse the graph.
-        With preempt_same_family a generation graph (`kind`) is not queued behind a direct job of its own family
-        either: it waits for the direct worker to be idle, like a graph of another family."""
-        deadline = self.now() + float(self.cfg["submit_budget_s"])
-        hold_back = self.same_family and kind == KIND_GENERATION
+    def held_back(self, kind: Optional[str]) -> bool:
+        """With preempt_same_family a generation graph is not queued behind a direct job of its own family: it
+        waits for the direct worker to be idle, like a graph of another family."""
+        return self.same_family and kind == KIND_GENERATION
+
+    def wait_direct_idle(self, deadline: float) -> None:
+        """A held-back graph's wait for the direct worker, made WITHOUT prompt_lock: a graph that is not held
+        back (a Verifier's replay, whose seat has a deadline) must not wait behind it. Returns once the direct
+        worker is idle; raises GuardError at `deadline`."""
+        while True:
+            try:
+                busy = self.direct_is_busy()
+            except Exception as exc:
+                raise GuardError(f"direct worker /healthz unreadable: {type(exc).__name__}") from None
+            if not busy:
+                return
+            with self.state_lock:
+                self.owned = False
+                self.last_direct_activity = self.now()
+            if self.now() >= deadline:
+                queued = self.queue()
+                if queued and all(resident for _, _, resident in queued):
+                    raise GuardError("direct worker busy: direct jobs first (preempt_same_family)")
+                raise GuardError("direct worker busy with another family (or swapping)")
+            self.sleep(0.5)
+
+    def before_prompt(self, kind: Optional[str] = None, deadline: Optional[float] = None) -> str:
+        """Steps 1 and 2, under prompt_lock. Returns the belief the decision was made on. Raises GuardError to
+        refuse the graph. For a held-back graph (held_back) it never waits for the direct worker here: it raises
+        _DirectBusy and the caller waits outside the lock (wait_direct_idle), then comes back."""
+        if deadline is None:
+            deadline = self.now() + float(self.cfg["submit_budget_s"])
+        hold_back = self.held_back(kind)
         while True:
             try:
                 busy = self.direct_is_busy()
@@ -505,16 +539,15 @@ class Guard:
                 raise GuardError(f"direct worker /healthz unreadable: {type(exc).__name__}") from None
             if not busy:
                 break
+            if hold_back:
+                raise _DirectBusy()
             with self.state_lock:
                 self.owned = False
                 self.last_direct_activity = self.now()
             queued = self.queue()
-            same = bool(queued) and all(resident for _, _, resident in queued)
-            if same and not hold_back:
+            if queued and all(resident for _, _, resident in queued):
                 break  # the direct job is our family and already in ComfyUI: first in, first out
             if self.now() >= deadline:
-                if same:
-                    raise GuardError("direct worker busy: direct jobs first (preempt_same_family)")
                 raise GuardError("direct worker busy with another family (or swapping)")
             self.sleep(0.5)
         belief = self.belief_fn()
@@ -609,48 +642,72 @@ class Guard:
         self.counters["free_after_failed"] += 1
         return False
 
+    def refuse(self, exc: GuardError) -> Tuple[int, Dict[str, str], bytes]:
+        self.counters["refused"] += 1
+        log(f"REFUSED graph: {exc}")
+        msg = json.dumps({"error": {"type": "comfy_guard_refused", "message": str(exc)}}).encode()
+        return 503, {"Content-Type": "application/json", "Retry-After": "30"}, msg
+
     def submit(self, body: bytes, headers: Dict[str, str]) -> Tuple[int, Dict[str, str], bytes]:
-        """POST /prompt with the guard around it. One at a time."""
-        with self.prompt_lock:
+        """POST /prompt with the guard around it. Steps 1 to 3 are done for one graph at a time (prompt_lock).
+        A held-back graph waits for the direct worker before it takes the lock, and lets go of it again if the
+        direct worker got busy meanwhile: nothing waits behind a graph that is only being held back."""
+        with self.state_lock:
             self.counters["prompts"] += 1
-            kind = self.graph_kind(body) if self.same_family else None
-            try:
-                belief = self.before_prompt(kind)
-            except GuardError as exc:
-                self.counters["refused"] += 1
-                log(f"REFUSED graph: {exc}")
-                msg = json.dumps({"error": {"type": "comfy_guard_refused", "message": str(exc)}}).encode()
-                return 503, {"Content-Type": "application/json", "Retry-After": "30"}, msg
+        kind = self.graph_kind(body) if self.same_family else None
+        held = self.held_back(kind)
+        # a held-back graph's budget runs from now; any other graph's from the moment it has the lock, as ever
+        deadline = self.now() + float(self.cfg["submit_budget_s"]) if held else None
+        while True:
+            if held:
+                try:
+                    self.wait_direct_idle(deadline)
+                except GuardError as exc:
+                    return self.refuse(exc)
+            with self.prompt_lock:
+                try:
+                    return self.forward_locked(body, headers, kind, deadline)
+                except _DirectBusy:
+                    continue  # a direct job arrived between the wait and the lock: wait again, outside the lock
+
+    def forward_locked(self, body: bytes, headers: Dict[str, str], kind: Optional[str],
+                       deadline: Optional[float]) -> Tuple[int, Dict[str, str], bytes]:
+        """Steps 1 to 3 for one graph. The caller holds prompt_lock. Raises _DirectBusy for a held-back graph
+        that must go back to waiting."""
+        try:
+            belief = self.before_prompt(kind, deadline)
+        except GuardError as exc:
+            return self.refuse(exc)
+        with self.state_lock:
+            self.forwards += 1  # odd: ComfyUI may list the graph before we know its prompt id
+        prompt_id = None
+        try:
+            status, rhdr, rbody = self.call("POST", self.comfy + "/prompt", body, headers,
+                                            float(self.cfg["http_timeout_s"]))
+            if status == 200:
+                try:
+                    prompt_id = json.loads(rbody).get("prompt_id")
+                except (ValueError, AttributeError):
+                    prompt_id = None
+        finally:
             with self.state_lock:
-                self.forwards += 1  # odd: ComfyUI may list the graph before we know its prompt id
-            prompt_id = None
-            try:
-                status, rhdr, rbody = self.call("POST", self.comfy + "/prompt", body, headers,
-                                                float(self.cfg["http_timeout_s"]))
-                if status == 200:
-                    try:
-                        prompt_id = json.loads(rbody).get("prompt_id")
-                    except (ValueError, AttributeError):
-                        prompt_id = None
-            finally:
-                with self.state_lock:
-                    if prompt_id is not None:
-                        self.ours.add(str(prompt_id))
-                        self.ours_since[str(prompt_id)] = self.now()
-                        if kind is not None:
-                            self.kinds[str(prompt_id)] = kind
-                    self.forwards += 1
-            if kind is not None and prompt_id is not None:
-                log(f"graph prompt={prompt_id} kind={kind}")
-            after = self.needs_free_after(belief) and prompt_id is not None
-            with self.state_lock:
-                # after our graph the card holds our family only -- unless we are about to empty it again
-                self.owned = status == 200 and not after
-            if after:
-                self.counters["free_after"] += 1
-                log(f"free-after armed belief={belief} prompt={prompt_id}")
-                threading.Thread(target=self.free_after, args=(prompt_id,), daemon=True).start()
-            return status, rhdr, rbody
+                if prompt_id is not None:
+                    self.ours.add(str(prompt_id))
+                    self.ours_since[str(prompt_id)] = self.now()
+                    if kind is not None:
+                        self.kinds[str(prompt_id)] = kind
+                self.forwards += 1
+        if kind is not None and prompt_id is not None:
+            log(f"graph prompt={prompt_id} kind={kind}")
+        after = self.needs_free_after(belief) and prompt_id is not None
+        with self.state_lock:
+            # after our graph the card holds our family only -- unless we are about to empty it again
+            self.owned = status == 200 and not after
+        if after:
+            self.counters["free_after"] += 1
+            log(f"free-after armed belief={belief} prompt={prompt_id}")
+            threading.Thread(target=self.free_after, args=(prompt_id,), daemon=True).start()
+        return status, rhdr, rbody
 
 
 # --------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -694,6 +695,92 @@ class SameFamilyTest(unittest.TestCase):
         self.polls(world, guard, 8)
         self.assertEqual(guard.counters["preempted_same_family"], 1)
         self.assertEqual(len([p for p in world.posts if p[0] == "interrupt"]), 1)
+
+    def test_a_replay_is_forwarded_at_once_while_a_generation_is_held_back(self):
+        # the held-back graph must not wait with the submit lock in its hand: a Verifier seat has a deadline
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.direct_job(world, 100.0); world.tick(0.0)
+        seen = {}
+
+        def replay_arrives():
+            seen["locked"] = guard.prompt_lock.locked()
+            if not seen["locked"]:              # (with the lock held this call would never return)
+                seen["at"] = world.t
+                seen["status"] = submit(guard, VER_GRAPH)[0]
+                seen["done"] = world.t
+        world.script[world.t + 5.0] = replay_arrives
+        t0 = world.t
+        status, _ = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertGreaterEqual(world.t - t0, 45.0, "the generation waited its whole budget")
+        self.assertIs(seen["locked"], False, "nobody holds the submit lock while a graph is only held back")
+        self.assertEqual(seen["status"], 200)
+        self.assertEqual((seen["at"] - t0, seen["done"] - seen["at"]), (5.0, 0.0), "forwarded the moment it arrived")
+        self.assertEqual([p[1] - t0 for p in world.posts if p[0] == "prompt"], [5.0])
+
+    def test_a_replay_is_not_blocked_by_a_held_generation_on_real_threads(self):
+        calls = []
+        lock = threading.Lock()
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            with lock:
+                calls.append((method, url))
+            if url == HEALTHZ:
+                return 200, {}, json.dumps({"busy": True, "queue_depth": 0}).encode()
+            if url.endswith("/queue"):
+                return 200, {}, json.dumps({"queue_running": [[0, "direct", WAN_GRAPH]], "queue_pending": []}).encode()
+            if url.endswith("/prompt"):
+                return 200, {}, json.dumps({"prompt_id": "v1"}).encode()
+            return 200, {}, json.dumps({"devices": [{"vram_free": 0}]}).encode()
+        cfg = dict(cg.DEFAULTS)
+        cfg.update({"comfy_url": COMFY, "direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "file", "path": "/x"},
+                    "preempt_same_family": True, "submit_budget_s": 3.0})
+        guard = cg.Guard(cfg, call=call, belief=lambda: "wan", trace_mode=TRACE_MODES.get)
+        held = {}
+        th = threading.Thread(target=lambda: held.update(status=guard.submit(
+            json.dumps({"prompt": GEN_GRAPH}).encode(), {})[0]), name="held-generation")
+        th.start()
+        try:
+            deadline = time.time() + 2.0
+            while not any(u == HEALTHZ for _, u in calls) and time.time() < deadline:
+                time.sleep(0.01)                # the generation is in its wait
+            t0 = time.time()
+            status, _, _ = guard.submit(json.dumps({"prompt": VER_GRAPH}).encode(), {})
+            took = time.time() - t0
+        finally:
+            th.join(timeout=10)
+        self.assertEqual(status, 200)
+        self.assertLess(took, 1.0, "the replay did not wait for the held-back generation (3 s budget)")
+        self.assertEqual(held["status"], 503)
+
+    def test_direct_job_arriving_between_the_wait_and_the_lock_sends_the_generation_back_to_wait(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        answers = [False, True, True, True, False, False]     # outside: idle; under the lock: busy; outside: busy, busy, idle
+        asked, slept_locked = [], []
+
+        def direct_is_busy():
+            asked.append(guard.prompt_lock.locked())
+            return answers.pop(0) if answers else False
+        guard.direct_is_busy = direct_is_busy
+        real_sleep = guard.sleep
+        guard.sleep = lambda s: (slept_locked.append(guard.prompt_lock.locked()), real_sleep(s))
+        status, _ = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 200)
+        self.assertEqual(asked, [False, True, False, False, False, True], "asked again under the lock before forwarding")
+        self.assertEqual(slept_locked, [False, False], "every wait for the direct worker is made without the lock")
+        self.assertEqual(len([p for p in world.posts if p[0] == "prompt"]), 1)
+
+    def test_switch_off_keeps_the_budget_from_the_moment_the_lock_is_held(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = self.guard(world, preempt_same_family=False)
+        world.direct["busy"] = True          # another family or swapping: nothing of ours' family in the queue
+        t0 = world.t
+        status, doc = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertIn("another family", doc["error"]["message"])
+        self.assertEqual(world.t - t0, 45.0)
 
     def test_preempt_after_s_zero_switches_it_off_too(self):
         world = FakeWorld(loaded={"wan"})

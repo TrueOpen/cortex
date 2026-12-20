@@ -228,15 +228,16 @@ first:
 - while the direct worker is busy and a graph that did not come through the
   guard has waited in ComfyUI's queue for `preempt_after_s` behind graphs of
   ours, the running **generation** graph of ours is interrupted (`POST
-  /interrupt`, as in step 5). ivcw answers the order with an error; cortexd
-  asks again every few seconds until the task's inference deadline, and the
-  order is delivered late, without a fault (seen in production with step 5:
-  200 s instead of 60 s, settled, sampled and passed);
+  /interrupt`, as in step 5). ivcw answers the order with an error, which
+  cortexd counts as one failed attempt and retries with exponential backoff
+  (see "What an interrupted order costs" below);
 - until the direct worker is idle again, the guard holds every generation
   graph back (503 after `submit_budget_s`, like a graph of another family)
   instead of queueing it behind the direct job. So the retried order is not
   slipped in between two direct jobs of a burst and interrupted again: one
-  order is interrupted once per burst;
+  order is interrupted once per burst. The held-back graph waits without the
+  guard's submit lock, so a replay that arrives meanwhile is forwarded at
+  once. Each refusal is another failed attempt for cortexd;
 - a **verification** graph (a reference Verifier's replay) is neither
   interrupted nor held back by this. A replay that is interrupted makes its
   seat try again a few blocks later and never yields a wrong verdict, but the
@@ -264,11 +265,31 @@ behaves as with the switch off; each forwarded graph is logged with its kind
 (`graph prompt=… kind=generation`), and `/guard/state` counts
 `preempted_same_family`.
 
-The switch is off by default and changes nothing then. Recommended on for
-production machines where the direct API has priority, together with the
-`comfy_foreign` signal in the gate (the intake is closed two seconds after
-the direct job arrived, so the only orders it can meet are those already
-accepted).
+**What an interrupted order costs.** cortexd does not ask again at a fixed
+pace. Every failed attempt (the interrupted generation, then every 503 while
+the graph is held back) increments the task's retry count, and the next
+attempt is due `task_execution.retry_delay_ms` later, doubled per failure up
+to `max_retry_delay_ms` (built-in defaults: 30 s, doubling to a ceiling of
+900 s; the task is given up after `max_retry_attempts`, default 120). With
+the defaults, an order interrupted by direct traffic that lasts a few minutes
+is next tried up to several minutes, at worst 15 minutes, after the direct
+worker went idle; the customer of that order waits that long. An operator
+who turns the switch on should set a short ceiling (the testnet production
+Workers run 2 s doubling to 15 s). An order that is not delivered by its
+inference deadline is a `worker_infer_timeout` for the Worker.
+
+**Precondition for turning it on:** the model's on-chain inference deadline
+must be far longer than a round of direct traffic plus the retry ceiling. On
+the current testnet it is (video orders: 100,000 blocks, more than a day, and
+`worker_infer_timeout_slash_bps` is 0). Re-evaluate before the deadline is
+tightened to the order of ten minutes: then a busy direct API can push an
+accepted order past it.
+
+The switch is off by default and changes nothing then. Given the
+precondition, recommended on for production machines where the direct API
+has priority, together with the `comfy_foreign` signal in the gate (the
+intake is closed two seconds after the direct job arrived, so the only orders
+it can meet are those already accepted).
 
 For this every component of the network path must submit through the guard:
 a graph that `ivcw` posts to ComfyUI directly is a foreign graph and closes
@@ -303,7 +324,8 @@ curl -s 127.0.0.1:8189/guard/state
 What it costs the network side: a graph that runs while another family is the
 direct worker's pays one cold load (the card is emptied before and after); a
 preempted or refused graph is a failed network job (with
-`preempt_same_family`: a generation attempt that cortexd repeats). With the `hold` signal in
+`preempt_same_family`: a failed generation attempt, retried by cortexd with
+backoff until the inference deadline). With the `hold` signal in
 the gate both are limited to orders already accepted and to reference seats.
 
 Guard down = the network path cannot reach ComfyUI (jobs fail) and the gate
