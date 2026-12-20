@@ -373,31 +373,38 @@ class Guard:
         self.swap_wait_since = None
         log(f"PREEMPTED {len(running)} running, {len(pending)} pending graph(s): the direct worker is waiting for memory")
 
-    def withdrawn_history(self, prompt_id: str, status: int, body: bytes) -> Optional[bytes]:
-        """The answer to `GET /history/<prompt_id>` for a graph step 5 withdrew, given ComfyUI's own answer; None
-        to pass ComfyUI's on. ComfyUI's stands while it has an entry (the delete came too late and the graph ran)
-        or still lists the graph in its queue, or when its queue cannot be read: the submitter asks again."""
+    def withdrawn_history(self, prompt_id: str, fetch: Callable[[], Tuple[int, Dict[str, str], bytes]]
+                          ) -> Tuple[int, Dict[str, str], bytes]:
+        """The answer to `GET /history/<prompt_id>`; `fetch` asks ComfyUI. For a graph step 5 did not withdraw it
+        is ComfyUI's answer. For one it withdrew, ComfyUI's QUEUE is read first and its history after: a graph
+        that was not deleted in time and finishes between the two reads is then found in one of them (read the
+        other way round it would be in neither, and a completed graph would be reported as failed). ComfyUI's
+        answer stands while it lists the graph in its queue or has a history entry of it, or when its queue cannot
+        be read (the submitter asks again). Only a graph in neither is answered for by the guard, as failed."""
         with self.state_lock:
             if prompt_id not in self.withdrawn:
-                return None
+                return fetch()
+        try:
+            queued = any(pid == prompt_id for pid, _, _ in self.queue())
+        except Exception:
+            return fetch()
+        status, headers, body = fetch()
+        if queued:
+            return status, headers, body
         if status == 200:
             try:
-                if prompt_id in json.loads(body):
-                    with self.state_lock:
-                        self.withdrawn.pop(prompt_id, None)
-                    return None
+                known = prompt_id in json.loads(body)
             except (ValueError, TypeError):
-                return None
-        try:
-            if any(pid == prompt_id for pid, _, _ in self.queue()):
-                return None
-        except Exception:
-            return None
+                return status, headers, body
+            if known:
+                with self.state_lock:
+                    self.withdrawn.pop(prompt_id, None)
+                return status, headers, body
         entry = {"prompt": [], "outputs": {},
                  "status": {"status_str": "error", "completed": False, "messages": [
                      ["execution_error", {"prompt_id": prompt_id, "node_type": "comfy-guard",
                                           "exception_type": "withdrawn", "exception_message": WITHDRAWN_REASON}]]}}
-        return json.dumps({prompt_id: entry}).encode()
+        return 200, {"Content-Type": "application/json"}, json.dumps({prompt_id: entry}).encode()
 
     def scoped_interrupt(self, body: bytes) -> Optional[Tuple[int, Dict[str, str], bytes]]:
         """`POST /interrupt` from the network path. One that names its graph is ComfyUI's to judge (None: pass it
@@ -646,12 +653,8 @@ def make_handler(guard: Guard):
                     scoped = guard.scoped_interrupt(body or b"")
                     self._reply(*(scoped or http_call(self.command, comfy + self.path, body, fwd, timeout)))
                 elif self.command == "GET" and path.startswith("/history/") and guard.withdrawn:
-                    status, rhdr, rbody = http_call(self.command, comfy + self.path, body, fwd, timeout)
-                    failed = guard.withdrawn_history(path[len("/history/"):], status, rbody)
-                    if failed is None:
-                        self._reply(status, rhdr, rbody)
-                    else:
-                        self._reply(200, {"Content-Type": "application/json"}, failed)
+                    self._reply(*guard.withdrawn_history(
+                        path[len("/history/"):], lambda: http_call(self.command, comfy + self.path, body, fwd, timeout)))
                 else:
                     self._reply(*http_call(self.command, comfy + self.path, body, fwd, timeout))
             except Exception as exc:  # ComfyUI down, timeout: the caller sees a gateway error, not a hang

@@ -561,26 +561,63 @@ class WithdrawnTest(unittest.TestCase):
         self.assertEqual([p[2] for p in world.posts if p[0] == "delete"], [[second]])
         return world, guard, first, second
 
+    EMPTY = (200, {"Content-Type": "application/json"}, b"{}")   # ComfyUI's history of a graph that never ran
+
     def test_the_submitter_of_a_withdrawn_graph_is_told_at_its_next_poll(self):
         world, guard, first, second = self.withdraw_one()
         self.assertEqual(set(guard.withdrawn), {second}, "only the graph deleted from the queue; the interrupted one "
                                                          "has ComfyUI's own history entry")
         self.assertIsNone(ivcw_history_poll({}, second), "ComfyUI's own answer: no entry, ever (ivcw would wait 1800 s)")
-        answer = guard.withdrawn_history(second, 200, b"{}")
+        status, _, answer = guard.withdrawn_history(second, lambda: self.EMPTY)
+        self.assertEqual(status, 200)
         with self.assertRaises(RuntimeError) as failed:
             ivcw_history_poll(json.loads(answer), second)
         self.assertEqual(str(failed.exception), "execution error: comfy-guard:withdrawn:" + cg.WITHDRAWN_REASON)
-        self.assertIsNone(guard.withdrawn_history(first, 200, b"{}"), "not withdrawn: ComfyUI's answer stands")
-        self.assertIsNone(guard.withdrawn_history("p99", 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(first, lambda: self.EMPTY), self.EMPTY, "not withdrawn: ComfyUI's answer")
+        self.assertEqual(guard.withdrawn_history("p99", lambda: self.EMPTY), self.EMPTY)
 
     def test_comfyuis_answer_stands_while_it_knows_the_graph(self):
         world, guard, first, second = self.withdraw_one()
         world.pending.append([second, WAN_GRAPH, 10.0])      # the delete came too late: ComfyUI still has it queued
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(second, lambda: self.EMPTY), self.EMPTY)
         world.pending.clear()
-        real = json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode()
-        self.assertIsNone(guard.withdrawn_history(second, 200, real), "it ran after all: ComfyUI's entry is passed on")
+        real = (200, {}, json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode())
+        self.assertEqual(guard.withdrawn_history(second, lambda: real), real, "it ran after all: ComfyUI's entry")
         self.assertEqual(guard.withdrawn, {}, "and the graph is no longer taken for withdrawn")
+
+    def test_a_graph_that_finishes_between_the_two_reads_is_not_reported_as_failed(self):
+        # The delete came too late and the graph runs. It completes right after the guard's first request to
+        # ComfyUI, whichever that is: the queue must be read first, so that the history read after it has the entry.
+        world, guard, first, second = self.withdraw_one()
+        world.running = [second, WAN_GRAPH, 10.0]
+        done = (200, {}, json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode())
+        state = {"finished": False}
+        order = []
+        real_call = world.call
+
+        def finish():
+            if not state["finished"]:
+                state["finished"] = True
+                world.running = None             # out of the queue, into the history
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if url.endswith("/queue"):
+                order.append("queue")
+                answer = real_call(method, url, body, headers, timeout)
+                finish()
+                return answer
+            return real_call(method, url, body, headers, timeout)
+
+        def fetch():
+            order.append("history")
+            answer = done if state["finished"] else self.EMPTY
+            finish()
+            return answer
+        guard.call = call
+        status, _, answer = guard.withdrawn_history(second, fetch)
+        self.assertEqual(order, ["queue", "history"])
+        self.assertEqual((status, answer), (200, done[2]), "ComfyUI's entry of the completed graph, not a failure")
+        self.assertEqual(ivcw_history_poll(json.loads(answer), second)["status"]["completed"], True)
 
     def test_unreadable_queue_or_history_passes_comfyuis_answer_on(self):
         world, guard, first, second = self.withdraw_one()
@@ -591,10 +628,12 @@ class WithdrawnTest(unittest.TestCase):
                 raise OSError("down")
             return real_call(method, url, body, headers, timeout)
         guard.call = call
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(second, lambda: self.EMPTY), self.EMPTY)
         guard.call = real_call
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"not json"))
-        self.assertIsNotNone(guard.withdrawn_history(second, 500, b"boom"), "no entry and not queued: told")
+        garbled = (200, {}, b"not json")
+        self.assertEqual(guard.withdrawn_history(second, lambda: garbled), garbled)
+        status, _, answer = guard.withdrawn_history(second, lambda: (500, {}, b"boom"))
+        self.assertEqual(json.loads(answer)[second]["status"]["status_str"], "error", "no entry and not queued: told")
 
     def test_withdrawn_graphs_are_forgotten_after_an_hour(self):
         world, guard, first, second = self.withdraw_one()
