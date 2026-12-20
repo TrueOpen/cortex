@@ -18,6 +18,16 @@
       }
     },
     {
+      "//": "Optional hold: no new orders while the image engine has verification pending (README, 'Verification first'). Off here.",
+      "name": "image_verify",
+      "type": "verify_backlog",
+      "enabled": false,
+      "url": "unix:/run/trueopen-ivc-verifier/image.sock:/internal/ivc/verifier/readyz",
+      "header_files": {"x-trueopen-ivc-token": "/etc/trueopen/secrets/trueopen_ivc_verifier_token"},
+      "hold_at": 1,
+      "release_after_s": 6
+    },
+    {
       "name": "tts",
       "type": "worker_healthz",
       "url": "http://127.0.0.1:8020/healthz",

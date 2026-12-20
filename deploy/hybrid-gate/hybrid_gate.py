@@ -17,6 +17,12 @@ The probe starts closed and opens only after a full idle window. If it dies,
 cortexd stops trusting the file after max_age_s and drains: the API is
 protected whenever the probe is not sure.
 
+Optional hold signals (type "verify_backlog") keep the gate closed while an
+engine has verification work pending, so that the verification runs in the
+first idle moment instead of behind further network orders. A hold is not
+direct load: it does not restart the idle window, and the gate opens again as
+soon as the hold ends if the direct API has been idle all along.
+
 Standard library only. Configuration is one JSON file; see README.md.
 """
 from __future__ import annotations
@@ -272,12 +278,32 @@ def probe_json_flag(cfg: Dict[str, Any], timeout: float, get=http_get,
     return flag, values
 
 
+def probe_verify_backlog(cfg: Dict[str, Any], timeout: float, get=http_get) -> Tuple[bool, Dict[str, Any]]:
+    """Verification tasks an engine's embedded verifier has not finished (queued or running), from a JSON
+    document it already publishes: `field` (default pending_verify_tasks) of the verifier's readyz. Never busy:
+    it is a hold signal, see poll_signals. A 503 body is read like a 200 one (a verifier that is not ready still
+    counts its tasks)."""
+    field = cfg.get("field", "pending_verify_tasks")
+    _, body = get(cfg["url"], timeout, _headers(cfg), ok_statuses=(200, 503))
+    try:
+        pending = json.loads(body.decode("utf-8", "replace"))[field]
+    except Exception as exc:
+        raise ProbeError(f"no {field!r} in {cfg['url']} ({type(exc).__name__})") from None
+    if isinstance(pending, bool) or not isinstance(pending, int) or pending < 0:
+        raise ProbeError(f"{field!r} is not a count")
+    return False, {"pending": pending}
+
+
 PROBES: Dict[str, Callable[..., Tuple[bool, Dict[str, Any]]]] = {
     "worker_healthz": probe_worker_healthz,
     "vllm_metrics": probe_vllm_metrics,
     "vram_floor": probe_vram_floor,
     "json_flag": probe_json_flag,
+    "verify_backlog": probe_verify_backlog,
 }
+
+# Signals that hold the gate closed without counting as direct load.
+HOLD_TYPES = frozenset({"verify_backlog"})
 
 
 # --------------------------------------------------------------------------
@@ -294,13 +320,19 @@ class Gate:
         self.accept = False
         self.reason = "starting: waiting for a full idle window"
 
-    def update(self, busy_reasons: List[str], now: float) -> bool:
-        """Feeds one poll. Returns True when accept changed."""
+    def update(self, busy_reasons: List[str], now: float, hold_reasons: Optional[List[str]] = None) -> bool:
+        """Feeds one poll. Returns True when accept changed.
+
+        hold_reasons close the gate like busy ones but are not direct load: the idle window keeps running
+        under them, so the gate opens at the first poll without a hold once the window is complete."""
         before = self.accept
         if busy_reasons:
             self.last_busy = now
             self.accept = False
             self.reason = "; ".join(busy_reasons)
+        elif hold_reasons:
+            self.accept = False
+            self.reason = "hold: " + "; ".join(hold_reasons) + f" (direct idle {int(now - self.last_busy)}s)"
         else:
             idle_for = now - self.last_busy
             if idle_for >= self.idle_resume_s:
@@ -311,10 +343,35 @@ class Gate:
         return self.accept != before
 
 
-def poll_once(cfg: Dict[str, Any], get=http_get) -> Tuple[List[str], Dict[str, Any]]:
-    """Reads every enabled signal. Returns (busy reasons, values by name)."""
+def _hold_step(sig: Dict[str, Any], pending: int, state: Dict[str, Any], now: float) -> bool:
+    """Hysteresis of one hold signal: holding from `hold_at` pending tasks (default 1) until the count has been
+    at or under `release_at` (default 0) for `release_after_s` (default 0). `state` is the signal's own."""
+    held = bool(state.get("held"))
+    if pending >= int(sig.get("hold_at", 1)):
+        held, state["clear_since"] = True, None
+    elif held:
+        if pending > int(sig.get("release_at", 0)):
+            state["clear_since"] = None
+        else:
+            if state.get("clear_since") is None:
+                state["clear_since"] = now
+            if now - state["clear_since"] >= float(sig.get("release_after_s", 0)):
+                held = False
+    state["held"] = held
+    return held
+
+
+def poll_signals(cfg: Dict[str, Any], get=http_get, latch: Optional[Dict[str, Dict[str, Any]]] = None,
+                 now: Callable[[], float] = time.time) -> Tuple[List[str], List[str], Dict[str, Any]]:
+    """Reads every enabled signal. Returns (busy reasons, hold reasons, values by name).
+
+    `latch` carries the hold signals' hysteresis from one poll to the next (the caller keeps the dict). A hold
+    signal that cannot be read holds (unless its on_error is "idle") and leaves its latch as it was: closed while
+    unsure, and open again at the first good read, with no idle window to serve."""
     reasons: List[str] = []
+    holds: List[str] = []
     values: Dict[str, Any] = {}
+    latch = {} if latch is None else latch
     timeout = float(cfg.get("http_timeout_s", DEFAULTS["http_timeout_s"]))
     pause_file = cfg.get("pause_file") or ""
     if pause_file and os.path.exists(pause_file):
@@ -324,6 +381,18 @@ def poll_once(cfg: Dict[str, Any], get=http_get) -> Tuple[List[str], Dict[str, A
             continue
         name = sig.get("name") or sig["type"]
         probe = PROBES[sig["type"]]
+        if sig["type"] in HOLD_TYPES:
+            try:
+                _, vals = probe(sig, timeout, get)
+                vals["holding"] = _hold_step(sig, vals["pending"], latch.setdefault(name, {}), now())
+                values[name] = vals
+                if vals["holding"]:
+                    holds.append(f"{name}: verification pending {json.dumps(vals, sort_keys=True, separators=(',', ':'))}")
+            except ProbeError as exc:
+                values[name] = {"error": str(exc)}
+                if sig.get("on_error", "busy") != "idle":
+                    holds.append(f"{name}: unreadable ({exc})")
+            continue
         try:
             busy, vals = probe(sig, timeout, get)
             values[name] = vals
@@ -333,6 +402,13 @@ def poll_once(cfg: Dict[str, Any], get=http_get) -> Tuple[List[str], Dict[str, A
             values[name] = {"error": str(exc)}
             if sig.get("on_error", "busy") != "idle":
                 reasons.append(f"{name}: unreadable ({exc})")
+    return reasons, holds, values
+
+
+def poll_once(cfg: Dict[str, Any], get=http_get) -> Tuple[List[str], Dict[str, Any]]:
+    """Reads every enabled signal. Returns (busy reasons, values by name); hold signals are read and reported in
+    the values but give no busy reason (poll_signals returns theirs)."""
+    reasons, _, values = poll_signals(cfg, get)
     return reasons, values
 
 
@@ -372,6 +448,20 @@ def load_config(path: str) -> Dict[str, Any]:
             raise SystemExit("config: vram_floor needs min_free_mib")
         if sig.get("on_error", "busy") not in ("busy", "idle"):
             raise SystemExit("config: on_error is \"busy\" or \"idle\"")
+        if sig["type"] in HOLD_TYPES:
+            label = sig.get("name") or sig["type"]
+            hold_at, release_at = sig.get("hold_at", 1), sig.get("release_at", 0)
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in (hold_at, release_at)):
+                raise SystemExit(f"config: signal {label}: hold_at and release_at are whole numbers")
+            if hold_at < 1 or not 0 <= release_at < hold_at:
+                raise SystemExit(f"config: signal {label}: need hold_at >= 1 and 0 <= release_at < hold_at")
+            after = sig.get("release_after_s", 0)
+            if isinstance(after, bool) or not isinstance(after, (int, float)) or after < 0:
+                raise SystemExit(f"config: signal {label}: release_after_s must be >= 0")
+    enabled = [sig for sig in cfg["signals"] if sig.get("enabled", True)]
+    if enabled and all(sig["type"] in HOLD_TYPES for sig in enabled):
+        raise SystemExit("config: at least one enabled signal must read direct load (a hold signal alone never closes "
+                         "the gate for a direct request)")
     if float(cfg["poll_interval_s"]) <= 0 or float(cfg["idle_resume_s"]) < 0:
         raise SystemExit("config: poll_interval_s must be > 0 and idle_resume_s >= 0")
     if float(cfg["http_timeout_s"]) <= 0:
@@ -397,11 +487,12 @@ def run(cfg: Dict[str, Any], once: bool = False) -> int:
     log(f"start out_file={cfg['out_file']} poll={interval}s idle_resume={gate.idle_resume_s}s "
         f"signals={[s.get('name') or s['type'] for s in cfg['signals'] if s.get('enabled', True)]}")
     last_status = 0.0
+    latch: Dict[str, Dict[str, Any]] = {}
     while not stop["flag"]:
         started = time.monotonic()
-        reasons, values = poll_once(cfg)
+        reasons, holds, values = poll_signals(cfg, latch=latch)
         now = time.time()
-        changed = gate.update(reasons, now)
+        changed = gate.update(reasons, now, holds)
         try:
             write_signal(cfg["out_file"], gate.accept, gate.reason, now, values)
         except OSError as exc:
@@ -437,8 +528,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
     if args.once:
-        reasons, values = poll_once(cfg)
-        print(json.dumps({"busy_reasons": reasons, "signals": values}, indent=1, sort_keys=True))
+        reasons, holds, values = poll_signals(cfg)
+        print(json.dumps({"busy_reasons": reasons, "hold_reasons": holds, "signals": values}, indent=1, sort_keys=True))
         return 0
     return run(cfg)
 

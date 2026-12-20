@@ -471,5 +471,256 @@ class JsonFlagTest(unittest.TestCase):
         self.assertIn("comfy_foreign: busy", reasons[0])
 
 
+TTS = "http://127.0.0.1:8020/healthz"
+TTS_VER = "http://127.0.0.1:8020/internal/ivc/verifier/readyz"
+
+
+def backlog_signal(**extra):
+    sig = {"name": "tts_verify", "type": "verify_backlog", "url": TTS_VER}
+    sig.update(extra)
+    return sig
+
+
+class VerifyBacklogTest(unittest.TestCase):
+    """verify_backlog: hold the gate closed while an engine has verification pending, without counting it as
+    direct load."""
+
+    def cfg(self, **extra):
+        return {"http_timeout_s": 1.0, "signals": [
+            {"name": "tts", "type": "worker_healthz", "url": TTS, "network_orders": {"url": CTX},
+             "verifier_readyz": {"url": TTS_VER}},
+            backlog_signal(**extra)]}
+
+    def routes(self, pending, busy=False, queue_depth=0, in_flight=0):
+        return {TTS: {"status": "ok", "busy": busy, "queue_depth": queue_depth}, CTX: cortexd(in_flight),
+                TTS_VER: {"ok": True, "pending_verify_tasks": pending}}
+
+    def test_probe_reads_the_count_and_is_never_busy(self):
+        busy, vals = hg.probe_verify_backlog(backlog_signal(), 1.0, FakeHTTP({TTS_VER: {"pending_verify_tasks": 3}}))
+        self.assertEqual((busy, vals), (False, {"pending": 3}))
+        # a verifier that is not ready (503) still counts its tasks
+        _, vals = hg.probe_verify_backlog(backlog_signal(), 1.0,
+                                          FakeHTTP({TTS_VER: (503, {"ok": False, "pending_verify_tasks": 1})}))
+        self.assertEqual(vals["pending"], 1)
+        _, vals = hg.probe_verify_backlog(backlog_signal(field="verify_queue_depth"), 1.0,
+                                          FakeHTTP({TTS_VER: {"pending_verify_tasks": 1, "verify_queue_depth": 2}}))
+        self.assertEqual(vals["pending"], 2)
+        for body in ({"ok": True}, {"pending_verify_tasks": "1"}, {"pending_verify_tasks": True},
+                     {"pending_verify_tasks": -1}, {"pending_verify_tasks": 1.5}, "not json", "[1]"):
+            with self.assertRaises(hg.ProbeError):
+                hg.probe_verify_backlog(backlog_signal(), 1.0, FakeHTTP({TTS_VER: body}))
+        with self.assertRaises(hg.ProbeError):
+            hg.probe_verify_backlog(backlog_signal(), 1.0, FakeHTTP({}))
+
+    def test_pending_verification_is_a_hold_not_a_busy_reason(self):
+        busy, holds, values = hg.poll_signals(self.cfg(), FakeHTTP(self.routes(1)))
+        self.assertEqual(busy, [])
+        self.assertEqual(len(holds), 1)
+        self.assertIn("tts_verify: verification pending", holds[0])
+        self.assertEqual(values["tts_verify"], {"pending": 1, "holding": True})
+        busy, holds, values = hg.poll_signals(self.cfg(), FakeHTTP(self.routes(0)))
+        self.assertEqual((busy, holds), ([], []))
+        self.assertEqual(values["tts_verify"], {"pending": 0, "holding": False})
+        # poll_once keeps its two values and its meaning: busy reasons only
+        reasons, values = hg.poll_once(self.cfg(), FakeHTTP(self.routes(2)))
+        self.assertEqual(reasons, [])
+        self.assertEqual(values["tts_verify"]["pending"], 2)
+
+    def test_a_running_verification_holds_while_the_direct_probe_reads_it_as_idle(self):
+        # the engine is busy with the replay: worker_healthz reads "verification, not direct", the hold closes the gate
+        busy, holds, _ = hg.poll_signals(self.cfg(), FakeHTTP(self.routes(1, busy=True)))
+        self.assertEqual(busy, [])
+        self.assertEqual(len(holds), 1)
+
+    def test_hold_closes_at_once_and_does_not_restart_the_idle_window(self):
+        g = hg.Gate(120, now=0)
+        g.update([], 200)
+        self.assertTrue(g.accept)
+        self.assertTrue(g.update([], 202, ["tts_verify: verification pending"]))
+        self.assertFalse(g.accept)
+        self.assertTrue(g.reason.startswith("hold: tts_verify: verification pending"))
+        self.assertFalse(g.update([], 230, ["tts_verify: verification pending"]))
+        self.assertTrue(g.update([], 232, []), "open at the first poll without the hold: direct was idle all along")
+        self.assertTrue(g.accept)
+
+    def test_direct_load_during_a_hold_restarts_the_window(self):
+        g = hg.Gate(120, now=0)
+        g.update([], 200)
+        g.update([], 202, ["h"])
+        g.update(["tts: busy"], 210, ["h"])
+        self.assertEqual(g.reason, "tts: busy", "direct load is the reason shown")
+        g.update([], 212, ["h"])
+        g.update([], 220, [])
+        self.assertFalse(g.accept, "the hold ended, the window after the direct request did not")
+        g.update([], 329, [])
+        self.assertFalse(g.accept)
+        g.update([], 330, [])
+        self.assertTrue(g.accept)
+
+    def test_hold_does_not_shorten_the_first_idle_window(self):
+        g = hg.Gate(120, now=1000)
+        g.update([], 1010, ["h"])
+        g.update([], 1020, [])
+        self.assertFalse(g.accept)
+        g.update([], 1120, [])
+        self.assertTrue(g.accept)
+
+    def test_gate_without_hold_reasons_is_unchanged(self):
+        a, b = hg.Gate(120, now=0), hg.Gate(120, now=0)
+        for t in range(0, 600, 2):
+            busy = ["x"] if 300 <= t < 310 else []
+            self.assertEqual(a.update(busy, t), b.update(busy, t, []))
+            self.assertEqual((a.accept, a.reason), (b.accept, b.reason))
+
+    def test_hysteresis_holds_from_hold_at_down_to_release_at(self):
+        cfg, latch = self.cfg(hold_at=2), {}
+        seen = []
+        for pending in (0, 1, 2, 1, 1, 0, 1, 0):
+            _, holds, _ = hg.poll_signals(cfg, FakeHTTP(self.routes(pending)), latch)
+            seen.append(bool(holds))
+        self.assertEqual(seen, [False, False, True, True, True, False, False, False])
+        cfg, latch = self.cfg(hold_at=3, release_at=1), {}
+        seen = []
+        for pending in (2, 3, 2, 1, 2):
+            _, holds, _ = hg.poll_signals(cfg, FakeHTTP(self.routes(pending)), latch)
+            seen.append(bool(holds))
+        self.assertEqual(seen, [False, True, True, False, False])
+
+    def test_release_after_s_bridges_the_gap_between_two_seats(self):
+        cfg, latch, clock = self.cfg(release_after_s=6), {}, {"t": 0.0}
+        seen = []
+        for t, pending in ((0, 1), (2, 0), (4, 0), (6, 1), (8, 0), (10, 0), (12, 0), (14, 0), (16, 0)):
+            clock["t"] = float(t)
+            _, holds, _ = hg.poll_signals(cfg, FakeHTTP(self.routes(pending)), latch, now=lambda: clock["t"])
+            seen.append(bool(holds))
+        #        t=0   2     4     6     8     10    12    14     16
+        self.assertEqual(seen, [True, True, True, True, True, True, True, False, False])
+
+    def test_unreadable_backlog_holds_and_opens_at_the_first_good_read(self):
+        cfg, latch = self.cfg(), {}
+        g = hg.Gate(120, now=0)
+        g.update([], 200)
+        routes = self.routes(0)
+        del routes[TTS_VER]
+        busy, holds, values = hg.poll_signals(cfg, FakeHTTP(routes), latch)
+        self.assertEqual(busy, [], "not direct load: no idle window to serve afterwards")
+        self.assertIn("tts_verify: unreadable", holds[0])
+        self.assertIn("error", values["tts_verify"])
+        g.update(busy, 202, holds)
+        self.assertFalse(g.accept)
+        busy, holds, _ = hg.poll_signals(cfg, FakeHTTP(self.routes(0)), latch)
+        g.update(busy, 204, holds)
+        self.assertTrue(g.accept)
+        # on_error "idle": an unreadable count is ignored
+        _, holds, _ = hg.poll_signals(self.cfg(on_error="idle"), FakeHTTP(routes), {})
+        self.assertEqual(holds, [])
+
+    def test_disabled_signal_is_not_read(self):
+        http = FakeHTTP(self.routes(5))
+        busy, holds, values = hg.poll_signals(self.cfg(enabled=False), http)
+        self.assertEqual((busy, holds), ([], []))
+        self.assertNotIn("tts_verify", values)
+        self.assertNotIn(TTS_VER, http.calls)
+
+    def test_no_deadlock_the_backlog_drains_with_the_gate_closed_and_the_gate_reopens(self):
+        """An engine as the TTS one: generation first, a verification runs only when nothing else does. Orders
+        come only while the gate is open, every one is sampled. The hold must end by itself: verification does
+        not need the gate, and with the gate closed nothing is in its way."""
+        cfg, latch = self.cfg(), {}
+        g = hg.Gate(10, now=0)
+        orders_left, order_s, verify_s = 0.0, 6.0, 8.0     # an order in flight, seconds of work left
+        verify_queue = []                                   # seconds left per pending task
+        opened, closed_for_verify, taken, verified, max_pending = 0, 0, 0, 0, 0
+        for t in range(0, 600, 2):
+            # the engine, two seconds of work
+            if orders_left > 0:
+                orders_left -= 2
+                if orders_left <= 0:
+                    verify_queue.append(verify_s)           # delivered and sampled: the seats hand in a task
+            elif verify_queue:
+                verify_queue[0] -= 2
+                if verify_queue[0] <= 0:
+                    verify_queue.pop(0)
+                    verified += 1
+            # the network: an order whenever the gate is open and the Worker is free
+            if g.accept and orders_left <= 0:
+                orders_left, taken = order_s, taken + 1
+            in_flight = 1 if orders_left > 0 else 0
+            engine_busy = orders_left > 0 or bool(verify_queue)
+            busy, holds, _ = hg.poll_signals(cfg, FakeHTTP(self.routes(len(verify_queue), engine_busy, 0, in_flight)), latch)
+            self.assertEqual(busy, [], "no direct request anywhere in this run")
+            before = g.accept
+            g.update(busy, t, holds)
+            opened += (g.accept and not before)
+            closed_for_verify += (before and not g.accept)
+            max_pending = max(max_pending, len(verify_queue))
+        self.assertGreater(opened, 10, "the gate reopened after every verification")
+        self.assertGreater(closed_for_verify, 10)
+        self.assertGreaterEqual(verified, taken - 2, "every sampled order was verified, bar the ones still in flight")
+        self.assertLessEqual(max_pending, 2, "the backlog never builds up: at most the order that slipped in")
+        # and without the hold the same run piles them up
+        cfg2 = {"http_timeout_s": 1.0, "signals": [cfg["signals"][0]]}
+        g2, orders_left, verify_queue, max_pending = hg.Gate(10, now=0), 0.0, [], 0
+        for t in range(0, 600, 2):
+            if orders_left > 0:
+                orders_left -= 2
+                if orders_left <= 0:
+                    verify_queue.append(verify_s)
+            elif verify_queue:
+                verify_queue[0] -= 2
+                if verify_queue[0] <= 0:
+                    verify_queue.pop(0)
+            if g2.accept and orders_left <= 0:
+                orders_left = order_s
+            busy, holds, _ = hg.poll_signals(cfg2, FakeHTTP(self.routes(len(verify_queue), orders_left > 0 or bool(verify_queue),
+                                                                        0, 1 if orders_left > 0 else 0)), {})
+            g2.update(busy, t, holds)
+            max_pending = max(max_pending, len(verify_queue))
+        self.assertGreater(max_pending, 20, "generation first, order after order: nothing is verified")
+
+    def test_config_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            def load(signals):
+                path = os.path.join(d, "c.json")
+                json.dump({"out_file": "/run/x.json", "signals": signals}, open(path, "w"))
+                return hg.load_config(path)
+            direct = {"type": "vllm_metrics", "url": VLLM}
+            load([direct, backlog_signal()])
+            load([direct, backlog_signal(hold_at=3, release_at=2, release_after_s=4.5)])
+            for bad in (backlog_signal(url=""), backlog_signal(hold_at=0), backlog_signal(hold_at=1, release_at=1),
+                        backlog_signal(hold_at="2"), backlog_signal(hold_at=True), backlog_signal(release_at=-1),
+                        backlog_signal(release_after_s=-1), backlog_signal(release_after_s="x")):
+                with self.assertRaises(SystemExit):
+                    load([direct, bad])
+            # a hold signal alone never closes the gate for a direct request
+            with self.assertRaises(SystemExit):
+                load([backlog_signal()])
+            with self.assertRaises(SystemExit):
+                load([dict(direct, enabled=False), backlog_signal()])
+
+    def test_shipped_examples_carry_the_hold_switched_off(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name, sig_name in (("config.tts-onchain.example.json", "tts_verify"),
+                               ("config.image-tts-vllm.example.json", "image_verify")):
+            cfg = hg.load_config(os.path.join(here, name))
+            sig = [s for s in cfg["signals"] if s.get("name") == sig_name][0]
+            self.assertEqual(sig["type"], "verify_backlog")
+            self.assertIs(sig["enabled"], False, "off as shipped: the examples keep today's behaviour")
+
+    def test_run_once_prints_hold_reasons(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            json.dump({"out_file": os.path.join(d, "o.json"), "http_timeout_s": 0.5, "signals": [
+                {"type": "vllm_metrics", "url": "http://127.0.0.1:9/metrics", "on_error": "idle"},
+                backlog_signal(url="http://127.0.0.1:9/readyz")]}, open(path, "w"))
+            import contextlib, io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(hg.main(["--config", path, "--once"]), 0)
+            doc = json.loads(out.getvalue())
+            self.assertEqual(doc["busy_reasons"], [])
+            self.assertIn("tts_verify: unreadable", doc["hold_reasons"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
