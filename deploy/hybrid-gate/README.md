@@ -42,7 +42,9 @@ handraise create no fault, jail or slash.
 
 - any direct signal busy, or unreadable (unless its `on_error` is `"idle"`)
   → `accept=false` at once;
-- every signal idle for `idle_resume_s` in a row (default 120) → `accept=true`.
+- every signal idle for `idle_resume_s` in a row (default 120) → `accept=true`;
+- optional: a hold signal (`verify_backlog`) holding → `accept=false` while it
+  holds, without restarting the idle window (see "Verification first").
 
 The probe starts closed and opens after one full idle window. On SIGTERM it
 leaves `accept=false` behind. If it dies without that, cortexd stops trusting
@@ -69,6 +71,7 @@ drains until the next write.
 | `worker_healthz` | llm-multimodal-worker `GET /healthz` (`busy`, `queue_depth`) | direct load > 0 |
 | `vllm_metrics` | vLLM `GET /metrics` | `vllm:num_requests_running` > `max_running` or `vllm:num_requests_waiting` > `max_waiting` (both default 0) |
 | `vram_floor` | `nvidia-smi` | free memory < `min_free_mib` |
+| `verify_backlog` | an engine's verifier `readyz` (`pending_verify_tasks`) | never busy: a **hold** signal, see "Verification first" |
 | `json_flag` | any `GET` that answers a JSON object | `busy_field` (default `hold`) is `true`. Anything but a boolean, or with `max_age_s` an `updated` time older than that, is an error (gate closed). `report_fields` copies fields into the signal's values. Used for comfy-guard's `/guard/state`. |
 
 Set `"enabled": false` on a signal to leave it out (for example to stop
@@ -103,6 +106,55 @@ Where the direct worker is its **own process** (the video worker next to
 `ivcw`, both submitting to one ComfyUI; a TTS worker that takes no network
 orders), its `/healthz` counts direct requests only: leave `network_orders`
 out.
+
+### Verification first (`verify_backlog`, optional)
+
+The image and TTS engines run generation before verification: a verification
+task waits while orders or direct requests are queued and is forced in only
+160 s before its deadline, in front of whatever waits then. Under a stream of
+orders the tasks pile up to that point and are then replayed one after the
+other, three seats each, in front of direct requests (measured on TTS: direct
+p50 4.6 s → 23 s, 504s). The engine itself refuses new orders only from four
+pending tasks, and that refusal comes after the Worker accepted the order.
+
+A `verify_backlog` signal reads the count the engine's verifier already
+publishes (`pending_verify_tasks` of `/internal/ivc/verifier/readyz`: tasks
+queued or running, the three seats of one task counted once) and **holds**
+the gate closed from `hold_at` pending tasks (default 1) until the count has
+been at or under `release_at` (default 0) for `release_after_s` (default 0;
+a few seconds bridge the gap between two seats handing in the same task).
+With the gate closed no further order arrives, the engine goes idle and runs
+the verification at once instead of at its deadline.
+
+A hold is not direct load:
+
+- it closes the gate at once, like a busy signal, and cortexd drains in the
+  same way (no fault: nothing accepted is dropped, and offers are answered
+  `NO_CAPACITY`);
+- it does not restart the idle window. When the hold ends the gate opens at
+  the next poll if the direct API has been idle for `idle_resume_s` all
+  along; a direct request during the hold restarts the window as always;
+- a hold signal that cannot be read holds too (unless `on_error` is
+  `"idle"`), and opens again at the first good read;
+- it cannot lock the gate shut: verification does not depend on the gate
+  (Verifier duty goes on while cortexd drains), the engine runs a pending
+  task as soon as it is idle and at the latest 160 s before its deadline, and
+  a task leaves the count when it ends, passed or failed.
+
+Cost: the model is delisted while a sampled order is verified (seconds for an
+image, about the length of the audio for speech), which with a single Worker
+means no Worker for that model during that time. `hold_at: 2` or `3` trades
+some of the protection for that (it must stay under the engine's own
+threshold of 4 to matter). The count starts when a Verifier seat hands the
+task to the engine; the seconds between the delivery of an order and that
+moment are not covered, and one more order can slip in there.
+
+Not covered: video. `ivcw` waits for an idle ComfyUI before it submits a
+replay and publishes no count of waiting verifications (`/v1/health` has
+none); comfy-guard only sees a replay once it is in ComfyUI's queue.
+
+At least one enabled signal must read direct load: a configuration with hold
+signals only is refused.
 
 URLs are `http://…`, `https://…` or `unix:<socket path>:<request path>`.
 `bearer_file` and `header_files` read credentials from files (never put a
