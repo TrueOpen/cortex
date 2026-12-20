@@ -249,6 +249,39 @@ direct worker's pays one cold load (the card is emptied before and after); a
 preempted or refused graph is a failed network job. With the `hold` signal in
 the gate both are limited to orders already accepted and to reference seats.
 
+A graph of ours that the guard withdrew from ComfyUI's queue (step 5 deletes
+the queued ones when the direct worker waits for memory) never ran, and
+ComfyUI keeps no history entry of a graph that never ran. `ivcw` waits for
+that entry until its own timeout (1800 s) with its lock held, and then sends
+an interrupt that names no graph, which stops whatever is running, a direct
+job included. Two rules of the proxy keep that from happening, without a
+change to `ivcw` (its `comfy.py` is registered code: a change there is a new
+environment class):
+
+- `GET /history/<prompt id>` of a withdrawn graph is answered by the guard
+  with a failed entry (`status_str: "error"`, one `execution_error` of node
+  type `comfy-guard`, exception type `withdrawn`) once ComfyUI has the graph
+  in neither its history nor its queue. `ivcw` fails the job at its next poll
+  (`ComfyError: execution error: comfy-guard:withdrawn:…`), which cortexd
+  retries like an interrupted one;
+- `POST /interrupt` without a `prompt_id` is forwarded as an interrupt of the
+  running graph of ours, and not forwarded when the running graph is not ours
+  or the queue cannot be read. An interrupt that names its graph is passed on
+  unchanged (ComfyUI ignores one whose graph is not running).
+
+For a withdrawn graph the guard reads ComfyUI's queue first and its history
+after, so a graph that was not deleted in time and completes meanwhile is
+found in one of the two and its real entry is passed on.
+
+Not covered: a ComfyUI that restarts loses its queue and history, and `ivcw`
+then waits out its timeout for a graph nobody withdrew (the guard only
+answers for graphs it deleted itself). And the guard keeps the set of graphs
+it withdrew in memory: a guard that is restarted forgets it, and for a graph
+withdrawn before the restart `ivcw` is back to waiting out its 1800 s. The
+interrupt without a `prompt_id` it sends at the end is still not forwarded
+(the restarted guard knows no graph as its own), so a direct job is not
+stopped.
+
 Guard down = the network path cannot reach ComfyUI (jobs fail) and the gate
 closes (`json_flag` unreadable); the direct path does not notice.
 
