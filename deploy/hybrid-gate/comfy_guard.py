@@ -382,8 +382,9 @@ class Guard:
         answer stands while it lists the graph in its queue or has a history entry of it, or when its queue cannot
         be read (the submitter asks again). Only a graph in neither is answered for by the guard, as failed."""
         with self.state_lock:
-            if prompt_id not in self.withdrawn:
-                return fetch()
+            withdrawn = prompt_id in self.withdrawn
+        if not withdrawn:
+            return fetch()
         try:
             queued = any(pid == prompt_id for pid, _, _ in self.queue())
         except Exception:
