@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -233,9 +234,9 @@ func TestIntakeGateLogsTransitions(t *testing.T) {
 // A draining node withdraws with a handraise a Builder accepts: its Profiles
 // and no free slot. (A handraise without Profiles is refused as malformed,
 // and the Builder would go on offering against the last one until its TTL,
-// every offer a NO_CAPACITY reject counted against the node.) It is sent
-// once, not re-signed at the heartbeat, and the node reopens at once when the
-// drain ends.
+// every offer a NO_CAPACITY reject counted against the node.) It is followed
+// once by its short-lived copy and not re-signed at the heartbeat, and the
+// node reopens at once when the drain ends.
 func TestStandingHandraiseDrainWithdrawalKeepsProfilesWithNoFreeSlot(t *testing.T) {
 	x := newHRHarness(t, nil)
 	x.warm()
@@ -266,13 +267,106 @@ func TestStandingHandraiseDrainWithdrawalKeepsProfilesWithNoFreeSlot(t *testing.
 	}
 	x.step(10*time.Second, 106)
 	x.step(10*time.Second, 110)
-	if len(x.a.handraises()) != 2 {
-		t.Fatal("while draining nothing is re-signed: the withdrawal lapses at the Builder's TTL")
+	x.step(10*time.Second, 114)
+	if len(x.a.handraises()) != 3 {
+		t.Fatalf("handraises to A = %d: while draining only the short-lived copy follows the withdrawal, nothing is re-signed at the heartbeat", len(x.a.handraises()))
 	}
 	x.local.with(func(l *fakeHandraiseLocal) { l.drain = false })
-	x.step(100*time.Millisecond, 111)
-	if r := x.a.handraises()[2]; len(r.GetProfiles()) != 3 || r.GetFreeSlotCount() == 0 || r.GetIssuedHeight() != 111 {
+	x.step(100*time.Millisecond, 115)
+	if r := x.a.handraises()[3]; len(r.GetProfiles()) != 3 || r.GetFreeSlotCount() == 0 || r.GetIssuedHeight() != 115 {
 		t.Fatalf("reopen: %v", r)
+	}
+}
+
+// The drain withdrawal keeps the full TTL, so a Builder takes it whatever its
+// chain view. Its copy follows min_change_interval later with an
+// expiry_height drainLapse ahead: a Builder drops a handraise past its
+// expiry_height at its next root, and with it stops counting the node as one
+// an order can reach, instead of a whole TTL later. The copy is the same
+// offer, it is sent once to every Builder, and the node still reopens at once.
+func TestStandingHandraiseDrainWithdrawalIsFollowedByAShortLivedCopy(t *testing.T) {
+	x := newHRHarness(t, nil) // 2 s blocks, min_change_interval 2 s, TTL 30 s
+	x.warm()
+	x.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
+	x.step(100*time.Millisecond, 102)
+	w := x.a.handraises()[1]
+	if life := w.GetExpiryHeight() - w.GetIssuedHeight(); life < 10 {
+		t.Fatalf("the withdrawal lives %d blocks, want the full TTL", life)
+	}
+	x.step(time.Second, 102)
+	if len(x.a.handraises()) != 2 {
+		t.Fatal("the copy went out inside min_change_interval: a Builder refuses a handraise re-signed that fast")
+	}
+	if cur, _ := x.h.Current(hrBuilderA); cur.LapseOf != 0 {
+		t.Fatalf("the withdrawal is not the copy: %+v", cur)
+	}
+	x.step(time.Second, 103)
+	hs := x.a.handraises()
+	if len(hs) != 3 || len(x.b.handraises()) != 3 {
+		t.Fatalf("handraises = %d to A, %d to B; want the copy to both", len(hs), len(x.b.handraises()))
+	}
+	c := hs[2]
+	if c.GetFreeSlotCount() != 0 || len(c.GetProfiles()) != len(w.GetProfiles()) || c.GetIssuedHeight() != 103 {
+		t.Fatalf("the copy offers something else than the withdrawal: %v", c)
+	}
+	if life := c.GetExpiryHeight() - c.GetIssuedHeight(); life < 1 || life > 2 {
+		t.Fatalf("the copy lives %d blocks, want drainLapse (%v) in blocks of about 2 s", life, drainLapse)
+	}
+	cur, ok := x.h.Current(hrBuilderA)
+	if !ok || !cur.Withdrawn || cur.LapseOf != w.GetExpiryHeight() || cur.ExpiryHeight != c.GetExpiryHeight() {
+		t.Fatalf("the node's record of the copy: %+v", cur)
+	}
+	if cur.validUntil() != w.GetExpiryHeight() {
+		t.Fatalf("offers are judged against height %d, want the withdrawal's expiry %d: a Builder that refused the copy still holds the withdrawal", cur.validUntil(), w.GetExpiryHeight())
+	}
+	x.step(2*time.Second, 104)
+	x.step(2*time.Second, 105)
+	x.step(10*time.Second, 110)
+	if len(x.a.handraises()) != 3 {
+		t.Fatal("the copy is sent once")
+	}
+	x.local.with(func(l *fakeHandraiseLocal) { l.drain = false })
+	x.step(100*time.Millisecond, 110)
+	if r := x.a.handraises()[3]; r.GetFreeSlotCount() == 0 || len(r.GetProfiles()) != 3 || r.GetExpiryHeight()-r.GetIssuedHeight() < 10 {
+		t.Fatalf("reopen after the copy: %v", r)
+	}
+	if cur, _ := x.h.Current(hrBuilderA); cur.Withdrawn || cur.LapseOf != 0 || cur.validUntil() != cur.ExpiryHeight {
+		t.Fatalf("the node's record after reopening: %+v", cur)
+	}
+}
+
+// A drain that ends before the copy is due sends none: the node reopens with
+// a full handraise. A withdrawal that may not have reached the Builder's
+// outbox is sent again with the full TTL first, and its copy only after it.
+func TestStandingHandraiseDrainCopyWaitsForTheWithdrawal(t *testing.T) {
+	x := newHRHarness(t, nil)
+	x.warm()
+	x.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
+	x.step(100*time.Millisecond, 102)
+	x.local.with(func(l *fakeHandraiseLocal) { l.drain = false })
+	x.step(time.Second, 102)
+	hs := x.a.handraises()
+	if len(hs) != 3 || hs[2].GetFreeSlotCount() == 0 || hs[2].GetExpiryHeight()-hs[2].GetIssuedHeight() < 10 {
+		t.Fatalf("a drain that ended at once must reopen with a full handraise: %v", hs)
+	}
+
+	y := newHRHarness(t, nil)
+	y.warm()
+	y.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
+	y.a.setFail(errors.New("outbox full"))
+	if err := y.try(100*time.Millisecond, 102); err == nil {
+		t.Fatal("the failed enqueue must be reported")
+	}
+	y.a.setFail(nil)
+	y.step(3*time.Second, 103)
+	hs = y.a.handraises()
+	if len(hs) != 2 || hs[1].GetFreeSlotCount() != 0 || hs[1].GetExpiryHeight()-hs[1].GetIssuedHeight() < 10 {
+		t.Fatalf("the withdrawal that was not enqueued must go out again with the full TTL before any copy: %v", hs)
+	}
+	y.step(2*time.Second, 104)
+	hs = y.a.handraises()
+	if len(hs) != 3 || hs[2].GetExpiryHeight()-hs[2].GetIssuedHeight() > 2 {
+		t.Fatalf("the copy follows the withdrawal that was enqueued: %v", hs)
 	}
 }
 

@@ -424,6 +424,12 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 		if act == handraiseNone && want == nil && canWithdraw && unsent && last != nil && last.Withdrawn && height <= last.ExpiryHeight {
 			act, reason = handraiseWithdraw, "withdraw again: the last one may not be enqueued"
 		}
+		// The drain withdrawal is in the Builder's outbox: follow it, once, with
+		// the same handraise at a lifetime of drainLapse (see drainLapse).
+		var lapseOf uint64
+		if act == handraiseNone && want == nil && canWithdraw && !unsent && lapsesNext(now, height, last, g, tm) {
+			act, reason, lapseOf = handraiseWithdraw, "withdraw: lapse", last.ExpiryHeight
+		}
 		var st handraiseState
 		switch act {
 		case handraiseSend:
@@ -443,20 +449,59 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, last, reason, gen); err != nil {
+		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, lapseOf, last, reason, gen); err != nil {
 			errs = append(errs, &handraiseBuilderError{builder: b, err: err})
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// drainLapse is the lifetime of the handraise that follows a drain withdrawal.
+//
+// The drain withdrawal (drainWithdrawal) takes the node out of a Builder's
+// rosters at the next root, but the Builder holds it as a live standing
+// handraise until it expires, a whole TTL later, and for that long counts the
+// node among the Workers an order of its Profiles can reach: the model stays
+// listed while every order for it is refused. A node whose slots are all
+// taken signs the very same handraise (its Profiles, no free slot), so the
+// Builder cannot tell the two apart by content and must not stop counting on
+// it. What does differ is how long the handraise is meant to stand, and
+// expiry_height says that: a Builder drops a handraise past its expiry_height
+// when it signs its next root.
+//
+// So once the withdrawal went out the node signs it again with an
+// expiry_height drainLapse ahead (at least one block). The withdrawal itself
+// keeps the full TTL and is sent first, on its own: a Builder whose chain
+// view is ahead of this node's by more than the short lifetime refuses the
+// second handraise as already expired, and then still holds the first, as
+// before. The two are min_change_interval apart, which a Builder demands of
+// two handraises.
+const drainLapse = 2 * time.Second
+
+// lapsesNext reports whether last is a drain withdrawal still to be followed
+// by its short-lived copy: the drain is still the stop, the withdrawal
+// carried Profiles, it is min_change_interval old and has not expired.
+func lapsesNext(now time.Time, height uint64, last *CurrentHandraise, g gateResult, tm handraiseTiming) bool {
+	if last == nil || !last.Withdrawn || last.LapseOf != 0 || height > last.ExpiryHeight || now.Sub(last.sentAt()) < tm.MinChange {
+		return false
+	}
+	_, ok := g.drainWithdrawal(last.State)
+	return ok
+}
+
 // send signs, persists (current record + send log in one batch) and only then
 // enqueues. A failed enqueue keeps the resend pending and backs off; the
 // persisted nonce is never reused. gen is the resend generation the send was
-// decided under.
-func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, last *CurrentHandraise, reason string, gen uint64) error {
+// decided under. A non-zero lapseOf signs the copy of the drain withdrawal
+// that expires at that height: its own lifetime is drainLapse instead of the
+// configured TTL.
+func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, lapseOf uint64, last *CurrentHandraise, reason string, gen uint64) error {
 	issued, nonce := nextIssue(last, height)
-	expiry, ok := h.clock.expiryHeight(issued, h.cfg.TTL)
+	ttl := h.cfg.TTL
+	if lapseOf != 0 {
+		ttl = min(drainLapse, ttl)
+	}
+	expiry, ok := h.clock.expiryHeight(issued, ttl)
 	if !ok {
 		return errors.New("block interval not observed yet")
 	}
@@ -475,7 +520,7 @@ func (h *StandingHandraiser) send(ctx context.Context, builder string, height ui
 	interval, _ := h.clock.interval()
 	cur := CurrentHandraise{
 		IssuedHeight: issued, Nonce: nonce, ExpiryHeight: expiry, Digest: digest, State: st,
-		Withdrawn: withdrawn, SentAtUnixMs: now.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
+		Withdrawn: withdrawn, LapseOf: lapseOf, SentAtUnixMs: now.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
 	}
 	sent := sentHandraise{IssuedHeight: issued, ExpiryHeight: expiry, Nonce: nonce, Raw: raw}
 	if err := h.db.recordSend(ctx, builder, cur, sent, h.cfg.RetentionBlocks); err != nil {
@@ -497,7 +542,7 @@ func (h *StandingHandraiser) send(ctx context.Context, builder string, height ui
 		h.cfg.Logger.Info("standing handraise enqueue recovered", "builder", builder, "failures", bo.failures)
 	}
 	h.cfg.Logger.Debug("standing handraise sent", "builder", builder, "reason", reason, "issued_height", issued,
-		"nonce", nonce, "expiry_height", expiry, "free_slots", st.FreeSlots, "profiles", len(st.Profiles), "withdrawn", withdrawn)
+		"nonce", nonce, "expiry_height", expiry, "free_slots", st.FreeSlots, "profiles", len(st.Profiles), "withdrawn", withdrawn, "lapsing", lapseOf != 0)
 	return nil
 }
 

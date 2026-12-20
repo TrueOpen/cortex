@@ -540,14 +540,16 @@ func (d *Dispatcher) localStop(ctx context.Context, rec layout.DispatchRecord) *
 
 // checkHandraise is check 1's "the Builder is in this node's valid standing
 // handraise set": the last handraise sent to it, a withdrawal included, has
-// not expired by height (Q4).
+// not expired by height (Q4). The short-lived copy of a drain withdrawal
+// counts until that withdrawal expires: a Builder that refused the copy
+// still holds the withdrawal.
 func (d *Dispatcher) checkHandraise(builder string, height uint64) error {
 	cur, ok := d.cfg.Handraise.Current(builder)
 	if !ok {
 		return fmt.Errorf("no standing handraise was sent to %s", builder)
 	}
-	if height > cur.ExpiryHeight {
-		return fmt.Errorf("the last standing handraise to %s expired at %d", builder, cur.ExpiryHeight)
+	if until := cur.validUntil(); height > until {
+		return fmt.Errorf("the last standing handraise to %s expired at %d", builder, until)
 	}
 	return nil
 }
