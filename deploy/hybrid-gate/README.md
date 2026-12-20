@@ -347,9 +347,18 @@ environment class):
   or the queue cannot be read. An interrupt that names its graph is passed on
   unchanged (ComfyUI ignores one whose graph is not running).
 
+For a withdrawn graph the guard reads ComfyUI's queue first and its history
+after, so a graph that was not deleted in time and completes meanwhile is
+found in one of the two and its real entry is passed on.
+
 Not covered: a ComfyUI that restarts loses its queue and history, and `ivcw`
 then waits out its timeout for a graph nobody withdrew (the guard only
-answers for graphs it deleted itself).
+answers for graphs it deleted itself). And the guard keeps the set of graphs
+it withdrew in memory: a guard that is restarted forgets it, and for a graph
+withdrawn before the restart `ivcw` is back to waiting out its 1800 s. The
+interrupt without a `prompt_id` it sends at the end is still not forwarded
+(the restarted guard knows no graph as its own), so a direct job is not
+stopped.
 
 Guard down = the network path cannot reach ComfyUI (jobs fail) and the gate
 closes (`json_flag` unreadable); the direct path does not notice.

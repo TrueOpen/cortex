@@ -126,6 +126,7 @@ KIND_UNKNOWN = "unknown"            # could not tell: handled as a verification 
 TRACE_MODE_KIND = {"record": KIND_GENERATION, "replay": KIND_VERIFICATION}
 
 # How long a withdrawn graph is remembered for its submitter's history poll (ivcw gives up after 1800 s).
+HELD_BACK_POLL_S = 0.5      # how often a held-back graph asks the direct worker again
 WITHDRAWN_KEEP_S = 3600.0
 WITHDRAWN_REASON = "withdrawn from ComfyUI's queue by comfy-guard: the direct worker needed the card"
 
@@ -486,31 +487,39 @@ class Guard:
             return KIND_UNKNOWN
         return TRACE_MODE_KIND.get(self.trace_mode(confs.pop()) or "", KIND_UNKNOWN)
 
-    def withdrawn_history(self, prompt_id: str, status: int, body: bytes) -> Optional[bytes]:
-        """The answer to `GET /history/<prompt_id>` for a graph step 5 withdrew, given ComfyUI's own answer; None
-        to pass ComfyUI's on. ComfyUI's stands while it has an entry (the delete came too late and the graph ran)
-        or still lists the graph in its queue, or when its queue cannot be read: the submitter asks again."""
+    def withdrawn_history(self, prompt_id: str, fetch: Callable[[], Tuple[int, Dict[str, str], bytes]]
+                          ) -> Tuple[int, Dict[str, str], bytes]:
+        """The answer to `GET /history/<prompt_id>`; `fetch` asks ComfyUI. For a graph step 5 did not withdraw it
+        is ComfyUI's answer. For one it withdrew, ComfyUI's QUEUE is read first and its history after: a graph
+        that was not deleted in time and finishes between the two reads is then found in one of them (read the
+        other way round it would be in neither, and a completed graph would be reported as failed). ComfyUI's
+        answer stands while it lists the graph in its queue or has a history entry of it, or when its queue cannot
+        be read (the submitter asks again). Only a graph in neither is answered for by the guard, as failed."""
         with self.state_lock:
-            if prompt_id not in self.withdrawn:
-                return None
+            withdrawn = prompt_id in self.withdrawn
+        if not withdrawn:
+            return fetch()
+        try:
+            queued = any(pid == prompt_id for pid, _, _ in self.queue())
+        except Exception:
+            return fetch()
+        status, headers, body = fetch()
+        if queued:
+            return status, headers, body
         if status == 200:
             try:
-                if prompt_id in json.loads(body):
-                    with self.state_lock:
-                        self.withdrawn.pop(prompt_id, None)
-                    return None
+                known = prompt_id in json.loads(body)
             except (ValueError, TypeError):
-                return None
-        try:
-            if any(pid == prompt_id for pid, _, _ in self.queue()):
-                return None
-        except Exception:
-            return None
+                return status, headers, body
+            if known:
+                with self.state_lock:
+                    self.withdrawn.pop(prompt_id, None)
+                return status, headers, body
         entry = {"prompt": [], "outputs": {},
                  "status": {"status_str": "error", "completed": False, "messages": [
                      ["execution_error", {"prompt_id": prompt_id, "node_type": "comfy-guard",
                                           "exception_type": "withdrawn", "exception_message": WITHDRAWN_REASON}]]}}
-        return json.dumps({prompt_id: entry}).encode()
+        return 200, {"Content-Type": "application/json"}, json.dumps({prompt_id: entry}).encode()
 
     def scoped_interrupt(self, body: bytes) -> Optional[Tuple[int, Dict[str, str], bytes]]:
         """`POST /interrupt` from the network path. One that names its graph is ComfyUI's to judge (None: pass it
@@ -575,6 +584,16 @@ class Guard:
         waits for the direct worker to be idle, like a graph of another family."""
         return self.same_family and kind == KIND_GENERATION
 
+    def direct_busy_error(self) -> GuardError:
+        """Why a held-back graph is refused once its budget is spent."""
+        try:
+            queued = self.queue()
+        except Exception:
+            queued = []
+        if queued and all(resident for _, _, resident in queued):
+            return GuardError("direct worker busy: direct jobs first (preempt_same_family)")
+        return GuardError("direct worker busy with another family (or swapping)")
+
     def wait_direct_idle(self, deadline: float) -> None:
         """A held-back graph's wait for the direct worker, made WITHOUT prompt_lock: a graph that is not held
         back (a Verifier's replay, whose seat has a deadline) must not wait behind it. Returns once the direct
@@ -590,11 +609,8 @@ class Guard:
                 self.owned = False
                 self.last_direct_activity = self.now()
             if self.now() >= deadline:
-                queued = self.queue()
-                if queued and all(resident for _, _, resident in queued):
-                    raise GuardError("direct worker busy: direct jobs first (preempt_same_family)")
-                raise GuardError("direct worker busy with another family (or swapping)")
-            self.sleep(0.5)
+                raise self.direct_busy_error()
+            self.sleep(HELD_BACK_POLL_S)
 
     def before_prompt(self, kind: Optional[str] = None, deadline: Optional[float] = None) -> str:
         """Steps 1 and 2, under prompt_lock. Returns the belief the decision was made on. Raises GuardError to
@@ -739,7 +755,13 @@ class Guard:
                 try:
                     return self.forward_locked(body, headers, kind, deadline)
                 except _DirectBusy:
-                    continue  # a direct job arrived between the wait and the lock: wait again, outside the lock
+                    pass  # a direct job arrived between the wait and the lock: wait again, outside the lock
+            # The budget holds here too, and every turn of this loop sleeps: a direct worker that reads idle
+            # outside the lock and busy under it, time after time, neither outlasts the budget nor is polled
+            # without a pause.
+            if self.now() >= deadline:
+                return self.refuse(self.direct_busy_error())
+            self.sleep(HELD_BACK_POLL_S)
 
     def forward_locked(self, body: bytes, headers: Dict[str, str], kind: Optional[str],
                        deadline: Optional[float]) -> Tuple[int, Dict[str, str], bytes]:
@@ -821,12 +843,8 @@ def make_handler(guard: Guard):
                     scoped = guard.scoped_interrupt(body or b"")
                     self._reply(*(scoped or http_call(self.command, comfy + self.path, body, fwd, timeout)))
                 elif self.command == "GET" and path.startswith("/history/") and guard.withdrawn:
-                    status, rhdr, rbody = http_call(self.command, comfy + self.path, body, fwd, timeout)
-                    failed = guard.withdrawn_history(path[len("/history/"):], status, rbody)
-                    if failed is None:
-                        self._reply(status, rhdr, rbody)
-                    else:
-                        self._reply(200, {"Content-Type": "application/json"}, failed)
+                    self._reply(*guard.withdrawn_history(
+                        path[len("/history/"):], lambda: http_call(self.command, comfy + self.path, body, fwd, timeout)))
                 else:
                     self._reply(*http_call(self.command, comfy + self.path, body, fwd, timeout))
             except Exception as exc:  # ComfyUI down, timeout: the caller sees a gateway error, not a hang

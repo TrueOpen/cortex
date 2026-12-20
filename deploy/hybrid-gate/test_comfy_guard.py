@@ -769,8 +769,35 @@ class SameFamilyTest(unittest.TestCase):
         status, _ = submit(guard, GEN_GRAPH)
         self.assertEqual(status, 200)
         self.assertEqual(asked, [False, True, False, False, False, True], "asked again under the lock before forwarding")
-        self.assertEqual(slept_locked, [False, False], "every wait for the direct worker is made without the lock")
+        self.assertEqual(slept_locked, [False, False, False], "every wait for the direct worker is made without the "
+                                                              "lock, one of them after the lock was let go")
         self.assertEqual(len([p for p in world.posts if p[0] == "prompt"]), 1)
+
+    def test_idle_outside_the_lock_and_busy_under_it_every_time_ends_at_the_budget_without_spinning(self):
+        # The direct worker's /healthz reads idle whenever the generation waits and busy whenever it holds the
+        # lock. Without a deadline check and a sleep on that path the guard went round for ever, with no pause.
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        asked, slept = [], []
+
+        def direct_is_busy():
+            asked.append(world.t)
+            if len(asked) > 2000:
+                raise AssertionError("busy loop: /healthz asked 2000 times")
+            return guard.prompt_lock.locked()
+        guard.direct_is_busy = direct_is_busy
+        real_sleep = guard.sleep
+        guard.sleep = lambda s: (slept.append((s, guard.prompt_lock.locked())), real_sleep(s))
+        t0 = world.t
+        status, doc = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertIn("direct worker busy", doc["error"]["message"])
+        self.assertEqual(world.t - t0, 45.0, "refused when submit_budget_s is spent, not later")
+        self.assertEqual(len(slept), 90, "one sleep of the polling interval per turn")
+        self.assertEqual(set(slept), {(cg.HELD_BACK_POLL_S, False)}, "and never under the lock")
+        self.assertLessEqual(len(asked), 2 * len(slept) + 2, "/healthz asked at most twice per turn")
+        self.assertEqual([p for p in world.posts if p[0] == "prompt"], [], "nothing was forwarded")
+        self.assertFalse(guard.prompt_lock.locked())
 
     def test_switch_off_keeps_the_budget_from_the_moment_the_lock_is_held(self):
         world = FakeWorld(loaded={"ltx"})
@@ -870,26 +897,63 @@ class WithdrawnTest(unittest.TestCase):
         self.assertEqual([p[2] for p in world.posts if p[0] == "delete"], [[second]])
         return world, guard, first, second
 
+    EMPTY = (200, {"Content-Type": "application/json"}, b"{}")   # ComfyUI's history of a graph that never ran
+
     def test_the_submitter_of_a_withdrawn_graph_is_told_at_its_next_poll(self):
         world, guard, first, second = self.withdraw_one()
         self.assertEqual(set(guard.withdrawn), {second}, "only the graph deleted from the queue; the interrupted one "
                                                          "has ComfyUI's own history entry")
         self.assertIsNone(ivcw_history_poll({}, second), "ComfyUI's own answer: no entry, ever (ivcw would wait 1800 s)")
-        answer = guard.withdrawn_history(second, 200, b"{}")
+        status, _, answer = guard.withdrawn_history(second, lambda: self.EMPTY)
+        self.assertEqual(status, 200)
         with self.assertRaises(RuntimeError) as failed:
             ivcw_history_poll(json.loads(answer), second)
         self.assertEqual(str(failed.exception), "execution error: comfy-guard:withdrawn:" + cg.WITHDRAWN_REASON)
-        self.assertIsNone(guard.withdrawn_history(first, 200, b"{}"), "not withdrawn: ComfyUI's answer stands")
-        self.assertIsNone(guard.withdrawn_history("p99", 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(first, lambda: self.EMPTY), self.EMPTY, "not withdrawn: ComfyUI's answer")
+        self.assertEqual(guard.withdrawn_history("p99", lambda: self.EMPTY), self.EMPTY)
 
     def test_comfyuis_answer_stands_while_it_knows_the_graph(self):
         world, guard, first, second = self.withdraw_one()
         world.pending.append([second, WAN_GRAPH, 10.0])      # the delete came too late: ComfyUI still has it queued
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(second, lambda: self.EMPTY), self.EMPTY)
         world.pending.clear()
-        real = json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode()
-        self.assertIsNone(guard.withdrawn_history(second, 200, real), "it ran after all: ComfyUI's entry is passed on")
+        real = (200, {}, json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode())
+        self.assertEqual(guard.withdrawn_history(second, lambda: real), real, "it ran after all: ComfyUI's entry")
         self.assertEqual(guard.withdrawn, {}, "and the graph is no longer taken for withdrawn")
+
+    def test_a_graph_that_finishes_between_the_two_reads_is_not_reported_as_failed(self):
+        # The delete came too late and the graph runs. It completes right after the guard's first request to
+        # ComfyUI, whichever that is: the queue must be read first, so that the history read after it has the entry.
+        world, guard, first, second = self.withdraw_one()
+        world.running = [second, WAN_GRAPH, 10.0]
+        done = (200, {}, json.dumps({second: {"status": {"status_str": "success", "completed": True}}}).encode())
+        state = {"finished": False}
+        order = []
+        real_call = world.call
+
+        def finish():
+            if not state["finished"]:
+                state["finished"] = True
+                world.running = None             # out of the queue, into the history
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if url.endswith("/queue"):
+                order.append("queue")
+                answer = real_call(method, url, body, headers, timeout)
+                finish()
+                return answer
+            return real_call(method, url, body, headers, timeout)
+
+        def fetch():
+            order.append("history")
+            answer = done if state["finished"] else self.EMPTY
+            finish()
+            return answer
+        guard.call = call
+        status, _, answer = guard.withdrawn_history(second, fetch)
+        self.assertEqual(order, ["queue", "history"])
+        self.assertEqual((status, answer), (200, done[2]), "ComfyUI's entry of the completed graph, not a failure")
+        self.assertEqual(ivcw_history_poll(json.loads(answer), second)["status"]["completed"], True)
 
     def test_unreadable_queue_or_history_passes_comfyuis_answer_on(self):
         world, guard, first, second = self.withdraw_one()
@@ -900,10 +964,12 @@ class WithdrawnTest(unittest.TestCase):
                 raise OSError("down")
             return real_call(method, url, body, headers, timeout)
         guard.call = call
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"{}"))
+        self.assertEqual(guard.withdrawn_history(second, lambda: self.EMPTY), self.EMPTY)
         guard.call = real_call
-        self.assertIsNone(guard.withdrawn_history(second, 200, b"not json"))
-        self.assertIsNotNone(guard.withdrawn_history(second, 500, b"boom"), "no entry and not queued: told")
+        garbled = (200, {}, b"not json")
+        self.assertEqual(guard.withdrawn_history(second, lambda: garbled), garbled)
+        status, _, answer = guard.withdrawn_history(second, lambda: (500, {}, b"boom"))
+        self.assertEqual(json.loads(answer)[second]["status"]["status_str"], "error", "no entry and not queued: told")
 
     def test_withdrawn_graphs_are_forgotten_after_an_hour(self):
         world, guard, first, second = self.withdraw_one()
