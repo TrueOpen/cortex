@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -528,6 +529,341 @@ class ForeignTest(unittest.TestCase):
         self.assertEqual(world.running[0], doc["prompt_id"], "ours runs to its end; the foreign graph is next")
 
 
+def traced(conf, base=None):
+    """A graph as ivcw submits it: the production graph plus trace nodes naming one configuration file."""
+    graph = dict(base or WAN_GRAPH)
+    for expert in ("high", "low"):
+        graph[f"ivc_{expert}"] = {"class_type": "IVCTrace", "inputs": {"model": ["1", 0], "conf": conf, "expert": expert}}
+    return graph
+
+
+GEN_GRAPH = traced("/work/conf-gen.json")        # an order (trace mode "record")
+VER_GRAPH = traced("/verify/conf-ver.json")      # a reference Verifier's replay (trace mode "replay")
+TRACE_MODES = {"/work/conf-gen.json": "record", "/verify/conf-ver.json": "replay", "/work/conf-odd.json": "reuse"}
+
+
+class SameFamilyTest(unittest.TestCase):
+    """preempt_same_family (step 6): a running generation graph of ours gives way to a direct job of its own family."""
+
+    def guard(self, world, **over):
+        cfg = dict(cg.DEFAULTS)
+        cfg.update({"comfy_url": COMFY, "direct_worker": {"healthz_url": HEALTHZ},
+                    "swap_log": {"type": "file", "path": "/x"}, "preempt_same_family": True})
+        cfg.update(over)
+        return cg.Guard(cfg, call=world.call, belief=lambda: "wan", now=world.now, sleep=world.sleep,
+                        trace_mode=TRACE_MODES.get)
+
+    def start(self, world, guard, graph, seconds=60.0):
+        status, doc = submit(guard, graph)
+        self.assertEqual(status, 200)
+        world.pending[-1][2] = seconds
+        world.tick(0.0)
+        return doc["prompt_id"]
+
+    def direct_job(self, world, seconds=20.0):
+        world.direct["busy"] = True
+        return world.enqueue(WAN_GRAPH, seconds)   # the direct worker's own graph, straight into ComfyUI
+
+    def polls(self, world, guard, n):
+        for _ in range(n):
+            guard.poll(); world.sleep(1.0)
+
+    def stops(self, world):
+        return [p for p in world.posts if p[0] in ("interrupt", "delete")]
+
+    def test_off_by_default_and_the_direct_job_queues_behind_ours(self):
+        self.assertIs(cg.DEFAULTS["preempt_same_family"], False)
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world, preempt_same_family=False)
+        self.start(world, guard, GEN_GRAPH)
+        self.direct_job(world)
+        self.polls(world, guard, 12)
+        self.assertEqual(self.stops(world), [])
+        self.assertEqual(guard.kinds, {}, "no trace file is read while the switch is off")
+        self.assertIs(guard.state()["preempt_same_family"], False)
+        # and a generation graph is still queued behind a direct job of its family
+        self.assertEqual(submit(guard, GEN_GRAPH)[0], 200)
+
+    def test_running_generation_gives_way_after_preempt_after_s(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        ours = self.start(world, guard, GEN_GRAPH)
+        self.polls(world, guard, 2)
+        direct = self.direct_job(world)
+        self.polls(world, guard, 4)
+        self.assertEqual(self.stops(world), [], "not before preempt_after_s")
+        self.polls(world, guard, 2)
+        self.assertEqual([(p[0], p[2]) for p in self.stops(world)], [("interrupt", ours)], "interrupted, nothing withdrawn")
+        self.assertEqual(world.running[0], direct, "the direct job runs next")
+        self.assertEqual((guard.counters["preempted"], guard.counters["preempted_same_family"]), (1, 1))
+        self.assertLess(world.t - 1000.0, 12.0)
+        self.polls(world, guard, 8)
+        self.assertEqual(guard.counters["preempted"], 1, "once")
+        self.assertIs(guard.state()["preempt_same_family"], True)
+
+    def test_verification_is_never_interrupted(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        ours = self.start(world, guard, VER_GRAPH, 40.0)
+        self.direct_job(world)
+        self.polls(world, guard, 15)
+        self.assertEqual(self.stops(world), [])
+        self.assertEqual(world.running[0], ours, "the replay runs to its end; the direct job is next, as before")
+        self.assertEqual(guard.counters["preempted"], 0)
+
+    def test_a_graph_of_unknown_kind_is_never_interrupted(self):
+        for graph in (WAN_GRAPH, traced("/work/conf-odd.json"), traced("/work/unreadable.json")):
+            world = FakeWorld(loaded={"wan"})
+            guard = self.guard(world)
+            self.start(world, guard, graph)
+            self.direct_job(world)
+            self.polls(world, guard, 12)
+            self.assertEqual(self.stops(world), [])
+
+    def test_a_script_graph_while_the_direct_worker_is_idle_changes_nothing(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.start(world, guard, GEN_GRAPH)
+        world.enqueue(WAN_GRAPH, 5.0)        # posted straight to ComfyUI; /healthz of the direct worker says idle
+        for _ in range(12):
+            self.assertTrue(guard.poll()["foreign"]); world.sleep(1.0)
+        self.assertEqual(self.stops(world), [])
+
+    def test_a_direct_job_behind_other_direct_jobs_changes_nothing(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.direct_job(world, 30.0); world.tick(0.0)     # a direct graph is running
+        self.assertEqual(submit(guard, VER_GRAPH)[0], 200)  # a replay of ours queued behind it
+        world.enqueue(WAN_GRAPH, 30.0)                      # a second graph that is not ours, behind the replay
+        self.polls(world, guard, 12)
+        self.assertEqual(self.stops(world), [], "nothing of ours is running")
+
+    def test_queued_generation_is_not_withdrawn_and_gives_way_when_it_starts(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        replay = self.start(world, guard, VER_GRAPH, 8.0)
+        order = submit(guard, GEN_GRAPH)[1]["prompt_id"]   # accepted while the replay runs: pending, ahead of the direct job
+        world.pending[-1][2] = 60.0
+        direct = self.direct_job(world)
+        self.polls(world, guard, 7)
+        self.assertEqual(self.stops(world), [], "the replay is left alone and the queued order is not withdrawn")
+        self.assertEqual(world.running[0], replay)
+        self.polls(world, guard, 3)                          # the replay ended, the order started
+        self.assertEqual([(p[0], p[2]) for p in self.stops(world)], [("interrupt", order)])
+        started = [p[1] for p in world.posts if p[0] == "interrupt"][0]
+        self.assertLessEqual(started - 1008.0, 1.5, "interrupted as soon as it starts: the direct job waited long enough")
+        self.assertEqual(world.running[0], direct)
+
+    def test_generation_is_held_back_while_the_direct_worker_is_busy(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.direct_job(world, 100.0); world.tick(0.0)
+        status, doc = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertIn("direct jobs first", doc["error"]["message"])
+        self.assertEqual([p for p in world.posts if p[0] == "prompt"], [])
+        self.assertEqual(guard.counters["refused"], 1)
+        # a Verifier's replay keeps first in, first out: its seat has a deadline
+        self.assertEqual(submit(guard, VER_GRAPH)[0], 200)
+        self.assertEqual(len(world.pending), 1)
+
+    def test_held_generation_goes_through_once_the_direct_worker_is_idle(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.direct_job(world, 10.0); world.tick(0.0)
+        world.script[world.t + 12.0] = lambda: world.direct.update(busy=False)
+        status, _ = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(world.t - 1000.0, 12.0)
+        self.assertEqual(guard.counters["refused"], 0)
+
+    def test_one_order_is_interrupted_once_per_direct_burst(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.start(world, guard, GEN_GRAPH)
+        self.direct_job(world, 10.0)                       # first direct job of a burst of three
+        self.polls(world, guard, 6)
+        self.assertEqual(guard.counters["preempted_same_family"], 1)
+        # the direct worker hands ComfyUI one graph at a time and stays busy in between
+        world.script[world.t + 11.0] = lambda: world.enqueue(WAN_GRAPH, 10.0)
+        world.script[world.t + 22.0] = lambda: world.enqueue(WAN_GRAPH, 10.0)
+        world.script[world.t + 33.0] = lambda: world.direct.update(busy=False)
+        t0 = world.t
+        status, _ = submit(guard, GEN_GRAPH)               # cortexd's retry of the interrupted order
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(world.t - t0, 33.0, "held until the burst is over, not slipped in between two direct jobs")
+        self.polls(world, guard, 8)
+        self.assertEqual(guard.counters["preempted_same_family"], 1)
+        self.assertEqual(len([p for p in world.posts if p[0] == "interrupt"]), 1)
+
+    def test_a_replay_is_forwarded_at_once_while_a_generation_is_held_back(self):
+        # the held-back graph must not wait with the submit lock in its hand: a Verifier seat has a deadline
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        self.direct_job(world, 100.0); world.tick(0.0)
+        seen = {}
+
+        def replay_arrives():
+            seen["locked"] = guard.prompt_lock.locked()
+            if not seen["locked"]:              # (with the lock held this call would never return)
+                seen["at"] = world.t
+                seen["status"] = submit(guard, VER_GRAPH)[0]
+                seen["done"] = world.t
+        world.script[world.t + 5.0] = replay_arrives
+        t0 = world.t
+        status, _ = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertGreaterEqual(world.t - t0, 45.0, "the generation waited its whole budget")
+        self.assertIs(seen["locked"], False, "nobody holds the submit lock while a graph is only held back")
+        self.assertEqual(seen["status"], 200)
+        self.assertEqual((seen["at"] - t0, seen["done"] - seen["at"]), (5.0, 0.0), "forwarded the moment it arrived")
+        self.assertEqual([p[1] - t0 for p in world.posts if p[0] == "prompt"], [5.0])
+
+    def test_a_replay_is_not_blocked_by_a_held_generation_on_real_threads(self):
+        calls = []
+        lock = threading.Lock()
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            with lock:
+                calls.append((method, url))
+            if url == HEALTHZ:
+                return 200, {}, json.dumps({"busy": True, "queue_depth": 0}).encode()
+            if url.endswith("/queue"):
+                return 200, {}, json.dumps({"queue_running": [[0, "direct", WAN_GRAPH]], "queue_pending": []}).encode()
+            if url.endswith("/prompt"):
+                return 200, {}, json.dumps({"prompt_id": "v1"}).encode()
+            return 200, {}, json.dumps({"devices": [{"vram_free": 0}]}).encode()
+        cfg = dict(cg.DEFAULTS)
+        cfg.update({"comfy_url": COMFY, "direct_worker": {"healthz_url": HEALTHZ}, "swap_log": {"type": "file", "path": "/x"},
+                    "preempt_same_family": True, "submit_budget_s": 3.0})
+        guard = cg.Guard(cfg, call=call, belief=lambda: "wan", trace_mode=TRACE_MODES.get)
+        held = {}
+        th = threading.Thread(target=lambda: held.update(status=guard.submit(
+            json.dumps({"prompt": GEN_GRAPH}).encode(), {})[0]), name="held-generation")
+        th.start()
+        try:
+            deadline = time.time() + 2.0
+            while not any(u == HEALTHZ for _, u in calls) and time.time() < deadline:
+                time.sleep(0.01)                # the generation is in its wait
+            t0 = time.time()
+            status, _, _ = guard.submit(json.dumps({"prompt": VER_GRAPH}).encode(), {})
+            took = time.time() - t0
+        finally:
+            th.join(timeout=10)
+        self.assertEqual(status, 200)
+        self.assertLess(took, 1.0, "the replay did not wait for the held-back generation (3 s budget)")
+        self.assertEqual(held["status"], 503)
+
+    def test_direct_job_arriving_between_the_wait_and_the_lock_sends_the_generation_back_to_wait(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        answers = [False, True, True, True, False, False]     # outside: idle; under the lock: busy; outside: busy, busy, idle
+        asked, slept_locked = [], []
+
+        def direct_is_busy():
+            asked.append(guard.prompt_lock.locked())
+            return answers.pop(0) if answers else False
+        guard.direct_is_busy = direct_is_busy
+        real_sleep = guard.sleep
+        guard.sleep = lambda s: (slept_locked.append(guard.prompt_lock.locked()), real_sleep(s))
+        status, _ = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 200)
+        self.assertEqual(asked, [False, True, False, False, False, True], "asked again under the lock before forwarding")
+        self.assertEqual(slept_locked, [False, False, False], "every wait for the direct worker is made without the "
+                                                              "lock, one of them after the lock was let go")
+        self.assertEqual(len([p for p in world.posts if p[0] == "prompt"]), 1)
+
+    def test_idle_outside_the_lock_and_busy_under_it_every_time_ends_at_the_budget_without_spinning(self):
+        # The direct worker's /healthz reads idle whenever the generation waits and busy whenever it holds the
+        # lock. Without a deadline check and a sleep on that path the guard went round for ever, with no pause.
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        asked, slept = [], []
+
+        def direct_is_busy():
+            asked.append(world.t)
+            if len(asked) > 2000:
+                raise AssertionError("busy loop: /healthz asked 2000 times")
+            return guard.prompt_lock.locked()
+        guard.direct_is_busy = direct_is_busy
+        real_sleep = guard.sleep
+        guard.sleep = lambda s: (slept.append((s, guard.prompt_lock.locked())), real_sleep(s))
+        t0 = world.t
+        status, doc = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertIn("direct worker busy", doc["error"]["message"])
+        self.assertEqual(world.t - t0, 45.0, "refused when submit_budget_s is spent, not later")
+        self.assertEqual(len(slept), 90, "one sleep of the polling interval per turn")
+        self.assertEqual(set(slept), {(cg.HELD_BACK_POLL_S, False)}, "and never under the lock")
+        self.assertLessEqual(len(asked), 2 * len(slept) + 2, "/healthz asked at most twice per turn")
+        self.assertEqual([p for p in world.posts if p[0] == "prompt"], [], "nothing was forwarded")
+        self.assertFalse(guard.prompt_lock.locked())
+
+    def test_switch_off_keeps_the_budget_from_the_moment_the_lock_is_held(self):
+        world = FakeWorld(loaded={"ltx"})
+        guard = self.guard(world, preempt_same_family=False)
+        world.direct["busy"] = True          # another family or swapping: nothing of ours' family in the queue
+        t0 = world.t
+        status, doc = submit(guard, GEN_GRAPH)
+        self.assertEqual(status, 503)
+        self.assertIn("another family", doc["error"]["message"])
+        self.assertEqual(world.t - t0, 45.0)
+
+    def test_preempt_after_s_zero_switches_it_off_too(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world, preempt_after_s=0)
+        self.start(world, guard, GEN_GRAPH)
+        self.direct_job(world)
+        self.polls(world, guard, 12)
+        self.assertEqual(self.stops(world), [])
+
+    def test_a_direct_job_waiting_for_memory_still_stops_every_graph_of_ours(self):
+        # step 5 is unchanged by the switch: a direct job of another family would fail, so a replay stops too
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        replay = self.start(world, guard, VER_GRAPH)
+        world.direct["busy"] = True
+        world.flag = True
+        self.polls(world, guard, 6)
+        self.assertEqual([(p[0], p[2]) for p in self.stops(world)], [("interrupt", replay)])
+        self.assertEqual((guard.counters["preempted"], guard.counters["preempted_same_family"]), (1, 0))
+
+    def test_graph_kind(self):
+        guard = self.guard(FakeWorld())
+        kind = lambda graph: guard.graph_kind(json.dumps({"prompt": graph}).encode())
+        self.assertEqual(kind(GEN_GRAPH), cg.KIND_GENERATION)
+        self.assertEqual(kind(VER_GRAPH), cg.KIND_VERIFICATION)
+        self.assertEqual(kind(traced("/work/conf-odd.json")), cg.KIND_UNKNOWN, "a mode that is neither")
+        self.assertEqual(kind(traced("/work/unreadable.json")), cg.KIND_UNKNOWN)
+        self.assertEqual(kind(WAN_GRAPH), cg.KIND_UNKNOWN, "no trace node")
+        two = dict(GEN_GRAPH, ivc_low={"class_type": "IVCTrace", "inputs": {"conf": "/verify/conf-ver.json"}})
+        self.assertEqual(kind(two), cg.KIND_UNKNOWN, "two configuration files")
+        self.assertEqual(kind(dict(GEN_GRAPH, ivc_low={"class_type": "IVCTrace", "inputs": {}})), cg.KIND_UNKNOWN)
+        self.assertEqual(guard.graph_kind(b"not json"), cg.KIND_UNKNOWN)
+        self.assertEqual(guard.graph_kind(b"[1]"), cg.KIND_UNKNOWN)
+
+    def test_read_trace_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "conf.json")
+            json.dump({"mode": "record", "dir": "/x"}, open(path, "w"))
+            self.assertEqual(cg.read_trace_mode(path), "record")
+            json.dump({"mode": 3}, open(path, "w"))
+            self.assertIsNone(cg.read_trace_mode(path))
+            open(path, "w").write("[]")
+            self.assertIsNone(cg.read_trace_mode(path))
+            open(path, "w").write("{")
+            self.assertIsNone(cg.read_trace_mode(path))
+            self.assertIsNone(cg.read_trace_mode(os.path.join(d, "missing.json")))
+
+    def test_forgotten_graphs_drop_their_kind(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = self.guard(world)
+        pid = self.start(world, guard, GEN_GRAPH, 3.0)
+        self.assertEqual(guard.kinds, {pid: cg.KIND_GENERATION})
+        self.polls(world, guard, 5)
+        self.assertEqual(guard.kinds, {})
+
+
 def ivcw_history_poll(history, pid):
     """What ivcw's Comfy.run does with one answer to GET /history/<pid> (imgvid-check ivcw/comfy.py): None while
     there is no entry, the entry when the graph completed, ComfyError (a RuntimeError) when it failed."""
@@ -791,6 +1127,7 @@ class ConfigTest(unittest.TestCase):
         cfg = cg.load_config(os.path.join(here, "comfy-guard.video.example.json"))
         self.assertEqual(cfg["resident_family"], "wan")
         self.assertLess(cfg["submit_budget_s"], 60, "ivcw gives POST /prompt 60 s")
+        self.assertIs(cfg["preempt_same_family"], False, "the shipped example keeps today's behaviour")
 
     def test_rejects_incomplete_config(self):
         with tempfile.TemporaryDirectory() as d:
