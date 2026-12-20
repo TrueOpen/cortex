@@ -91,10 +91,11 @@ type gateResult struct {
 // offering against the last one until it expires, and every such offer is a
 // NO_CAPACITY reject the Builder counts against the node. With its Profiles
 // and free_slot_count 0 the handraise is taken, and the node leaves the
-// Builder's rosters at the next root. It is still sent once and not
-// re-signed, so it lapses at the Builder's TTL like any withdrawal. ok is
-// false when the drain is not the stop or no offered Profile is still
-// eligible; the plain withdrawal is sent then.
+// Builder's rosters at the next root. It is not re-signed at the heartbeat;
+// it is followed once by a copy that expires within drainLapse, so the
+// Builder stops holding it, and counting the node as reachable, in a few
+// blocks rather than a TTL later. ok is false when the drain is not the stop
+// or no offered Profile is still eligible; the plain withdrawal is sent then.
 func (r gateResult) drainWithdrawal(last handraiseState) (st handraiseState, ok bool) {
 	if len(r.drainProfiles) == 0 {
 		return handraiseState{}, false

@@ -77,9 +77,18 @@ type CurrentHandraise struct {
 	Withdrawn       bool           `json:"withdrawn"`
 	SentAtUnixMs    int64          `json:"sent_at_unix_ms"`
 	BlockIntervalMs int64          `json:"block_interval_ms"`
+	// LapseOf is non-zero for the short-lived copy of a drain withdrawal
+	// (drainLapse): the expiry_height of that withdrawal, which a Builder that
+	// refused the copy still holds. Nothing follows the copy.
+	LapseOf uint64 `json:"lapse_of,omitempty"`
 }
 
 func (c *CurrentHandraise) sentAt() time.Time { return time.UnixMilli(c.SentAtUnixMs) }
+
+// validUntil is the last height at which the Builder may hold a handraise of
+// this node: the handraise's own expiry_height, or for the copy of a drain
+// withdrawal that of the withdrawal.
+func (c *CurrentHandraise) validUntil() uint64 { return max(c.ExpiryHeight, c.LapseOf) }
 
 // nextIssue returns the next (issued_height, handraise_nonce): a new height
 // restarts the nonce at 0; the same height, or a chain view that went

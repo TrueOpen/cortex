@@ -21,10 +21,15 @@ direct API traffic ──► engines ◄── cortexd (network orders)
    advertises no free slot, which a Builder accepts and drops from its rosters
    at the next root, within 0.5 s), and refuses any offer already on its way
    with `NO_CAPACITY` ("draining").
-3. The withdrawal is not re-signed, so it lapses at the Builder's handraise
-   TTL (30 s). A Builder publishes a Worker as dispatchable only while it
-   holds a live handraise, so gateways stop listing the model about 30–50 s
-   after the gate closed.
+3. A Builder publishes a Worker as dispatchable while it holds a live
+   handraise of it, and the withdrawal is one for a whole handraise TTL
+   (30 s). So cortexd follows it, `min_change_interval_ms` later, with the
+   same handraise signed to expire about 2 s ahead (at least one block): the
+   Builder drops it at the first root past that height, and gateways stop
+   listing the model a few seconds after the gate closed, plus their own
+   catalog refresh. A Builder whose chain view is further ahead of the node
+   than that refuses the copy and keeps the withdrawal until its TTL, as
+   before.
 
 Not affected: orders already accepted run to their receipt; audit material is
 sealed, uploaded and served; Verifier duty goes on; the dispatch streams stay
