@@ -141,7 +141,9 @@ type TaskRunnerConfig struct {
 	// task.
 	ReleaseFailedInferLease func(ctx context.Context, taskID, ticket layout.StoredHash) error
 	// DispatchWaitInterval spaces re-runs of an infer waiting for its record
-	// or paused by a REJECTED notice. Default 1s.
+	// or paused by a REJECTED notice. Default 1s. It is the fallback: the
+	// record reaching this node (RecordDispatchedInfer) re-runs the waiting
+	// infer at once, whatever is left of the interval.
 	DispatchWaitInterval time.Duration
 	// Trace reports every protocol milestone a task passes through, digests
 	// included. Nil is silent; cortexd supplies the sink that logs.
@@ -268,6 +270,12 @@ type TaskRunner struct {
 	// process has been told to wait for a chain state. See traceChainWait.
 	waitMu     sync.Mutex
 	chainWaits map[string]uint64
+	// recordWaits holds the dispatched infers whose last attempt ended waiting
+	// for chain state the dispatch record settles (the record itself, or a
+	// delivery paused by a REJECTED notice). The value turns true once the task
+	// has been re-run early for its record, so that happens once per task. It
+	// is guarded by mu. See RecordDispatchedInfer and recordInferRetry.
+	recordWaits map[codec.Hash]bool
 	// handraiseMu serializes Verifier handraise attempts. Two attempts at one
 	// task-round must not overlap: the at-most-once claim only suppresses a
 	// duplicate once the first attempt has *completed* it, so overlapping
@@ -330,6 +338,7 @@ func NewTaskRunner(cfg TaskRunnerConfig) *TaskRunner {
 		cancels:         make(map[responsibilityKey]context.CancelFunc),
 		recoveryChecked: make(map[codec.Hash]struct{}),
 		chainWaits:      make(map[string]uint64),
+		recordWaits:     make(map[codec.Hash]bool),
 	}
 	// A diffusion-only node has no model service and still works the tasks of
 	// its image and video profiles, through the DiffusionWorker.

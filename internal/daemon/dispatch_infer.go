@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/store"
 	"github.com/TrueOpen/cortex/internal/store/layout"
+	"github.com/TrueOpen/cortex/internal/tasktrace"
 )
 
 // DispatchInferEntry is the ticket-side entry into the existing inference
@@ -126,6 +128,9 @@ func (r *TaskRunner) StopDispatchedInfer(ctx context.Context, taskHash, ticketHa
 	if ownedLive {
 		delete(r.infer, key)
 	}
+	if ownedRecord || ownedLive {
+		delete(r.recordWaits, key)
+	}
 	r.mu.Unlock()
 	if ownedRecord || ownedLive {
 		r.cancelInflight(responsibilityKey{role: "infer", hash: key})
@@ -156,15 +161,35 @@ func (r *TaskRunner) RecordDispatchedInfer(ctx context.Context, taskHash, ticket
 	if rec.DispatchTicketHash != ticket {
 		return nil
 	}
-	if err := layout.MergeInfer(ctx, r.cfg.Store, taskHash, layout.InferRecord{
+	merge := layout.InferRecord{
 		TaskID: rec.TaskID, DispatchTicketHash: ticket, Stage: rec.Stage, WinnerConfirmHeight: recordedHeight,
 		InferDeadlineHeight: inferDeadline, DeadlineHeight: inferDeadline,
-	}); err != nil {
+	}
+	// An infer that finished its output and is waiting for this record (or is
+	// paused by a REJECTED notice the record just contradicted) was scheduled
+	// to look again after DispatchWaitInterval. The record is what it waits
+	// for, so it is due now: the wake below runs it without the rest of the
+	// interval. Once per task; a redelivered record changes nothing.
+	woken, waiting := r.recordWaits[codec.Hash(taskHash)]
+	wake := waiting && !woken && rec.Stage != layout.StageSucceeded && rec.Stage != layout.StageFailed
+	if wake {
+		merge.RetryAtUnixMilli = time.Now().UnixMilli()
+	}
+	if err := layout.MergeInfer(ctx, r.cfg.Store, taskHash, merge); err != nil {
 		return err
 	}
 	if t, ok := r.infer[codec.Hash(taskHash)]; ok {
 		t.DeadlineHeight, t.WinnerConfirmHeight = inferDeadline, recordedHeight
+		if wake {
+			t.RetryAtUnixMilli = merge.RetryAtUnixMilli
+		}
 		r.infer[codec.Hash(taskHash)] = t
+	}
+	if wake {
+		r.recordWaits[codec.Hash(taskHash)] = true
+		r.cfg.Trace.Event("dispatch_record_wait_ended",
+			tasktrace.Str("task", rec.TaskID), tasktrace.Hash("ticket", codec.Hash(ticket)),
+			tasktrace.Uint("recorded_height", recordedHeight), tasktrace.Uint("infer_deadline_height", inferDeadline))
 	}
 	r.Wake()
 	return nil
