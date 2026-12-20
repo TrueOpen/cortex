@@ -152,6 +152,26 @@ starts waiting for memory (`preempt_after_s`, 0 = never). Its `hold` flag keeps
 the Worker's intake closed for `hold_s` after the direct worker last used
 another family (`config.video-guard.example.json`).
 
+Its `foreign` flag is true while ComfyUI's queue holds a graph that did not
+come through the guard: the direct worker's own graphs, and anything posted
+straight to ComfyUI's port by something else (a test script, another tool),
+which no `/healthz` shows. Read by the gate as a second `json_flag` signal
+(`comfy_foreign` in `config.video-guard.example.json`), it closes the intake
+like any direct load and the Worker resumes after the same `idle_resume_s`
+without such a graph. The guard does not interrupt a graph of its own for it:
+the foreign graph is already queued behind ours and runs when ours ends, at
+most one graph later, while an interrupted graph is a failed network job. When
+ComfyUI's queue cannot be read `foreign_unreadable_polls` times in a row
+(default 3), `foreign` is published true.
+
+For this every component of the network path must submit through the guard:
+a graph that `ivcw` posts to ComfyUI directly is a foreign graph and closes
+the Worker's own intake. A guard that is restarted while a network graph is
+in ComfyUI no longer knows it as its own, and the gate closes for one idle
+window. Install the new guard before adding the `comfy_foreign` signal to the
+gate: an older guard publishes no `foreign`, which the gate reads as
+unreadable and stays closed.
+
 ```
 install -m 0755 comfy_guard.py /opt/hybrid-gate/
 install -m 0644 comfy-guard.video.example.json /etc/hybrid-gate/comfy-guard.json   # then edit
@@ -170,6 +190,7 @@ curl -s 127.0.0.1:8189/guard/state
 | `submit_budget_s` | longest the guard holds a `POST /prompt` before answering 503; below the caller's HTTP timeout (ivcw: 60 s) |
 | `hold_s` | how long after the direct worker last used another family the Worker takes no orders |
 | `preempt_after_s` | direct worker busy this long with no graph of its own while ours runs = it waits for memory; ours is interrupted |
+| `foreign_unreadable_polls` | polls in a row ComfyUI's queue may be unreadable before `foreign` is published true (default 3; 0 = never) |
 
 What it costs the network side: a graph that runs while another family is the
 direct worker's pays one cold load (the card is emptied before and after); a
@@ -193,3 +214,9 @@ closes (`json_flag` unreadable); the direct path does not notice.
   `max_concurrency: 1`, which is what the production workers run.
 - A direct request that starts in the instant a network generation ends can
   be missed for one poll.
+- comfy-guard cannot tell the direct worker's graphs from graphs posted
+  straight to ComfyUI: while the latter are queued it does not see a direct
+  job waiting for memory, so it does not give way to it (step 5). And it
+  takes what the card holds from the direct worker's log only: after foreign
+  graphs of another family the next network graph is loaded on top of what
+  they left, as it would be without a guard.

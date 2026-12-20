@@ -417,6 +417,59 @@ class JsonFlagTest(unittest.TestCase):
         self.assertIn("comfy_family: unreadable", reasons[0])
         self.assertIn("error", values["comfy_family"])
 
+    def test_gate_closes_on_graphs_that_bypass_the_direct_worker(self):
+        """comfy-guard's `foreign`: a graph in ComfyUI that the guard did not forward. The direct worker's /healthz
+        is idle throughout (a script posted to ComfyUI itself), and the gate still closes, then resumes after the
+        same idle window as for any direct load."""
+        cfg = {"http_timeout_s": 1.0, "signals": [
+            {"name": "video", "type": "worker_healthz", "url": IMG},
+            {"name": "comfy_family", "type": "json_flag", "url": GUARD},
+            {"name": "comfy_foreign", "type": "json_flag", "url": GUARD, "busy_field": "foreign",
+             "report_fields": ["foreign_graphs"]}]}
+        idle = {"status": "ok", "busy": False, "queue_depth": 0}
+
+        def poll(foreign, graphs):
+            state = {"hold": False, "foreign": foreign, "foreign_graphs": graphs}
+            return hg.poll_once(cfg, FakeHTTP({IMG: idle, GUARD: state}))
+
+        gate = hg.Gate(idle_resume_s=120, now=0.0)
+        gate.update([], 200.0)
+        self.assertTrue(gate.accept)
+        reasons, values = poll(True, 2)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("comfy_foreign: busy", reasons[0])
+        self.assertEqual(values["comfy_foreign"], {"foreign": True, "foreign_graphs": 2})
+        self.assertTrue(gate.update(reasons, 300.0))
+        self.assertFalse(gate.accept)
+        reasons, _ = poll(True, 1)              # the script is still posting
+        gate.update(reasons, 330.0)
+        reasons, _ = poll(False, 0)
+        self.assertEqual(reasons, [])
+        gate.update(reasons, 332.0)
+        gate.update([], 449.0)
+        self.assertFalse(gate.accept, "idle window counted from the last foreign graph, not from the first")
+        self.assertTrue(gate.update([], 451.0))
+        self.assertTrue(gate.accept)
+        # the direct worker's own graphs are foreign to the guard too: two reasons, one closed gate, same resume
+        busy = {"status": "ok", "busy": True, "queue_depth": 0}
+        state = {"hold": False, "foreign": True, "foreign_graphs": 1}
+        reasons, _ = hg.poll_once(cfg, FakeHTTP({IMG: busy, GUARD: state}))
+        self.assertEqual(len(reasons), 2)
+        gate.update(reasons, 500.0)
+        gate.update([], 619.0)
+        self.assertFalse(gate.accept)
+        gate.update([], 620.0)
+        self.assertTrue(gate.accept)
+
+    def test_guard_without_the_foreign_flag_keeps_the_gate_closed(self):
+        """An older guard publishes no `foreign`: unreadable, not idle."""
+        cfg = {"http_timeout_s": 1.0, "signals": [
+            {"name": "comfy_foreign", "type": "json_flag", "url": GUARD, "busy_field": "foreign"}]}
+        reasons, _ = hg.poll_once(cfg, FakeHTTP({GUARD: {"hold": False}}))
+        self.assertIn("comfy_foreign: unreadable", reasons[0])
+        reasons, _ = hg.poll_once(cfg, FakeHTTP({GUARD: {"hold": False, "foreign": True, "foreign_graphs": None}}))
+        self.assertIn("comfy_foreign: busy", reasons[0])
+
 
 if __name__ == "__main__":
     unittest.main()
