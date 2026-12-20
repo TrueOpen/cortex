@@ -22,6 +22,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/store/layout"
 	"github.com/TrueOpen/cortex/internal/tasktrace"
 	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/worker"
 )
 
 // responsibilityKey names one role's attempt at one task hash. Both halves are
@@ -172,6 +173,11 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 			// a running task still reads "queued" until this goroutine writes it,
 			// so a pass that saw the claim gone would read that stale document
 			// and start the same work a second time.
+			//
+			// wakeIfRecordArrived is deferred first so that it runs after the
+			// release: a pass woken while the claim is still held skips this
+			// responsibility, and nothing would wake the runner again.
+			defer r.wakeIfRecordArrived(key)
 			defer r.releaseInflight(key)
 			slotRequestedAt := time.Now()
 			r.slots <- struct{}{}
@@ -361,6 +367,9 @@ func (r *TaskRunner) applyOutcome(ctx context.Context, outcome taskOutcome) erro
 		}
 		if outcome.err != nil {
 			r.recordInferRetry(&updated, outcome.err, outcome.finishedAt, outcome.hash)
+		}
+		if outcome.err == nil || outcome.terminal || outcome.stopReason != "" {
+			delete(r.recordWaits, outcome.hash)
 		}
 		if outcome.terminal {
 			delete(r.infer, outcome.hash)
@@ -835,11 +844,65 @@ func (r *TaskRunner) recordInferRetry(task *store.InferTask, err error, finished
 		// record, infer_deadline after). It spends no retry.
 		task.LastError = err.Error()
 		task.RetryAtUnixMilli = finishedAt.Add(r.cfg.DispatchWaitInterval).UnixMilli()
+		woken, tracked := r.recordWaits[taskHash]
+		if errors.Is(err, worker.ErrAwaitingDispatchRecord) && task.WinnerConfirmHeight != 0 && !woken {
+			// The record reached this node while the attempt was reading the
+			// delivery gate: RecordDispatchedInfer found nothing waiting, so
+			// the re-run it would have asked for is asked for here. Once: an
+			// attempt that still reports no record afterwards goes back to
+			// the interval. The runner is woken once this attempt's claim is
+			// released (wakeIfRecordArrived).
+			task.RetryAtUnixMilli = finishedAt.UnixMilli()
+			r.recordWaits[taskHash] = true
+			return
+		}
+		if !tracked {
+			r.trackRecordWait(taskHash)
+		}
 		return
 	}
+	delete(r.recordWaits, taskHash)
 	r.applyRunFailure("infer", task.TaskID, taskHash, err, finishedAt,
 		&task.Stage, &task.RetryCount, &task.RetryAtUnixMilli, &task.LastError,
 		&task.AutoHalted, &task.HaltCode, &task.HaltReason)
+}
+
+// wakeIfRecordArrived wakes the runner when the attempt that just released
+// its claim left an infer that is due at once because its dispatch record
+// arrived: either the outcome scheduled the re-run itself (recordInferRetry),
+// or RecordDispatchedInfer did while the claim was still held, in which case
+// the pass it woke skipped the responsibility as executing. An infer that is
+// back on the interval is not due and wakes nothing.
+func (r *TaskRunner) wakeIfRecordArrived(key responsibilityKey) {
+	if key.role != "infer" {
+		return
+	}
+	r.mu.Lock()
+	task, live := r.infer[key.hash]
+	due := live && r.recordWaits[key.hash] && task.RetryAtUnixMilli <= time.Now().UnixMilli()
+	r.mu.Unlock()
+	if due {
+		r.Wake()
+	}
+}
+
+// trackRecordWait notes that taskHash's infer is waiting for its dispatch
+// record. The set is bounded: past maxTrackedChainWaits the entries of
+// responsibilities that are gone are dropped, and a wait that still does not
+// fit is not tracked, which only means it keeps the DispatchWaitInterval. The
+// caller holds r.mu.
+func (r *TaskRunner) trackRecordWait(taskHash codec.Hash) {
+	if len(r.recordWaits) >= maxTrackedChainWaits {
+		for hash := range r.recordWaits {
+			if _, live := r.infer[hash]; !live {
+				delete(r.recordWaits, hash)
+			}
+		}
+		if len(r.recordWaits) >= maxTrackedChainWaits {
+			return
+		}
+	}
+	r.recordWaits[taskHash] = false
 }
 
 func (r *TaskRunner) recordVerifyRetry(task *store.VerifyTask, err error, finishedAt time.Time, taskHash codec.Hash) {
