@@ -19,6 +19,14 @@
       "report_fields": ["belief", "direct_idle_s"]
     },
     {
+      "name": "comfy_foreign",
+      "type": "json_flag",
+      "url": "http://127.0.0.1:8189/guard/state",
+      "busy_field": "foreign",
+      "max_age_s": 10,
+      "report_fields": ["foreign_graphs"]
+    },
+    {
       "name": "vllm",
       "type": "vllm_metrics",
       "url": "http://127.0.0.1:18000/metrics",

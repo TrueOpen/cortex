@@ -40,6 +40,13 @@ The guard also publishes `hold`: true while the direct worker's family is anothe
 `hold_s` seconds. hybrid-gate reads it (signal type `json_flag`) and keeps the Worker from taking orders meanwhile:
 customers who are using another family are not made to reload it between requests, and step 5 stays rare.
 
+And it publishes `foreign`: true while ComfyUI's queue holds a graph that was not submitted through the guard. The
+direct worker's own graphs are such graphs, and so is anything a script posts straight to ComfyUI's port, which the
+direct worker's /healthz never shows. hybrid-gate reads `foreign` as a second `json_flag` signal: somebody is using
+the card directly, so the Worker takes no orders until the queue has been free of such graphs for the gate's idle
+window. A graph of ours that is already in ComfyUI is left alone: the foreign graph is queued behind it and runs
+when it ends, as a direct job of our own family does (step 5 is only for a direct job that would fail).
+
 If the guard cannot make the card safe within `submit_budget_s` (it must answer before the caller's own HTTP
 timeout, 60 s in ivcw) it answers the graph with 503 and forwards nothing: a network job fails rather than a
 direct one. Standard library only. Configuration is one JSON file; see README.md.
@@ -74,6 +81,8 @@ DEFAULTS: Dict[str, Any] = {
     "preempt_after_s": 4.0,
     "http_timeout_s": 120.0,
     "state_file": "",
+    # polls in a row ComfyUI's queue may be unreadable before `foreign` is published true
+    "foreign_unreadable_polls": 3,
 }
 
 SWAP_EVENT = "comfy_model_swap"
@@ -216,7 +225,12 @@ class Guard:
         self.counters = {"prompts": 0, "free_before": 0, "free_after": 0, "refused": 0, "free_after_failed": 0,
                          "preempted": 0}
         self.ours: set = set()          # prompt ids we forwarded and that may still be in ComfyUI's queue
+        self.ours_since: Dict[str, float] = {}  # when each of them was forwarded
+        self.forwards = 0               # odd while a graph is being forwarded and its prompt id is not in `ours` yet
         self.swap_wait_since: Optional[float] = None
+        self.foreign = False            # ComfyUI's queue holds a graph that did not come through the guard
+        self.foreign_graphs: Optional[int] = 0
+        self.queue_unreadable = 0       # polls in a row
 
     # -- probes ----------------------------------------------------------
     def comfy_free_mib(self) -> int:
@@ -250,31 +264,74 @@ class Guard:
                 self.last_direct_activity = self.now()
             self.direct_busy = busy
             self.last_belief = belief
+        split = self.note_queue()
         try:
-            self.maybe_preempt(bool(busy))
+            self.maybe_preempt(bool(busy), split)
         except Exception as exc:
             log(f"ERROR preempt check: {type(exc).__name__}: {exc}")
         return self.state()
 
-    def maybe_preempt(self, busy: bool) -> None:
+    def split_queue(self) -> Optional[Tuple[List[Tuple[str, str]], List[str]]]:
+        """ComfyUI's queue as (graphs of ours as (prompt_id, 'running'|'pending'), prompt ids of the other graphs).
+        None when a graph was being forwarded meanwhile: ComfyUI may list it before its prompt id is known here, and
+        it must not be taken for somebody else's. Prompt ids of ours that left the queue are forgotten, but only
+        those forwarded before the queue was asked for: the answer cannot show a later one."""
+        with self.state_lock:
+            forwards = self.forwards
+        asked = self.now()
+        queue = self.queue()
+        ids = {pid for pid, _, _ in queue}
+        with self.state_lock:
+            if forwards % 2 or forwards != self.forwards:
+                return None
+            for pid in list(self.ours):
+                if pid not in ids and self.ours_since.get(pid, asked) < asked:
+                    self.ours.discard(pid)
+                    self.ours_since.pop(pid, None)
+            mine = [(pid, name) for pid, name, _ in queue if pid in self.ours]
+            foreign = [pid for pid, _, _ in queue if pid not in self.ours]
+        return mine, foreign
+
+    def note_queue(self) -> Optional[Tuple[List[Tuple[str, str]], List[str]]]:
+        """Reads the queue for one poll and keeps `foreign`. A poll that cannot tell (a graph being forwarded, or
+        ComfyUI not answering) leaves `foreign` as it was; after foreign_unreadable_polls of the latter in a row
+        it is true: a ComfyUI that does not answer cannot be said to be free."""
+        try:
+            split = self.split_queue()
+        except Exception as exc:
+            with self.state_lock:
+                self.queue_unreadable += 1
+                limit = int(self.cfg.get("foreign_unreadable_polls") or 0)
+                if limit > 0 and self.queue_unreadable == limit:
+                    self.foreign, self.foreign_graphs = True, None
+                    log(f"ERROR ComfyUI queue unreadable {limit} polls in a row ({type(exc).__name__}): foreign=true")
+            return None
+        with self.state_lock:
+            self.queue_unreadable = 0
+            if split is None:
+                return None
+            n = len(split[1])
+            if bool(n) != self.foreign:
+                log(f"foreign={str(bool(n)).lower()} graphs={n} (in ComfyUI's queue, not submitted through the guard)")
+            self.foreign, self.foreign_graphs = bool(n), n
+            if n:
+                self.owned = False  # somebody else is loading onto the card
+        return split
+
+    def maybe_preempt(self, busy: bool, split: Optional[Tuple[List[Tuple[str, str]], List[str]]]) -> None:
         """The direct worker waits at most 30 s for memory when it changes family, and ComfyUI frees nothing while a
         graph runs. So a direct job that is busy with no graph of its own in ComfyUI, while one of ours runs, is
         about to fail for a customer: stop ours. (A direct job of our own family queues its graph within a second
-        and is never mistaken for this.)"""
+        and is never mistaken for this.) `split` is this poll's split_queue; without one nothing is decided.
+
+        A foreign graph alone is no reason to stop ours: it is in ComfyUI's queue already and runs when ours ends."""
         after = float(self.cfg.get("preempt_after_s") or 0)
-        if after <= 0 or not self.ours:
+        if after <= 0 or not busy:
             self.swap_wait_since = None
             return
-        if not busy:
-            self.swap_wait_since = None
+        if split is None:
             return
-        queue = self.queue()
-        ids = {pid for pid, _, _ in queue}
-        for pid in list(self.ours):
-            if pid not in ids:
-                self.ours.discard(pid)
-        mine = [(pid, name) for pid, name, _ in queue if pid in self.ours]
-        foreign = [pid for pid, _, _ in queue if pid not in self.ours]
+        mine, foreign = split
         if not mine or foreign:
             self.swap_wait_since = None
             return
@@ -290,8 +347,10 @@ class Guard:
             self.call("POST", self.comfy + "/queue", json.dumps({"delete": pending}).encode(), hdr, 10.0)
         for pid in running:
             self.call("POST", self.comfy + "/interrupt", json.dumps({"prompt_id": pid}).encode(), hdr, 10.0)
-        for pid, _ in mine:
-            self.ours.discard(pid)
+        with self.state_lock:
+            for pid, _ in mine:
+                self.ours.discard(pid)
+                self.ours_since.pop(pid, None)
         self.counters["preempted"] += len(mine)
         self.swap_wait_since = None
         log(f"PREEMPTED {len(running)} running, {len(pending)} pending graph(s): the direct worker is waiting for memory")
@@ -303,6 +362,7 @@ class Guard:
             hold = other and since < float(self.cfg["hold_s"])
             return {"belief": belief, "resident_family": self.family, "direct_busy": self.direct_busy,
                     "direct_idle_s": round(since, 1), "hold": bool(hold), "owned": self.owned,
+                    "foreign": self.foreign, "foreign_graphs": self.foreign_graphs,
                     "updated": round(self.now(), 3), "counters": dict(self.counters)}
 
     # -- /free -------------------------------------------------------------
@@ -447,16 +507,23 @@ class Guard:
                 log(f"REFUSED graph: {exc}")
                 msg = json.dumps({"error": {"type": "comfy_guard_refused", "message": str(exc)}}).encode()
                 return 503, {"Content-Type": "application/json", "Retry-After": "30"}, msg
-            status, rhdr, rbody = self.call("POST", self.comfy + "/prompt", body, headers,
-                                            float(self.cfg["http_timeout_s"]))
+            with self.state_lock:
+                self.forwards += 1  # odd: ComfyUI may list the graph before we know its prompt id
             prompt_id = None
-            if status == 200:
-                try:
-                    prompt_id = json.loads(rbody).get("prompt_id")
-                except ValueError:
-                    prompt_id = None
-            if prompt_id is not None:
-                self.ours.add(str(prompt_id))
+            try:
+                status, rhdr, rbody = self.call("POST", self.comfy + "/prompt", body, headers,
+                                                float(self.cfg["http_timeout_s"]))
+                if status == 200:
+                    try:
+                        prompt_id = json.loads(rbody).get("prompt_id")
+                    except (ValueError, AttributeError):
+                        prompt_id = None
+            finally:
+                with self.state_lock:
+                    if prompt_id is not None:
+                        self.ours.add(str(prompt_id))
+                        self.ours_since[str(prompt_id)] = self.now()
+                    self.forwards += 1
             after = self.needs_free_after(belief) and prompt_id is not None
             with self.state_lock:
                 # after our graph the card holds our family only -- unless we are about to empty it again
@@ -589,9 +656,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     write_state(cfg["state_file"], doc)
                 except OSError as exc:
                     log(f"ERROR cannot write {cfg['state_file']}: {exc}")
-            key = (doc["belief"], doc["hold"])
+            key = (doc["belief"], doc["hold"], doc["foreign"])
             if key != last:
-                log(f"state belief={doc['belief']} hold={str(doc['hold']).lower()} direct_busy={doc['direct_busy']}")
+                log(f"state belief={doc['belief']} hold={str(doc['hold']).lower()} direct_busy={doc['direct_busy']} "
+                    f"foreign={str(doc['foreign']).lower()}")
                 last = key
             stop.wait(float(cfg["poll_interval_s"]))
 

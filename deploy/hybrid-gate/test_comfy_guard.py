@@ -391,6 +391,143 @@ class PreemptTest(unittest.TestCase):
         self.assertEqual(guard.counters["preempted"], 0)
 
 
+class ForeignTest(unittest.TestCase):
+    """`foreign`: ComfyUI's queue holds a graph the guard did not forward. hybrid-gate closes the intake on it."""
+
+    def test_graphs_posted_straight_to_comfyui_are_foreign(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["foreign_graphs"]), (False, 0))
+        world.enqueue(LTX_GRAPH, 5.0); world.enqueue(LTX_GRAPH, 5.0); world.tick(0.0)   # a script, not the direct worker
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["foreign_graphs"], doc["direct_busy"]), (True, 2, False))
+        world.sleep(6.0)
+        self.assertEqual(guard.poll()["foreign_graphs"], 1)
+        world.sleep(6.0)
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["foreign_graphs"]), (False, 0), "over as soon as the queue is free of them")
+
+    def test_our_own_graphs_are_not_foreign(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        first = submit(guard)[1]["prompt_id"]
+        second = submit(guard)[1]["prompt_id"]
+        world.tick(0.0)
+        for _ in range(30):
+            doc = guard.poll()
+            self.assertEqual((doc["foreign"], doc["foreign_graphs"]), (False, 0))
+            world.sleep(1.0)
+        self.assertEqual(world.running, None)
+        self.assertEqual(guard.ours, set(), "prompt ids that left the queue are forgotten")
+        self.assertEqual(guard.ours_since, {})
+        self.assertNotEqual(first, second)
+
+    def test_the_direct_workers_graphs_are_foreign_too_and_end_with_them(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        world.direct["busy"] = True
+        world.enqueue(WAN_GRAPH, 4.0); world.tick(0.0)
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["direct_busy"]), (True, True))
+        world.sleep(5.0)
+        world.direct["busy"] = False
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["direct_busy"]), (False, False), "no flag left behind: the gate can resume")
+
+    def test_a_graph_being_forwarded_is_never_taken_for_a_foreign_one(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        seen = []
+        real = world.call
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            out = real(method, url, body, headers, timeout)
+            if method == "POST" and url.endswith("/prompt"):
+                # ComfyUI has queued the graph; the guard does not know its prompt id yet
+                seen.append(guard.poll())
+            return out
+
+        guard.call = call
+        self.assertEqual(submit(guard)[0], 200)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((seen[0]["foreign"], seen[0]["foreign_graphs"]), (False, 0))
+        guard.call = real
+        self.assertFalse(guard.poll()["foreign"])
+
+    def test_a_poll_that_started_before_the_forward_does_not_forget_the_new_graph(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        real = world.call
+        state = {"armed": True}
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if state["armed"] and method == "GET" and url.endswith("/queue"):
+                state["armed"] = False
+                out = real(method, url, body, headers, timeout)   # the queue as it was: empty
+                guard.call = real
+                self_status = submit(guard)[0]                    # forwarded while the poll holds the old answer
+                guard.call = call
+                assert self_status == 200
+                return out
+            return real(method, url, body, headers, timeout)
+
+        guard.call = call
+        guard.poll()
+        self.assertEqual(len(guard.ours), 1, "the stale queue answer must not drop the graph just forwarded")
+        world.tick(0.0)
+        self.assertFalse(guard.poll()["foreign"])
+
+    def test_foreign_graphs_end_ownership_of_the_card(self):
+        world = FakeWorld()
+        guard = make_guard(world, cg.BELIEF_NONE)
+        self.assertEqual(submit(guard)[0], 200)
+        settle(guard, world, 15)
+        guard.poll()
+        self.assertTrue(guard.state()["owned"])
+        world.enqueue(LTX_GRAPH, 3.0); world.tick(0.0)
+        guard.poll()
+        self.assertFalse(guard.state()["owned"], "somebody else loaded onto the card")
+
+    def test_unreadable_queue_keeps_the_last_answer_then_counts_as_foreign(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        guard.poll()
+        real = world.call
+
+        def call(method, url, body=None, headers=None, timeout=0):
+            if url.endswith("/queue"):
+                raise OSError("timed out")
+            return real(method, url, body, headers, timeout)
+
+        guard.call = call
+        self.assertFalse(guard.poll()["foreign"])
+        self.assertFalse(guard.poll()["foreign"], "one slow answer does not close the gate")
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["foreign_graphs"]), (True, None), "a ComfyUI that does not answer is not free")
+        guard.call = real
+        doc = guard.poll()
+        self.assertEqual((doc["foreign"], doc["foreign_graphs"]), (False, 0))
+        never = make_guard(world, "wan", foreign_unreadable_polls=0)
+        never.call = call
+        for _ in range(6):
+            self.assertFalse(never.poll()["foreign"])
+
+    def test_a_foreign_graph_behind_ours_does_not_stop_ours(self):
+        world = FakeWorld(loaded={"wan"})
+        guard = make_guard(world, "wan")
+        status, doc = submit(guard)
+        world.pending[-1][2] = 30.0
+        world.tick(0.0)
+        world.enqueue(LTX_GRAPH, 5.0)        # posted straight to ComfyUI while ours runs; the direct worker is idle
+        for _ in range(12):
+            self.assertTrue(guard.poll()["foreign"])
+            world.sleep(1.0)
+        self.assertEqual(guard.counters["preempted"], 0)
+        self.assertEqual([p for p in world.posts if p[0] in ("interrupt", "delete")], [])
+        self.assertEqual(world.running[0], doc["prompt_id"], "ours runs to its end; the foreign graph is next")
+
+
 class HoldTest(unittest.TestCase):
     def test_hold_while_another_family_was_used_recently(self):
         world = FakeWorld(loaded={"ltx"})
@@ -591,6 +728,8 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual((doc["belief"], doc["hold"]), ("wan", False))
         self.assertIn("updated", doc)
+        self.assertIs(doc["foreign"], False)
+        self.assertIn("foreign_graphs", doc)
 
     def test_upstream_down_is_a_502(self):
         self.comfy.shutdown()
