@@ -518,9 +518,15 @@ func (h *StandingHandraiser) send(ctx context.Context, builder string, height ui
 		return err
 	}
 	interval, _ := h.clock.interval()
+	// The send time is taken here, not at the start of the pass: a pass reads
+	// the committed height and runs the gates first, which on a busy node
+	// takes hundreds of milliseconds, and a send time from before that let the
+	// next change leave well inside min_change_interval of this one, where a
+	// Builder refuses it.
+	sentAt := h.cfg.Now()
 	cur := CurrentHandraise{
 		IssuedHeight: issued, Nonce: nonce, ExpiryHeight: expiry, Digest: digest, State: st,
-		Withdrawn: withdrawn, LapseOf: lapseOf, SentAtUnixMs: now.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
+		Withdrawn: withdrawn, LapseOf: lapseOf, SentAtUnixMs: sentAt.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
 	}
 	sent := sentHandraise{IssuedHeight: issued, ExpiryHeight: expiry, Nonce: nonce, Raw: raw}
 	if err := h.db.recordSend(ctx, builder, cur, sent, h.cfg.RetentionBlocks); err != nil {
