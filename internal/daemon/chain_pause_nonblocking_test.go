@@ -49,7 +49,7 @@ func TestChainPauseRefreshDoesNotBlockOtherCallers(t *testing.T) {
 	var nowMu sync.Mutex
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
-	q := &gatedQuota{entered: make(chan struct{}, 1)}
+	q := &gatedQuota{}
 	p := NewChainPause(q, "op", time.Second, clock, nil)
 	if _, known := p.Snapshot(context.Background()); !known {
 		t.Fatal("first read")
@@ -57,6 +57,7 @@ func TestChainPauseRefreshDoesNotBlockOtherCallers(t *testing.T) {
 
 	// The refresh is due and the chain hangs on it.
 	q.mu.Lock()
+	q.entered = make(chan struct{}, 1)
 	q.gate = make(chan struct{})
 	q.snap = pausedSnapshot(chainclient.PauseReasonLateSubmission)
 	q.mu.Unlock()
