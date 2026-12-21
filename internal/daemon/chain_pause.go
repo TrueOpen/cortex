@@ -38,7 +38,9 @@ type ChainPause struct {
 	known       bool
 	last        chainclient.WorkerQuotaSnapshot
 	unsupported time.Time // retry after
-	exhausted   bool      // the last log line said the quota was used up
+	// reading is closed when the read under way ends; nil when none is.
+	reading   chan struct{}
+	exhausted bool // the last log line said the quota was used up
 }
 
 const (
@@ -88,20 +90,53 @@ func (p *ChainPause) Refusal(ctx context.Context) error {
 // the refresh interval. known is false until the chain has answered once, and
 // on a chain that does not serve the query. A failed read keeps the previous
 // answer: a pause does not end because the node could not be reached.
+//
+// The read runs without the lock (2026-12-21). Before, a caller that found
+// the answer due held the lock for the whole read (up to chainPauseReadTimeout)
+// and every offer evaluated meanwhile waited behind it, inside the Builder's
+// accept window. Now, while one caller reads, the others answer with the last
+// answer at once; only before the first answer do they wait for that read, as
+// before. The answer an offer is judged on is therefore at most the refresh
+// interval plus one read old (it was the refresh interval). Accepting an offer
+// in that gap is not a fault of the Worker: the chain refuses the record of a
+// paused winner and nothing else (node x/task workerBondRuleRefusal).
 func (p *ChainPause) Snapshot(ctx context.Context) (snap chainclient.WorkerQuotaSnapshot, known bool) {
 	if p == nil {
 		return chainclient.WorkerQuotaSnapshot{}, false
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if wait := p.reading; wait != nil {
+		if p.known {
+			defer p.mu.Unlock()
+			return p.last, true
+		}
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.last, p.known
+	}
 	now := p.now()
 	if now.Before(p.unsupported) || (!p.readAt.IsZero() && now.Sub(p.readAt) < p.refresh) {
+		defer p.mu.Unlock()
 		return p.last, p.known
 	}
 	p.readAt = now
+	done := make(chan struct{})
+	p.reading = done
+	p.mu.Unlock()
+
 	rctx, cancel := context.WithTimeout(ctx, chainPauseReadTimeout)
-	defer cancel()
 	got, err := p.reader.WorkerQuota(rctx, p.operator)
+	cancel()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reading = nil
+	close(done)
 	switch {
 	case errors.Is(err, chainclient.ErrQueryUnsupported):
 		p.unsupported = now.Add(chainPauseUnsupportedFor)
