@@ -134,6 +134,7 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 		return batch, err
 	}
 	r.infer, r.verify = infer, verify
+	r.sweepFinishing(infer)
 	// The pass walks its own copies. r.infer and r.verify are now written by
 	// outcomes landing from executions this pass does not own and cannot wait
 	// for, so the live maps belong exclusively to r.mu holders; ranging over them
@@ -142,12 +143,16 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 	r.mu.Unlock()
 
 	now := time.Now().UTC()
-	launch := func(key responsibilityKey, taskID string, unchanged func() bool, run func(context.Context) taskOutcome) {
+	// modelFree, when it reports true at the start of the execution, runs it
+	// without a model slot: an infer released at delivery that finishes from
+	// its held delivery (task_runner_finishing.go).
+	launch := func(key responsibilityKey, taskID string, unchanged func() bool, modelFree func() bool, run func(context.Context) taskOutcome) {
 		execCtx, cancel := context.WithCancel(ctx)
 		if !r.claimInflight(key, cancel) {
 			cancel()
 			return
 		}
+		es := r.registerExecSlot(key)
 		if r.dispatchClaimHook != nil {
 			r.dispatchClaimHook(key)
 		}
@@ -180,7 +185,16 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 			defer r.wakeIfRecordArrived(key)
 			defer r.releaseInflight(key)
 			slotRequestedAt := time.Now()
-			r.slots <- struct{}{}
+			// An infer released at delivery runs without a model slot; one
+			// released while it waits for a slot stops waiting.
+			holds := false
+			if modelFree == nil || !modelFree() {
+				select {
+				case r.slots <- struct{}{}:
+					holds = true
+				case <-es.free:
+				}
+			}
 			// Traced on every acquisition, not only the slow ones: a line that
 			// appeared only when the node was busy would leave a reader unable
 			// to tell a fast acquisition from a milestone never reached.
@@ -195,7 +209,8 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 				tasktrace.Str("task", taskID), tasktrace.Str("role", key.role),
 				tasktrace.Hash("task_hash", key.hash),
 				tasktrace.Millis("waited_ms", time.Since(slotRequestedAt)),
-				tasktrace.Int("max_concurrency", cap(r.slots)))
+				tasktrace.Int("max_concurrency", cap(r.slots)),
+				tasktrace.Bool("model_slot", holds))
 			// The slot is returned on every exit -- success, failure, panic
 			// unwinding -- because it is the node's whole admission budget for
 			// model work. Leaking one against MaxConcurrency=1 is the node.
@@ -203,9 +218,28 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 			// It covers the model call and stops there. Writing the outcome waits
 			// on r.mu, which a Nexus control handler can hold across a chain
 			// query, and a slot held through that is GPU time nobody is using.
-			slot := sync.OnceFunc(func() { <-r.slots })
+			// An infer delivered while it runs gives it back at once.
+			slot := sync.OnceFunc(func() {
+				if holds {
+					<-r.slots
+				}
+			})
 			defer slot()
-			outcome := run(execCtx)
+			runCtx := execCtx
+			if !holds {
+				runCtx = withoutModelSlot(execCtx)
+			} else {
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					select {
+					case <-es.free:
+						slot()
+					case <-done:
+					}
+				}()
+			}
+			outcome := run(runCtx)
 			slot()
 			if err := r.applyOutcome(ctx, outcome); err != nil {
 				r.recordExecutionFailure(err)
@@ -217,12 +251,19 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 			live, ok := r.infer[hash]
 			return ok && live.Stage == task.Stage && live.RetryCount == task.RetryCount && live.RetryAtUnixMilli == task.RetryAtUnixMilli
 		}
-		launch(responsibilityKey{role: "infer", hash: hash}, task.TaskID, unchanged, func(execCtx context.Context) taskOutcome {
+		ticket := task.DispatchTicketHash
+		modelFree := func() bool { return r.inferFinishing(hash, task.TaskID, ticket) }
+		launch(responsibilityKey{role: "infer", hash: hash}, task.TaskID, unchanged, modelFree, func(execCtx context.Context) taskOutcome {
 			// The cancel is registered before this check, so a stop that
 			// lands after it still reaches the execution.
-			ticket := task.DispatchTicketHash
 			if !r.ownsInfer(hash, ticket) {
 				return taskOutcome{role: "infer", hash: hash, ticket: ticket, stale: true}
+			}
+			if r.finishingEnabled() {
+				execCtx = withInferSlotHooks(execCtx, inferSlotHooks{
+					delivered:   func() { r.inferDelivered(hash, task.TaskID, ticket) },
+					withoutSlot: runsWithoutModelSlot(execCtx),
+				})
 			}
 			updated, terminal, runErr := r.cfg.InferExecutor.RunInfer(execCtx, hash, task)
 			return taskOutcome{role: "infer", hash: hash, ticket: ticket, infer: updated, terminal: terminal, err: runErr, finishedAt: time.Now().UTC()}
@@ -233,7 +274,7 @@ func (r *TaskRunner) dispatch(ctx context.Context) (*sync.WaitGroup, error) {
 			live, ok := r.verify[hash]
 			return ok && live.Stage == task.Stage && live.RetryCount == task.RetryCount && live.RetryAtUnixMilli == task.RetryAtUnixMilli
 		}
-		launch(responsibilityKey{role: "verify", hash: hash}, task.TaskID, unchanged, func(execCtx context.Context) taskOutcome {
+		launch(responsibilityKey{role: "verify", hash: hash}, task.TaskID, unchanged, nil, func(execCtx context.Context) taskOutcome {
 			updated, terminal, runErr := r.cfg.VerifyExecutor.RunVerify(execCtx, hash, task)
 			return taskOutcome{role: "verify", hash: hash, verify: updated, terminal: terminal, err: runErr, finishedAt: time.Now().UTC()}
 		})
@@ -373,14 +414,19 @@ func (r *TaskRunner) applyOutcome(ctx context.Context, outcome taskOutcome) erro
 		}
 		if outcome.terminal {
 			delete(r.infer, outcome.hash)
+			r.forgetFinishing(outcome.hash, current.TaskID)
 			return layout.DeleteInferRecord(ctx, r.cfg.Store, layout.StoredHash(outcome.hash))
 		}
 		// A dispatched infer that succeeded (receipt relayed, evidence at its
-		// redundancy target) gives its (task_id, WORKER) lease back (S5 Q7).
+		// redundancy target) gives its (task_id, WORKER) lease back (S5 Q7),
+		// finishing or not, and its held delivery with it.
 		if updated.Stage == "succeeded" && current.Stage != "succeeded" && updated.DispatchTicketHash != (codec.Hash{}) {
 			if err := r.releaseDispatchLease(ctx, updated.TaskID); err != nil {
 				return err
 			}
+		}
+		if updated.Stage == "succeeded" || updated.Stage == "failed" {
+			r.forgetFinishing(outcome.hash, updated.TaskID)
 		}
 		// A dispatched infer that failed for good (auto-halted, out of
 		// retries, past its deadline) gives the lease back as well: this node
@@ -468,6 +514,7 @@ func (r *TaskRunner) releaseInflight(key responsibilityKey) {
 	defer r.inflightMu.Unlock()
 	delete(r.inflight, key)
 	delete(r.cancels, key)
+	delete(r.execSlots, key)
 }
 
 // cancelInflight ends the execution running for key, if any.
@@ -1152,6 +1199,7 @@ func (r *TaskRunner) applyReconcilerEffectsLocked(ctx context.Context, effects [
 			if err := layout.DeleteInferRecord(ctx, r.cfg.Store, layout.StoredHash(effect.TaskHash)); err != nil {
 				return err
 			}
+			r.forgetFinishing(effect.TaskHash, effect.TaskID)
 			if err := r.releaseDispatchLease(ctx, effect.TaskID); err != nil {
 				return err
 			}
@@ -1165,6 +1213,7 @@ func (r *TaskRunner) applyReconcilerEffectsLocked(ctx context.Context, effects [
 					return err
 				}
 			}
+			r.forgetFinishing(effect.TaskHash, effect.TaskID)
 			if err := r.releaseDispatchLease(ctx, effect.TaskID); err != nil {
 				return err
 			}

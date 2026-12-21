@@ -39,6 +39,7 @@ type DispatchPlaneConfig struct {
 	Profiles                    []config.ModelProfileRef
 	Dispatch                    config.DispatchConfig
 	Capacity                    uint32 // model_management.max_concurrency
+	FinishingCapacity           uint32 // leases finishing off their slot at once (DispatchLeases.MarkFinishing); 0: none
 	Local                       HandraiseLocal
 	Sign                        dispatchwire.DigestSigner
 	Submitter                   func() (txclient.Client, string)
@@ -112,7 +113,7 @@ func NewDispatchPlane(ctx context.Context, cfg DispatchPlaneConfig) (*DispatchPl
 	for b, sess := range s.sessions {
 		hEnq[b], dEnq[b] = sess, sess
 	}
-	leases, err := NewDispatchLeases(ctx, cfg.Store, cfg.Capacity)
+	leases, err := NewDispatchLeasesWithFinishing(ctx, cfg.Store, cfg.Capacity, cfg.FinishingCapacity)
 	if err != nil {
 		return nil, err
 	}

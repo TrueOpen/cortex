@@ -150,6 +150,9 @@ type daemonFlags struct {
 	intakeGateMaxAgeS            string
 	billingAttachTokenMetadata   bool
 	inlineOutputMaxBytes         string
+	releaseSlotAtDelivery        string
+	finishingPerSlot             string
+	finishingMaxBytes            string
 	asrEnforcePaidDurationCap    bool
 }
 
@@ -207,6 +210,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"intake-gate-max-age-s":           "intake_gate_max_age_s",
 				"billing-attach-token-metadata":   "billing_attach_token_metadata",
 				"inline-output-max-bytes":         "inline_output_max_bytes",
+				"release-slot-at-delivery":        "release_slot_at_delivery",
+				"finishing-per-slot":              "finishing_per_slot",
+				"finishing-max-bytes":             "finishing_max_bytes",
 				"asr-enforce-paid-duration-cap":   "asr_enforce_paid_duration_cap",
 			} {
 				if cmd.Flags().Changed(flagName) {
@@ -281,6 +287,9 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.intakeGateMaxAgeS, "intake-gate-max-age-s", "", "oldest intake signal still trusted, in seconds; 0 takes the default of 15 (dispatch.intake_gate.max_age_s)")
 	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
 	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
+	flags.StringVar(&values.releaseSlotAtDelivery, "release-slot-at-delivery", "", "give a diffusion order's slot back once its output reached the dispatch Builder; the receipt path finishes off the slot (diffusion.release_slot_at_delivery)")
+	flags.StringVar(&values.finishingPerSlot, "finishing-per-slot", "", "orders finishing off their slot at once, per model slot; 0 is 4 (diffusion.finishing_per_slot)")
+	flags.StringVar(&values.finishingMaxBytes, "finishing-max-bytes", "", "memory bound of the deliveries held for finishing orders; 0 is 512 MiB (diffusion.finishing_max_bytes)")
 	flags.BoolVar(&values.asrEnforcePaidDurationCap, "asr-enforce-paid-duration-cap", false, "enforce paid duration budget cap on ASR inputs and attach measured_audio_duration_ms (diffusion.enforce_asr_paid_duration_cap)")
 	return cmd
 }
@@ -1081,6 +1090,7 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		Diffusion:            diffusion,
 	}
 	link := wireDispatchRunnerConfig(&runnerCfg, rt)
+	wireReleaseSlotAtDelivery(&runnerCfg, cfg, link)
 	runner := daemon.NewTaskRunner(runnerCfg)
 	if link != nil {
 		plane, err := newDispatchPlane(cfg, rt, runner, evidenceStore, diffusion)

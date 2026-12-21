@@ -211,6 +211,26 @@ type DiffusionConfig struct {
 	// 0 (the default) turns inline multimedia delivery off; 2097152 (2 MiB) is the
 	// recommended limit when enabled; MaxInlineOutputBytes (16 MiB) is the ceiling.
 	InlineOutputMaxBytes uint64 `yaml:"inline_output_max_bytes"`
+	// ReleaseSlotAtDelivery gives a dispatched order's slot back once its
+	// output has reached the dispatch Builder (the inline relay accepted it,
+	// or the upload to the dispatch Builder was confirmed) instead of when the
+	// receipt path ends. The rest of the order (the wait for its dispatch
+	// record, the receipt, the uploads to the other Task Builders) runs from
+	// the delivery held in memory, without the GPU and without a model slot,
+	// so the handraise offers the slot again and the next order starts while
+	// it finishes. Off (the default): the slot is held until the receipt path
+	// ends, as before. Generations never outnumber
+	// model_management.max_concurrency either way.
+	ReleaseSlotAtDelivery bool `yaml:"release_slot_at_delivery"`
+	// FinishingPerSlot bounds the orders finishing off their slot at once to
+	// this many per model slot (max_concurrency); 0 is
+	// DefaultFinishingPerSlot. An order delivered while the bound is full
+	// keeps its slot until its receipt path ends, so a finishing backlog
+	// closes the handraise as a full engine does.
+	FinishingPerSlot uint32 `yaml:"finishing_per_slot"`
+	// FinishingMaxBytes bounds the memory the held deliveries take; 0 is
+	// DefaultFinishingMaxBytes. A delivery that does not fit keeps its slot.
+	FinishingMaxBytes uint64 `yaml:"finishing_max_bytes"`
 	// EnforceASRPaidDurationCap enables the hard paid-duration decode/inference cap
 	// (max_chunks * chunk_seconds) on SPEECH_TRANSCRIPTION audio inputs and attaches
 	// actual measured_audio_duration_ms to receipt delivery metadata. Off by default.
@@ -324,12 +344,49 @@ func (m MM7ModelURLMap) Entries() (map[string]string, error) {
 // Enabled reports whether the node is configured to work diffusion orders.
 func (c DiffusionConfig) Enabled() bool { return strings.TrimSpace(c.ServiceURL) != "" }
 
+// DefaultFinishingPerSlot and DefaultFinishingMaxBytes are the bounds of
+// diffusion.release_slot_at_delivery when it sets none.
+const (
+	DefaultFinishingPerSlot  = 4
+	DefaultFinishingMaxBytes = 512 << 20
+	maxFinishingPerSlot      = 64
+)
+
+// FinishingCapacity is how many dispatch leases may finish off their slot at
+// once for a node with slots model slots: 0 when release_slot_at_delivery is
+// off.
+func (c DiffusionConfig) FinishingCapacity(slots uint32) uint32 {
+	if !c.ReleaseSlotAtDelivery || slots == 0 {
+		return 0
+	}
+	per := c.FinishingPerSlot
+	if per == 0 {
+		per = DefaultFinishingPerSlot
+	}
+	return per * slots
+}
+
+// HeldDeliveryBytes is the memory bound of the held deliveries: 0 when
+// release_slot_at_delivery is off.
+func (c DiffusionConfig) HeldDeliveryBytes() uint64 {
+	if !c.ReleaseSlotAtDelivery {
+		return 0
+	}
+	if c.FinishingMaxBytes == 0 {
+		return DefaultFinishingMaxBytes
+	}
+	return c.FinishingMaxBytes
+}
+
 // Validate refuses a half-configured diffusion Worker: a node that offered an
 // image profile and could not serve the opening of a sampled task would be
 // timed out and slashed for it.
 func (c DiffusionConfig) Validate() error {
 	if c.InlineOutputMaxBytes > dispatch.MaxInlineOutputBytes {
 		return fmt.Errorf("diffusion.inline_output_max_bytes must not exceed %d; 0 turns it off", dispatch.MaxInlineOutputBytes)
+	}
+	if c.FinishingPerSlot > maxFinishingPerSlot {
+		return fmt.Errorf("diffusion.finishing_per_slot must not exceed %d; 0 is %d", maxFinishingPerSlot, DefaultFinishingPerSlot)
 	}
 	if !c.Enabled() {
 		return nil
@@ -1851,6 +1908,9 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_INTAKE_GATE_MAX_AGE_S":              "intake_gate_max_age_s",
 	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
 	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
+	"CORTEX_RELEASE_SLOT_AT_DELIVERY":           "release_slot_at_delivery",
+	"CORTEX_FINISHING_PER_SLOT":                 "finishing_per_slot",
+	"CORTEX_FINISHING_MAX_BYTES":                "finishing_max_bytes",
 	"CORTEX_ASR_ENFORCE_PAID_DURATION_CAP":      "asr_enforce_paid_duration_cap",
 }
 
@@ -2062,6 +2122,27 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Diffusion.InlineOutputMaxBytes = parsed
+	case "release_slot_at_delivery":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid release_slot_at_delivery %q: %w", value, err)
+		}
+		cfg.Diffusion.ReleaseSlotAtDelivery = parsed
+	case "finishing_per_slot":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		if parsed > maxFinishingPerSlot {
+			return fmt.Errorf("finishing_per_slot must not exceed %d", maxFinishingPerSlot)
+		}
+		cfg.Diffusion.FinishingPerSlot = uint32(parsed)
+	case "finishing_max_bytes":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.FinishingMaxBytes = parsed
 	case "asr_enforce_paid_duration_cap":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {

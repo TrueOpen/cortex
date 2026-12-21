@@ -68,3 +68,13 @@ var (
 	_ DispatchRecordObserver = (*DispatchLink)(nil)
 	_ DispatchEventObserver  = (*DispatchLink)(nil)
 )
+
+// MarkLeaseFinishing is TaskRunnerConfig.MarkDispatchLeaseFinishing; it takes
+// no runner lock.
+func (l *DispatchLink) MarkLeaseFinishing(ctx context.Context, taskID, ticket layout.StoredHash) (bool, error) {
+	p, err := l.bound()
+	if err != nil {
+		return false, err
+	}
+	return p.dispatcher.MarkLeaseFinishing(ctx, taskID, ticket)
+}
