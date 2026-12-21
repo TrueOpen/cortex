@@ -264,6 +264,9 @@ type Dispatcher struct {
 	// record re-check (sweepRecords): the chain is asked again only once the
 	// height moved.
 	recordCheckedAt uint64
+	// reasking are the tickets whose record re-asks are scheduled
+	// (reaskRecord), guarded by mu.
+	reasking map[layout.StoredHash]bool
 	// S6: settledAt is the committed height of the last D_ticket settlement
 	// pass; recoveryDue holds the Builders whose once-per-process gap
 	// recovery is still owed (nil: not planned yet); conflictAlerted the tickets whose winner conflict was
@@ -374,7 +377,7 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		cfg: cfg, chain: newDispatchFacts(cfg.Chain), work: make(chan struct{}, 1),
 		profiles: profiles, deadline: map[layout.StoredHash]time.Time{}, received: map[layout.StoredHash]time.Time{},
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
-		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
+		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{}, reasking: map[layout.StoredHash]bool{},
 		inlineInputs: map[layout.StoredHash][]byte{},
 		inputCommits: map[layout.StoredHash]struct{}{},
 		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
