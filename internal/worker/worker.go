@@ -171,6 +171,10 @@ type Worker struct {
 	// layer sees one writer at a time, as it did when the Builders were
 	// finalized one after another.
 	confirmationsMu sync.Mutex
+
+	// inlineDeliveries counts the background inline media deliveries this Worker
+	// started (diffusion.go). Nothing on the task path waits for it.
+	inlineDeliveries sync.WaitGroup
 }
 
 // producedOutput holds the material produced by a single inference run.

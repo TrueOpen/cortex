@@ -44,11 +44,16 @@ func (g *toggleDispatchGate) ReceiptSigned(_ context.Context, _ codec.Hash, rece
 
 type d5RecordingTaskData struct {
 	*diffusionTaskData
-	mu                 sync.Mutex
-	inlineErr          error
-	workerMetaErr      error
-	inlineProofs       []dispatch.InlineMediaDeliveryProofV1
-	inlinePayloads     [][]byte
+	mu              sync.Mutex
+	inlineErr       error
+	workerMetaErr   error
+	inlineProofs    []dispatch.InlineMediaDeliveryProofV1
+	inlinePayloads  [][]byte
+	inlineChunkSigs [][]byte
+	// inlineHook, when set, decides the outcome of each inline delivery (attempt counts from 1).
+	inlineHook func(ctx context.Context, attempt int) error
+	// inlineForward, when set, sends each inline delivery on (to a real Builder in the integration test).
+	inlineForward      func(ctx context.Context, delivery builderclient.InlineMediaDelivery) error
 	workerMetaProofs   []dispatch.WorkerBillingMetadataProofV1
 	workerMetaTokens   [][]uint32
 	workerMetaSegments []*dispatch.CanonicalTextSegmentsV1
@@ -56,12 +61,27 @@ type d5RecordingTaskData struct {
 	uploadAudioDurMS   []uint64
 }
 
-func (d *d5RecordingTaskData) DeliverInlineMedia(_ context.Context, _ string, proof dispatch.InlineMediaDeliveryProofV1, data []byte) error {
+func (d *d5RecordingTaskData) DeliverInlineMedia(ctx context.Context, _ string, delivery builderclient.InlineMediaDelivery) error {
+	d.mu.Lock()
+	d.inlineProofs = append(d.inlineProofs, delivery.Proof)
+	d.inlinePayloads = append(d.inlinePayloads, append([]byte(nil), delivery.Data...))
+	d.inlineChunkSigs = append(d.inlineChunkSigs, append([]byte(nil), delivery.OutputChunkSignature...))
+	hook, err, forward := d.inlineHook, d.inlineErr, d.inlineForward
+	d.mu.Unlock()
+	if forward != nil {
+		return forward(ctx, delivery)
+	}
+	if hook != nil {
+		return hook(ctx, len(d.inlineCalls()))
+	}
+	return err
+}
+
+// inlineCalls returns the proofs of the inline deliveries attempted so far.
+func (d *d5RecordingTaskData) inlineCalls() []dispatch.InlineMediaDeliveryProofV1 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.inlineProofs = append(d.inlineProofs, proof)
-	d.inlinePayloads = append(d.inlinePayloads, append([]byte(nil), data...))
-	return d.inlineErr
+	return append([]dispatch.InlineMediaDeliveryProofV1(nil), d.inlineProofs...)
 }
 
 func (d *d5RecordingTaskData) SubmitWorkerBillingMetadata(
@@ -135,6 +155,7 @@ func TestD5InlineMediaSwitchOffPreservesBaselineAndSwitchOnStreamsZeroChainWait(
 		if !errors.Is(err, ErrAwaitingDispatchRecord) {
 			t.Fatalf("expected ErrAwaitingDispatchRecord while chain paused, got %v", err)
 		}
+		dh.worker.inlineDeliveries.Wait()
 		if len(rec.inlineProofs) != 1 || !bytes.Equal(rec.inlinePayloads[0], smallPNG) {
 			t.Fatalf("expected 1 pre-chain inline PNG delivery, got %d", len(rec.inlineProofs))
 		}
@@ -168,6 +189,7 @@ func TestD5InlineMediaSwitchOffPreservesBaselineAndSwitchOnStreamsZeroChainWait(
 		if err != nil {
 			t.Fatalf("post-record HandleDiffusionAssignment failed: %v", err)
 		}
+		dh.worker.inlineDeliveries.Wait()
 		if len(rec.inlineProofs) != 1 {
 			t.Fatalf("expected inline media not to be resent on post-record pass, got %d", len(rec.inlineProofs))
 		}
@@ -189,6 +211,7 @@ func TestD5InlineMediaSwitchOffPreservesBaselineAndSwitchOnStreamsZeroChainWait(
 		if _, err := dhLarge.worker.HandleDiffusionAssignment(context.Background(), finalizedTask(), dhLarge.generator); err != nil {
 			t.Fatalf("large file fallback delivery failed: %v", err)
 		}
+		dhLarge.worker.inlineDeliveries.Wait()
 		if len(recLarge.inlineProofs) != 0 {
 			t.Fatalf("expected >2MiB file to skip inline delivery, got %d inline calls", len(recLarge.inlineProofs))
 		}
@@ -218,6 +241,7 @@ func TestD5InlineMediaSwitchOffPreservesBaselineAndSwitchOnStreamsZeroChainWait(
 				if err != nil {
 					t.Fatalf("inline failure %s must NOT fail miner order, got err: %v", tc.name, err)
 				}
+				dh.worker.inlineDeliveries.Wait()
 				wantSum := sha256.Sum256(smallPNG)
 				if res.TaskDataReceipt.OutputHash != hex.EncodeToString(wantSum[:]) {
 					t.Fatalf("baseline receipt/upload did not succeed on fallback: %+v", res)
@@ -411,7 +435,7 @@ func TestD5ConnectClientWireFormatAndCrossRepoGoldenVectors(t *testing.T) {
 		OutputFilePath:        []string{zero32Hex},
 		ServiceSignature:      strings.Repeat("22", 64),
 	}
-	err = client.DeliverInlineMedia(context.Background(), srv.URL, inlineProof, data)
+	err = client.DeliverInlineMedia(context.Background(), srv.URL, builderclient.InlineMediaDelivery{Proof: inlineProof, Data: data})
 	if err != nil {
 		t.Fatalf("DeliverInlineMedia: %v", err)
 	}

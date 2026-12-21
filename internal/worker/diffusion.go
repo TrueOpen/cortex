@@ -166,16 +166,10 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 		tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
 		tasktrace.Millis("generate_ms", time.Since(generatedAt)))
 
-	// Inline media relay is a best-effort zero-chain-wait acceleration path: ANY error
-	// (4xx, 409, 5xx, timeout, connection failure) only traces and falls back cleanly
-	// to the baseline object storage upload & receipt path without failing the task.
-	if w.cfg.InlineOutputMaxBytes > 0 && uint64(len(delivery.File)) <= w.cfg.InlineOutputMaxBytes {
-		if inlineErr := w.deliverInlineMediaPreChain(ctx, event, delivery, mediaType, task.WorkUnits()); inlineErr != nil {
-			w.cfg.Trace.Event("diffusion_inline_delivery_fallback",
-				tasktrace.Str("task", event.TaskID),
-				tasktrace.Str("error", inlineErr.Error()))
-		}
-	}
+	// Inline media relay is a best-effort zero-chain-wait acceleration path. It runs beside
+	// the receipt path, never in front of it: the upload has its own short deadline and its
+	// outcome is only traced, so a slow or unreachable Builder cannot delay the receipt.
+	w.startInlineMediaDelivery(ctx, event, delivery, mediaType, task.WorkUnits(), outputHash)
 	if w.cfg.AttachBillingTokenMetadata && delivery.MeasuredAudioDurationMS > 0 {
 		if metaErr := w.deliverPreChainAudioBillingMeta(ctx, event, delivery.MeasuredAudioDurationMS); metaErr != nil {
 			w.cfg.Trace.Event("worker_audio_billing_meta_fallback",
@@ -281,6 +275,12 @@ func (w *Worker) ensureDiffusionReceipt(ctx context.Context, event chainclient.A
 		return builderclient.SignedInferReceipt{}, codec.Hash{}, err
 	}
 	outputHash := codec.HashBytes(delivery.File)
+	// The inline delivery put this node's service signature on one output hash for this
+	// dispatch. A receipt over any other hash would be on-chain equivocation evidence against
+	// this very Worker, so it is refused here rather than signed.
+	if err := w.checkInlineSignedOutput(ctx, event.TaskID, outputHash); err != nil {
+		return builderclient.SignedInferReceipt{}, codec.Hash{}, err
+	}
 	commitments := []builderclient.EvidenceCommitment{{
 		EvidenceKind: nodewire.EvidenceKindWorkerAnchorOpening, EvidenceHashOrRoot: codec.Hash(delivery.AnchorRoot),
 		EncodedSizeBytes: delivery.OpeningSizeBytes,
@@ -533,29 +533,150 @@ func canonicalHash32Hex(v string) string {
 	return builderclient.ToIngressHash32(strings.ToLower(strings.TrimPrefix(strings.TrimSpace(v), "0x")))
 }
 
-func (w *Worker) deliverInlineMediaPreChain(
+// Inline delivery artifacts of one task (operational, not part of the evidence manifest).
+const (
+	// inlineSignedOutputKind holds the output hash this node committed to sign for inline
+	// delivery. It is written, synchronously, before anything is signed or sent, and it is
+	// the only state the inline path persists: it both makes the delivery at-most-once per
+	// task (across re-entries and restarts) and lets the receipt path refuse another hash.
+	inlineSignedOutputKind = "worker-inline-output-signed"
+	// inlineDeliveredKind is the marker earlier builds wrote after a synchronous delivery.
+	// It is still honoured so a task begun by such a build is not delivered twice.
+	inlineDeliveredKind = "worker-inline-media-delivered"
+)
+
+// inlineDeliveryTimeout bounds one whole inline delivery (key lookup, signing, upload and its
+// single retry). The Builder gives an upload 10 s; the Worker lets go earlier.
+var inlineDeliveryTimeout = 5 * time.Second
+
+// inlineRetryBackoff is the pause before the single retry of a retryable upload failure.
+var inlineRetryBackoff = 250 * time.Millisecond
+
+// inlineSignedOutput returns the output hash recorded for the task's inline delivery, if any.
+func (w *Worker) inlineSignedOutput(ctx context.Context, taskID string) (string, bool) {
+	raw, err := w.cfg.Persistence.ReadArtifact(ctx, taskID, inlineSignedOutputKind)
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	return strings.TrimSpace(string(raw)), true
+}
+
+// checkInlineSignedOutput refuses an output hash that contradicts the one this node already
+// signed for the task's inline delivery.
+func (w *Worker) checkInlineSignedOutput(ctx context.Context, taskID string, outputHash codec.Hash) error {
+	signed, ok := w.inlineSignedOutput(ctx, taskID)
+	if !ok || signed == outputHash.String() {
+		return nil
+	}
+	return fmt.Errorf("the delivery's output hash %s differs from the hash %s this node signed for the task's inline delivery; "+
+		"nothing further is signed for it", outputHash.String(), signed)
+}
+
+// startInlineMediaDelivery hands a small delivered file to the dispatch Builder's inline relay
+// in the background. It returns at once. Everything that can block on the chain or on the
+// Builder happens in a goroutine with its own deadline; the only synchronous work is local:
+// reading the task's markers and recording the output hash about to be signed.
+//
+// A task is delivered inline at most once: a re-entry (the receipt path waiting for its dispatch
+// record) or a restart finds the recorded hash and does not start another. The goroutine never
+// touches the persistence layer, whose manifest commits belong to the receipt path.
+func (w *Worker) startInlineMediaDelivery(
 	ctx context.Context,
 	event chainclient.AssignmentFinalized,
 	delivery DiffusionDelivery,
 	mediaType string,
 	workUnits uint64,
-) error {
-	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-inline-media-delivered"); err == nil && len(existing) > 0 {
-		return nil
+	outputHash codec.Hash,
+) {
+	if w.cfg.InlineOutputMaxBytes == 0 || uint64(len(delivery.File)) > w.cfg.InlineOutputMaxBytes {
+		return
 	}
 	deliverer, ok := w.cfg.TaskData.(builderclient.InlineMediaDeliverer)
 	if !ok {
-		return nil
+		return
+	}
+	skip := func(reason string, err error) {
+		fields := []tasktrace.Field{tasktrace.Str("task", event.TaskID), tasktrace.Str("reason", reason)}
+		if err != nil {
+			fields = append(fields, tasktrace.Str("error", err.Error()))
+		}
+		w.cfg.Trace.Event("diffusion_inline_delivery_fallback", fields...)
+	}
+	if _, done := w.inlineSignedOutput(ctx, event.TaskID); done {
+		return
+	}
+	if existing, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, inlineDeliveredKind); err == nil && len(existing) > 0 {
+		return
+	}
+	// A receipt already signed for another hash (it cannot be, see ensureDiffusionReceipt, but
+	// the two signatures must never disagree): no inline signature is added to it.
+	if retained, err := w.cfg.Persistence.ReadArtifact(ctx, event.TaskID, "worker-infer-receipt"); err == nil && len(retained) > 0 {
+		var receipt builderclient.SignedInferReceipt
+		if json.Unmarshal(retained, &receipt) != nil || receipt.OutputHash != outputHash.String() {
+			skip("retained_receipt_differs", nil)
+			return
+		}
 	}
 	facts, err := w.taskFacts(ctx, event.TaskID)
 	if err != nil {
-		return err
+		skip("task_facts", err)
+		return
+	}
+	if !facts.AcceptedTaskHash.IsSet() {
+		skip("task_facts", errors.New("the accepted task hash is not 32 bytes"))
+		return
+	}
+	acceptedTaskHash := codec.Hash(facts.AcceptedTaskHash)
+	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
+		TaskID: event.TaskID, Kind: inlineSignedOutputKind, Data: []byte(outputHash.String()),
+	}); err != nil {
+		skip("record_signed_output", err)
+		return
+	}
+	// The goroutine owns its copy: the receipt path keeps using delivery.File, and a generator
+	// may recycle that buffer once the task is done.
+	file := append([]byte(nil), delivery.File...)
+	delivery.File = file
+	delivery.FilePath = append([][32]byte(nil), delivery.FilePath...)
+	startedAt := time.Now()
+	w.inlineDeliveries.Add(1)
+	go func() {
+		defer w.inlineDeliveries.Done()
+		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+		defer cancel()
+		if err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash); err != nil {
+			skip("delivery_failed", err)
+			return
+		}
+		w.cfg.Trace.Event("diffusion_inline_delivered",
+			tasktrace.Str("task", event.TaskID),
+			tasktrace.Hash("output_hash", outputHash),
+			tasktrace.Int("output_size_bytes", len(file)),
+			tasktrace.Millis("inline_ms", time.Since(startedAt)))
+	}()
+}
+
+// deliverInlineMedia signs the inline delivery proof and the output-chunk statement for
+// outputHash and uploads the file to the dispatch Builder. A retryable failure (transport,
+// 5xx, an aborted upload) is tried once more while the deadline allows; nothing else is.
+func (w *Worker) deliverInlineMedia(
+	ctx context.Context,
+	deliverer builderclient.InlineMediaDeliverer,
+	event chainclient.AssignmentFinalized,
+	delivery DiffusionDelivery,
+	mediaType string,
+	workUnits uint64,
+	outputHash codec.Hash,
+	acceptedTaskHash codec.Hash,
+) error {
+	if codec.HashBytes(delivery.File) != outputHash {
+		// The bytes changed under the hash this node recorded: send nothing.
+		return errors.New("the delivered file no longer matches its recorded output hash")
 	}
 	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
 	if err != nil {
 		return err
 	}
-	outputHash := codec.HashBytes(delivery.File)
 	pathHex := make([]string, 0, len(delivery.FilePath))
 	for _, sib := range delivery.FilePath {
 		pathHex = append(pathHex, "0x"+hex.EncodeToString(sib[:]))
@@ -564,7 +685,7 @@ func (w *Worker) deliverInlineMediaPreChain(
 		ChainID:                   w.cfg.ChainID,
 		SessionID:                 canonicalHash32Hex(event.SessionID),
 		TaskID:                    canonicalHash32Hex(event.TaskID),
-		TaskHash:                  canonicalHash32Hex(facts.AcceptedTaskHash.Hex()),
+		TaskHash:                  canonicalHash32Hex(acceptedTaskHash.String()),
 		DispatchTicketHash:        canonicalHash32Hex(w.cfg.DispatchTicketHash.String()),
 		WorkerOperatorAddress:     w.cfg.WorkerAddress,
 		ServiceAuthorizationNonce: nonce,
@@ -590,6 +711,18 @@ func (w *Worker) deliverInlineMediaPreChain(
 	}
 	proof.ServiceSignature = hex.EncodeToString(sig)
 
+	// The output-chunk statement (seq 0, root = the file's SHA-256) is the digest the chain's
+	// output-chunk-equivocation evidence verifies. For a single-file output the receipt has one
+	// leaf whose root is this same hash, so an honest Worker's receipt always agrees with it.
+	chunkDigest := codec.Hash(dispatch.OutputChunkDigest(w.cfg.ChainID, [32]byte(acceptedTaskHash), [32]byte(w.cfg.DispatchTicketHash), 0, [32]byte(outputHash)))
+	chunkSig, err := w.signDigest(ctx, chunkDigest)
+	if err != nil {
+		return err
+	}
+	if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, chunkDigest, chunkSig); err != nil {
+		return fmt.Errorf("locally verify inline output chunk signature: %w", err)
+	}
+
 	ref := receivingBuilderRef(event)
 	relay, err := w.receivingBuilder(ctx, ref)
 	if err != nil {
@@ -599,39 +732,25 @@ func (w *Worker) deliverInlineMediaPreChain(
 		return deliverer.DeliverInlineMedia(
 			builderclient.WithTLSPubkeyHash(ctx, endpoint.TLSPubkeyHash),
 			endpoint.Endpoint,
-			proof,
-			delivery.File,
+			builderclient.InlineMediaDelivery{Proof: proof, OutputChunkSignature: chunkSig, Data: delivery.File},
 		)
 	}
-	if err := send(relay); err != nil {
-		if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
-			if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
-				err = send(fresh)
-			}
+	err = send(relay)
+	if errors.Is(err, builderclient.ErrTLSPubkeyMismatch) {
+		if fresh, rErr := w.refreshReceivingBuilder(ctx, ref); rErr == nil && fresh.TLSPubkeyHash != relay.TLSPubkeyHash {
+			relay = fresh
+			err = send(relay)
 		}
-		if err != nil {
-			if !builderclient.IsRetryable(err) {
-				_ = w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
-					TaskID: event.TaskID,
-					Kind:   "worker-inline-media-delivered",
-					Data:   []byte("fallback"),
-				})
-			}
+	}
+	if err != nil && builderclient.IsRetryable(err) && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
 			return err
+		case <-time.After(inlineRetryBackoff):
 		}
+		err = send(relay)
 	}
-	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
-		TaskID: event.TaskID,
-		Kind:   "worker-inline-media-delivered",
-		Data:   []byte(outputHash.String()),
-	}); err != nil {
-		return err
-	}
-	w.cfg.Trace.Event("diffusion_inline_delivered",
-		tasktrace.Str("task", event.TaskID),
-		tasktrace.Hash("output_hash", outputHash),
-		tasktrace.Int("output_size_bytes", len(delivery.File)))
-	return nil
+	return err
 }
 
 func (w *Worker) deliverPreChainAudioBillingMeta(
