@@ -39,11 +39,7 @@ type DispatchPlaneConfig struct {
 	Profiles                    []config.ModelProfileRef
 	Dispatch                    config.DispatchConfig
 	Capacity                    uint32 // model_management.max_concurrency
-	// FinishingCapacity bounds the leases that may be finishing at once
-	// (DispatchLeases.MarkFinishing): orders whose output reached the dispatch
-	// Builder and whose receipt and remaining uploads run without the model.
-	// 0, the default, keeps every lease on its slot until it is released.
-	FinishingCapacity           uint32
+	FinishingCapacity           uint32 // leases finishing off their slot at once (DispatchLeases.MarkFinishing); 0: none
 	Local                       HandraiseLocal
 	Sign                        dispatchwire.DigestSigner
 	Submitter                   func() (txclient.Client, string)

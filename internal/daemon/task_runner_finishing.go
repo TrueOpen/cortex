@@ -132,10 +132,10 @@ func (r *TaskRunner) inferDelivered(hash codec.Hash, taskID string, ticket codec
 	t, already := r.finishing[hash]
 	already = already && t == ticket
 	r.inflightMu.Unlock()
+	if !r.cfg.HeldDeliveries.Holds(taskID, ticket) {
+		return // no held delivery: the rest may need the model, the slot stays
+	}
 	if !already {
-		if !r.cfg.HeldDeliveries.Holds(taskID, ticket) {
-			return // no held delivery: the rest may need the model, the slot stays
-		}
 		raw, err := hex.DecodeString(taskID)
 		if err != nil || len(raw) != 32 {
 			return
