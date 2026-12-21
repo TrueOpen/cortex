@@ -124,6 +124,10 @@ type gatedHandraise struct {
 	keepOthers bool
 }
 
+func (h *gatedHandraise) RefreshCapacity(ctx context.Context, builder string) error {
+	return h.Refresh(ctx, builder)
+}
+
 func (h *gatedHandraise) Refresh(ctx context.Context, builder string) error {
 	if err := h.fakeDispatchHandraise.Refresh(ctx, builder); err != nil {
 		return err

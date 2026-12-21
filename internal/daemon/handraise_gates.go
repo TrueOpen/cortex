@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -181,8 +182,16 @@ type handraiseGates struct {
 	// whose material this node cannot build is left out (N3).
 	auditMaterial bool
 
-	// Only the evaluating goroutine touches these.
-	facts        *chainFacts
+	// facts is the newest chain facts read without a failure. It is written by
+	// the full pass (under the handraiser's evalMu) and read by the shrink
+	// fast path as well, which never reads the chain.
+	facts atomic.Pointer[chainFacts]
+	// factsMaxAge is how many blocks old chain facts may be reused for a pass
+	// that only holds or shrinks the offer (dispatch.handraise.
+	// chain_facts_max_age_blocks); 0 or 1 re-reads at every new height.
+	factsMaxAge uint64
+
+	// Only the goroutine holding the handraiser's sendMu touches these.
 	lastEligible string // the eligible set last logged
 	// loggedEligible: the first evaluation was logged. loggedWhy is, per
 	// Profile left out, the reason last logged and when.
@@ -224,7 +233,15 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 	if !g.local.WorkloadReady(ctx) {
 		return gateResult{why: "H1: workload not ready"}
 	}
-	f := g.chainFacts(ctx, height)
+	return g.evaluateWith(ctx, g.chainFacts(ctx, height), height, intervalKnown)
+}
+
+// evaluateWith is evaluate on chain facts already read: it reads only local
+// inputs (drain, the capability gate, free slots, the anchor admission
+// signal). height is the pass's committed height (the capability gate's
+// from_height); f may be from an earlier one. The caller has checked
+// WorkloadReady where it matters.
+func (g *handraiseGates) evaluateWith(ctx context.Context, f *chainFacts, height uint64, intervalKnown bool) gateResult {
 	res := gateResult{authNonce: f.authNonce, authKnown: f.authKnown}
 	if f.stop != "" {
 		res.why, res.factual = f.stop, f.factual
@@ -288,9 +305,31 @@ func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKn
 
 // chainFacts returns the memo for height, reading it first if needed.
 func (g *handraiseGates) chainFacts(ctx context.Context, height uint64) *chainFacts {
-	if g.facts != nil && g.facts.height == height {
-		return g.facts
+	if f := g.facts.Load(); f != nil && f.height == height {
+		return f
 	}
+	return g.readFacts(ctx, height)
+}
+
+// reusableFacts returns the memo when it is at most factsMaxAge blocks behind
+// height (and not ahead of it), so a pass that holds or shrinks the offer
+// needs no chain read; otherwise it reads the chain at height. fresh reports
+// facts read at height.
+func (g *handraiseGates) reusableFacts(ctx context.Context, height uint64) (f *chainFacts, fresh bool) {
+	if f := g.facts.Load(); f != nil && f.height <= height && height-f.height < max(g.factsMaxAge, 1) {
+		return f, f.height == height
+	}
+	f = g.chainFacts(ctx, height)
+	return f, f.height == height
+}
+
+// lastFacts is the newest chain facts read without a failure (nil: none
+// yet). The shrink fast path offers from them without reading the chain.
+func (g *handraiseGates) lastFacts() *chainFacts { return g.facts.Load() }
+
+// readFacts reads the chain part of the gates at height and keeps it as the
+// memo unless a read failed.
+func (g *handraiseGates) readFacts(ctx context.Context, height uint64) *chainFacts {
 	f := &chainFacts{height: height, vrfOK: map[string]bool{}}
 	// The key is read even when an earlier fact stops the offer, so a
 	// withdrawal carries the current nonce.
@@ -313,7 +352,7 @@ func (g *handraiseGates) chainFacts(ctx context.Context, height uint64) *chainFa
 		f.profiles = g.readProfiles(ctx, height, bond, f)
 	}
 	if !f.readFailed {
-		g.facts = f
+		g.facts.Store(f)
 	}
 	return f
 }
@@ -499,13 +538,24 @@ func (g *handraiseGates) logEligible(vs []profileVerdict) {
 // builder is the per-Builder part of H1: without a readable VRF key none of
 // that Builder's tickets could be checked. A success is memoised by height.
 func (g *handraiseGates) builder(ctx context.Context, height uint64, builder string) error {
-	if f := g.facts; f != nil && f.height == height && f.vrfOK[builder] {
+	return g.builderAt(ctx, g.facts.Load(), height, builder)
+}
+
+// builderAt is builder against the chain facts f a pass decides on: a VRF key
+// already read with them is not read again. The map is touched only by the
+// full pass (under the handraiser's evalMu).
+func (g *handraiseGates) builderAt(ctx context.Context, f *chainFacts, height uint64, builder string) error {
+	if f != nil && f.vrfOK[builder] && (f.height == height || f == g.facts.Load()) {
 		return nil
 	}
-	if _, err := g.chain.BuilderVrfKeyAt(ctx, builder, height); err != nil {
+	at := height
+	if f != nil {
+		at = f.height
+	}
+	if _, err := g.chain.BuilderVrfKeyAt(ctx, builder, at); err != nil {
 		return fmt.Errorf("H1: Builder %s VRF key: %w", builder, err)
 	}
-	if f := g.facts; f != nil && f.height == height {
+	if f != nil && f == g.facts.Load() {
 		f.vrfOK[builder] = true
 	}
 	return nil

@@ -119,7 +119,7 @@ func NewDispatchPlane(ctx context.Context, cfg DispatchPlaneConfig) (*DispatchPl
 	}
 	hr, err := NewStandingHandraiser(ctx, StandingHandraiseConfig{
 		ChainID: cfg.ChainID, Operator: cfg.Operator, Profiles: cfg.Profiles, MinPriceBid: d.MinPriceBid,
-		Heartbeat: ms(d.Handraise.HeartbeatMS), TTL: ms(d.Handraise.TTLMS), MinChange: ms(d.Handraise.MinChangeIntervalMS),
+		Heartbeat: ms(d.Handraise.HeartbeatMS), TTL: ms(d.Handraise.TTLMS), MinChange: ms(d.Handraise.MinChangeIntervalMS), FactsMaxAgeBlocks: d.Handraise.ChainFactsMaxAgeBlocks,
 		RetentionBlocks: d.EvidenceRetentionBlocks, RootHistory: d.Handraise.RootHistory, EvalEvery: cfg.EvalEvery,
 		Chain: cfg.HandraiseChain, Local: WithLeaseSlots(cfg.Local, leases), Anchor: cfg.Anchor, AnchorAdmission: cfg.AnchorAdmission, ChainPause: cfg.ChainPause, AuditOnly: cfg.AuditOnly, Diffusion: cfg.Diffusion, CapabilityGate: cfg.CapabilityGate, ProfileSpecs: cfg.ProfileSpecs, AuditMaterial: cfg.AuditMaterial, Sign: cfg.Sign, Store: cfg.Store,
 		Builders: hEnq, Retiring: s.retiring, Now: cfg.Now, Logger: cfg.Logger,

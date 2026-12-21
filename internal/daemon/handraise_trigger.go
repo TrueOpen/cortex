@@ -65,6 +65,22 @@ func (s handraiseState) shrinks(prev handraiseState) bool {
 	return false
 }
 
+// dominatedBy reports whether s offers nothing prev did not: the same member
+// and key binding, no more free slots, and only Profiles prev offered. Such a
+// handraise can be signed from chain facts already held (the fast shrink):
+// it can only take away.
+func (s handraiseState) dominatedBy(prev handraiseState) bool {
+	if s.Member != prev.Member || s.AuthNonce != prev.AuthNonce || s.FreeSlots > prev.FreeSlots {
+		return false
+	}
+	for _, p := range s.Profiles {
+		if !slices.Contains(prev.Profiles, p) {
+			return false
+		}
+	}
+	return true
+}
+
 // CurrentHandraise is the last standing handraise this node signed for one
 // Builder, persisted so (issued_height, handraise_nonce) never repeats or goes
 // backwards across restarts.

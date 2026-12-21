@@ -74,3 +74,18 @@ func TestDispatchRevokeStopsReleasesAndKeepsTheRecord(t *testing.T) {
 		t.Fatal("nothing is signed for a revoked ticket")
 	}
 }
+
+// A lease taken asks the standing handraise for a fast shrink at once, before
+// the input check and the accept.
+func TestDispatchLeaseAsksForAFastShrink(t *testing.T) {
+	x := newDispatchHarness(t, 2, nil)
+	if err := x.handle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	x.hr.mu.Lock()
+	n := x.hr.shrinkSoon
+	x.hr.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("ShrinkSoon calls = %d, want 1", n)
+	}
+}

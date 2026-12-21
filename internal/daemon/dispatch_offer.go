@@ -217,12 +217,16 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		// the reject, so a reject never contradicts the newest offer. Only
 		// this Builder's handraise matters here.
 		if cur, found := d.cfg.Handraise.Current(builder); found && !cur.Withdrawn && cur.State.FreeSlots > 0 {
-			if err := d.cfg.Handraise.Refresh(ctx, builder); err != nil {
+			if err := d.cfg.Handraise.RefreshCapacity(ctx, builder); err != nil {
 				return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before a capacity reject: %w", err))
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	// The slot is taken from here on, whether this offer ends in an accept or
+	// not: the Builders are told now (a fast shrink, off this lock), not after
+	// the input check and the accept, so they stop offering it to others.
+	d.cfg.Handraise.ShrinkSoon()
 	// C4 N5: room for the order's audit material, should it be sampled, is
 	// held in the key directory from the accept. Without room the order is
 	// refused NO_CAPACITY; it is never taken and then found without room.
@@ -316,7 +320,7 @@ func (d *Dispatcher) closeHandraiseBeforeAdmissionReject(ctx context.Context, bu
 	if !found || cur.Withdrawn || cur.State.FreeSlots == 0 || !slices.Contains(cur.State.Profiles, p) {
 		return nil
 	}
-	if err := d.cfg.Handraise.Refresh(ctx, builder); err != nil {
+	if err := d.cfg.Handraise.RefreshCapacity(ctx, builder); err != nil {
 		return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before an anchor admission reject: %w", err))
 	}
 	return nil
