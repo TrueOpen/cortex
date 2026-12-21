@@ -43,7 +43,7 @@ type DispatchPlaneConfig struct {
 	// (DispatchLeases.MarkFinishing): orders whose output reached the dispatch
 	// Builder and whose receipt and remaining uploads run without the model.
 	// 0, the default, keeps every lease on its slot until it is released.
-	FinishingCapacity uint32
+	FinishingCapacity           uint32
 	Local                       HandraiseLocal
 	Sign                        dispatchwire.DigestSigner
 	Submitter                   func() (txclient.Client, string)
