@@ -662,6 +662,24 @@ func (d *Dispatcher) ReleaseTaskLease(ctx context.Context, taskID layout.StoredH
 	return nil
 }
 
+// MarkLeaseFinishing marks the lease of ticket (on its ticket key, or on
+// taskID's key when the record has moved it) finishing: the order's output
+// reached the dispatch Builder and the rest of its work runs from a delivery
+// the runner holds, without the model, so its slot is offered again. marked
+// is false when the finishing bound is full or off, or the ticket holds no
+// lease; the lease then keeps its slot. The handraise is re-evaluated on a
+// change. It takes no Dispatcher lock (TaskRunnerConfig.MarkDispatchLeaseFinishing).
+func (d *Dispatcher) MarkLeaseFinishing(ctx context.Context, taskID, ticket layout.StoredHash) (bool, error) {
+	marked, err := d.cfg.Leases.MarkFinishing(ctx, ticket, taskID)
+	if err != nil {
+		return false, err
+	}
+	if marked {
+		d.cfg.Handraise.Notify()
+	}
+	return marked, nil
+}
+
 // ReleaseFailedInferLease returns the lease of ticket once the inference it
 // stands for has failed for good on this node, wherever the lease is: on the
 // task key (the chain record landed and moved it) or still on the ticket key

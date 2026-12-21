@@ -1081,6 +1081,7 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		Diffusion:            diffusion,
 	}
 	link := wireDispatchRunnerConfig(&runnerCfg, rt)
+	wireReleaseSlotAtDelivery(&runnerCfg, cfg, link)
 	runner := daemon.NewTaskRunner(runnerCfg)
 	if link != nil {
 		plane, err := newDispatchPlane(cfg, rt, runner, evidenceStore, diffusion)

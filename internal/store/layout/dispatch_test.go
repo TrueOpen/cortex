@@ -382,3 +382,84 @@ func TestOpenDispatchEntriesAreSlimAndCurrent(t *testing.T) {
 		t.Fatalf("entry = %+v", e)
 	}
 }
+
+// A finishing lease is not counted against capacity, keeps its flag across the
+// rebind to the task key, is bounded on its own, and is a normal lease again
+// after ClearWorkerLeaseFinishing (the start of the next process).
+func TestWorkerLeaseFinishingLeavesCapacity(t *testing.T) {
+	ctx := context.Background()
+	s := openTestLayout(t)
+	lease := func(label string) WorkerLease {
+		return WorkerLease{TicketHash: hash(label), TaskID: hash("task-" + label), Builder: "b", ExpiryHeight: 9}
+	}
+	acquire := func(label string, want bool) {
+		t.Helper()
+		if ok, _, err := AcquireWorkerLease(ctx, s, lease(label), 1); err != nil || ok != want {
+			t.Fatalf("acquire %s = %v, %v, want %v", label, ok, err, want)
+		}
+	}
+	counts := func(wantHeld, wantFinishing uint32) {
+		t.Helper()
+		held, finishing, err := CountWorkerLeasesByKind(ctx, s)
+		if err != nil || held != wantHeld || finishing != wantFinishing {
+			t.Fatalf("counts = %d held, %d finishing, %v; want %d, %d", held, finishing, err, wantHeld, wantFinishing)
+		}
+	}
+	acquire("a", true)
+	acquire("b", false)
+	// Off (limit 0), an unknown ticket and the wrong round of the task mark nothing.
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("a"), hash("task-a"), 0); err != nil || marked {
+		t.Fatalf("mark with limit 0 = %v, %v", marked, err)
+	}
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("zz"), hash("task-zz"), 2); err != nil || marked {
+		t.Fatalf("mark of a ticket without a lease = %v, %v", marked, err)
+	}
+	// On the ticket key, before the record.
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("a"), hash("task-a"), 2); err != nil || !marked {
+		t.Fatalf("mark a = %v, %v", marked, err)
+	}
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("a"), hash("task-a"), 2); err != nil || !marked {
+		t.Fatalf("a second mark must report marked: %v, %v", marked, err)
+	}
+	counts(0, 1)
+	acquire("b", true)
+	counts(1, 1)
+	// The rebind keeps the flag.
+	if moved, err := RebindWorkerLease(ctx, s, hash("a"), hash("task-a")); err != nil || !moved {
+		t.Fatalf("rebind a = %v, %v", moved, err)
+	}
+	counts(1, 1)
+	// On the task key: only the ticket that holds it marks it.
+	if moved, err := RebindWorkerLease(ctx, s, hash("b"), hash("task-b")); err != nil || !moved {
+		t.Fatalf("rebind b = %v, %v", moved, err)
+	}
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("other-round"), hash("task-b"), 2); err != nil || marked {
+		t.Fatalf("mark of the task's lease by another ticket = %v, %v", marked, err)
+	}
+	// The finishing bound: 1 is full with a.
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("b"), hash("task-b"), 1); err != nil || marked {
+		t.Fatalf("mark over the finishing bound = %v, %v", marked, err)
+	}
+	counts(1, 1)
+	if marked, err := MarkWorkerLeaseFinishing(ctx, s, hash("b"), hash("task-b"), 2); err != nil || !marked {
+		t.Fatalf("mark b on the task key = %v, %v", marked, err)
+	}
+	counts(0, 2)
+	acquire("c", true)
+	// A released finishing lease is gone like any other.
+	if released, err := ReleaseWorkerTaskLease(ctx, s, hash("task-a")); err != nil || !released {
+		t.Fatalf("release task-a = %v, %v", released, err)
+	}
+	counts(1, 1)
+	// The next process: every lease holds its slot again.
+	if n, err := ClearWorkerLeaseFinishing(ctx, s); err != nil || n != 1 {
+		t.Fatalf("clear = %d, %v", n, err)
+	}
+	counts(2, 0)
+	if n, err := CountWorkerLeases(ctx, s); err != nil || n != 2 {
+		t.Fatalf("count = %d, %v", n, err)
+	}
+	if n, err := ClearWorkerLeaseFinishing(ctx, s); err != nil || n != 0 {
+		t.Fatalf("second clear = %d, %v", n, err)
+	}
+}

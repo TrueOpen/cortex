@@ -267,6 +267,14 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	wcfg.AsyncFramePersistence = e.cfg.AsyncFramePersistence
 	wcfg.AttachBillingTokenMetadata = e.cfg.AttachBillingTokenMetadata
 	wcfg.InlineOutputMaxBytes = e.cfg.InlineOutputMaxBytes
+	// Release at delivery (task_runner_finishing.go): the delivery is held
+	// for the re-entries, the runner is told when it reached the dispatch
+	// Builder, and an attempt without a model slot must use the held one.
+	if hooks, ok := inferSlotHooksFrom(ctx); ok {
+		wcfg.HeldDeliveries = e.cfg.HeldDeliveries
+		wcfg.OnDelivered = hooks.delivered
+		wcfg.RequireHeldDelivery = hooks.withoutSlot
+	}
 	wcfg.SegmentParserSpec = segmentParserSpec
 	if v1Reader, ok := e.cfg.TaskReader.(chainclient.TaskV1ProtocolReader); ok {
 		wcfg.V1SpeechReceiptMilliseconds = v1Reader.TaskV1ProtocolEnabled
@@ -336,8 +344,10 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 			result, err = worker.New(wcfg).HandleAssignmentFinalized(ctx, event)
 		}
 	}
-	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) {
-		// The protocol's clock, not a failure: no retry is spent (S5).
+	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) || errors.Is(err, worker.ErrHeldDeliveryGone) {
+		// The protocol's clock, not a failure: no retry is spent (S5). An
+		// attempt without a model slot whose held delivery is gone is not a
+		// failure either: the next one takes a slot.
 		return task, false, builderclient.Retryable(fmt.Errorf("%w: %w", errChainStateWaiting, err))
 	}
 	if err != nil {

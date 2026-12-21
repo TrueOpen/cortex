@@ -13,6 +13,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/evidence"
 	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/txclient"
+	"github.com/TrueOpen/cortex/internal/worker"
 )
 
 // wireDispatchRunnerConfig points the TaskRunner at the runtime's Builder
@@ -32,6 +33,31 @@ func wireDispatchRunnerConfig(cfg *daemon.TaskRunnerConfig, rt *daemon.Runtime) 
 		cfg.VerifyCommitReader = r
 	}
 	return link
+}
+
+// wireReleaseSlotAtDelivery turns on diffusion.release_slot_at_delivery for
+// the runner: diffusion deliveries are held in memory and a delivered order's
+// lease is marked finishing through the link, so its slot is offered again
+// while its receipt path finishes. The plane bounds the finishing leases with
+// the same configuration (newDispatchPlane). Off, or on a node without
+// dispatch or without diffusion, nothing changes.
+func wireReleaseSlotAtDelivery(runnerCfg *daemon.TaskRunnerConfig, cfg config.Config, link *daemon.DispatchLink) {
+	if link == nil || runnerCfg.Diffusion == nil || finishingCapacity(cfg) == 0 {
+		return
+	}
+	runnerCfg.HeldDeliveries = worker.NewHeldDeliveries(cfg.Diffusion.HeldDeliveryBytes())
+	runnerCfg.MarkDispatchLeaseFinishing = link.MarkLeaseFinishing
+	slog.Info("diffusion.release_slot_at_delivery is on: a delivered order's slot is offered again while its receipt path finishes",
+		"finishing_capacity", finishingCapacity(cfg), "held_delivery_max_bytes", cfg.Diffusion.HeldDeliveryBytes())
+}
+
+// finishingCapacity is the dispatch plane's finishing lease bound: 0 unless a
+// diffusion node turned release_slot_at_delivery on.
+func finishingCapacity(cfg config.Config) uint32 {
+	if !cfg.Diffusion.Enabled() || cfg.AuditOnly() {
+		return 0
+	}
+	return cfg.Diffusion.FinishingCapacity(cfg.ModelManagement.MaxConcurrency)
 }
 
 func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.TaskRunner, ev *evidence.Store, diffusion *daemon.DiffusionWorker) (*daemon.DispatchPlane, error) {
@@ -76,7 +102,7 @@ func newDispatchPlane(cfg config.Config, rt *daemon.Runtime, runner *daemon.Task
 	return daemon.NewDispatchPlane(context.Background(), daemon.DispatchPlaneConfig{
 		Streams: rt.Dispatch, Runner: runner, Evidence: ev, Store: rt.Store,
 		ChainID: cfg.ChainID, Operator: cfg.LocalIdentity.OperatorAddress, FeeDenom: cfg.Tx.FeeDenom,
-		Profiles: profiles, Dispatch: cfg.Dispatch, Capacity: capacity,
+		Profiles: profiles, Dispatch: cfg.Dispatch, Capacity: capacity, FinishingCapacity: finishingCapacity(cfg),
 		Local: rt.HandraiseLocal(), Anchor: daemon.AnchorProberOf(rt.Dependencies.Model), AnchorAdmission: rt.AnchorAdmission(), ChainPause: pause,
 		Panel: panel, AuditOnly: cfg.AuditOnly(), Diffusion: diffusion,
 		CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates, AuditMaterial: cfg.AuditMaterial.Enabled,

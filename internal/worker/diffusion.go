@@ -149,22 +149,45 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	if state, err := w.deliveryState(ctx, event); err == nil && !state.Paused && state.InferDeadlineHeight != 0 {
 		task.InferDeadlineHeight, task.InferDeadlineRecorded = state.InferDeadlineHeight, true
 	}
-	generatedAt := time.Now()
-	delivery, err := generator.GenerateDiffusion(ctx, task)
-	if err != nil {
-		return InferResult{}, err
+	// A delivery held from an earlier attempt of this ticket is used as it is:
+	// the re-entry needs neither the step checker nor the GPU. An attempt
+	// running without a model slot must find one.
+	delivery, held := w.cfg.HeldDeliveries.Load(event.TaskID, w.cfg.DispatchTicketHash)
+	if !held && w.cfg.RequireHeldDelivery {
+		return InferResult{}, ErrHeldDeliveryGone
 	}
-	if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
-		return InferResult{}, err
+	var outputHash codec.Hash
+	if held {
+		outputHash = codec.HashBytes(delivery.File)
+		w.cfg.Trace.Event("diffusion_delivery_reused",
+			tasktrace.Str("task", event.TaskID), tasktrace.Hash("output_hash", outputHash),
+			tasktrace.Int("output_size_bytes", len(delivery.File)))
+	} else {
+		generatedAt := time.Now()
+		delivery, err = generator.GenerateDiffusion(ctx, task)
+		if err != nil {
+			return InferResult{}, err
+		}
+		if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
+			return InferResult{}, err
+		}
+		outputHash = codec.HashBytes(delivery.File)
+		w.cfg.Trace.Event("diffusion_generated",
+			tasktrace.Str("task", event.TaskID), tasktrace.Uint("work_units", task.WorkUnits()),
+			tasktrace.Uint("task_type", uint64(generation.TaskType)),
+			tasktrace.Hash("output_hash", outputHash), tasktrace.Int("output_size_bytes", len(delivery.File)),
+			tasktrace.Hash("anchor_root", codec.Hash(delivery.AnchorRoot)),
+			tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
+			tasktrace.Millis("generate_ms", time.Since(generatedAt)))
+		// Held before the inline relay starts, so the relay's acceptance can
+		// release the slot (OnDelivered) knowing the rest needs no model.
+		if w.cfg.HeldDeliveries != nil && !w.cfg.HeldDeliveries.Hold(event.TaskID, w.cfg.DispatchTicketHash, delivery) {
+			count, bytes, limit := w.cfg.HeldDeliveries.Usage()
+			w.cfg.Trace.Event("diffusion_delivery_not_held",
+				tasktrace.Str("task", event.TaskID), tasktrace.Int("output_size_bytes", len(delivery.File)),
+				tasktrace.Int("held_deliveries", count), tasktrace.Uint("held_bytes", bytes), tasktrace.Uint("held_max_bytes", limit))
+		}
 	}
-	outputHash := codec.HashBytes(delivery.File)
-	w.cfg.Trace.Event("diffusion_generated",
-		tasktrace.Str("task", event.TaskID), tasktrace.Uint("work_units", task.WorkUnits()),
-		tasktrace.Uint("task_type", uint64(generation.TaskType)),
-		tasktrace.Hash("output_hash", outputHash), tasktrace.Int("output_size_bytes", len(delivery.File)),
-		tasktrace.Hash("anchor_root", codec.Hash(delivery.AnchorRoot)),
-		tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
-		tasktrace.Millis("generate_ms", time.Since(generatedAt)))
 
 	// Inline media relay is a best-effort zero-chain-wait acceleration path. It runs beside
 	// the receipt path, never in front of it: the upload has its own short deadline and its
@@ -210,6 +233,14 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	w.results.set(event.TaskID, result)
 	return result, nil
+}
+
+// delivered tells Config.OnDelivered that the task's output has reached the
+// dispatch Builder.
+func (w *Worker) delivered() {
+	if w.cfg.OnDelivered != nil {
+		w.cfg.OnDelivered()
+	}
 }
 
 // checkDiffusionDelivery refuses a delivery the Builders or the chain would
@@ -392,6 +423,11 @@ func (w *Worker) deliverDiffusion(ctx context.Context, event chainclient.Assignm
 	}
 	if len(ordered) > 0 && ordered[0].OperatorAddress == ref.AssignedBuilderOperator {
 		upload(0)
+		if errs[0] == nil {
+			// The dispatch Builder holds the file and its receipt: the order is
+			// delivered whatever the other Task Builders answer.
+			w.delivered()
+		}
 	}
 	var wg sync.WaitGroup
 	for i := range ordered {
@@ -653,6 +689,7 @@ func (w *Worker) startInlineMediaDelivery(
 			tasktrace.Hash("output_hash", outputHash),
 			tasktrace.Int("output_size_bytes", len(file)),
 			tasktrace.Millis("inline_ms", time.Since(startedAt)))
+		w.delivered()
 	}()
 }
 
