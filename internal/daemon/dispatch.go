@@ -494,6 +494,7 @@ func (d *Dispatcher) forgetDeadline(ticket layout.StoredHash) {
 // holds the work lock: a lease a redelivery left behind goes back unless the
 // ticket is accepted (I1).
 func (d *Dispatcher) drop(ctx context.Context, builder string, ticket layout.StoredHash, err error) error {
+	offerTimingFrom(ctx).setOutcome("drop")
 	d.liab.unstage(ticket) // a reservation for a dropped offer goes back (D9)
 	if !ticket.IsZero() {
 		if rerr := d.releaseIfNotAccepted(ctx, ticket); rerr != nil {
