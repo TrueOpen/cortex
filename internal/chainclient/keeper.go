@@ -59,12 +59,24 @@ func (c *KeeperABCIClient) ChainHeight(ctx context.Context) (uint64, error) {
 // committed, which is the newest height its state can be queried at and the only
 // height a caller may pin a read to. It comes from /abci_info, which the
 // application answers from its own store, so it can lag the block store but can
-// never lead it.
+// never lead it. With EnableGRPC it is read from the node's gRPC endpoint
+// instead (see committedHeightGRPC), which reports the same height.
 func (c *KeeperABCIClient) CommittedHeight(ctx context.Context) (uint64, error) {
 	return c.committedHeight(ctx)
 }
 
 func (c *KeeperABCIClient) readCommittedHeight(ctx context.Context) (uint64, error) {
+	if g := c.grpcReads; g != nil {
+		height, ok, err := c.committedHeightGRPC(ctx, g)
+		if ok {
+			return height, err
+		}
+	}
+	return c.readCommittedHeightABCI(ctx)
+}
+
+// readCommittedHeightABCI is readCommittedHeight over CometBFT /abci_info.
+func (c *KeeperABCIClient) readCommittedHeightABCI(ctx context.Context) (uint64, error) {
 	var rpc cometRPCResponse
 	if err := c.getRPC(ctx, "/abci_info", nil, &rpc); err != nil {
 		return 0, err

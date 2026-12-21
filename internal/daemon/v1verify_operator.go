@@ -10,7 +10,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/signer"
@@ -57,7 +56,10 @@ func NewOperatorTx(cfg config.Config, keyRef string, opts signer.OpenOptions) (O
 	if err != nil {
 		return OperatorTx{}, err
 	}
-	keeper := chainclient.NewKeeperABCIClientWithTransport(cfg.Node.RPCEndpoint, transport)
+	keeper, err := newNodeKeeperClient(cfg, transport)
+	if err != nil {
+		return OperatorTx{}, err
+	}
 	b := txclient.NewBroadcaster(txclient.BroadcasterConfig{
 		Heights: keeper, ChainID: cfg.ChainID, GasPayer: address, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 		MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: time.Second, GasLimit: cfg.Tx.GasLimit,

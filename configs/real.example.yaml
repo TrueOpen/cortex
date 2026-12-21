@@ -46,6 +46,11 @@ model_management:
 node:
   rpc_endpoint: https://rpc.trueopen.example.org
   rest_endpoint: https://api.trueopen.example.org
+  # Optional: Keeper state reads over the node's Cosmos SDK gRPC server
+  # instead of CometBFT /abci_query, which shares the ABCI lock with block
+  # execution. grpcs:// uses node.tls; a read without a gRPC answer falls back
+  # to rpc_endpoint. Leave out to keep every read on rpc_endpoint.
+  # grpc_endpoint: grpcs://grpc.trueopen.example.org:9443
   # A node serving a self-signed certificate is trusted through node.tls rather
   # than SSL_CERT_FILE. It covers every connection to rpc_endpoint and
   # rest_endpoint, which must both be https://. Set one of:

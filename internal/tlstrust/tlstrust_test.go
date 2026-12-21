@@ -168,3 +168,26 @@ func TestClientConfigRefusesBadInput(t *testing.T) {
 		})
 	}
 }
+
+func TestGRPCEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		tls      bool
+		hostPort string
+	}{
+		{"grpcs://node.example:9443", true, "node.example:9443"},
+		{"HTTPS://node.example:9443/", true, "node.example:9443"},
+		{" grpc://127.0.0.1:9090 ", false, "127.0.0.1:9090"},
+		{"http://[::1]:9090", false, "[::1]:9090"},
+	} {
+		useTLS, hostPort, err := GRPCEndpoint(tc.endpoint)
+		if err != nil || useTLS != tc.tls || hostPort != tc.hostPort {
+			t.Fatalf("GRPCEndpoint(%q) = %v %q %v", tc.endpoint, useTLS, hostPort, err)
+		}
+	}
+	for _, endpoint := range []string{"", "node.example:9443", "grpcs://node.example", "dns:///node.example:9443", "grpcs://node.example:9443/x"} {
+		if _, _, err := GRPCEndpoint(endpoint); err == nil {
+			t.Fatalf("GRPCEndpoint(%q) accepted", endpoint)
+		}
+	}
+}
