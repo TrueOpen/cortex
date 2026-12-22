@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -93,27 +94,6 @@ func TestRefreshCapacityNeverGrowsFromHeldFacts(t *testing.T) {
 	}
 }
 
-// A fast shrink that follows the last handraise closer than half the minimum
-// change interval waits that out: a Builder refuses it otherwise and goes on
-// offering the slot.
-func TestFastShrinkKeepsTheBuildersMinimumGap(t *testing.T) {
-	x := newHRHarness(t, func(c *StandingHandraiseConfig) { c.MinChange = 400 * time.Millisecond })
-	x.warm()
-	x.local.with(func(l *fakeHandraiseLocal) { l.free = 0 })
-	start := time.Now()
-	if _, err := x.h.shrinkNow(context.Background(), x.h.builders); err != nil {
-		t.Fatal(err)
-	}
-	if waited := time.Since(start); waited < 200*time.Millisecond+shrinkMargin {
-		t.Fatalf("waited %v, want at least half the interval plus the margin", waited)
-	}
-	for _, q := range []*fakeEnqueuer{x.a, x.b} {
-		if hs := q.handraises(); hs[len(hs)-1].GetFreeSlotCount() != 0 {
-			t.Fatal("the shrink was not sent to every Builder")
-		}
-	}
-}
-
 // With chain_facts_max_age_blocks, passes that hold the offer reuse facts a
 // few blocks old; growth and the heartbeat still read them at their height.
 func TestChainFactsReusedOnlyForHoldingOrShrinking(t *testing.T) {
@@ -191,5 +171,177 @@ func TestShrinkSoonSkipsTheOfferingBuilder(t *testing.T) {
 	}
 	if len(x.a.handraises()) != na {
 		t.Fatal("the offering Builder A got the fast shrink")
+	}
+}
+
+// liveClock is a test clock that runs in real time from a fixed start, plus
+// the steps skipped by hand: the Builder gap is waited out on real timers and
+// then checked against this clock.
+type liveClock struct {
+	mu   sync.Mutex
+	base time.Time
+	at   time.Time
+	off  time.Duration
+}
+
+func newLiveClock() *liveClock { return &liveClock{base: time.Now(), at: time.UnixMilli(10_000_000)} }
+
+func (c *liveClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at.Add(c.off + time.Since(c.base))
+}
+
+func (c *liveClock) skip(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.off += d
+}
+
+func newLiveHRHarness(t *testing.T, minChange time.Duration, tweak func(*StandingHandraiseConfig)) (*hrHarness, *liveClock, func(dt time.Duration, height uint64)) {
+	t.Helper()
+	clk := newLiveClock()
+	x := newHRHarness(t, func(c *StandingHandraiseConfig) {
+		c.MinChange, c.Now = minChange, clk.now
+		if tweak != nil {
+			tweak(c)
+		}
+	})
+	step := func(dt time.Duration, height uint64) {
+		t.Helper()
+		clk.skip(dt)
+		x.chain.with(func(f *fakeHandraiseChain) { f.height = height })
+		if err := x.h.evaluate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(0, 100)
+	step(2*time.Second, 101)
+	return x, clk, step
+}
+
+// A fast shrink that measured the Builder gap before another handraise went
+// out (a full pass, another lease's shrink) checks it again under the send
+// lock and waits it out: a Builder refuses a handraise within half the
+// minimum change interval of the last, this node never learns of it, and
+// current would record a handraise the Builder does not hold.
+func TestFastShrinkRechecksTheBuilderGapUnderTheLock(t *testing.T) {
+	ctx := context.Background()
+	x, clk, _ := newLiveHRHarness(t, 400*time.Millisecond, nil)
+	gap := 200*time.Millisecond + shrinkMargin
+	clk.skip(5 * time.Second) // the warm handraise is long past the gap
+	n := len(x.a.handraises())
+	x.h.sendMu.Lock() // the full pass is about to send
+	res := make(chan error, 1)
+	go func() { _, err := x.h.shrinkNow(ctx, []string{hrBuilderA}); res <- err }()
+	time.Sleep(50 * time.Millisecond) // the fast shrink measured no gap and waits for the lock
+	last, _ := x.h.Current(hrBuilderA)
+	st := last.State
+	st.FreeSlots = 2
+	x.h.mu.Lock()
+	gen := x.h.sentGen[hrBuilderA]
+	x.h.mu.Unlock()
+	if err := x.h.send(ctx, hrBuilderA, 101, clk.now(), st, false, 0, 0, &last, "full pass", gen); err != nil {
+		x.h.sendMu.Unlock()
+		t.Fatal(err)
+	}
+	full, _ := x.h.Current(hrBuilderA)
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
+	x.h.sendMu.Unlock()
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	hs := x.a.handraises()
+	if len(hs) != n+2 || hs[n+1].GetFreeSlotCount() != 1 {
+		t.Fatalf("want the full pass's handraise and then the fast shrink (free 1), got %d new", len(hs)-n)
+	}
+	fast, _ := x.h.Current(hrBuilderA)
+	if d := fast.sentAt().Sub(full.sentAt()); d < gap {
+		t.Fatalf("the fast shrink went %v after the full pass's handraise, inside the Builder gap %v", d, gap)
+	}
+}
+
+// Two leases from different Builders back to back: their fast shrinks never
+// reach one Builder within the gap of each other.
+func TestBackToBackFastShrinksKeepTheBuilderGap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	x, clk, _ := newLiveHRHarness(t, 400*time.Millisecond, nil)
+	gap := 200*time.Millisecond + shrinkMargin
+	clk.skip(5 * time.Second)
+	go x.h.runShrinks(ctx)
+	na, nb := len(x.a.handraises()), len(x.b.handraises())
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 2 })
+	x.h.ShrinkSoon(hrBuilderA) // A's offer took a slot: B is told
+	deadline := time.Now().Add(3 * time.Second)
+	for len(x.b.handraises()) == nb && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	first, _ := x.h.Current(hrBuilderB)
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
+	x.h.ShrinkSoon("trueopen1notaconfiguredbuilder") // another Builder's offer took the next one: A and B are told
+	deadline = time.Now().Add(3 * time.Second)
+	for len(x.b.handraises()) < nb+2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if hs := x.b.handraises(); len(hs) != nb+2 || hs[nb].GetFreeSlotCount() != 2 || hs[nb+1].GetFreeSlotCount() != 1 {
+		t.Fatalf("B: want two fast shrinks (free 2, then 1), got %d new", len(hs)-nb)
+	}
+	second, _ := x.h.Current(hrBuilderB)
+	if d := second.sentAt().Sub(first.sentAt()); d < gap {
+		t.Fatalf("B's second shrink went %v after the first, inside the Builder gap %v", d, gap)
+	}
+	if hs := x.a.handraises(); len(hs) != na+1 || hs[na].GetFreeSlotCount() != 1 {
+		t.Fatalf("A: want one fast shrink (free 1), got %d new", len(hs)-na)
+	}
+}
+
+// A shrink signed on chain facts not read at its height keeps the expiry of
+// the handraise it replaces: it takes away in time too, and never extends an
+// eligibility the node may have lost since the facts were read.
+func TestShrinkOnReusedFactsNeverExtendsTheExpiry(t *testing.T) {
+	x, clk, step := newLiveHRHarness(t, 400*time.Millisecond, func(c *StandingHandraiseConfig) { c.FactsMaxAgeBlocks = 5 })
+	warm, _ := x.h.Current(hrBuilderA) // facts and handraise at 101
+	reads := x.chain.calls()
+	// A pass at 103 shrinks on the facts from 101.
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 2 })
+	step(time.Second, 103)
+	if x.chain.calls() != reads {
+		t.Fatal("the shrink read the chain")
+	}
+	pass, _ := x.h.Current(hrBuilderA)
+	if pass.State.FreeSlots != 2 || pass.ExpiryHeight > warm.ExpiryHeight {
+		t.Fatalf("pass shrink: free %d expiry %d, want free 2 and expiry at most %d", pass.State.FreeSlots, pass.ExpiryHeight, warm.ExpiryHeight)
+	}
+	// A fast shrink at 103 on the facts from 101.
+	clk.skip(time.Second)
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
+	if err := x.h.RefreshCapacity(context.Background(), hrBuilderA); err != nil {
+		t.Fatal(err)
+	}
+	fast, _ := x.h.Current(hrBuilderA)
+	if fast.State.FreeSlots != 1 || fast.ExpiryHeight > warm.ExpiryHeight {
+		t.Fatalf("fast shrink: free %d expiry %d, want free 1 and expiry at most %d", fast.State.FreeSlots, fast.ExpiryHeight, warm.ExpiryHeight)
+	}
+	if x.chain.calls() != reads {
+		t.Fatal("the fast shrink read the chain")
+	}
+	// The heartbeat reads the facts at its height and may extend again.
+	step(10*time.Second, 106)
+	hb, _ := x.h.Current(hrBuilderA)
+	if x.chain.calls() == reads || hb.ExpiryHeight <= warm.ExpiryHeight {
+		t.Fatalf("heartbeat at 106: expiry %d (warm %d), chain reads %d", hb.ExpiryHeight, warm.ExpiryHeight, x.chain.calls()-reads)
+	}
+}
+
+// With facts read at the height, a shrink gets the full lifetime as before.
+func TestShrinkOnFreshFactsKeepsTheFullLifetime(t *testing.T) {
+	x, _, step := newLiveHRHarness(t, 400*time.Millisecond, nil)
+	warm, _ := x.h.Current(hrBuilderA)
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 2 })
+	step(time.Second, 103)
+	cur, _ := x.h.Current(hrBuilderA)
+	if cur.State.FreeSlots != 2 || cur.ExpiryHeight <= warm.ExpiryHeight {
+		t.Fatalf("shrink on facts read at 103: free %d expiry %d, want a later expiry than %d", cur.State.FreeSlots, cur.ExpiryHeight, warm.ExpiryHeight)
 	}
 }

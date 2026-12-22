@@ -953,8 +953,11 @@ type HandraiseConfig struct {
 	// scopes, Builder VRF keys) up to this many blocks old instead of reading
 	// them at every new height. A pass that would offer more, re-offer after
 	// a withdrawal, or keep an offer alive (heartbeat, expiring, resend) still
-	// reads them at its height. 0 or 1: read at every height, as before; at
-	// most 64.
+	// reads them at its height, and a handraise signed on reused facts keeps
+	// the expiry of the one it replaces. Keep it below one heartbeat's worth
+	// of blocks (heartbeat_ms / block interval): facts older than that are
+	// older than any live offer was decided on. 0 or 1: read at every height,
+	// as before; at most 64.
 	ChainFactsMaxAgeBlocks uint64 `yaml:"chain_facts_max_age_blocks"`
 }
 

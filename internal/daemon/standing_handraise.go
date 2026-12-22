@@ -554,7 +554,14 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 			}
 			continue
 		}
-		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, lapseOf, last, reason, gen); err != nil {
+		// A shrink decided on reused facts takes away in time too: it keeps
+		// the expiry of the handraise it replaces, so the offer never lives
+		// longer than facts read at a height said it may (staleFactsExpiry).
+		var expiryCap uint64
+		if act == handraiseSend && !fresh {
+			expiryCap = last.ExpiryHeight
+		}
+		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, lapseOf, expiryCap, last, reason, gen); err != nil {
 			errs = append(errs, &handraiseBuilderError{builder: b, err: err})
 		}
 	}
@@ -642,29 +649,37 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 		return nil, nil
 	}
 	// A Builder refuses a re-sign that arrives within half the minimum
-	// change interval of the last: wait that out first, outside the lock.
-	wait := time.Duration(0)
-	now := h.cfg.Now()
-	for _, b := range targets {
-		if cur, ok := h.Current(b); ok {
-			wait = max(wait, cur.sentAt().Add(h.cfg.MinChange/2+shrinkMargin).Sub(now))
+	// change interval of the last, and this node never learns of the refusal:
+	// current would then record a handraise the Builder does not hold, and the
+	// next capacity refresh would find nothing to change while the Builder
+	// still counts the slot. So the gap is waited out outside the lock and
+	// checked again under it, where no other send can come in between: a
+	// handraise sent meanwhile (a full pass, another fast shrink) is waited
+	// out again, up to shrinkGapRetries times, and a Builder still inside the
+	// gap after that is left to the full pass (not done).
+	for attempt := 0; ; attempt++ {
+		if wait := h.shrinkGapWait(targets, h.cfg.Now()); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+			}
 		}
-	}
-	if wait > 0 {
-		t := time.NewTimer(min(wait, h.cfg.MinChange/2+shrinkMargin))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return nil, ctx.Err()
-		case <-t.C:
+		h.sendMu.Lock()
+		if attempt >= shrinkGapRetries || h.shrinkGapWait(targets, h.cfg.Now()) <= 0 {
+			break
 		}
+		h.sendMu.Unlock()
 	}
-	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
+	f = h.gates.lastFacts() // the newest, now that the lock is held
 	height, known := h.clockState()
 	height = max(height, f.height)
 	g := h.gates.evaluateWith(ctx, f, height, known)
-	now = h.cfg.Now()
+	now := h.cfg.Now()
+	gap := h.cfg.MinChange/2 + shrinkMargin
 	done = map[string]bool{}
 	var errs []error
 	for _, b := range targets {
@@ -677,6 +692,7 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 		if last == nil || last.Withdrawn || height > last.ExpiryHeight || (bo != nil && now.Before(bo.retryAt)) {
 			continue
 		}
+		inGap := now.Before(last.sentAt().Add(gap))
 		want, _, _ := g.offer(&last.State)
 		if want == nil {
 			continue
@@ -685,17 +701,39 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 			done[b] = true
 			continue
 		}
-		if !want.dominatedBy(last.State) {
+		if !want.dominatedBy(last.State) || inGap {
 			continue
 		}
+		// Facts behind the height: the shrink keeps the expiry it replaces.
+		var expiryCap uint64
+		if f.height < height {
+			expiryCap = last.ExpiryHeight
+		}
 		// sentGen: a resend still pending stays pending for the full pass.
-		if err := h.send(ctx, b, height, now, *want, false, 0, last, "shrink (fast)", sentGen); err != nil {
+		if err := h.send(ctx, b, height, now, *want, false, 0, expiryCap, last, "shrink (fast)", sentGen); err != nil {
 			errs = append(errs, &handraiseBuilderError{builder: b, err: err})
 			continue
 		}
 		done[b] = true
 	}
 	return done, errors.Join(errs...)
+}
+
+// shrinkGapRetries bounds how often a fast shrink waits out the Builder gap
+// again after a handraise was sent while it waited.
+const shrinkGapRetries = 2
+
+// shrinkGapWait is how long until every target's last handraise is half the
+// minimum change interval (plus shrinkMargin) old; 0 when all are.
+func (h *StandingHandraiser) shrinkGapWait(targets []string, now time.Time) time.Duration {
+	gap := h.cfg.MinChange/2 + shrinkMargin
+	wait := time.Duration(0)
+	for _, b := range targets {
+		if cur, ok := h.Current(b); ok {
+			wait = max(wait, cur.sentAt().Add(gap).Sub(now))
+		}
+	}
+	return min(wait, gap)
 }
 
 // drainLapse is the lifetime of the handraise that follows a drain withdrawal.
@@ -736,8 +774,17 @@ func lapsesNext(now time.Time, height uint64, last *CurrentHandraise, g gateResu
 // persisted nonce is never reused. gen is the resend generation the send was
 // decided under. A non-zero lapseOf signs the copy of the drain withdrawal
 // that expires at that height: its own lifetime is drainLapse instead of the
-// configured TTL.
-func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, lapseOf uint64, last *CurrentHandraise, reason string, gen uint64) error {
+// configured TTL. A non-zero expiryCap is the latest expiry_height the
+// handraise may carry (staleFactsExpiry).
+//
+// staleFactsExpiry: a handraise decided on chain facts not read at its height
+// (a fast shrink, or a pass reusing facts under chain_facts_max_age_blocks)
+// may stand on eligibility the node has since lost (jailed, bond slashed,
+// member or support scope gone, service key or Builder VRF key rotated). It
+// only takes away, so it is safe to send, but a fresh expiry would extend that
+// eligibility by a whole TTL: it keeps the expiry of the handraise it replaces
+// instead, and the offer is renewed ("expiring") on facts read at a height.
+func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, lapseOf, expiryCap uint64, last *CurrentHandraise, reason string, gen uint64) error {
 	issued, nonce := nextIssue(last, height)
 	ttl := h.cfg.TTL
 	if lapseOf != 0 {
@@ -749,6 +796,9 @@ func (h *StandingHandraiser) send(ctx context.Context, builder string, height ui
 	h.clockMu.Unlock()
 	if !ok {
 		return errors.New("block interval not observed yet")
+	}
+	if expiryCap != 0 {
+		expiry = min(expiry, max(expiryCap, issued))
 	}
 	msg := st.message(h.cfg.ChainID, builder, issued, expiry, nonce)
 	if err := dispatchwire.SignStandingHandraise(ctx, msg, h.cfg.Sign); err != nil {
