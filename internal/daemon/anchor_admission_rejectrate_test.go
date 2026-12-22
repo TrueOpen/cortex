@@ -62,9 +62,14 @@ func TestStandingHandraiseWithdrawsWhileTheAdmissionGateIsClosed(t *testing.T) {
 	}
 	x.signal(false)
 	x.step(100*time.Millisecond, 101)
+	if len(x.a.handraises()) != 1 {
+		t.Fatal("closed gate: the withdrawal went out inside the Builder gap")
+	}
+	x.signal(false)
+	x.step(time.Second, 101)
 	hs := x.a.handraises()
 	if len(hs) != 2 || hs[1].GetFreeSlotCount() != 0 || len(hs[1].GetProfiles()) != 0 {
-		t.Fatalf("closed gate: want a withdrawal 100 ms later at the same height, got %v", hs)
+		t.Fatalf("closed gate: want a withdrawal 1.1 s later (past the Builder gap) at the same height, got %v", hs)
 	}
 	if cur, ok := x.h.Current(hrBuilderA); !ok || !cur.Withdrawn || cur.State.FreeSlots != 0 {
 		t.Fatalf("current handraise %+v", cur)

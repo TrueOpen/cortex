@@ -553,7 +553,7 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 				h.cfg.Logger.Debug("standing handraise held", "builder", b, "why", why)
 			}
 			if act == handraiseDefer && last != nil {
-				// A shrink held for the Builder gap is due at its end, not at
+				// A shrink or withdrawal held for the Builder gap is due at its end, not at
 				// the next tick (EvalEvery) or Notify.
 				if due := last.sentAt().Add(builderGap(tm)).Sub(now); due > 0 && due <= builderGap(tm) {
 					time.AfterFunc(due, h.Notify)

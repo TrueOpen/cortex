@@ -228,7 +228,7 @@ func TestStandingHandraiseOffersNothingOnAnAuditOnlyNode(t *testing.T) {
 	x.warm()
 	x.tweak = func(c *StandingHandraiseConfig) { c.AuditOnly = true }
 	x.open()
-	x.step(100*time.Millisecond, 102)
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
 	x.step(10*time.Second, 106)
 	x.step(10*time.Second, 110)
 	for _, b := range []*fakeEnqueuer{x.a, x.b} {
