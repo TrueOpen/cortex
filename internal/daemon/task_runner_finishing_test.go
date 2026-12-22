@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,4 +267,192 @@ func TestReleaseAtDeliveryOffCarriesNoHooks(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the infer never ran")
 	}
+}
+
+// The deadline risk of releasing at delivery: cortexd restarts while order A,
+// released at delivery, is in its finishing tail, and order B, admitted on the
+// slot A gave back, is generating. The restart loses A's held delivery, yet A
+// must not wait for B's slot: its release note survived, so the restarted
+// runner runs A without a model slot (the Worker reads A's file back from the
+// step checker's store) and A finishes while B still generates.
+func TestRestartMidFinishingDoesNotWaitForTheNextOrdersGeneration(t *testing.T) {
+	a, b := finishingEntry(1), finishingEntry(2)
+	notes := t.TempDir()
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	open := func() *worker.HeldDeliveries {
+		h, err := worker.OpenHeldDeliveries(1<<20, notes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	run := func(r *TaskRunner) (stop func()) {
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- r.Run(runCtx) }()
+		return func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("runner: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("the runner did not stop")
+			}
+		}
+	}
+	var marks atomic.Int32
+	// The record's wake (recordWaits) is in memory only, so after a restart a
+	// task waiting for its record is picked up by the runner's own passes
+	// (DispatchWaitInterval, PollInterval); the test keeps both short.
+	cfg := func(held *worker.HeldDeliveries, exec InferExecutor) TaskRunnerConfig {
+		return TaskRunnerConfig{Store: st, InferExecutor: exec, MaxConcurrency: 1,
+			PollInterval: 50 * time.Millisecond, DispatchWaitInterval: 100 * time.Millisecond, HeldDeliveries: held,
+			MarkDispatchLeaseFinishing: func(context.Context, layout.StoredHash, layout.StoredHash) (bool, error) {
+				marks.Add(1)
+				return true, nil
+			}}
+	}
+	awaitingRecord := builderclient.Retryable(fmt.Errorf("%w: %w", errChainStateWaiting, worker.ErrAwaitingDispatchRecord))
+
+	// The first process: A is generated, held and delivered, so its slot goes
+	// to B, which starts a long generation.
+	held1 := open()
+	aDelivered, bGenerating1 := make(chan struct{}), make(chan struct{})
+	var aDeliveredOnce, bGenerating1Once sync.Once
+	exec1 := inferExecutorFunc(func(ctx context.Context, _ codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
+		hooks, _ := inferSlotHooksFrom(ctx)
+		switch task.TaskID {
+		case a.TaskID:
+			held1.Hold(task.TaskID, task.DispatchTicketHash, heldTestDelivery())
+			hooks.delivered()
+			aDeliveredOnce.Do(func() { close(aDelivered) })
+			return task, false, awaitingRecord
+		case b.TaskID:
+			bGenerating1Once.Do(func() { close(bGenerating1) })
+			<-ctx.Done() // the process ends in the middle of B's generation
+			return task, false, ctx.Err()
+		}
+		return task, true, nil
+	})
+	r1 := NewTaskRunner(cfg(held1, exec1))
+	stop1 := run(r1)
+	if err := r1.StartDispatchedInfer(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, aDelivered, "order A delivered")
+	if err := r1.StartDispatchedInfer(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, bGenerating1, "order B generating on the slot A gave back")
+	if !held1.Released(a.TaskID, codec.Hash(a.TicketHash)) {
+		t.Fatal("A was released without a release note")
+	}
+	stop1()
+
+	// The restarted process: nothing in memory, B generates again on the only
+	// slot, and A's record lands.
+	held2 := open()
+	if held2.Holds(a.TaskID, codec.Hash(a.TicketHash)) || !held2.Released(a.TaskID, codec.Hash(a.TicketHash)) {
+		t.Fatal("after the restart A must be released and not held")
+	}
+	var (
+		mu        sync.Mutex
+		aSlotless []bool
+		recorded  atomic.Bool
+	)
+	bGenerating2, bRelease, aSucceeded := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var bOnce, aOnce sync.Once
+	exec2 := inferExecutorFunc(func(ctx context.Context, _ codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
+		hooks, _ := inferSlotHooksFrom(ctx)
+		switch task.TaskID {
+		case a.TaskID:
+			mu.Lock()
+			aSlotless = append(aSlotless, hooks.withoutSlot)
+			mu.Unlock()
+			// What the Worker does: the delivery is not in memory, the file is
+			// read back from the step checker's store and checked against the
+			// release note.
+			if _, ok := held2.Load(task.TaskID, task.DispatchTicketHash); !ok {
+				if _, err := held2.Restore(task.TaskID, task.DispatchTicketHash, heldTestDelivery().File); err != nil {
+					t.Errorf("restore A: %v", err)
+					return task, false, builderclient.Retryable(err)
+				}
+			}
+			if !recorded.Load() {
+				return task, false, awaitingRecord
+			}
+			hooks.delivered() // the dispatch Builder's confirmation is on record
+			aOnce.Do(func() { close(aSucceeded) })
+			task.Stage = "succeeded"
+			return task, false, nil
+		case b.TaskID:
+			bOnce.Do(func() { close(bGenerating2) })
+			select {
+			case <-bRelease:
+			case <-ctx.Done():
+				return task, false, ctx.Err()
+			}
+			task.Stage = "succeeded"
+			return task, false, nil
+		}
+		return task, true, nil
+	})
+	marks.Store(0)
+	r2 := NewTaskRunner(cfg(held2, exec2))
+	stop2 := run(r2)
+	t.Cleanup(stop2)
+	waitSignal(t, bGenerating2, "order B generating again after the restart")
+	recorded.Store(true)
+	if err := r2.RecordDispatchedInfer(ctx, a.TaskHash, a.TicketHash, 151, 190); err != nil {
+		t.Fatal(err)
+	}
+	// B still holds the only model slot: A finishes anyway.
+	select {
+	case <-aSucceeded:
+	case <-time.After(10 * time.Second):
+		mu.Lock()
+		attempts := append([]bool(nil), aSlotless...)
+		mu.Unlock()
+		rec, err := layout.GetInferRecord(ctx, st, a.TaskHash)
+		t.Fatalf("order A did not finish while B generates: A's attempts without a slot %v, A's record %+v (%v)", attempts, rec, err)
+	}
+	waitStoreStage(t, st, a, layout.StageSucceeded)
+	close(bRelease)
+	waitStoreStage(t, st, b, layout.StageSucceeded)
+
+	mu.Lock()
+	defer mu.Unlock()
+	for i, slotless := range aSlotless {
+		if !slotless {
+			t.Fatalf("A's attempt %d after the restart took a model slot (attempts %v)", i, aSlotless)
+		}
+	}
+	if marks.Load() != 1 {
+		t.Fatalf("A's lease was marked finishing %d times after the restart, want 1", marks.Load())
+	}
+	if held2.Released(a.TaskID, codec.Hash(a.TicketHash)) || held2.Holds(a.TaskID, codec.Hash(a.TicketHash)) {
+		t.Fatal("A's release note or delivery outlived its success")
+	}
+	if entries, _ := os.ReadDir(notes); len(entries) != 0 {
+		t.Fatalf("%d release notes left on disk", len(entries))
+	}
+}
+
+func waitStoreStage(t *testing.T, st *store.Store, e DispatchInferEntry, want layout.RoleStage) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, err := layout.GetInferRecord(context.Background(), st, e.TaskHash); err == nil && rec.Stage == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("task %x never reached stage %s", e.TaskHash[:2], want)
 }

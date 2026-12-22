@@ -39,9 +39,18 @@ import (
 // Only a task whose delivery is held is released: an attempt without a model
 // slot that does not find its delivery stops (worker.ErrHeldDeliveryGone) and
 // the next one takes a slot. Generations therefore never outnumber the model
-// slots. Nothing here survives a restart: the held deliveries are gone, the
-// finishing marks are cleared at start (NewDispatchLeasesWithFinishing) and
-// the tasks finish on slots, as before.
+// slots.
+//
+// A restart loses the held deliveries and the finishing marks are cleared at
+// start (NewDispatchLeasesWithFinishing), but a released task must not go
+// back to a slot: the order admitted on the slot it gave back may be in a long
+// generation, and the released task would wait behind it past its receipt
+// deadline. So the release is noted on disk before the slot is given back
+// (HeldDeliveries.MarkReleased, a note without the file), and after a restart
+// a task with a note still runs without a model slot: the Worker reads its
+// file back from the step checker's store and checks it against the note. A
+// task whose note cannot be used loses it and takes a slot, as before. Its
+// lease counts against capacity again until it is delivered again.
 
 // inferSlotHooks is what an infer execution's context carries to the
 // executor: the delivered hook and whether the attempt runs without a model
@@ -107,7 +116,8 @@ func (r *TaskRunner) registerExecSlot(key responsibilityKey) *execSlot {
 
 // inferFinishing reports whether the infer responsibility hash, under ticket,
 // finishes without a model slot: it was released at delivery and its
-// delivery is still held.
+// delivery is still held, or it was released by an earlier process (its
+// release note is on disk).
 func (r *TaskRunner) inferFinishing(hash codec.Hash, taskID string, ticket codec.Hash) bool {
 	if !r.finishingEnabled() {
 		return false
@@ -115,7 +125,17 @@ func (r *TaskRunner) inferFinishing(hash codec.Hash, taskID string, ticket codec
 	r.inflightMu.Lock()
 	t, ok := r.finishing[hash]
 	r.inflightMu.Unlock()
-	return ok && t == ticket && r.cfg.HeldDeliveries.Holds(taskID, ticket)
+	if ok && t == ticket && r.cfg.HeldDeliveries.Holds(taskID, ticket) {
+		return true
+	}
+	if !r.cfg.HeldDeliveries.Released(taskID, ticket) {
+		return false
+	}
+	if !ok || t != ticket {
+		r.cfg.Trace.Event("infer_resumes_released_without_slot",
+			tasktrace.Str("task", taskID), tasktrace.Hash("task_hash", hash), tasktrace.Hash("ticket", ticket))
+	}
+	return true
 }
 
 // inferDelivered is worker.Config.OnDelivered for one infer responsibility:
@@ -132,7 +152,7 @@ func (r *TaskRunner) inferDelivered(hash codec.Hash, taskID string, ticket codec
 	t, already := r.finishing[hash]
 	already = already && t == ticket
 	r.inflightMu.Unlock()
-	if !r.cfg.HeldDeliveries.Holds(taskID, ticket) {
+	if !r.cfg.HeldDeliveries.Holds(taskID, ticket) && !r.cfg.HeldDeliveries.Released(taskID, ticket) {
 		return // no held delivery: the rest may need the model, the slot stays
 	}
 	if !already {
@@ -140,16 +160,26 @@ func (r *TaskRunner) inferDelivered(hash codec.Hash, taskID string, ticket codec
 		if err != nil || len(raw) != 32 {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		marked, err := r.cfg.MarkDispatchLeaseFinishing(ctx, layout.StoredHash(raw), layout.StoredHash(ticket))
-		cancel()
-		if err != nil || !marked {
+		keptAtDelivery := func(marked bool, err error) {
 			fields := []tasktrace.Field{tasktrace.Str("task", taskID), tasktrace.Hash("task_hash", hash),
 				tasktrace.Hash("ticket", ticket), tasktrace.Bool("marked", marked)}
 			if err != nil {
 				fields = append(fields, tasktrace.Err("error", err))
 			}
 			r.cfg.Trace.Event("infer_slot_kept_at_delivery", fields...)
+		}
+		// Noted on disk before the slot is given back, so that a restart
+		// finishes the task off the slot too (see the top of this file).
+		if err := r.cfg.HeldDeliveries.MarkReleased(taskID, ticket); err != nil {
+			keptAtDelivery(false, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		marked, err := r.cfg.MarkDispatchLeaseFinishing(ctx, layout.StoredHash(raw), layout.StoredHash(ticket))
+		cancel()
+		if err != nil || !marked {
+			r.cfg.HeldDeliveries.UnmarkReleased(taskID, ticket)
+			keptAtDelivery(marked, err)
 			return
 		}
 		r.inflightMu.Lock()
@@ -172,7 +202,7 @@ func (r *TaskRunner) inferDelivered(hash codec.Hash, taskID string, ticket codec
 }
 
 // forgetFinishing drops what releasing hash's slot at delivery kept: the
-// finishing entry and the held delivery. The lease itself goes with the
+// finishing entry, the held delivery and its release note. The lease itself goes with the
 // task's (releaseDispatchLease, releaseFailedInferLease).
 func (r *TaskRunner) forgetFinishing(hash codec.Hash, taskID string) {
 	if r.cfg.HeldDeliveries == nil {
@@ -186,10 +216,11 @@ func (r *TaskRunner) forgetFinishing(hash codec.Hash, taskID string) {
 	}
 }
 
-// sweepFinishing keeps only the held deliveries and finishing entries of live,
-// unfinished infer responsibilities under their current ticket. A delivery
-// whose task left by a path that did not drop it would otherwise hold memory
-// (and the bound) until restart.
+// sweepFinishing keeps only the held deliveries, release notes and finishing
+// entries of live, unfinished infer responsibilities under their current
+// ticket. A delivery whose task left by a path that did not drop it would
+// otherwise hold memory (and the bound) until restart, and a note would stay
+// on disk.
 func (r *TaskRunner) sweepFinishing(infer map[codec.Hash]store.InferTask) {
 	if r.cfg.HeldDeliveries == nil {
 		return

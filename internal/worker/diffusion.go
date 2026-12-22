@@ -76,6 +76,15 @@ type DiffusionGenerator interface {
 	GenerateDiffusion(ctx context.Context, task DiffusionTask) (DiffusionDelivery, error)
 }
 
+// DiffusionFileReader is implemented by a DiffusionGenerator that can read the
+// delivered file of a task it already committed back from its store without
+// generating: no GPU, and nothing that queues behind another order's
+// generation. A released task (HeldDeliveries.MarkReleased) whose delivery is
+// no longer in memory, after a restart, is finished from it.
+type DiffusionFileReader interface {
+	ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error)
+}
+
 // diffusionMediaType is the media type a task type's delivered file is
 // uploaded with (section 4.4).
 func diffusionMediaType(taskType uint32) (string, error) {
@@ -153,6 +162,11 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	// the re-entry needs neither the step checker nor the GPU. An attempt
 	// running without a model slot must find one.
 	delivery, held := w.cfg.HeldDeliveries.Load(event.TaskID, w.cfg.DispatchTicketHash)
+	if !held && w.cfg.HeldDeliveries.Released(event.TaskID, w.cfg.DispatchTicketHash) {
+		// Released by an earlier process: the file is read back from the step
+		// checker's store, still without the GPU.
+		delivery, held = w.restoreReleasedDelivery(ctx, event.TaskID, generator, mediaType)
+	}
 	if !held && w.cfg.RequireHeldDelivery {
 		return InferResult{}, ErrHeldDeliveryGone
 	}
@@ -233,6 +247,40 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	w.results.set(event.TaskID, result)
 	return result, nil
+}
+
+// restoreReleasedDelivery rebuilds the delivery of a task released from its
+// slot by an earlier process from its release note and the file the step
+// checker keeps. Any failure removes the note, so the next attempt takes a
+// slot and asks the step checker as before.
+func (w *Worker) restoreReleasedDelivery(ctx context.Context, taskID string, generator DiffusionGenerator, mediaType string) (DiffusionDelivery, bool) {
+	held, ticket := w.cfg.HeldDeliveries, w.cfg.DispatchTicketHash
+	startedAt := time.Now()
+	fail := func(err error) (DiffusionDelivery, bool) {
+		held.UnmarkReleased(taskID, ticket)
+		w.cfg.Trace.Event("diffusion_delivery_not_restored", tasktrace.Str("task", taskID), tasktrace.Err("error", err))
+		return DiffusionDelivery{}, false
+	}
+	reader, ok := generator.(DiffusionFileReader)
+	if !ok {
+		return fail(errors.New("the step checker cannot read a committed file back"))
+	}
+	file, err := reader.ReadDiffusionFile(ctx, taskID)
+	if err != nil {
+		return fail(fmt.Errorf("read the committed file back: %w", err))
+	}
+	delivery, err := held.Restore(taskID, ticket, file)
+	if err != nil {
+		return fail(err)
+	}
+	if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
+		held.Drop(taskID)
+		return fail(err)
+	}
+	w.cfg.Trace.Event("diffusion_delivery_restored", tasktrace.Str("task", taskID),
+		tasktrace.Hash("output_hash", codec.HashBytes(delivery.File)), tasktrace.Int("output_size_bytes", len(delivery.File)),
+		tasktrace.Millis("restore_ms", time.Since(startedAt)))
+	return delivery, true
 }
 
 // delivered tells Config.OnDelivered that the task's output has reached the

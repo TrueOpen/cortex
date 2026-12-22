@@ -958,6 +958,23 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 	}, nil
 }
 
+var _ worker.DiffusionFileReader = diffusionGenerator{}
+
+// ReadDiffusionFile reads the delivered file of a task the step checker
+// already committed back from its store, without generating
+// (worker.DiffusionFileReader): GET /v1/file of the ivc service, which is not
+// queued behind a running generation, or the MM7 worker stage bundle named by
+// the task's record. The caller checks the bytes against what it released.
+func (g diffusionGenerator) ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error) {
+	if !g.d.isMM7Loopback() {
+		if g.d.cfg.Service == nil {
+			return nil, errors.New("no ivc service is configured")
+		}
+		return g.d.cfg.Service.File(ctx, taskID)
+	}
+	return g.d.readMM7StageFile(ctx, taskID)
+}
+
 // measureStagedASRAudio is the staged ASR WAV input's duration in milliseconds, with no cap.
 func measureStagedASRAudio(stagePath string) (uint64, error) {
 	return enforceStagedASRAudioCap(stagePath, 0)
