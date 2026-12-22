@@ -605,7 +605,17 @@ func (s *Session) sendPending(ctx context.Context, c *conn) error {
 	if send == nil {
 		send = func(c *conn, f *rawFrame) error { return c.stream.Send(f) } // under c.sendMu below
 	}
+	superseded := supersededHandraises(ps)
 	for _, p := range ps {
+		if superseded[p.Seq] {
+			// Never sent: a later handraise in this replay replaces it, and
+			// sending both back to back only gets the later one refused.
+			c.sentSeq = p.Seq
+			if err := s.outbox.done(ctx, p.Seq); err != nil {
+				return err
+			}
+			continue
+		}
 		// Marked before Send: a failed Send may still have put bytes on the
 		// wire, and a false "maybe sent" is safe where a false "not sent" is
 		// not (WasSent).
@@ -632,6 +642,34 @@ func (s *Session) sendPending(ctx context.Context, c *conn) error {
 		s.markWritten(p.Seq)
 	}
 	return nil
+}
+
+// supersededHandraises returns the sequences of the standing handraises in ps
+// (in sequence order) that a later one in ps replaces: the later one lasts at
+// least as long (expiry_height), and a Builder keeps only the newest
+// handraise of a node (KC §4.4), the node's (issued_height, handraise_nonce)
+// growing with every handraise it signs to that Builder. Sent back to back,
+// as a replay on a new binding sends them, every one after the first arrives
+// within the Builder's minimum re-sign interval and is refused, the newest
+// included, so the Builder keeps the oldest. A later handraise that expires
+// sooner (the short-lived copy of a drain withdrawal) replaces nothing.
+func supersededHandraises(ps []pending) map[uint64]bool {
+	var out map[uint64]bool
+	var laterExpiry uint64 // the latest expiry_height of a handraise after the one looked at
+	for i := len(ps) - 1; i >= 0; i-- {
+		p := ps[i]
+		if p.Variant != variantHandraise {
+			continue
+		}
+		if laterExpiry != 0 && laterExpiry >= p.ExpiryHeight {
+			if out == nil {
+				out = map[uint64]bool{}
+			}
+			out[p.Seq] = true
+		}
+		laterExpiry = max(laterExpiry, p.ExpiryHeight)
+	}
+	return out
 }
 
 func (s *Session) sendControl(c *conn, msg proto.Message) error {
