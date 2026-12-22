@@ -48,6 +48,9 @@ type StandingHandraiseConfig struct {
 	Sign            dispatchwire.DigestSigner
 	Store           *store.Store
 	Builders        map[string]HandraiseEnqueuer
+	// ShrinkMargin overrides the margin added to half of MinChange for the
+	// Builder gap (builderGap); zero means shrinkMarginFor(MinChange).
+	ShrinkMargin time.Duration
 	// Retiring names Builders being removed (CD §15.3): each gets one
 	// withdrawal (zero free slots, no profiles) and then silence.
 	Retiring map[string]bool
@@ -500,7 +503,7 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 		g = h.gates.evaluateWith(ctx, f, height, known)
 	}
 	now := h.cfg.Now()
-	tm := handraiseTiming{Heartbeat: h.cfg.Heartbeat, MinChange: h.cfg.MinChange}
+	tm := h.timing()
 	var errs []error
 	needFresh := false
 	for _, b := range h.builders {
@@ -587,11 +590,29 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 	return errors.Join(errs...)
 }
 
-// shrinkMargin is added to half of min_change_interval before a fast shrink
-// follows the last handraise: a Builder refuses a handraise that arrives
-// within half the interval of the one before (nexus handraise.Registry), and
-// the refused shrink would leave it offering a slot this node no longer has.
-const shrinkMargin = 50 * time.Millisecond
+// minShrinkMargin is the least margin added to half of min_change_interval
+// before a handraise may follow the last one: a Builder refuses a handraise
+// that arrives within half the interval of the one before (nexus
+// handraise.Registry), and the refused handraise would leave it offering a
+// slot this node no longer has.
+const minShrinkMargin = 50 * time.Millisecond
+
+// shrinkMarginFor is the margin for a minimum change interval: a quarter of
+// it, at least minShrinkMargin. The margin covers the difference between when
+// two handraises leave this node and when they reach the Builder: the second
+// can arrive early relative to the first when the first waited behind other
+// frames on the stream (a large output upload) or in the Builder's reader.
+// 50 ms alone left handraises sent 300 ms apart arriving under the Builder's
+// 250 ms on the testnet lab (min_change_interval 500 ms) about once per 15
+// orders under load; a quarter of the interval gives 125 ms there.
+func shrinkMarginFor(minChange time.Duration) time.Duration {
+	return max(minShrinkMargin, minChange/4)
+}
+
+// timing is the configured handraise timing.
+func (h *StandingHandraiser) timing() handraiseTiming {
+	return handraiseTiming{Heartbeat: h.cfg.Heartbeat, MinChange: h.cfg.MinChange, Margin: h.cfg.ShrinkMargin}
+}
 
 // ShrinkSoon asks for a fast shrink (see shrinkNow) without waiting for it:
 // the Dispatcher calls it the moment a lease takes a slot for an offer from
@@ -695,7 +716,7 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 	height = max(height, f.height)
 	g := h.gates.evaluateWith(ctx, f, height, known)
 	now := h.cfg.Now()
-	gap := builderGap(handraiseTiming{MinChange: h.cfg.MinChange})
+	gap := builderGap(h.timing())
 	done = map[string]bool{}
 	var errs []error
 	for _, b := range targets {
@@ -741,9 +762,9 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 const shrinkGapRetries = 2
 
 // shrinkGapWait is how long until every target's last handraise is half the
-// minimum change interval (plus shrinkMargin) old; 0 when all are.
+// minimum change interval (plus the margin) old; 0 when all are.
 func (h *StandingHandraiser) shrinkGapWait(targets []string, now time.Time) time.Duration {
-	gap := builderGap(handraiseTiming{MinChange: h.cfg.MinChange})
+	gap := builderGap(h.timing())
 	wait := time.Duration(0)
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -46,7 +46,7 @@ func TestNextIssueNeverRepeats(t *testing.T) {
 
 func TestDecideHandraise(t *testing.T) {
 	t0 := time.UnixMilli(1_000_000)
-	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 2 * time.Second}
+	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 2 * time.Second, Margin: minShrinkMargin}
 	base := handraiseState{AuthNonce: 7, FreeSlots: 3, Profiles: []HandraiseProfile{{Version: 1}, {Version: 2}}}
 	last := &CurrentHandraise{IssuedHeight: 100, ExpiryHeight: 115, State: base, SentAtUnixMs: t0.UnixMilli()}
 	more, fewer, dropped := base, base, base
@@ -110,7 +110,7 @@ func TestGapStartMovesToALaterBinding(t *testing.T) {
 	if last.SentAtUnixMs != t0.UnixMilli() {
 		t.Fatal("the stored handraise is not modified")
 	}
-	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 2 * time.Second}
+	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 2 * time.Second, Margin: minShrinkMargin}
 	old := *last
 	old.State = handraiseState{AuthNonce: 7, FreeSlots: 3}
 	want := old.State
@@ -120,6 +120,39 @@ func TestGapStartMovesToALaterBinding(t *testing.T) {
 	}
 	if act, why := decideHandraise(bound.Add(1100*time.Millisecond), 100, gapStart(&old, bound), &want, false, true, tm); act != handraiseSend {
 		t.Fatalf("past the gap after the binding the resend goes out: %d (%s)", act, why)
+	}
+}
+
+func TestShrinkMarginFor(t *testing.T) {
+	for _, c := range []struct{ minChange, margin, gap time.Duration }{
+		{100 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}, // the floor
+		{200 * time.Millisecond, 50 * time.Millisecond, 150 * time.Millisecond},
+		{500 * time.Millisecond, 125 * time.Millisecond, 375 * time.Millisecond}, // the testnet's interval
+		{2 * time.Second, 500 * time.Millisecond, 1500 * time.Millisecond},
+	} {
+		if got := shrinkMarginFor(c.minChange); got != c.margin {
+			t.Errorf("shrinkMarginFor(%v) = %v, want %v", c.minChange, got, c.margin)
+		}
+		if got := builderGap(handraiseTiming{MinChange: c.minChange}); got != c.gap {
+			t.Errorf("default builderGap(%v) = %v, want %v", c.minChange, got, c.gap)
+		}
+	}
+	if got := builderGap(handraiseTiming{MinChange: 500 * time.Millisecond, Margin: 80 * time.Millisecond}); got != 330*time.Millisecond {
+		t.Errorf("a configured margin replaces the default: %v", got)
+	}
+	// At the testnet's 500 ms a shrink 340 ms after the last handraise
+	// waits; it went out with the 50 ms margin.
+	t0 := time.UnixMilli(1_000_000)
+	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 500 * time.Millisecond}
+	base := handraiseState{AuthNonce: 7, FreeSlots: 3}
+	fewer := base
+	fewer.FreeSlots = 2
+	last := &CurrentHandraise{IssuedHeight: 100, ExpiryHeight: 115, State: base, SentAtUnixMs: t0.UnixMilli()}
+	if act, why := decideHandraise(t0.Add(340*time.Millisecond), 100, last, &fewer, false, false, tm); act != handraiseDefer {
+		t.Fatalf("a shrink 340 ms after the last handraise must wait for the 375 ms gap: %d (%s)", act, why)
+	}
+	if act, why := decideHandraise(t0.Add(380*time.Millisecond), 100, last, &fewer, false, false, tm); act != handraiseSend {
+		t.Fatalf("past the 375 ms gap the shrink goes out: %d (%s)", act, why)
 	}
 }
 

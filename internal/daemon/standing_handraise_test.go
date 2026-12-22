@@ -50,6 +50,10 @@ func (x *hrHarness) open() {
 	cfg := StandingHandraiseConfig{
 		ChainID: hrChainID, Operator: hrCortex, Profiles: hrProfileRefs(), MinPriceBid: hrBids(),
 		Heartbeat: 10 * time.Second, TTL: 30 * time.Second, MinChange: 2 * time.Second,
+		// The steps below were written for the Builder gap with the 50 ms
+		// margin: 1.05 s at this minimum interval (shrinkMarginFor's default
+		// would be 500 ms, a 1.5 s gap). TestShrinkMarginFor covers the default.
+		ShrinkMargin:    minShrinkMargin,
 		RetentionBlocks: 1_000, RootHistory: 4,
 		Chain: x.chain, Local: x.local, Sign: hrSigner(hrCortexKey), Store: x.st,
 		Builders: map[string]HandraiseEnqueuer{hrBuilderA: x.a, hrBuilderB: x.b},
