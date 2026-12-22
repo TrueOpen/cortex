@@ -228,7 +228,7 @@ func newLiveHRHarness(t *testing.T, minChange time.Duration, tweak func(*Standin
 func TestFastShrinkRechecksTheBuilderGapUnderTheLock(t *testing.T) {
 	ctx := context.Background()
 	x, clk, _ := newLiveHRHarness(t, 400*time.Millisecond, nil)
-	gap := 200*time.Millisecond + shrinkMargin
+	gap := 200*time.Millisecond + minShrinkMargin
 	clk.skip(5 * time.Second) // the warm handraise is long past the gap
 	n := len(x.a.handraises())
 	x.h.sendMu.Lock() // the full pass is about to send
@@ -267,7 +267,7 @@ func TestBackToBackFastShrinksKeepTheBuilderGap(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	x, clk, _ := newLiveHRHarness(t, 400*time.Millisecond, nil)
-	gap := 200*time.Millisecond + shrinkMargin
+	gap := 200*time.Millisecond + minShrinkMargin
 	clk.skip(5 * time.Second)
 	go x.h.runShrinks(ctx)
 	na, nb := len(x.a.handraises()), len(x.b.handraises())

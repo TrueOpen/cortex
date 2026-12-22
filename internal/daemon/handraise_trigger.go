@@ -126,7 +126,9 @@ const (
 	handraiseDefer
 )
 
-type handraiseTiming struct{ Heartbeat, MinChange time.Duration }
+// handraiseTiming is the timing of the trigger rule. Margin is the Builder
+// gap's margin; zero means shrinkMarginFor(MinChange).
+type handraiseTiming struct{ Heartbeat, MinChange, Margin time.Duration }
 
 // decideHandraise is the CD §4.2.0 trigger rule for one Builder. want is what
 // the gates allow (nil: offer nothing). canWithdraw says that refusal rests on
@@ -195,8 +197,14 @@ func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want 
 
 // builderGap is how long after a handraise the next one may follow: a
 // Builder refuses one re-signed within half of min_change_interval, and
-// shrinkMargin covers the transit between this node's clock and its.
-func builderGap(tm handraiseTiming) time.Duration { return tm.MinChange/2 + shrinkMargin }
+// the margin covers the transit between this node's clock and its.
+func builderGap(tm handraiseTiming) time.Duration {
+	margin := tm.Margin
+	if margin <= 0 {
+		margin = shrinkMarginFor(tm.MinChange)
+	}
+	return tm.MinChange/2 + margin
+}
 
 const blockClockWindow = 64
 
