@@ -215,7 +215,7 @@ func TestStandingHandraiseEnqueueFailureResendsWithoutReusingTheNonce(t *testing
 	if len(x.a.handraises()) != 0 {
 		t.Fatal("a retry must wait for the 1s backoff")
 	}
-	x.step(900*time.Millisecond, 101)
+	x.step(time.Second, 101) // past the backoff and the Builder gap (1.05 s), which counts from the failed send too
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 1}}) {
 		t.Fatalf("the retry is a fresh handraise with the next nonce, got %v", got)
 	}
