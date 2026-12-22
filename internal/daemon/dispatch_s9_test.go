@@ -21,7 +21,7 @@ func TestStandingHandraiseWithdrawsOnceFromARetiringBuilder(t *testing.T) {
 	x.warm()
 	x.tweak = func(c *StandingHandraiseConfig) { c.Retiring = map[string]bool{hrBuilderB: true} }
 	x.open()
-	x.step(100*time.Millisecond, 102)
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
 	hs := x.b.handraises()
 	if len(hs) != 2 || hs[1].GetFreeSlotCount() != 0 || len(hs[1].GetProfiles()) != 0 {
 		t.Fatalf("retiring Builder got %v, want one withdrawal", hs)

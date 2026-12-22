@@ -135,6 +135,16 @@ type handraiseTiming struct{ Heartbeat, MinChange time.Duration }
 func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want *handraiseState, canWithdraw, resend bool, tm handraiseTiming) (handraiseAction, string) {
 	if want == nil {
 		if canWithdraw && last != nil && !last.Withdrawn && height <= last.ExpiryHeight {
+			// Like a shrink, a withdrawal inside the Builder gap would be
+			// refused and still recorded here as current; it waits for a later
+			// pass instead. Meanwhile the offers it stands for are refused at
+			// the offer by the same facts (Dispatcher prechecks: node, bond and
+			// key, workload readiness, drain, support scope, chain pause,
+			// audit-only, anchor admission, retiring Builder), so holding it
+			// never lets the node take work it is withdrawing from.
+			if now.Sub(last.sentAt()) < builderGap(tm) {
+				return handraiseDefer, "withdrawal held for the Builder gap"
+			}
 			return handraiseWithdraw, "withdraw"
 		}
 		return handraiseNone, ""

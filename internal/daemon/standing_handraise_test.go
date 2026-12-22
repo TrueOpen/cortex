@@ -226,6 +226,10 @@ func TestStandingHandraiseWithdrawsOnFactsAndStaysSilentOnReadFailures(t *testin
 	// lands with a new height, as it does on chain.
 	x.chain.with(func(f *fakeHandraiseChain) { f.cortexKey.HasPendingRotation = true })
 	x.step(100*time.Millisecond, 102)
+	if len(x.a.handraises()) != 1 {
+		t.Fatal("the withdrawal went out inside the Builder gap")
+	}
+	x.step(time.Second, 102) // 1.1 s: past the gap
 	w := x.a.handraises()[1]
 	if w.GetFreeSlotCount() != 0 || len(w.GetProfiles()) != 0 || w.GetIssuedHeight() != 102 || w.GetHandraiseNonce() != 0 || w.GetServiceAuthorizationNonce() != 7 {
 		t.Fatalf("withdrawal: %v", w)
@@ -270,7 +274,7 @@ func TestStandingHandraiseRetriesAWithdrawalWhoseEnqueueFailed(t *testing.T) {
 	x.warm()
 	x.chain.with(func(f *fakeHandraiseChain) { f.cortexKey.HasPendingRotation = true })
 	x.a.setFail(errors.New("outbox unwritable"))
-	if err := x.try(100*time.Millisecond, 102); err == nil {
+	if err := x.try(1100*time.Millisecond, 102); err == nil { // past the Builder gap
 		t.Fatal("a failed enqueue must surface")
 	}
 	x.a.setFail(nil)
