@@ -76,6 +76,19 @@ type DiffusionGenerator interface {
 	GenerateDiffusion(ctx context.Context, task DiffusionTask) (DiffusionDelivery, error)
 }
 
+// DiffusionFileReader is implemented by a DiffusionGenerator that can read the
+// delivered file of a task it already committed back from its store without
+// generating: no GPU, and nothing that queues behind another order's
+// generation. A released task (HeldDeliveries.MarkReleased) whose delivery is
+// no longer in memory, after a restart, is finished from it.
+//
+// ReadDiffusionFile returns an error wrapping ErrCommittedFileGone only when
+// the store definitively has no such file; any other error is taken as
+// passing (the store not reachable yet, a 5xx, a timeout).
+type DiffusionFileReader interface {
+	ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error)
+}
+
 // diffusionMediaType is the media type a task type's delivered file is
 // uploaded with (section 4.4).
 func diffusionMediaType(taskType uint32) (string, error) {
@@ -153,6 +166,14 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	// the re-entry needs neither the step checker nor the GPU. An attempt
 	// running without a model slot must find one.
 	delivery, held := w.cfg.HeldDeliveries.Load(event.TaskID, w.cfg.DispatchTicketHash)
+	if !held && w.cfg.HeldDeliveries.Released(event.TaskID, w.cfg.DispatchTicketHash) {
+		// Released by an earlier process: the file is read back from the step
+		// checker's store, still without the GPU.
+		var restoreErr error
+		if delivery, held, restoreErr = w.restoreReleasedDelivery(ctx, event.TaskID, generator, mediaType); restoreErr != nil {
+			return InferResult{}, restoreErr
+		}
+	}
 	if !held && w.cfg.RequireHeldDelivery {
 		return InferResult{}, ErrHeldDeliveryGone
 	}
@@ -233,6 +254,55 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	w.results.set(event.TaskID, result)
 	return result, nil
+}
+
+// restoreReleasedDelivery rebuilds the delivery of a task released from its
+// slot by an earlier process from its release note and the file the step
+// checker keeps.
+//
+// The note is removed only on a definitive answer: the generator cannot read
+// a file back, the store says it has no such task (ErrCommittedFileGone), or
+// the bytes are not the ones released. The next attempt then takes a slot and
+// asks the step checker as before. Any other read failure (the store not up
+// yet after a reboot, a 5xx, a timeout, a cancelled context) keeps the note
+// and stops the attempt with ErrReleasedDeliveryUnreadable, so the next
+// attempt again runs without a slot: a slot would not help, the step checker
+// answers from the same store, and the order admitted on the slot this task
+// gave back may be in a long generation.
+func (w *Worker) restoreReleasedDelivery(ctx context.Context, taskID string, generator DiffusionGenerator, mediaType string) (DiffusionDelivery, bool, error) {
+	held, ticket := w.cfg.HeldDeliveries, w.cfg.DispatchTicketHash
+	startedAt := time.Now()
+	drop := func(err error) (DiffusionDelivery, bool, error) {
+		held.UnmarkReleased(taskID, ticket)
+		w.cfg.Trace.Event("diffusion_delivery_not_restored", tasktrace.Str("task", taskID),
+			tasktrace.Bool("note_kept", false), tasktrace.Err("error", err))
+		return DiffusionDelivery{}, false, nil
+	}
+	reader, ok := generator.(DiffusionFileReader)
+	if !ok {
+		return drop(errors.New("the step checker cannot read a committed file back"))
+	}
+	file, err := reader.ReadDiffusionFile(ctx, taskID)
+	if errors.Is(err, ErrCommittedFileGone) {
+		return drop(err)
+	}
+	if err != nil {
+		w.cfg.Trace.Event("diffusion_delivery_not_restored", tasktrace.Str("task", taskID),
+			tasktrace.Bool("note_kept", true), tasktrace.Err("error", err))
+		return DiffusionDelivery{}, false, fmt.Errorf("%w: %w", ErrReleasedDeliveryUnreadable, err)
+	}
+	delivery, err := held.Restore(taskID, ticket, file)
+	if err != nil {
+		return drop(err) // Restore removed the note
+	}
+	if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
+		held.Drop(taskID)
+		return drop(err)
+	}
+	w.cfg.Trace.Event("diffusion_delivery_restored", tasktrace.Str("task", taskID),
+		tasktrace.Hash("output_hash", codec.HashBytes(delivery.File)), tasktrace.Int("output_size_bytes", len(delivery.File)),
+		tasktrace.Millis("restore_ms", time.Since(startedAt)))
+	return delivery, true, nil
 }
 
 // delivered tells Config.OnDelivered that the task's output has reached the

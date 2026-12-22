@@ -4,6 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -172,6 +178,266 @@ func TestOnDeliveredFollowsTheInlineRelay(t *testing.T) {
 			dh.worker.inlineDeliveries.Wait()
 			if got := delivered.Load(); got != tc.expect {
 				t.Fatalf("delivered reported %d times, want %d", got, tc.expect)
+			}
+		})
+	}
+}
+
+// A released delivery leaves a note on disk without its file; another
+// HeldDeliveries over the same directory (a restart) finds it, restores the
+// delivery only from the file the note names, and drops the note with the
+// task. Torn notes and leftovers are removed when the directory is opened.
+func TestReleaseNotesSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	taskID := strings.Repeat("ab", 32)
+	t1, t2 := codec.Hash{1}, codec.Hash{2}
+	d := heldTestDelivery(1000)
+	d.AnchorRoot, d.OpeningHash, d.MeasuredAudioDurationMS = [32]byte{7}, [32]byte{8}, 4321
+
+	h, err := OpenHeldDeliveries(1<<20, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.MarkReleased(taskID, t1); err == nil {
+		t.Fatal("a delivery that is not held was noted released")
+	}
+	if !h.Hold(taskID, t1, d) {
+		t.Fatal("not held")
+	}
+	if err := h.MarkReleased(taskID, t1); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("%d files in the note directory, want 1", len(entries))
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if bytes.Contains(raw, d.File) || len(raw) > 2048 {
+		t.Fatalf("the release note carries the file (%d bytes)", len(raw))
+	}
+	// Leftovers of a crash: a temporary file and a torn note.
+	_ = os.WriteFile(filepath.Join(dir, "."+taskID+".123.tmp"), []byte("{"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, strings.Repeat("cd", 32)+releaseNoteSuffix), []byte("{\"task_id\":"), 0o600)
+
+	restarted, err := OpenHeldDeliveries(1<<20, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("%d files after the restart, want only the note", len(entries))
+	}
+	if restarted.Holds(taskID, t1) || !restarted.Released(taskID, t1) || restarted.Released(taskID, t2) {
+		t.Fatal("after a restart the delivery must be released and not held, under its own ticket only")
+	}
+	if _, err := restarted.Restore(taskID, t2, d.File); !errors.Is(err, ErrHeldDeliveryGone) {
+		t.Fatalf("restore under another ticket: %v", err)
+	}
+	other := append([]byte(nil), d.File...)
+	other[0] ^= 1
+	if _, err := restarted.Restore(taskID, t1, other); err == nil {
+		t.Fatal("a file that is not the released one was restored")
+	}
+	if restarted.Released(taskID, t1) {
+		t.Fatal("a note whose file did not match is still there")
+	}
+
+	// Noted again (by a fresh process), restored with the right file: the
+	// same delivery, held again.
+	h, _ = OpenHeldDeliveries(1<<20, dir)
+	if !h.Hold(taskID, t1, d) || h.MarkReleased(taskID, t1) != nil {
+		t.Fatal("hold and note again")
+	}
+	restarted, _ = OpenHeldDeliveries(1<<20, dir)
+	got, err := restarted.Restore(taskID, t1, append([]byte(nil), d.File...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, d) {
+		t.Fatalf("restored %+v, want %+v", got, d)
+	}
+	if !restarted.Holds(taskID, t1) {
+		t.Fatal("the restored delivery is not held")
+	}
+	// The runner's sweep drops a note whose task is gone; Drop drops it too.
+	if n := restarted.Retain(func(string, codec.Hash) bool { return false }); n != 1 {
+		t.Fatalf("Retain dropped %d, want 1", n)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 || restarted.Released(taskID, t1) {
+		t.Fatal("Retain left the note")
+	}
+	if !restarted.Hold(taskID, t1, d) || restarted.MarkReleased(taskID, t1) != nil {
+		t.Fatal("hold and note again")
+	}
+	restarted.Drop(taskID)
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatal("Drop left the note")
+	}
+	// A new ticket of the task drops the old ticket's note.
+	if !restarted.Hold(taskID, t1, d) || restarted.MarkReleased(taskID, t1) != nil || !restarted.Hold(taskID, t2, d) {
+		t.Fatal("hold, note, hold under a new ticket")
+	}
+	if restarted.Released(taskID, t1) {
+		t.Fatal("the old ticket's note survived a new ticket")
+	}
+	// Without a directory nothing is noted and nothing fails.
+	mem := NewHeldDeliveries(1 << 20)
+	mem.Hold(taskID, t1, d)
+	if err := mem.MarkReleased(taskID, t1); err != nil || mem.Released(taskID, t1) {
+		t.Fatalf("memory-only MarkReleased = %v, released %v", err, mem.Released(taskID, t1))
+	}
+}
+
+// storedFileGenerator is a step checker that also reads a committed file back
+// (DiffusionFileReader).
+type storedFileGenerator struct {
+	*fakeDiffusionGenerator
+	file  []byte
+	err   error
+	reads atomic.Int32
+	// errs, when set, answers the reads in order before err.
+	errs []error
+}
+
+func (g *storedFileGenerator) ReadDiffusionFile(context.Context, string) ([]byte, error) {
+	n := int(g.reads.Add(1))
+	if n <= len(g.errs) && g.errs[n-1] != nil {
+		return nil, g.errs[n-1]
+	}
+	return append([]byte(nil), g.file...), g.err
+}
+
+// After a restart, a task released at delivery re-enters without a model
+// slot and without its delivery in memory: it reads the file back, never
+// asks the step checker to generate, and its receipt is the one it would have
+// signed from the held delivery.
+func TestReleasedDeliveryReentryAfterARestartReadsTheFileBack(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		file    func([]byte) []byte
+		ok      bool
+	}{
+		{"read back", nil, func(f []byte) []byte { return f }, true},
+		{"store has no such file", fmt.Errorf("%w: ivc service /v1/file: 404", ErrCommittedFileGone), func(f []byte) []byte { return f }, false},
+		{"another file", nil, func(f []byte) []byte { return append([]byte("x"), f...) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDiffusionHarness(t)
+			dir := t.TempDir()
+			gate := &toggleDispatchGate{state: DeliveryState{InferDeadlineHeight: 0}}
+			h.worker.cfg.Dispatch = gate
+			held, err := OpenHeldDeliveries(1<<20, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.HeldDeliveries = held
+			event, ticket := finalizedTask(), h.worker.cfg.DispatchTicketHash
+			if _, err := h.worker.HandleDiffusionAssignment(context.Background(), event, h.generator); !errors.Is(err, ErrAwaitingDispatchRecord) {
+				t.Fatalf("first attempt: %v", err)
+			}
+			if err := held.MarkReleased(event.TaskID, ticket); err != nil {
+				t.Fatal(err)
+			}
+
+			// The restart: the held deliveries are gone, the note is not.
+			if h.worker.cfg.HeldDeliveries, err = OpenHeldDeliveries(1<<20, dir); err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.RequireHeldDelivery = true
+			gate.mu.Lock()
+			gate.state = DeliveryState{RecordedHeight: 300, InferDeadlineHeight: 360}
+			gate.mu.Unlock()
+			reader := &storedFileGenerator{fakeDiffusionGenerator: h.generator, file: tc.file(h.delivery.File), err: tc.readErr}
+			res, err := h.worker.HandleDiffusionAssignment(context.Background(), event, reader)
+			if n := len(h.generator.tasks); n != 1 {
+				t.Fatalf("the step checker was asked to generate %d times, want 1", n)
+			}
+			if reader.reads.Load() != 1 {
+				t.Fatalf("the file was read back %d times, want 1", reader.reads.Load())
+			}
+			if !tc.ok {
+				if !errors.Is(err, ErrHeldDeliveryGone) {
+					t.Fatalf("err = %v, want ErrHeldDeliveryGone", err)
+				}
+				if h.worker.cfg.HeldDeliveries.Released(event.TaskID, ticket) {
+					t.Fatal("an unusable note was kept: the next attempt would not take a slot")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("re-entry: %v", err)
+			}
+			if res.Receipt.OutputHash != codec.HashBytes(h.delivery.File) || res.TaskDataReceipt.ExpiryHeight != 360 {
+				t.Fatalf("receipt output %s expiry %d", res.Receipt.OutputHash, res.TaskDataReceipt.ExpiryHeight)
+			}
+			if !h.worker.cfg.HeldDeliveries.Holds(event.TaskID, ticket) {
+				t.Fatal("the restored delivery is not held for the next re-entry")
+			}
+		})
+	}
+}
+
+// The step checker's store is not up yet when the restarted node first reads
+// a released task's file back (the box rebooted, ivc still loading; or the
+// read is cancelled by a clean shutdown): the note survives, the attempt stops
+// with ErrReleasedDeliveryUnreadable, and the next attempt, still without a
+// model slot, reads the file back and finishes the task.
+func TestReleasedDeliveryKeepsItsNoteWhileTheStoreIsUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}},
+		{"read cancelled", context.Canceled},
+		{"service unavailable", errors.New("ivc service /v1/file: 503 loading")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDiffusionHarness(t)
+			dir := t.TempDir()
+			gate := &toggleDispatchGate{state: DeliveryState{InferDeadlineHeight: 0}}
+			h.worker.cfg.Dispatch = gate
+			held, err := OpenHeldDeliveries(1<<20, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.HeldDeliveries = held
+			event, ticket := finalizedTask(), h.worker.cfg.DispatchTicketHash
+			if _, err := h.worker.HandleDiffusionAssignment(context.Background(), event, h.generator); !errors.Is(err, ErrAwaitingDispatchRecord) {
+				t.Fatalf("first attempt: %v", err)
+			}
+			if err := held.MarkReleased(event.TaskID, ticket); err != nil {
+				t.Fatal(err)
+			}
+			if h.worker.cfg.HeldDeliveries, err = OpenHeldDeliveries(1<<20, dir); err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.RequireHeldDelivery = true
+			gate.mu.Lock()
+			gate.state = DeliveryState{RecordedHeight: 300, InferDeadlineHeight: 360}
+			gate.mu.Unlock()
+			reader := &storedFileGenerator{fakeDiffusionGenerator: h.generator, file: h.delivery.File, errs: []error{tc.err}}
+
+			_, err = h.worker.HandleDiffusionAssignment(context.Background(), event, reader)
+			if !errors.Is(err, ErrReleasedDeliveryUnreadable) || errors.Is(err, ErrHeldDeliveryGone) {
+				t.Fatalf("first attempt after the restart: %v, want ErrReleasedDeliveryUnreadable", err)
+			}
+			if !h.worker.cfg.HeldDeliveries.Released(event.TaskID, ticket) {
+				t.Fatal("the note was removed on a passing read failure: the next attempt would take a slot")
+			}
+			// The same directory read again (another restart) still has it.
+			if again, _ := OpenHeldDeliveries(1<<20, dir); !again.Released(event.TaskID, ticket) {
+				t.Fatal("the note is gone from disk")
+			}
+
+			res, err := h.worker.HandleDiffusionAssignment(context.Background(), event, reader)
+			if err != nil {
+				t.Fatalf("second attempt, without a slot: %v", err)
+			}
+			if res.Receipt.OutputHash != codec.HashBytes(h.delivery.File) {
+				t.Fatal("the second attempt did not finish from the released delivery")
+			}
+			if n := len(h.generator.tasks); n != 1 || reader.reads.Load() != 2 {
+				t.Fatalf("generations %d, reads %d; want 1 and 2", n, reader.reads.Load())
 			}
 		})
 	}

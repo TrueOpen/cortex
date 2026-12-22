@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/auditduty"
@@ -38,17 +39,26 @@ func wireDispatchRunnerConfig(cfg *daemon.TaskRunnerConfig, rt *daemon.Runtime) 
 // wireReleaseSlotAtDelivery turns on diffusion.release_slot_at_delivery for
 // the runner: diffusion deliveries are held in memory and a delivered order's
 // lease is marked finishing through the link, so its slot is offered again
-// while its receipt path finishes. The plane bounds the finishing leases with
-// the same configuration (newDispatchPlane). Off, or on a node without
-// dispatch or without diffusion, nothing changes.
-func wireReleaseSlotAtDelivery(runnerCfg *daemon.TaskRunnerConfig, cfg config.Config, link *daemon.DispatchLink) {
+// while its receipt path finishes. The release is noted in
+// <diffusion.state_dir>/held-deliveries (no file bytes), so a restart in the
+// middle of that tail still finishes the order off the slot. The plane bounds
+// the finishing leases with the same configuration (newDispatchPlane). Off,
+// or on a node without dispatch or without diffusion, nothing changes.
+func wireReleaseSlotAtDelivery(runnerCfg *daemon.TaskRunnerConfig, cfg config.Config, link *daemon.DispatchLink) error {
 	if link == nil || runnerCfg.Diffusion == nil || finishingCapacity(cfg) == 0 {
-		return
+		return nil
 	}
-	runnerCfg.HeldDeliveries = worker.NewHeldDeliveries(cfg.Diffusion.HeldDeliveryBytes())
+	dir := filepath.Join(cfg.Diffusion.StateDir, "held-deliveries")
+	held, err := worker.OpenHeldDeliveries(cfg.Diffusion.HeldDeliveryBytes(), dir)
+	if err != nil {
+		return fmt.Errorf("diffusion.release_slot_at_delivery: %w", err)
+	}
+	runnerCfg.HeldDeliveries = held
 	runnerCfg.MarkDispatchLeaseFinishing = link.MarkLeaseFinishing
 	slog.Info("diffusion.release_slot_at_delivery is on: a delivered order's slot is offered again while its receipt path finishes",
-		"finishing_capacity", finishingCapacity(cfg), "held_delivery_max_bytes", cfg.Diffusion.HeldDeliveryBytes())
+		"finishing_capacity", finishingCapacity(cfg), "held_delivery_max_bytes", cfg.Diffusion.HeldDeliveryBytes(),
+		"release_notes", dir)
+	return nil
 }
 
 // finishingCapacity is the dispatch plane's finishing lease bound: 0 unless a

@@ -344,10 +344,14 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 			result, err = worker.New(wcfg).HandleAssignmentFinalized(ctx, event)
 		}
 	}
-	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) || errors.Is(err, worker.ErrHeldDeliveryGone) {
+	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) || errors.Is(err, worker.ErrHeldDeliveryGone) ||
+		errors.Is(err, worker.ErrReleasedDeliveryUnreadable) {
 		// The protocol's clock, not a failure: no retry is spent (S5). An
 		// attempt without a model slot whose held delivery is gone is not a
-		// failure either: the next one takes a slot.
+		// failure either: the next one takes a slot. Nor is a released task
+		// whose file the step checker's store cannot give back yet (it is
+		// starting): the next attempt reads again, still without a slot, and
+		// the task's deadline bounds the wait.
 		return task, false, builderclient.Retryable(fmt.Errorf("%w: %w", errChainStateWaiting, err))
 	}
 	if err != nil {

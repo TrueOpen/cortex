@@ -41,7 +41,10 @@ func NewDispatchLeases(ctx context.Context, st *store.Store, capacity uint32) (*
 // finishingLimit finishing leases (0: none, every lease holds a slot until it
 // is released, as before). A lease left finishing by an earlier process is
 // turned back into a normal one first: the delivery it stood for was held in
-// that process's memory only.
+// that process's memory. Its task still finishes off the model slot when its
+// release note survived (task_runner_finishing.go), and its lease is marked
+// finishing again once it is delivered again; until then it counts against
+// capacity, as a lease did before release at delivery.
 func NewDispatchLeasesWithFinishing(ctx context.Context, st *store.Store, capacity, finishingLimit uint32) (*DispatchLeases, error) {
 	if st == nil {
 		return nil, errors.New("dispatch leases: store is required")
