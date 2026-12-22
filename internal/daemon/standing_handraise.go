@@ -127,7 +127,11 @@ type StandingHandraiser struct {
 	// enqueue failed, or this process restarted after persisting it. A
 	// withdrawal is retried while it is set; a Rebound alone does not set it,
 	// because the outbox replays what it holds (Q3: one withdrawal).
-	unsent    map[string]bool
+	unsent map[string]bool
+	// boundAt is when each Builder's stream last bound (Rebound). The outbox
+	// replays every unacked handraise as a stream binds, so for the Builder
+	// gap a binding counts as a send (gapStart).
+	boundAt   map[string]time.Time
 	backoff   map[string]*enqueueBackoff
 	admission map[string]HeldRoot
 }
@@ -207,7 +211,7 @@ func NewStandingHandraiser(ctx context.Context, cfg StandingHandraiseConfig) (*S
 		passTimeout: max(cfg.TTL/4, time.Second),
 		clock:       blockClock{maxAge: 4 * cfg.TTL},
 		current:     map[string]*CurrentHandraise{}, gen: map[string]uint64{}, sentGen: map[string]uint64{},
-		unsent: map[string]bool{}, backoff: map[string]*enqueueBackoff{}, admission: map[string]HeldRoot{},
+		unsent: map[string]bool{}, boundAt: map[string]time.Time{}, backoff: map[string]*enqueueBackoff{}, admission: map[string]HeldRoot{},
 	}
 	var newest *CurrentHandraise
 	var notAdmitted []HeldRoot
@@ -254,11 +258,15 @@ func (h *StandingHandraiser) Notify() {
 // Rebound requests a fresh handraise to builder. It is the
 // dispatchstream.Config.OnBound of that Builder's session (through
 // dispatchRouter.onBound). A new
-// binding also ends any enqueue backoff: the next attempt goes out at once.
+// binding also ends any enqueue backoff: the next attempt goes out at once,
+// but no sooner than the Builder gap after the binding, behind the outbox's
+// replay (gapStart).
 func (h *StandingHandraiser) Rebound(builder string) {
+	now := h.cfg.Now()
 	h.mu.Lock()
 	if _, ok := h.gen[builder]; ok {
 		h.gen[builder]++
+		h.boundAt[builder] = now
 		if bo := h.backoff[builder]; bo != nil {
 			bo.retryAt = time.Time{}
 		}
@@ -498,6 +506,7 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 	for _, b := range h.builders {
 		h.mu.Lock()
 		last, gen, sentGen, unsent, bo := h.current[b], h.gen[b], h.sentGen[b], h.unsent[b], h.backoff[b]
+		gapLast := gapStart(last, h.boundAt[b])
 		h.mu.Unlock()
 		if bo != nil && now.Before(bo.retryAt) {
 			continue
@@ -521,7 +530,7 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 				want, canWithdraw, why = nil, false, err.Error()
 			}
 		}
-		act, reason := decideHandraise(now, height, last, want, canWithdraw, gen != sentGen, tm)
+		act, reason := decideHandraise(now, height, gapLast, want, canWithdraw, gen != sentGen, tm)
 		if act == handraiseNone && want == nil && canWithdraw && unsent && last != nil && last.Withdrawn && height <= last.ExpiryHeight {
 			act, reason = handraiseWithdraw, "withdraw again: the last one may not be enqueued"
 		}
@@ -552,10 +561,10 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 			if why != "" {
 				h.cfg.Logger.Debug("standing handraise held", "builder", b, "why", why)
 			}
-			if act == handraiseDefer && last != nil {
-				// A shrink or withdrawal held for the Builder gap is due at its end, not at
-				// the next tick (EvalEvery) or Notify.
-				if due := last.sentAt().Add(builderGap(tm)).Sub(now); due > 0 && due <= builderGap(tm) {
+			if act == handraiseDefer && gapLast != nil {
+				// A shrink, withdrawal or resend held for the Builder gap is due at its end,
+				// not at the next tick (EvalEvery) or Notify.
+				if due := gapLast.sentAt().Add(builderGap(tm)).Sub(now); due > 0 && due <= builderGap(tm) {
 					time.AfterFunc(due, h.Notify)
 				}
 			}
@@ -695,11 +704,12 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 		}
 		h.mu.Lock()
 		last, sentGen, bo := h.current[b], h.sentGen[b], h.backoff[b]
+		gapLast := gapStart(last, h.boundAt[b])
 		h.mu.Unlock()
 		if last == nil || last.Withdrawn || height > last.ExpiryHeight || (bo != nil && now.Before(bo.retryAt)) {
 			continue
 		}
-		inGap := now.Before(last.sentAt().Add(gap))
+		inGap := now.Before(gapLast.sentAt().Add(gap))
 		want, _, _ := g.offer(&last.State)
 		if want == nil {
 			continue
@@ -735,12 +745,29 @@ const shrinkGapRetries = 2
 func (h *StandingHandraiser) shrinkGapWait(targets []string, now time.Time) time.Duration {
 	gap := builderGap(handraiseTiming{MinChange: h.cfg.MinChange})
 	wait := time.Duration(0)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for _, b := range targets {
-		if cur, ok := h.Current(b); ok {
+		if cur := gapStart(h.current[b], h.boundAt[b]); cur != nil {
 			wait = max(wait, cur.sentAt().Add(gap).Sub(now))
 		}
 	}
 	return min(wait, gap)
+}
+
+// gapStart returns last as the Builder gap sees it: its send time moved to
+// bound when the stream bound later. The outbox replays every unacked
+// handraise the moment a stream binds, so a handraise following a binding
+// within the gap would reach the Builder right behind that replay, where the
+// Builder refuses it (re-signed faster than min_change_interval). Nothing
+// else of last changes; nil stays nil.
+func gapStart(last *CurrentHandraise, bound time.Time) *CurrentHandraise {
+	if last == nil || bound.UnixMilli() <= last.SentAtUnixMs {
+		return last
+	}
+	c := *last
+	c.SentAtUnixMs = bound.UnixMilli()
+	return &c
 }
 
 // drainLapse is the lifetime of the handraise that follows a drain withdrawal.

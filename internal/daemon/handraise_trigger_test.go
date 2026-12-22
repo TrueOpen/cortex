@@ -68,7 +68,8 @@ func TestDecideHandraise(t *testing.T) {
 		{"unchanged", t0.Add(time.Second), 100, last, &base, false, false, handraiseNone},
 		{"heartbeat", t0.Add(10 * time.Second), 104, last, &base, false, false, handraiseSend},
 		{"expiring", t0.Add(time.Second), 114, last, &base, false, false, handraiseSend},
-		{"resend", t0.Add(time.Second), 100, last, &base, false, true, handraiseSend},
+		{"resend held for the Builder gap", t0.Add(time.Second), 100, last, &base, false, true, handraiseDefer},
+		{"resend once past the Builder gap", t0.Add(time.Second + 100*time.Millisecond), 100, last, &base, false, true, handraiseSend},
 		{"growth waits", t0.Add(time.Second), 100, last, &more, false, false, handraiseDefer},
 		{"growth after min interval", t0.Add(2 * time.Second), 100, last, &more, false, false, handraiseSend},
 		{"fewer slots held for the Builder gap", t0.Add(time.Millisecond), 100, last, &fewer, false, false, handraiseDefer},
@@ -87,6 +88,38 @@ func TestDecideHandraise(t *testing.T) {
 				t.Fatalf("action %d (%s), want %d", got, why, c.act)
 			}
 		})
+	}
+}
+
+func TestGapStartMovesToALaterBinding(t *testing.T) {
+	t0 := time.UnixMilli(1_000_000)
+	last := &CurrentHandraise{IssuedHeight: 100, Nonce: 2, ExpiryHeight: 115, SentAtUnixMs: t0.UnixMilli()}
+	if got := gapStart(nil, t0); got != nil {
+		t.Fatal("no handraise stays none")
+	}
+	if got := gapStart(last, time.Time{}); got != last {
+		t.Fatal("never bound: the last send starts the gap")
+	}
+	if got := gapStart(last, t0.Add(-time.Second)); got != last {
+		t.Fatal("a binding before the last send does not move the gap")
+	}
+	got := gapStart(last, t0.Add(3*time.Second))
+	if got == last || got.SentAtUnixMs != t0.Add(3*time.Second).UnixMilli() || got.Nonce != 2 || got.ExpiryHeight != 115 {
+		t.Fatalf("a later binding starts the gap, nothing else changes: %+v", got)
+	}
+	if last.SentAtUnixMs != t0.UnixMilli() {
+		t.Fatal("the stored handraise is not modified")
+	}
+	tm := handraiseTiming{Heartbeat: 10 * time.Second, MinChange: 2 * time.Second}
+	old := *last
+	old.State = handraiseState{AuthNonce: 7, FreeSlots: 3}
+	want := old.State
+	bound := t0.Add(5 * time.Second) // the last send is well past the gap, the binding is not
+	if act, why := decideHandraise(bound.Add(100*time.Millisecond), 100, gapStart(&old, bound), &want, false, true, tm); act != handraiseDefer {
+		t.Fatalf("a resend 100 ms after the binding (the outbox replay) must wait for the gap: %d (%s)", act, why)
+	}
+	if act, why := decideHandraise(bound.Add(1100*time.Millisecond), 100, gapStart(&old, bound), &want, false, true, tm); act != handraiseSend {
+		t.Fatalf("past the gap after the binding the resend goes out: %d (%s)", act, why)
 	}
 }
 

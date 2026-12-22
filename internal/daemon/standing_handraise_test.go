@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,9 +181,9 @@ func TestStandingHandraiseRestartReboundAndRegression(t *testing.T) {
 	x := newHRHarness(t, nil)
 	x.warm()
 	x.open() // restart over the same store
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101)
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 0}, {101, 1}}) {
-		t.Fatalf("a restart resends with the next nonce at once (seeded interval): %v", got)
+		t.Fatalf("a restart resends with the next nonce once past the Builder gap (seeded interval): %v", got)
 	}
 	x.step(100*time.Millisecond, 101)
 	if len(x.a.handraises()) != 2 {
@@ -190,6 +191,10 @@ func TestStandingHandraiseRestartReboundAndRegression(t *testing.T) {
 	}
 	x.h.Rebound(hrBuilderA)
 	x.step(100*time.Millisecond, 99) // the chain view went backwards
+	if len(x.a.handraises()) != 2 {
+		t.Fatal("a resend right behind the binding (the outbox replay) went out inside the Builder gap")
+	}
+	x.step(time.Second, 99)
 	if got := issueOf(x.a); got[len(got)-1] != [2]uint64{101, 2} {
 		t.Fatalf("a rebound after a height regression continues from (101,1): %v", got)
 	}
@@ -251,14 +256,33 @@ func TestStandingHandraiseWithdrawsOnFactsAndStaysSilentOnReadFailures(t *testin
 }
 
 func TestStandingHandraiseRunResendsOnStartAndRebound(t *testing.T) {
-	x := newHRHarness(t, func(c *StandingHandraiseConfig) { c.EvalEvery = time.Hour })
+	// Run reads the clock from its own goroutine: once it runs, the clock
+	// moves through clk alone.
+	var clk atomic.Int64
+	var x *hrHarness
+	x = newHRHarness(t, func(c *StandingHandraiseConfig) {
+		c.EvalEvery = time.Hour
+		c.Now = func() time.Time {
+			if v := clk.Load(); v != 0 {
+				return time.UnixMilli(v)
+			}
+			return x.now
+		}
+	})
 	x.warm()
 	x.open()
+	clk.Store(x.now.Add(1100 * time.Millisecond).UnixMilli()) // past the Builder gap
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- x.h.Run(ctx) }()
 	hrEventually(t, "restart resend", func() bool { return len(x.a.handraises()) == 2 && len(x.b.handraises()) == 2 })
 	x.h.Rebound(hrBuilderA)
+	time.Sleep(50 * time.Millisecond)
+	if len(x.a.handraises()) != 2 {
+		t.Fatal("the rebound resend went out inside the Builder gap after the binding")
+	}
+	clk.Add(1100) // past the gap after the binding; the held resend is due
+	x.h.Notify()
 	hrEventually(t, "rebound resend", func() bool { return len(x.a.handraises()) == 3 })
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -297,8 +321,8 @@ func TestStandingHandraiseReboundDuringEnqueueIsNotLost(t *testing.T) {
 	x.a.during = func() { x.h.Rebound(hrBuilderA); x.a.during = nil }
 	x.a.mu.Unlock()
 	x.h.Rebound(hrBuilderA)
-	x.step(100*time.Millisecond, 101) // resend; a new binding lands mid-enqueue
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101) // resend past the Builder gap; a new binding lands mid-enqueue
+	x.step(1100*time.Millisecond, 101) // and past the gap after that binding
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 0}, {101, 1}, {101, 2}}) {
 		t.Fatalf("a Rebound during Enqueue must cause one more send, got %v", got)
 	}
@@ -405,16 +429,18 @@ func TestNewStandingHandraiserRejectsANilEnqueuer(t *testing.T) {
 }
 
 func TestStandingHandraiseReboundClearsTheEnqueueBackoff(t *testing.T) {
-	x := newHRHarness(t, nil)
+	// A 200 ms minimum change interval: the Builder gap (150 ms) is well
+	// inside the first 1 s backoff.
+	x := newHRHarness(t, func(c *StandingHandraiseConfig) { c.MinChange = 200 * time.Millisecond })
 	x.warm()
 	x.a.setFail(errors.New("outbox unwritable"))
 	x.h.Rebound(hrBuilderA)
-	if err := x.try(100*time.Millisecond, 101); err == nil {
+	if err := x.try(200*time.Millisecond, 101); err == nil {
 		t.Fatal("a failed enqueue must surface")
 	}
 	x.a.setFail(nil)
 	x.h.Rebound(hrBuilderA) // a fresh binding: the outbox is writable again
-	x.step(100*time.Millisecond, 101)
+	x.step(200*time.Millisecond, 101)
 	if got := issueOf(x.a); len(got) != 2 {
 		t.Fatalf("a Rebound must not wait out the backoff: %v", got)
 	}

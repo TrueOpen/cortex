@@ -131,7 +131,9 @@ type handraiseTiming struct{ Heartbeat, MinChange time.Duration }
 // decideHandraise is the CD §4.2.0 trigger rule for one Builder. want is what
 // the gates allow (nil: offer nothing). canWithdraw says that refusal rests on
 // facts rather than on a failed read. resend is set after a new binding, a
-// restart or a failed enqueue.
+// restart or a failed enqueue. last's send time is the Builder gap's start:
+// decideAndSend moves it to the binding when the binding is later
+// (gapStart).
 func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want *handraiseState, canWithdraw, resend bool, tm handraiseTiming) (handraiseAction, string) {
 	if want == nil {
 		if canWithdraw && last != nil && !last.Withdrawn && height <= last.ExpiryHeight {
@@ -160,6 +162,14 @@ func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want 
 		// growth of a live offer and is not held for the minimum interval.
 		return handraiseSend, "reopen"
 	case resend:
+		// A resend repeats a live offer, so the Builder gap holds it like a
+		// shrink: last's send time is that of the newest handraise the Builder
+		// may have received, which after a new binding is the binding itself
+		// (the outbox replays every unacked handraise as the stream opens), and
+		// a resend arriving right behind that replay is refused.
+		if since < builderGap(tm) {
+			return handraiseDefer, "resend held for the Builder gap"
+		}
 		return handraiseSend, "resend"
 	case height+1 >= last.ExpiryHeight:
 		return handraiseSend, "expiring"
