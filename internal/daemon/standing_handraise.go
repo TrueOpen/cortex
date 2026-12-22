@@ -552,6 +552,13 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 			if why != "" {
 				h.cfg.Logger.Debug("standing handraise held", "builder", b, "why", why)
 			}
+			if act == handraiseDefer && last != nil {
+				// A shrink held for the Builder gap is due at its end, not at
+				// the next tick (EvalEvery) or Notify.
+				if due := last.sentAt().Add(builderGap(tm)).Sub(now); due > 0 && due <= builderGap(tm) {
+					time.AfterFunc(due, h.Notify)
+				}
+			}
 			continue
 		}
 		// A shrink decided on reused facts takes away in time too: it keeps
@@ -679,7 +686,7 @@ func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (d
 	height = max(height, f.height)
 	g := h.gates.evaluateWith(ctx, f, height, known)
 	now := h.cfg.Now()
-	gap := h.cfg.MinChange/2 + shrinkMargin
+	gap := builderGap(handraiseTiming{MinChange: h.cfg.MinChange})
 	done = map[string]bool{}
 	var errs []error
 	for _, b := range targets {
@@ -726,7 +733,7 @@ const shrinkGapRetries = 2
 // shrinkGapWait is how long until every target's last handraise is half the
 // minimum change interval (plus shrinkMargin) old; 0 when all are.
 func (h *StandingHandraiser) shrinkGapWait(targets []string, now time.Time) time.Duration {
-	gap := h.cfg.MinChange/2 + shrinkMargin
+	gap := builderGap(handraiseTiming{MinChange: h.cfg.MinChange})
 	wait := time.Duration(0)
 	for _, b := range targets {
 		if cur, ok := h.Current(b); ok {

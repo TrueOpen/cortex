@@ -156,8 +156,12 @@ func TestStandingHandraiseHeartbeatAndMinChangeInterval(t *testing.T) {
 	x.step(500*time.Millisecond, 101) // growth 1s after the last send: held
 	x.step(time.Second, 101)          // 2s: sent
 	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
-	x.step(100*time.Millisecond, 101) // shrink: sent at once
-	x.step(10*time.Second, 106)       // heartbeat at a new height
+	x.step(100*time.Millisecond, 101) // shrink 100 ms after the last send: held for the Builder gap
+	if n := len(x.a.handraises()); n != 2 {
+		t.Fatalf("a shrink inside the Builder gap (min_change_interval/2) went out: %d handraises", n)
+	}
+	x.step(time.Second, 101)    // 1.1 s: past the gap, sent
+	x.step(10*time.Second, 106) // heartbeat at a new height
 	for _, q := range []*fakeEnqueuer{x.a, x.b} {
 		var free []uint32
 		for _, m := range q.handraises() {
@@ -346,7 +350,7 @@ func TestStandingHandraiseChainFactsAreReadOncePerHeight(t *testing.T) {
 	first := x.chain.calls()
 	x.step(100*time.Millisecond, 101)
 	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
-	x.step(100*time.Millisecond, 101) // local inputs are still re-read
+	x.step(1100*time.Millisecond, 101) // local inputs are still re-read (past the Builder gap)
 	if got := x.chain.calls(); got != first {
 		t.Fatalf("passes at the same height made %d more chain calls", got-first)
 	}
