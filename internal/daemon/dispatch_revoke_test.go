@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -72,5 +73,20 @@ func TestDispatchRevokeStopsReleasesAndKeepsTheRecord(t *testing.T) {
 	}
 	if len(y.a.messages()) != 0 {
 		t.Fatal("nothing is signed for a revoked ticket")
+	}
+}
+
+// A lease taken asks the standing handraise for a fast shrink at once, before
+// the input check and the accept.
+func TestDispatchLeaseAsksForAFastShrink(t *testing.T) {
+	x := newDispatchHarness(t, 2, nil)
+	if err := x.handle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	x.hr.mu.Lock()
+	calls := slices.Clone(x.hr.shrinkSoon)
+	x.hr.mu.Unlock()
+	if !slices.Equal(calls, []string{hrBuilderA}) {
+		t.Fatalf("ShrinkSoon calls = %v, want one leaving out the offering Builder A", calls)
 	}
 }

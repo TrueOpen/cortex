@@ -289,7 +289,7 @@ func (s *slotHandraise) sent() (out [][2]int) {
 
 // On a node whose Profiles all require kind 5 the standing handraise
 // advertises min(free engine slots, free audit slots). It is ordinary
-// capacity: a lower count is signed at once, a higher one waits for the
+// capacity: a lower count is signed once the Builder gap allows, a higher one waits for the
 // minimum change interval, zero is advertised as zero (not withdrawn), and a
 // slot count that moves above the engine's does not cause a send at all.
 func TestStandingHandraiseAdvertisesTheFreeAuditSlots(t *testing.T) {
@@ -310,16 +310,16 @@ func TestStandingHandraiseAdvertisesTheFreeAuditSlots(t *testing.T) {
 		t.Fatal(taken, err)
 	}
 	x.slots(2)
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101)
 	want = append(want, [2]int{1, 3})
-	check("a slot was taken: the lower count is signed at once")
+	check("a slot was taken: the lower count is signed past the Builder gap")
 
 	// The second slot goes too: zero, with the Profiles still listed.
 	if taken, err := x.gate.Reserve(slotTicket(2), slotTask(2)); err != nil || !taken {
 		t.Fatal(taken, err)
 	}
 	x.slots(2)
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101)
 	want = append(want, [2]int{0, 3})
 	check("no audit slot left: zero is advertised, nothing is withdrawn")
 	if cur, _ := x.h.Current(hrBuilderA); cur.Withdrawn {
@@ -367,9 +367,9 @@ func TestStandingHandraiseMixedNodeDropsGatedProfilesAtZeroSlots(t *testing.T) {
 		t.Fatal(taken, err)
 	}
 	x.slots(1)
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101)
 	if cur, _ := x.h.Current(hrBuilderA); cur.Withdrawn || cur.State.FreeSlots != 3 || !slices.Equal(cur.State.Profiles, []HandraiseProfile{ab1, ab2}) {
-		t.Fatalf("no audit slot: %+v, want the gated Profile left out at once and three slots", cur.State)
+		t.Fatalf("no audit slot: %+v, want the gated Profile left out past the Builder gap and three slots", cur.State)
 	}
 	x.slots(1, slotTask(1))
 	x.step(100*time.Millisecond, 101)

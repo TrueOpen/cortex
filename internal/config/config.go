@@ -948,6 +948,17 @@ type HandraiseConfig struct {
 	// RootHistory is how many of each Builder's newest roots HeldRootDigests
 	// answers from. Retention on disk is EvidenceRetentionBlocks.
 	RootHistory int `yaml:"root_history"`
+	// ChainFactsMaxAgeBlocks lets a pass that only holds or shrinks the offer
+	// reuse the gates' chain facts (service key, node, bond, member, support
+	// scopes, Builder VRF keys) up to this many blocks old instead of reading
+	// them at every new height. A pass that would offer more, re-offer after
+	// a withdrawal, or keep an offer alive (heartbeat, expiring, resend) still
+	// reads them at its height, and a handraise signed on reused facts keeps
+	// the expiry of the one it replaces. Keep it below one heartbeat's worth
+	// of blocks (heartbeat_ms / block interval): facts older than that are
+	// older than any live offer was decided on. 0 or 1: read at every height,
+	// as before; at most 64.
+	ChainFactsMaxAgeBlocks uint64 `yaml:"chain_facts_max_age_blocks"`
 }
 
 // MinPriceBidKey is the dispatch.min_price_bid key of one profile.
@@ -974,6 +985,9 @@ func (d DispatchConfig) problems() []string {
 	var problems []string
 	if d.Handraise.RootHistory < 0 || d.Handraise.RootHistory > 4096 {
 		problems = append(problems, "dispatch.handraise.root_history must be 0 (default) or 1–4096")
+	}
+	if d.Handraise.ChainFactsMaxAgeBlocks > 64 {
+		problems = append(problems, "dispatch.handraise.chain_facts_max_age_blocks must be at most 64")
 	}
 	if d.AnchorAdmission.MaxAgeS > maxAnchorAdmissionMaxAgeS {
 		problems = append(problems, fmt.Sprintf("dispatch.anchor_admission.max_age_s must be at most %d", maxAnchorAdmissionMaxAgeS))

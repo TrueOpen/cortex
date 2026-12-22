@@ -76,6 +76,12 @@ type DispatchHandraise interface {
 	Current(builder string) (CurrentHandraise, bool)
 	HoldsRoot(ctx context.Context, builder string, digest [32]byte) (bool, error)
 	Refresh(ctx context.Context, builder string) error
+	// RefreshCapacity is Refresh before a capacity reject: a shrink is signed
+	// from the chain facts already held, without reading the chain.
+	RefreshCapacity(ctx context.Context, builder string) error
+	// ShrinkSoon asks for a fast shrink to every Builder but offering without
+	// waiting: a lease just took a slot for offering's offer.
+	ShrinkSoon(offering string)
 	Notify()
 }
 

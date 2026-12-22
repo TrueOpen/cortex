@@ -65,6 +65,22 @@ func (s handraiseState) shrinks(prev handraiseState) bool {
 	return false
 }
 
+// dominatedBy reports whether s offers nothing prev did not: the same member
+// and key binding, no more free slots, and only Profiles prev offered. Such a
+// handraise can be signed from chain facts already held (the fast shrink):
+// it can only take away.
+func (s handraiseState) dominatedBy(prev handraiseState) bool {
+	if s.Member != prev.Member || s.AuthNonce != prev.AuthNonce || s.FreeSlots > prev.FreeSlots {
+		return false
+	}
+	for _, p := range s.Profiles {
+		if !slices.Contains(prev.Profiles, p) {
+			return false
+		}
+	}
+	return true
+}
+
 // CurrentHandraise is the last standing handraise this node signed for one
 // Builder, persisted so (issued_height, handraise_nonce) never repeats or goes
 // backwards across restarts.
@@ -142,12 +158,25 @@ func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want 
 	case want.equal(last.State):
 		return handraiseNone, ""
 	case want.shrinks(last.State):
+		// A shrink is not held for the minimum interval, but a Builder refuses
+		// any re-sign within half of it (nexus handraise.Registry), and this
+		// node never learns of the refusal: current would record a handraise
+		// the Builder does not hold, and the Builder would go on counting the
+		// slot. Inside that gap the shrink waits for a later pass.
+		if since < builderGap(tm) {
+			return handraiseDefer, "shrink held for the Builder gap"
+		}
 		return handraiseSend, "shrink"
 	case since >= tm.MinChange:
 		return handraiseSend, "change"
 	}
 	return handraiseDefer, "change held for the minimum interval"
 }
+
+// builderGap is how long after a handraise the next one may follow: a
+// Builder refuses one re-signed within half of min_change_interval, and
+// shrinkMargin covers the transit between this node's clock and its.
+func builderGap(tm handraiseTiming) time.Duration { return tm.MinChange/2 + shrinkMargin }
 
 const blockClockWindow = 64
 
