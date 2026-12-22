@@ -224,9 +224,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
 	// The slot is taken from here on, whether this offer ends in an accept or
-	// not: the Builders are told now (a fast shrink, off this lock), not after
-	// the input check and the accept, so they stop offering it to others.
-	d.cfg.Handraise.ShrinkSoon()
+	// not: the other Builders are told now (a fast shrink, off this lock), not
+	// after the input check and the accept, so they stop offering it. The
+	// offering Builder is told after the accept, as before.
+	d.cfg.Handraise.ShrinkSoon(builder)
 	// C4 N5: room for the order's audit material, should it be sampled, is
 	// held in the key directory from the accept. Without room the order is
 	// refused NO_CAPACITY; it is never taken and then found without room.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/TrueOpen/cortex/internal/codec"
@@ -83,9 +84,9 @@ func TestDispatchLeaseAsksForAFastShrink(t *testing.T) {
 		t.Fatal(err)
 	}
 	x.hr.mu.Lock()
-	n := x.hr.shrinkSoon
+	calls := slices.Clone(x.hr.shrinkSoon)
 	x.hr.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("ShrinkSoon calls = %d, want 1", n)
+	if !slices.Equal(calls, []string{hrBuilderA}) {
+		t.Fatalf("ShrinkSoon calls = %v, want one leaving out the offering Builder A", calls)
 	}
 }

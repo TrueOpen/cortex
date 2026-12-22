@@ -111,6 +111,11 @@ type StandingHandraiser struct {
 	clockMu    sync.Mutex
 	lastHeight uint64
 	shrinkWake chan struct{}
+	// shrinkSkip holds the Builders the next ShrinkSoon leaves out (guarded
+	// by clockMu): each just offered the slot that was taken, so it is not
+	// offering it again, and a handraise reaching it then would sit ahead of
+	// the offer's input read on its stream.
+	shrinkSkip map[string]bool
 
 	mu      sync.Mutex
 	current map[string]*CurrentHandraise
@@ -565,11 +570,19 @@ func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f
 // the refused shrink would leave it offering a slot this node no longer has.
 const shrinkMargin = 50 * time.Millisecond
 
-// ShrinkSoon asks for a fast shrink (see ShrinkNow) without waiting for it:
-// the Dispatcher calls it the moment a lease takes a slot, before the
-// order's input is read and checked, so the Builders stop offering that slot
-// at once rather than after the next full pass. It never blocks.
-func (h *StandingHandraiser) ShrinkSoon() {
+// ShrinkSoon asks for a fast shrink (see shrinkNow) without waiting for it:
+// the Dispatcher calls it the moment a lease takes a slot for an offer from
+// offering, before the order's input is read and checked, so the other
+// Builders stop offering that slot at once rather than after the next full
+// pass. offering itself is left out: it is waiting on this node's answer, and
+// its handraise follows the accept as before. It never blocks.
+func (h *StandingHandraiser) ShrinkSoon(offering string) {
+	h.clockMu.Lock()
+	if h.shrinkSkip == nil {
+		h.shrinkSkip = map[string]bool{}
+	}
+	h.shrinkSkip[offering] = true
+	h.clockMu.Unlock()
 	select {
 	case h.shrinkWake <- struct{}{}:
 	default:
@@ -584,7 +597,15 @@ func (h *StandingHandraiser) runShrinks(ctx context.Context) {
 			return
 		case <-h.shrinkWake:
 		}
-		if _, err := h.shrinkNow(ctx, ""); err != nil && ctx.Err() == nil {
+		h.clockMu.Lock()
+		skip := h.shrinkSkip
+		h.shrinkSkip = nil
+		h.clockMu.Unlock()
+		targets := slices.DeleteFunc(slices.Clone(h.builders), func(b string) bool { return skip[b] })
+		if len(targets) == 0 {
+			continue
+		}
+		if _, err := h.shrinkNow(ctx, targets); err != nil && ctx.Err() == nil {
 			h.cfg.Logger.Debug("standing handraise fast shrink failed", "err", loggable(err))
 		}
 	}
@@ -599,31 +620,26 @@ func (h *StandingHandraiser) runShrinks(ctx context.Context) {
 // fast path cannot decide (no facts yet, or the change is not a shrink), it
 // falls back to Refresh.
 func (h *StandingHandraiser) RefreshCapacity(ctx context.Context, builder string) error {
-	done, err := h.shrinkNow(ctx, builder)
+	if _, ok := h.cfg.Builders[builder]; !ok {
+		return h.Refresh(ctx, builder)
+	}
+	done, err := h.shrinkNow(ctx, []string{builder})
 	if err == nil && done[builder] {
 		return nil
 	}
 	return h.Refresh(ctx, builder)
 }
 
-// shrinkNow is the fast shrink: for each Builder (only, or all when empty)
-// whose live handraise offers more than the node can now serve, it signs one
+// shrinkNow is the fast shrink: for each of targets whose live handraise offers more than the node can now serve, it signs one
 // that offers less, from the newest chain facts held and the local inputs,
 // without reading the chain. It only ever takes away: a handraise that would
 // add a slot or a Profile, change the member or the key binding, reopen,
 // withdraw, or keep an offer alive is left to the full pass. done reports the
 // Builders whose newest handraise now matches the local capacity.
-func (h *StandingHandraiser) shrinkNow(ctx context.Context, only string) (done map[string]bool, err error) {
+func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (done map[string]bool, err error) {
 	f := h.gates.lastFacts()
 	if f == nil {
 		return nil, nil
-	}
-	targets := h.builders
-	if only != "" {
-		if _, ok := h.cfg.Builders[only]; !ok {
-			return nil, nil
-		}
-		targets = []string{only}
 	}
 	// A Builder refuses a re-sign that arrives within half the minimum
 	// change interval of the last: wait that out first, outside the lock.

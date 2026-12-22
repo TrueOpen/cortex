@@ -101,7 +101,7 @@ func TestFastShrinkKeepsTheBuildersMinimumGap(t *testing.T) {
 	x.warm()
 	x.local.with(func(l *fakeHandraiseLocal) { l.free = 0 })
 	start := time.Now()
-	if _, err := x.h.shrinkNow(context.Background(), ""); err != nil {
+	if _, err := x.h.shrinkNow(context.Background(), x.h.builders); err != nil {
 		t.Fatal(err)
 	}
 	if waited := time.Since(start); waited < 200*time.Millisecond+shrinkMargin {
@@ -166,5 +166,30 @@ func TestChainFactsReadEveryHeightByDefault(t *testing.T) {
 	x.step(500*time.Millisecond, 102)
 	if x.chain.calls() == reads {
 		t.Fatal("a new height did not read the chain facts")
+	}
+}
+
+// ShrinkSoon leaves out the Builder whose offer took the slot: it is waiting
+// on this node's answer, and a handraise ahead of the offer's input read on
+// its stream would only delay the order.
+func TestShrinkSoonSkipsTheOfferingBuilder(t *testing.T) {
+	x := newHRHarness(t, nil)
+	x.warm()
+	na, nb := len(x.a.handraises()), len(x.b.handraises())
+	x.local.with(func(l *fakeHandraiseLocal) { l.free = 2 })
+	x.now = x.now.Add(5 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go x.h.runShrinks(ctx)
+	x.h.ShrinkSoon(hrBuilderA)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(x.b.handraises()) == nb && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hs := x.b.handraises(); len(hs) != nb+1 || hs[nb].GetFreeSlotCount() != 2 {
+		t.Fatalf("B: want one shrunk handraise (free 2), got %d new", len(hs)-nb)
+	}
+	if len(x.a.handraises()) != na {
+		t.Fatal("the offering Builder A got the fast shrink")
 	}
 }

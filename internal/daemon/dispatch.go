@@ -79,9 +79,9 @@ type DispatchHandraise interface {
 	// RefreshCapacity is Refresh before a capacity reject: a shrink is signed
 	// from the chain facts already held, without reading the chain.
 	RefreshCapacity(ctx context.Context, builder string) error
-	// ShrinkSoon asks for a fast shrink without waiting: a lease just took a
-	// slot.
-	ShrinkSoon()
+	// ShrinkSoon asks for a fast shrink to every Builder but offering without
+	// waiting: a lease just took a slot for offering's offer.
+	ShrinkSoon(offering string)
 	Notify()
 }
 

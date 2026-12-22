@@ -526,7 +526,7 @@ type fakeDispatchHandraise struct {
 	roots      map[[32]byte]bool
 	refreshErr error
 	notified   int
-	shrinkSoon int
+	shrinkSoon []string
 }
 
 func newFakeDispatchHandraise(log *dpLog, root [32]byte) *fakeDispatchHandraise {
@@ -564,10 +564,10 @@ func (h *fakeDispatchHandraise) RefreshCapacity(ctx context.Context, builder str
 	return h.Refresh(ctx, builder)
 }
 
-func (h *fakeDispatchHandraise) ShrinkSoon() {
+func (h *fakeDispatchHandraise) ShrinkSoon(offering string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.shrinkSoon++
+	h.shrinkSoon = append(h.shrinkSoon, offering)
 }
 
 func (h *fakeDispatchHandraise) Notify() {
