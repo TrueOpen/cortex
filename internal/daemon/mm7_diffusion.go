@@ -1439,22 +1439,23 @@ func WrapWithLocalLoraMaterialLogger(
 // worker stage named by its record, without generating; the opening the
 // bundle carries is wiped at once (diffusionGenerator.ReadDiffusionFile).
 func (d *DiffusionWorker) readMM7StageFile(ctx context.Context, taskID string) ([]byte, error) {
+	// Without a usable record nothing names the stage bundle: definitive.
 	record, err := d.tasks.get(taskID)
 	if err != nil {
-		return nil, fmt.Errorf("the task's diffusion record: %w", err)
+		return nil, fmt.Errorf("%w: the task's diffusion record: %w", worker.ErrCommittedFileGone, err)
 	}
 	if !record.MM7Loopback {
-		return nil, errors.New("the task's diffusion record is not an MM7 one")
+		return nil, fmt.Errorf("%w: the task's diffusion record is not an MM7 one", worker.ErrCommittedFileGone)
 	}
 	inHash, err1 := decodeHash32(record.InputHash)
 	outHash, err2 := decodeHash32(record.OutputHash)
 	openHash, err3 := decodeHash32(record.OpeningSHA256)
 	if err := errors.Join(err1, err2, err3); err != nil {
-		return nil, fmt.Errorf("the task's diffusion record: %w", err)
+		return nil, fmt.Errorf("%w: the task's diffusion record: %w", worker.ErrCommittedFileGone, err)
 	}
 	entry, err := d.cfg.Registry.Entry(record.Model)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", worker.ErrCommittedFileGone, err)
 	}
 	client := d.cfg.MM7Loopback.ForModel(record.Model, entry.WorkerModel)
 	_, file, opening, err := client.ReadStageBundle(ctx, taskID, entry, inHash, outHash, openHash)

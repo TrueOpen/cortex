@@ -20,6 +20,17 @@ import (
 // model slot.
 var ErrHeldDeliveryGone = errors.New("the held delivery of this task is gone; the next attempt takes a model slot")
 
+// ErrReleasedDeliveryUnreadable stops an attempt of a task released by an
+// earlier process whose file could not be read back for now (the step
+// checker's store not reachable yet, a 5xx, a timeout). The release note is
+// kept, so the next attempt again runs without a model slot.
+var ErrReleasedDeliveryUnreadable = errors.New("the released delivery's file cannot be read back yet; the next attempt tries again without a model slot")
+
+// ErrCommittedFileGone is what a DiffusionFileReader wraps when the step
+// checker's store definitively has no file for the task: the release note is
+// removed and the next attempt takes a model slot.
+var ErrCommittedFileGone = errors.New("the step checker's store has no committed file for the task")
+
 // heldDeliveryOverhead is what one held delivery costs beside its file and
 // audit path: the map entry, the struct and the slice headers, rounded up.
 const heldDeliveryOverhead = 512
@@ -299,8 +310,8 @@ func (h *HeldDeliveries) notePath(taskID string) string {
 // back. Without a directory it does nothing. A task whose note is already
 // written under ticket is not written again.
 //
-// The note is renamed into place but not synced: a note lost or torn by a
-// machine crash only sends its task back to a slot, as before.
+// The note and its directory are synced, so a power loss does not drop a note
+// that was reported written.
 func (h *HeldDeliveries) MarkReleased(taskID string, ticket codec.Hash) error {
 	if h == nil || h.dir == "" {
 		return nil
@@ -327,6 +338,9 @@ func (h *HeldDeliveries) MarkReleased(taskID string, ticket codec.Hash) error {
 		return fmt.Errorf("held deliveries: %w", err)
 	}
 	_, werr := tmp.Write(raw)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
 	if cerr := tmp.Close(); werr == nil {
 		werr = cerr
 	}
@@ -337,8 +351,23 @@ func (h *HeldDeliveries) MarkReleased(taskID string, ticket codec.Hash) error {
 		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("held deliveries: write the release note: %w", werr)
 	}
+	if err := syncDir(h.dir); err != nil {
+		// Not durable: the task keeps its slot (the caller does not release it).
+		_ = os.Remove(h.notePath(taskID))
+		return fmt.Errorf("held deliveries: sync the release note directory: %w", err)
+	}
 	h.released[taskID] = note
 	return nil
+}
+
+// syncDir makes a rename in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // UnmarkReleased removes the task's release note under ticket, if any: its

@@ -965,14 +965,46 @@ var _ worker.DiffusionFileReader = diffusionGenerator{}
 // (worker.DiffusionFileReader): GET /v1/file of the ivc service, which is not
 // queued behind a running generation, or the MM7 worker stage bundle named by
 // the task's record. The caller checks the bytes against what it released.
+//
+// One read is bounded by restoreReadTimeout, not by the service's fetch
+// bound (10 minutes by default): the task waits for it with its receipt
+// deadline running. An answer that the store has no such task (a 4xx other
+// than 408 or 429, or no MM7 record) wraps worker.ErrCommittedFileGone; every
+// other failure is taken as passing.
 func (g diffusionGenerator) ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, restoreReadTimeout)
+	defer cancel()
+	var (
+		file []byte
+		err  error
+	)
 	if !g.d.isMM7Loopback() {
 		if g.d.cfg.Service == nil {
-			return nil, errors.New("no ivc service is configured")
+			return nil, fmt.Errorf("%w: no ivc service is configured", worker.ErrCommittedFileGone)
 		}
-		return g.d.cfg.Service.File(ctx, taskID)
+		file, err = g.d.cfg.Service.File(ctx, taskID)
+	} else {
+		file, err = g.d.readMM7StageFile(ctx, taskID)
 	}
-	return g.d.readMM7StageFile(ctx, taskID)
+	if err != nil && storeHasNoSuchFile(err) && !errors.Is(err, worker.ErrCommittedFileGone) {
+		err = fmt.Errorf("%w: %w", worker.ErrCommittedFileGone, err)
+	}
+	return file, err
+}
+
+// restoreReadTimeout bounds one ReadDiffusionFile.
+var restoreReadTimeout = 30 * time.Second
+
+// storeHasNoSuchFile reports a service answer that the store definitively
+// has no file for the task: a 4xx, except a timeout (408) or a throttle (429).
+// A transport error, a 5xx or a cancelled read says nothing about the store.
+func storeHasNoSuchFile(err error) bool {
+	var service *imgvid.ServiceError
+	if !errors.As(err, &service) {
+		return false
+	}
+	return service.Status >= 400 && service.Status < 500 &&
+		service.Status != http.StatusRequestTimeout && service.Status != http.StatusTooManyRequests
 }
 
 // measureStagedASRAudio is the staged ASR WAV input's duration in milliseconds, with no cap.

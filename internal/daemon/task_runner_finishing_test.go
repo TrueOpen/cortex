@@ -375,10 +375,18 @@ func TestRestartMidFinishingDoesNotWaitForTheNextOrdersGeneration(t *testing.T) 
 		case a.TaskID:
 			mu.Lock()
 			aSlotless = append(aSlotless, hooks.withoutSlot)
+			attempt := len(aSlotless)
 			mu.Unlock()
 			// What the Worker does: the delivery is not in memory, the file is
 			// read back from the step checker's store and checked against the
-			// release note.
+			// release note. The first read finds the store not up yet: the note
+			// stays and the attempt stops as the executor maps it.
+			if _, ok := held2.Load(task.TaskID, task.DispatchTicketHash); !ok && attempt == 1 {
+				if !held2.Released(task.TaskID, task.DispatchTicketHash) {
+					t.Error("the note is gone before the read failed")
+				}
+				return task, false, builderclient.Retryable(fmt.Errorf("%w: %w", errChainStateWaiting, worker.ErrReleasedDeliveryUnreadable))
+			}
 			if _, ok := held2.Load(task.TaskID, task.DispatchTicketHash); !ok {
 				if _, err := held2.Restore(task.TaskID, task.DispatchTicketHash, heldTestDelivery().File); err != nil {
 					t.Errorf("restore A: %v", err)
@@ -429,6 +437,9 @@ func TestRestartMidFinishingDoesNotWaitForTheNextOrdersGeneration(t *testing.T) 
 
 	mu.Lock()
 	defer mu.Unlock()
+	if len(aSlotless) < 2 {
+		t.Fatalf("A ran %d times after the restart, want a failed read and then more", len(aSlotless))
+	}
 	for i, slotless := range aSlotless {
 		if !slotless {
 			t.Fatalf("A's attempt %d after the restart took a model slot (attempts %v)", i, aSlotless)

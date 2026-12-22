@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -292,10 +294,15 @@ type storedFileGenerator struct {
 	file  []byte
 	err   error
 	reads atomic.Int32
+	// errs, when set, answers the reads in order before err.
+	errs []error
 }
 
 func (g *storedFileGenerator) ReadDiffusionFile(context.Context, string) ([]byte, error) {
-	g.reads.Add(1)
+	n := int(g.reads.Add(1))
+	if n <= len(g.errs) && g.errs[n-1] != nil {
+		return nil, g.errs[n-1]
+	}
 	return append([]byte(nil), g.file...), g.err
 }
 
@@ -311,7 +318,7 @@ func TestReleasedDeliveryReentryAfterARestartReadsTheFileBack(t *testing.T) {
 		ok      bool
 	}{
 		{"read back", nil, func(f []byte) []byte { return f }, true},
-		{"store refuses", errors.New("ivc service /v1/file: 404"), func(f []byte) []byte { return f }, false},
+		{"store has no such file", fmt.Errorf("%w: ivc service /v1/file: 404", ErrCommittedFileGone), func(f []byte) []byte { return f }, false},
 		{"another file", nil, func(f []byte) []byte { return append([]byte("x"), f...) }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,6 +372,72 @@ func TestReleasedDeliveryReentryAfterARestartReadsTheFileBack(t *testing.T) {
 			}
 			if !h.worker.cfg.HeldDeliveries.Holds(event.TaskID, ticket) {
 				t.Fatal("the restored delivery is not held for the next re-entry")
+			}
+		})
+	}
+}
+
+// The step checker's store is not up yet when the restarted node first reads
+// a released task's file back (the box rebooted, ivc still loading; or the
+// read is cancelled by a clean shutdown): the note survives, the attempt stops
+// with ErrReleasedDeliveryUnreadable, and the next attempt, still without a
+// model slot, reads the file back and finishes the task.
+func TestReleasedDeliveryKeepsItsNoteWhileTheStoreIsUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}},
+		{"read cancelled", context.Canceled},
+		{"service unavailable", errors.New("ivc service /v1/file: 503 loading")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDiffusionHarness(t)
+			dir := t.TempDir()
+			gate := &toggleDispatchGate{state: DeliveryState{InferDeadlineHeight: 0}}
+			h.worker.cfg.Dispatch = gate
+			held, err := OpenHeldDeliveries(1<<20, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.HeldDeliveries = held
+			event, ticket := finalizedTask(), h.worker.cfg.DispatchTicketHash
+			if _, err := h.worker.HandleDiffusionAssignment(context.Background(), event, h.generator); !errors.Is(err, ErrAwaitingDispatchRecord) {
+				t.Fatalf("first attempt: %v", err)
+			}
+			if err := held.MarkReleased(event.TaskID, ticket); err != nil {
+				t.Fatal(err)
+			}
+			if h.worker.cfg.HeldDeliveries, err = OpenHeldDeliveries(1<<20, dir); err != nil {
+				t.Fatal(err)
+			}
+			h.worker.cfg.RequireHeldDelivery = true
+			gate.mu.Lock()
+			gate.state = DeliveryState{RecordedHeight: 300, InferDeadlineHeight: 360}
+			gate.mu.Unlock()
+			reader := &storedFileGenerator{fakeDiffusionGenerator: h.generator, file: h.delivery.File, errs: []error{tc.err}}
+
+			_, err = h.worker.HandleDiffusionAssignment(context.Background(), event, reader)
+			if !errors.Is(err, ErrReleasedDeliveryUnreadable) || errors.Is(err, ErrHeldDeliveryGone) {
+				t.Fatalf("first attempt after the restart: %v, want ErrReleasedDeliveryUnreadable", err)
+			}
+			if !h.worker.cfg.HeldDeliveries.Released(event.TaskID, ticket) {
+				t.Fatal("the note was removed on a passing read failure: the next attempt would take a slot")
+			}
+			// The same directory read again (another restart) still has it.
+			if again, _ := OpenHeldDeliveries(1<<20, dir); !again.Released(event.TaskID, ticket) {
+				t.Fatal("the note is gone from disk")
+			}
+
+			res, err := h.worker.HandleDiffusionAssignment(context.Background(), event, reader)
+			if err != nil {
+				t.Fatalf("second attempt, without a slot: %v", err)
+			}
+			if res.Receipt.OutputHash != codec.HashBytes(h.delivery.File) {
+				t.Fatal("the second attempt did not finish from the released delivery")
+			}
+			if n := len(h.generator.tasks); n != 1 || reader.reads.Load() != 2 {
+				t.Fatalf("generations %d, reads %d; want 1 and 2", n, reader.reads.Load())
 			}
 		})
 	}
