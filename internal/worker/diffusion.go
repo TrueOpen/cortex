@@ -185,7 +185,9 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 			tasktrace.Int("output_size_bytes", len(delivery.File)))
 	} else {
 		generatedAt := time.Now()
+		stopWarming := w.warmInlineDelivery(ctx, event)
 		delivery, err = generator.GenerateDiffusion(ctx, task)
+		stopWarming()
 		if err != nil {
 			return InferResult{}, err
 		}
@@ -733,24 +735,31 @@ func (w *Worker) startInlineMediaDelivery(
 		return
 	}
 	acceptedTaskHash := codec.Hash(facts.AcceptedTaskHash)
+	startedAt := time.Now()
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+	// The two chain-backed reads of the delivery run beside the write below.
+	// Nothing is signed before that write is on disk.
+	reads := w.startInlineReads(ictx, event)
 	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
 		TaskID: event.TaskID, Kind: inlineSignedOutputKind, Data: []byte(outputHash.String()),
 	}); err != nil {
+		cancel()
 		skip("record_signed_output", err)
 		return
 	}
+	timing := &inlineTiming{record: time.Since(startedAt)}
 	// The goroutine owns its copy: the receipt path keeps using delivery.File, and a generator
 	// may recycle that buffer once the task is done.
 	file := append([]byte(nil), delivery.File...)
 	delivery.File = file
 	delivery.FilePath = append([][32]byte(nil), delivery.FilePath...)
-	startedAt := time.Now()
 	w.inlineDeliveries.Add(1)
 	go func() {
 		defer w.inlineDeliveries.Done()
-		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
 		defer cancel()
-		if err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash); err != nil {
+		err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash, reads, timing)
+		w.traceInlineTiming(event.TaskID, len(file), timing, err)
+		if err != nil {
 			skip("delivery_failed", err)
 			return
 		}
@@ -775,15 +784,21 @@ func (w *Worker) deliverInlineMedia(
 	workUnits uint64,
 	outputHash codec.Hash,
 	acceptedTaskHash codec.Hash,
+	reads *inlineReads,
+	timing *inlineTiming,
 ) error {
+	ctx = builderclient.WithUploadTimer(ctx, &timing.upload)
 	if codec.HashBytes(delivery.File) != outputHash {
 		// The bytes changed under the hash this node recorded: send nothing.
 		return errors.New("the delivered file no longer matches its recorded output hash")
 	}
-	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	waitedAt := time.Now()
+	nonce, err := reads.nonce.get(ctx)
+	timing.bindingWait, timing.binding = time.Since(waitedAt), reads.nonce.took()
 	if err != nil {
 		return err
 	}
+	signedAt := time.Now()
 	pathHex := make([]string, 0, len(delivery.FilePath))
 	for _, sib := range delivery.FilePath {
 		pathHex = append(pathHex, "0x"+hex.EncodeToString(sib[:]))
@@ -829,9 +844,12 @@ func (w *Worker) deliverInlineMedia(
 	if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, chunkDigest, chunkSig); err != nil {
 		return fmt.Errorf("locally verify inline output chunk signature: %w", err)
 	}
+	timing.sign = time.Since(signedAt)
 
 	ref := receivingBuilderRef(event)
-	relay, err := w.receivingBuilder(ctx, ref)
+	waitedAt = time.Now()
+	relay, err := reads.builder.get(ctx)
+	timing.resolveWait, timing.resolve = time.Since(waitedAt), reads.builder.took()
 	if err != nil {
 		return err
 	}

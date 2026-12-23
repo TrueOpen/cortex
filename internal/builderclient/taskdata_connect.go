@@ -61,6 +61,7 @@ type ConnectTaskDataClient struct {
 	outputIOTimeout  time.Duration
 	token            string
 	transport        TaskDataTransport
+	uploads          uploadGauge
 }
 
 func NewConnectTaskDataClient(httpClient connect.HTTPClient, token string, transport TaskDataTransport) *ConnectTaskDataClient {
@@ -318,6 +319,8 @@ func (c *ConnectTaskDataClient) UploadTaskResultObject(ctx context.Context, endp
 	if err != nil {
 		return TaskDataMetadata{}, err
 	}
+	_, _, leave := c.uploads.enter(request.SizeBytes)
+	defer leave()
 	stream := client.UploadTaskResultObject(ctx)
 	c.authorize(stream.RequestHeader())
 	if request.MeasuredAudioDurationMS > 0 {
@@ -612,7 +615,9 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(ctx context.Context, endpoint
 	}
 	target := strings.TrimRight(baseURL, "/") + "/v1/media/inline/" +
 		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+	others, otherBytes, leave := c.uploads.enter(uint64(len(data)))
+	defer leave()
+	req, err := http.NewRequestWithContext(traceUpload(ctx, others, otherBytes), http.MethodPost, target, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
