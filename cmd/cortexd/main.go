@@ -1388,11 +1388,10 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 		Height: func(ctx context.Context) (uint64, error) {
 			return rt.Dependencies.Keeper.ChainHeight(ctx)
 		},
-		// Checked on the Keeper poll cadence. The check is three cheap reads
-		// and renewal only fires near the end of a window measured in epochs,
-		// so the frequency costs nothing and bounds how long a missed renewal
-		// goes unnoticed.
-		Interval: intervalFromMillis(cfg.Keeper.PollIntervalMS),
+		// The Keeper poll cadence near a renewal and while one is pending; the
+		// longer interval otherwise, since a renewal is hours apart.
+		Interval:      intervalFromMillis(cfg.Keeper.PollIntervalMS),
+		CheckInterval: cfg.Keeper.SupportCheckInterval(),
 		OnRenewal: func(modelID string, remaining uint64) {
 			// Submitted, not yet renewed: through the relay this is a Builder's
 			// queue, and the renewer keeps reading the chain until it shows.

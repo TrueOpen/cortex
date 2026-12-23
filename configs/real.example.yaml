@@ -59,6 +59,10 @@ node:
   #   pubkey_hash: "<64 lowercase hex>"
 keeper:
   poll_interval_ms: 1000
+  # How often the freshness of this node's model support is read while its
+  # renewal is hours away (at most 60000, the default); near a renewal it is
+  # read every poll_interval_ms.
+  # support_check_interval_ms: 60000
   # max_lag_blocks is a block count, so it is a duration only once you know
   # the block time: 20 blocks is ~20 s at 1 s blocks and ~10 s at 0.5 s. On a
   # faster chain, raise it in proportion or a few seconds of catching up will
