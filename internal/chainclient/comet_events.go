@@ -642,7 +642,7 @@ func (c *CometEventClient) get(ctx context.Context, path string, query url.Value
 	if err != nil {
 		return retryableError{err: fmt.Errorf("CometBFT %s request failed: %w", path, err)}
 	}
-	defer resp.Body.Close()
+	defer closeResponse(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// The status alone does not say why. A node that is still executing
 		// the newest block, one that has been rolled back, and one that is

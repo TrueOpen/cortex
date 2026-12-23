@@ -234,7 +234,7 @@ func (c *KeeperABCIClient) getRPC(ctx context.Context, path string, values url.V
 	if err != nil {
 		return keeperRequestError(path, err)
 	}
-	defer resp.Body.Close()
+	defer closeResponse(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		err := fmt.Errorf("Keeper RPC %s returned %s", path, resp.Status)
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -247,6 +247,19 @@ func (c *KeeperABCIClient) getRPC(ctx context.Context, path string, values url.V
 		return fmt.Errorf("decode Keeper RPC %s: %w", path, err)
 	}
 	return nil
+}
+
+// maxResponseTail bounds what closeResponse reads past the decoded value.
+const maxResponseTail = 64 << 10
+
+// closeResponse reads what is left of the body, then closes it. The JSON
+// decoder stops at the end of the value, short of the body's EOF when the
+// node answers in chunks (a large response); net/http drops a connection
+// whose body was closed before its EOF, and the next request then pays for a
+// new TCP and TLS handshake.
+func closeResponse(body io.ReadCloser) {
+	_, _ = io.CopyN(io.Discard, body, maxResponseTail)
+	_ = body.Close()
 }
 
 func keeperRequestError(path string, err error) error {
