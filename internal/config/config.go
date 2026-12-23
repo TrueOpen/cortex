@@ -1393,11 +1393,29 @@ func (t TxConfig) GasPriceRat() *big.Rat {
 // is the recommended value.
 const MinFastJoinLookbackBlocks = 7200
 
+// DefaultSupportCheckIntervalMS is keeper.support_check_interval_ms when the
+// file leaves it out.
+const DefaultSupportCheckIntervalMS = 60_000
+
+// SupportCheckInterval is keeper.support_check_interval_ms with its default.
+func (k KeeperConfig) SupportCheckInterval() time.Duration {
+	if k.SupportCheckIntervalMS == 0 {
+		return DefaultSupportCheckIntervalMS * time.Millisecond
+	}
+	return time.Duration(k.SupportCheckIntervalMS) * time.Millisecond
+}
+
 type KeeperConfig struct {
 	// APIURL is deprecated. Keeper reads use node.rpc_endpoint via ABCI query.
 	APIURL         string `yaml:"api_url"`
 	PollIntervalMS uint64 `yaml:"poll_interval_ms"`
-	MaxLagBlocks   uint64 `yaml:"max_lag_blocks"`
+	// SupportCheckIntervalMS is how often the freshness of this node's declared
+	// model support is read from the chain while its renewal is not near; close
+	// to a renewal it is read every poll_interval_ms. Zero takes
+	// DefaultSupportCheckIntervalMS, which is also the most accepted: a value
+	// at or below poll_interval_ms reads on every poll.
+	SupportCheckIntervalMS uint64 `yaml:"support_check_interval_ms"`
+	MaxLagBlocks           uint64 `yaml:"max_lag_blocks"`
 	// EventPageBlocks bounds how many blocks one event read covers while the
 	// node catches up; EventFetchConcurrency is how many of them are read at
 	// once. Zero takes the event client's default for either. Catch-up speed
@@ -2335,6 +2353,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Artifacts.MinimumRetentionBlocks == 0 {
 		c.Artifacts.MinimumRetentionBlocks = 100800
+	}
+	if c.Keeper.SupportCheckIntervalMS > DefaultSupportCheckIntervalMS {
+		problems = append(problems, fmt.Sprintf("keeper.support_check_interval_ms must be at most %d", DefaultSupportCheckIntervalMS))
 	}
 	if c.Keeper.FastJoinLookbackBlocks != 0 && c.Keeper.FastJoinLookbackBlocks < MinFastJoinLookbackBlocks {
 		problems = append(problems, fmt.Sprintf("keeper.fast_join_lookback_blocks must be 0 (replay from genesis) or at least %d; recommended %d (the evidence retention window)",

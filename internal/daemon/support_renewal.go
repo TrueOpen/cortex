@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/config"
@@ -32,6 +33,9 @@ type SupportRenewer struct {
 	// withdrawnAt spaces the withdrawals of support for models this node
 	// cannot judge, per model.
 	withdrawnAt map[string]time.Time
+	// nextCheck is when Run reads the chain for freshness again; zero means at
+	// the next tick.
+	nextCheck time.Time
 }
 
 // SupportConfirmer renews the declared support for one model. It is the same
@@ -45,7 +49,12 @@ type SupportRenewerConfig struct {
 	Keeper    KeeperIdentityReader
 	Height    func(context.Context) (uint64, error)
 	Confirmer SupportConfirmer
-	Interval  time.Duration
+	// Interval is Run's tick. Freshness is read from the chain on every tick
+	// while a renewal is near, pending or could not be decided, and every
+	// CheckInterval otherwise; zero CheckInterval means every tick. Judge is
+	// asked on every tick either way.
+	Interval      time.Duration
+	CheckInterval time.Duration
 	// EpochLength converts a height into the epoch the committed-scope
 	// freshness test is expressed in. Zero disables that branch, leaving the
 	// height-window branch, which is the one a node without a committed scope
@@ -95,6 +104,12 @@ const SupportWithdrawRetry = 15 * time.Second
 // budget.
 const SupportRenewalThreshold = 4
 
+// supportNearBlocks is how many blocks before a renewal is due Run goes back to
+// checking on every tick, so that a renewal is sent as early as without
+// CheckInterval. It is more blocks than the chain makes in a minute, the most
+// config accepts for CheckInterval, at any block time above 0.2 s.
+const supportNearBlocks = 300
+
 func NewSupportRenewer(cfg SupportRenewerConfig) *SupportRenewer {
 	if cfg.Keeper == nil || cfg.Confirmer == nil || cfg.Height == nil {
 		return nil
@@ -127,7 +142,7 @@ func (r *SupportRenewer) Run(ctx context.Context) error {
 	ticker := time.NewTicker(r.cfg.Interval)
 	defer ticker.Stop()
 	for {
-		r.RunOnce(ctx)
+		r.tick(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -136,24 +151,44 @@ func (r *SupportRenewer) Run(ctx context.Context) error {
 	}
 }
 
-// RunOnce checks every configured profile and renews the ones running out.
-func (r *SupportRenewer) RunOnce(ctx context.Context) {
+// tick is one round of Run: RunOnce when the freshness check is due, and only
+// the Judge pass otherwise. A model the Judge refuses or cannot decide on makes
+// the check due again at the next tick.
+func (r *SupportRenewer) tick(ctx context.Context) {
+	if r.cfg.Now().Before(r.nextCheck) {
+		profiles, err := r.cfg.Identity.ModelProfiles()
+		if err != nil || len(r.withdrawUnjudgeable(ctx, profiles)) > 0 {
+			r.nextCheck = time.Time{}
+		}
+		return
+	}
+	r.nextCheck = time.Time{}
+	if r.RunOnce(ctx) {
+		r.nextCheck = r.cfg.Now().Add(r.cfg.CheckInterval)
+	}
+}
+
+// RunOnce checks every configured profile and renews the ones running out. It
+// reports whether the next check can wait: every profile was read, and none
+// needs a renewal within supportNearBlocks.
+func (r *SupportRenewer) RunOnce(ctx context.Context) (settled bool) {
 	profiles, err := r.cfg.Identity.ModelProfiles()
 	if err != nil || len(profiles) == 0 {
-		return
+		return false
 	}
 	height, err := r.cfg.Height(ctx)
 	if err != nil || height == 0 {
-		return
+		return false
 	}
 	params, err := r.cfg.Keeper.Params(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	window := params.DailySupportWindowBlocks.Uint64()
 	if window == 0 {
-		return
+		return false
 	}
+	settled = true
 	skip := r.withdrawUnjudgeable(ctx, profiles)
 	// One confirmation renews every configured profile, because Node keeps one
 	// record per (epoch, operator) -- see dailySupportProfiles in cortexd. So
@@ -162,32 +197,35 @@ func (r *SupportRenewer) RunOnce(ctx context.Context) {
 	// produce redundant transactions.
 	for _, profile := range profiles {
 		if skip[profile.ModelID] {
+			settled = false
 			continue
 		}
-		remaining, needed, err := r.remainingFreshness(ctx, profile.ModelID, profile.ProfileVersion, height, window)
+		remaining, slack, needed, err := r.remainingFreshness(ctx, profile.ModelID, profile.ProfileVersion, height, window)
 		if err != nil {
 			r.report(profile.ModelID, err)
-			return
+			return false
 		}
 		if !needed {
+			settled = settled && slack > supportNearBlocks
 			continue
 		}
 		now := r.cfg.Now()
 		if !r.submittedAt.IsZero() && now.Sub(r.submittedAt) < r.cfg.ResubmitAfter {
 			// The last submission has not shown on chain yet.
-			return
+			return false
 		}
 		if err := r.cfg.Confirmer.RenewDailySupport(ctx, profile.ModelID); err != nil {
 			r.report(profile.ModelID, fmt.Errorf("renew daily support: %w", err))
-			return
+			return false
 		}
 		r.submittedAt = now
 		if r.cfg.OnRenewal != nil {
 			r.cfg.OnRenewal(profile.ModelID, remaining)
 		}
-		return
+		return false
 	}
 	r.submittedAt = time.Time{}
+	return settled
 }
 
 // withdrawUnjudgeable asks Judge about every configured model and returns
@@ -250,42 +288,52 @@ func (r *SupportRenewer) withdrawUnjudgeable(ctx context.Context, profiles []con
 // The two branches mirror the handraise eligibility test exactly, and have to:
 // a renewer using a different rule from the one that judges staleness would
 // report support as fresh right up until the handraise that refuses it.
-func (r *SupportRenewer) remainingFreshness(ctx context.Context, modelID string, profileVersion uint32, height, window uint64) (uint64, bool, error) {
+//
+// slack is the blocks until a renewal is due; zero when it is due or this read
+// cannot tell.
+func (r *SupportRenewer) remainingFreshness(ctx context.Context, modelID string, profileVersion uint32, height, window uint64) (left, slack uint64, needed bool, err error) {
 	support, err := r.cfg.Keeper.ModelSupport(ctx, r.cfg.Identity.OperatorAddress, modelID)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if !support.DeclaredSupport {
 		// Never declared, or withdrawn. Renewal confirms an existing
 		// declaration and is not the operation that creates one.
-		return 0, false, nil
+		return 0, math.MaxUint64, false, nil
 	}
 	if r.cfg.EpochLength > 0 && support.SupportFreshUntilEpoch.Uint64() > 0 {
 		currentEpoch := height / r.cfg.EpochLength
 		freshUntil := support.SupportFreshUntilEpoch.Uint64()
 		if currentEpoch >= freshUntil {
-			return 0, true, nil
+			return 0, 0, true, nil
 		}
 		remainingEpochs := freshUntil - currentEpoch
 		windowEpochs := window / r.cfg.EpochLength
 		if windowEpochs == 0 {
-			return remainingEpochs, false, nil
+			return remainingEpochs, 0, false, nil
 		}
-		return remainingEpochs, remainingEpochs*SupportRenewalThreshold <= windowEpochs, nil
+		if remainingEpochs*SupportRenewalThreshold <= windowEpochs {
+			return remainingEpochs, 0, true, nil
+		}
+		// The current epoch may be about to end.
+		return remainingEpochs, (remainingEpochs - windowEpochs/SupportRenewalThreshold - 1) * r.cfg.EpochLength, false, nil
 	}
 	last := support.LastRefreshHeight.Uint64()
 	// A refresh height ahead of the tip is not a freshness question; it means
 	// this read and the height came from different views of the chain. Leaving
 	// it alone is right: the next tick reads a consistent pair.
 	if last == 0 || last > height {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	elapsed := height - last
 	if elapsed >= window {
-		return 0, true, nil
+		return 0, 0, true, nil
 	}
 	remaining := window - elapsed
-	return remaining, remaining*SupportRenewalThreshold <= window, nil
+	if remaining*SupportRenewalThreshold <= window {
+		return remaining, 0, true, nil
+	}
+	return remaining, remaining - window/SupportRenewalThreshold, false, nil
 }
 
 func (r *SupportRenewer) report(modelID string, err error) {
