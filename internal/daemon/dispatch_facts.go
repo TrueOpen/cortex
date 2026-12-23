@@ -40,6 +40,76 @@ type dispatchFacts struct {
 	// committed height (Warm), nil before the first. A read at its height is
 	// answered from it, so an offer pinned there needs no round trip for them.
 	warm atomic.Pointer[warmFacts]
+
+	// epochLen is the epoch length, zero until the first read-ahead set. The
+	// chain fixes it at genesis.
+	epochLen atomic.Uint64
+	vrfMu    sync.Mutex
+	vrfHeld  map[string]heldVrfKey // by Builder
+}
+
+// heldVrfKey is a Builder's VRF key read while epoch was the serving epoch.
+type heldVrfKey struct {
+	epoch uint64
+	key   chainclient.VrfKeySnapshot
+}
+
+// vrfRereadBlocks is how many blocks before the end of an epoch RunWarm goes
+// back to reading the VRF keys at every height: orders of the next epoch
+// arrive then, and only a read at their own height answers them.
+const vrfRereadBlocks = 20
+
+// servingEpoch is the epoch whose VRF keys are active in the state committed
+// at height. The chain activates the keys of an epoch in the EndBlock of the
+// last block before it, so that block's state already serves the next epoch.
+func servingEpoch(height, epochLen uint64) uint64 { return (height + 1) / epochLen }
+
+// warmVrfKey reads builder's VRF key into the read-ahead set g at height,
+// unless the key held for the serving epoch still answers the orders to come.
+func (f *dispatchFacts) warmVrfKey(ctx context.Context, g *dispatchFacts, builder string, height uint64) error {
+	length := f.epochLen.Load()
+	if length != 0 && servingEpoch(height+vrfRereadBlocks, length) == servingEpoch(height, length) {
+		if _, ok := f.heldVrf(builder, servingEpoch(height, length)); ok {
+			return nil
+		}
+	}
+	key, err := g.BuilderVrfKeyAt(ctx, builder, height)
+	if err != nil || length == 0 {
+		return err
+	}
+	// Within the serving epoch the active key cannot change: a rotation
+	// registered in it takes effect in the next one at the earliest. A key
+	// that does not serve this epoch, or whose rotation is already due, is
+	// not one to rely on.
+	epoch := servingEpoch(height, length)
+	if key.ActiveFromEpoch <= epoch && (key.PendingPubkey == nil || key.PendingFromEpoch > epoch) {
+		f.vrfMu.Lock()
+		if f.vrfHeld == nil {
+			f.vrfHeld = map[string]heldVrfKey{}
+		}
+		f.vrfHeld[builder] = heldVrfKey{epoch: epoch, key: key}
+		f.vrfMu.Unlock()
+	}
+	return nil
+}
+
+func (f *dispatchFacts) heldVrf(builder string, epoch uint64) (chainclient.VrfKeySnapshot, bool) {
+	f.vrfMu.Lock()
+	defer f.vrfMu.Unlock()
+	held, ok := f.vrfHeld[builder]
+	return held.key, ok && held.epoch == epoch
+}
+
+// OrderVrfKeyAt is builder's VRF key as of height for an order of the epoch
+// earliest falls in. The held key answers only when that is the epoch
+// height's state serves; every other order gets the key read at height.
+func (f *dispatchFacts) OrderVrfKeyAt(ctx context.Context, builder string, earliest, height uint64) (chainclient.VrfKeySnapshot, error) {
+	if length := f.epochLen.Load(); length != 0 && earliest/length == servingEpoch(height, length) {
+		if key, ok := f.heldVrf(builder, earliest/length); ok {
+			return key, nil
+		}
+	}
+	return f.BuilderVrfKeyAt(ctx, builder, height)
 }
 
 // warmFacts is one complete read-ahead set; its memo only ever holds height.
@@ -93,6 +163,9 @@ func (f *dispatchFacts) Warm(height uint64, reads []func(*dispatchFacts) error) 
 			return false
 		}
 		if f.warm.CompareAndSwap(cur, next) {
+			if g.epochLn != 0 {
+				f.epochLen.Store(g.epochLn)
+			}
 			return true
 		}
 	}

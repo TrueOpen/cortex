@@ -737,7 +737,7 @@ func (c *KeeperABCIClient) modelSupportScopeAt(ctx context.Context, operatorAddr
 	var profile CurrentModelProfileSnapshot
 	var capability ModelCapabilitySnapshot
 	var support ModelSupportSnapshot
-	var paramsResponse hubv1.QueryHubParamsResponse
+	var paramsResponse *hubv1.QueryHubParamsResponse
 	if err := firstError(c.runReads(
 		func() (err error) {
 			profile, err = c.currentModelProfileAt(ctx, modelID, version, height)
@@ -751,8 +751,9 @@ func (c *KeeperABCIClient) modelSupportScopeAt(ctx context.Context, operatorAddr
 			support, err = c.modelSupportAt(ctx, operatorAddress, modelID, height)
 			return err
 		},
-		func() error {
-			return c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, &paramsResponse)
+		func() (err error) {
+			paramsResponse, err = c.hubParamsAt(ctx, height)
+			return err
 		},
 	)); err != nil {
 		return CommittedModelSupportScope{}, err
@@ -772,8 +773,8 @@ func (c *KeeperABCIClient) SupportSigningScopeAt(ctx context.Context, height uin
 	if height == 0 {
 		return 0, 0, fmt.Errorf("support signing query height is required")
 	}
-	var response hubv1.QueryHubParamsResponse
-	if err := c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, &response); err != nil {
+	response, err := c.hubParamsAt(ctx, height)
+	if err != nil {
 		return 0, 0, err
 	}
 	epochLength := response.Params.Epoch.EpochLengthBlocks

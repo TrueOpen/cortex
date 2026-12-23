@@ -558,7 +558,7 @@ func (d *Dispatcher) prefetchOffer(ctx context.Context, builder string, o *taskv
 	modelHex, version := hex.EncodeToString(o.GetModelId()), strconv.FormatUint(uint64(o.GetProfileVersion()), 10)
 	for _, read := range []func(){
 		func() { _, _ = d.chain.CurrentServiceKey(ctx, chainclient.ParticipantTypeBuilder, builder, height) },
-		func() { _, _ = d.chain.BuilderVrfKeyAt(ctx, builder, height) },
+		func() { _, _ = d.chain.OrderVrfKeyAt(ctx, builder, o.GetEarliestSubmitHeight(), height) },
 		func() { _, _ = d.chain.DispatchEpochAt(ctx, o.GetEarliestSubmitHeight(), height) },
 		func() {
 			_, _ = d.chain.CurrentServiceKey(ctx, chainclient.ParticipantTypeCortexNode, d.cfg.Operator, height)
@@ -637,7 +637,7 @@ func (d *Dispatcher) ticketContext(ctx context.Context, builder string, t *taskv
 	if key.HasPendingRotation && o.GetEarliestSubmitHeight() >= key.PendingRotation.EffectiveHeight {
 		pendingAt = key.PendingRotation.EffectiveHeight
 	}
-	vrf, err := d.chain.BuilderVrfKeyAt(ctx, builder, height)
+	vrf, err := d.chain.OrderVrfKeyAt(ctx, builder, o.GetEarliestSubmitHeight(), height)
 	if errors.Is(err, chainclient.ErrNotFound) {
 		return tc, 0, fmt.Errorf("Builder %s has no VRF key on chain: %w", builder, err) // check-1 drop (I6)
 	}
