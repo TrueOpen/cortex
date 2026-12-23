@@ -87,8 +87,14 @@ type e2eInfer struct {
 
 func (e *e2eInfer) RunInfer(ctx context.Context, taskHash codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
 	rec, err := layout.GetDispatchRecord(ctx, e.st, layout.StoredHash(task.DispatchTicketHash))
-	if err != nil || !rec.InputCommitted {
-		return task, false, fmt.Errorf("input of ticket %s is not committed: %v", task.DispatchTicketHash, err)
+	if err != nil {
+		return task, false, err
+	}
+	if !rec.InputCommitted {
+		// startCommittedInput wakes the runner before it records
+		// InputCommitted, so an attempt can get here first. A plain failure
+		// would be retried after the default RetryDelay of a minute.
+		return task, false, builderclient.Retryable(fmt.Errorf("%w: input of ticket %s is not committed", errChainStateWaiting, task.DispatchTicketHash))
 	}
 	gate := dispatchGate{st: e.st}
 	s, err := gate.DeliveryState(ctx, task.DispatchTicketHash)
