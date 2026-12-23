@@ -735,27 +735,30 @@ func (w *Worker) startInlineMediaDelivery(
 		return
 	}
 	acceptedTaskHash := codec.Hash(facts.AcceptedTaskHash)
-	startedAt := time.Now()
-	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+	recordAt := time.Now()
 	// The two chain-backed reads of the delivery run beside the write below.
 	// Nothing is signed before that write is on disk.
-	reads := w.startInlineReads(ictx, event)
+	rctx, stopReads := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+	reads := w.startInlineReads(rctx, event)
 	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
 		TaskID: event.TaskID, Kind: inlineSignedOutputKind, Data: []byte(outputHash.String()),
 	}); err != nil {
-		cancel()
+		stopReads()
 		skip("record_signed_output", err)
 		return
 	}
-	timing := &inlineTiming{record: time.Since(startedAt)}
+	timing := &inlineTiming{record: time.Since(recordAt)}
 	// The goroutine owns its copy: the receipt path keeps using delivery.File, and a generator
 	// may recycle that buffer once the task is done.
 	file := append([]byte(nil), delivery.File...)
 	delivery.File = file
 	delivery.FilePath = append([][32]byte(nil), delivery.FilePath...)
+	startedAt := time.Now()
 	w.inlineDeliveries.Add(1)
 	go func() {
 		defer w.inlineDeliveries.Done()
+		defer stopReads()
+		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
 		defer cancel()
 		err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash, reads, timing)
 		w.traceInlineTiming(event.TaskID, len(file), timing, err)
