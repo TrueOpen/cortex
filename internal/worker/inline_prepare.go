@@ -16,9 +16,9 @@ var (
 	inlineWarmInterval = 30 * time.Second
 	// inlineWarmTimeout bounds one resolve and connect.
 	inlineWarmTimeout = 5 * time.Second
-	// inlineReadMaxAge is how old an answer read ahead may be when it is used:
-	// the age the committed height behind these reads may have anyway
-	// (chainclient's committed-height cache). An older one is read again.
+	// inlineReadMaxAge is how long an answer read ahead may have waited to be
+	// used: the age the committed height behind these reads may have anyway
+	// (chainclient's committed-height cache). Past it, it is read again.
 	inlineReadMaxAge = 500 * time.Millisecond
 )
 
@@ -78,7 +78,7 @@ type aheadRead[T any] struct {
 	done      chan struct{}
 	value     T
 	err       error
-	elapsed   time.Duration
+	endedAt   time.Time
 }
 
 func startAhead[T any](ctx context.Context, read func(context.Context) (T, error)) *aheadRead[T] {
@@ -86,21 +86,29 @@ func startAhead[T any](ctx context.Context, read func(context.Context) (T, error
 	go func() {
 		defer close(r.done)
 		r.value, r.err = read(ctx)
-		r.elapsed = time.Since(r.startedAt)
+		r.endedAt = time.Now()
 	}()
 	return r
 }
 
-// get returns the answer, or reads again when the one read ahead failed or was
-// asked for more than inlineReadMaxAge before it arrived here.
+// get returns the answer. A read still under way is waited for and used as it
+// arrives, however long it ran, like a read made here. One that ended before
+// this call is used for inlineReadMaxAge after its end. Otherwise, and when the
+// read failed, it reads again.
 func (r *aheadRead[T]) get(ctx context.Context) (T, error) {
 	var zero T
+	fresh := true
 	select {
 	case <-r.done:
-	case <-ctx.Done():
-		return zero, ctx.Err()
+		fresh = time.Since(r.endedAt) <= inlineReadMaxAge
+	default:
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
 	}
-	if r.err == nil && time.Since(r.startedAt) <= inlineReadMaxAge {
+	if r.err == nil && fresh {
 		return r.value, nil
 	}
 	return r.read(ctx)
@@ -110,7 +118,7 @@ func (r *aheadRead[T]) get(ctx context.Context) (T, error) {
 func (r *aheadRead[T]) took() time.Duration {
 	select {
 	case <-r.done:
-		return r.elapsed
+		return r.endedAt.Sub(r.startedAt)
 	default:
 		return 0
 	}

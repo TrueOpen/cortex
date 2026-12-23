@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +91,30 @@ func TestInlineDeliverySignsNothingWithoutABinding(t *testing.T) {
 	err = dh.worker.deliverInlineMedia(t.Context(), rec, finalizedTask(), delivery, "video/mp4", 1, codec.HashBytes(delivery.File), codec.HashBytes(nil), reads, &inlineTiming{})
 	if err == nil || len(dh.signer.digests) != signed || len(rec.inlineCalls()) != 0 {
 		t.Fatalf("err %v, %d digests signed, %d uploads", err, len(dh.signer.digests)-signed, len(rec.inlineCalls()))
+	}
+}
+
+// A read slower than the age limit is made once: waited for, or found just ended.
+func TestSlowAheadReadIsMadeOnce(t *testing.T) {
+	const slow = 800 * time.Millisecond
+	if slow <= inlineReadMaxAge {
+		t.Fatal("the read must take longer than the age limit")
+	}
+	for _, waited := range []bool{true, false} {
+		var n atomic.Int32
+		r := startAhead(t.Context(), func(context.Context) (int32, error) {
+			time.Sleep(slow)
+			return n.Add(1), nil
+		})
+		if !waited {
+			<-r.done
+		}
+		if v, err := r.get(t.Context()); err != nil || v != 1 || n.Load() != 1 {
+			t.Fatalf("waited for %t: %d after %d reads, %v", waited, v, n.Load(), err)
+		}
+		if r.took() < slow {
+			t.Fatalf("the read ran %v", r.took())
+		}
 	}
 }
 
