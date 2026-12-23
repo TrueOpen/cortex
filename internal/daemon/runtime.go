@@ -82,15 +82,18 @@ type Runtime struct {
 	// taskTrace is the per-task protocol trace sink this runtime was built
 	// with. It is held so the task runner built afterwards traces into the same
 	// sink as the output confirmer built here.
-	taskTrace                   *tasktrace.Trace
-	Reconciler                  *Reconciler
-	ServiceAddress              string
-	ServicePubkey               string
-	WorkloadTx                  txclient.Client
-	ProtocolTx                  *ProtocolTxAdapters
-	workloadMu                  sync.RWMutex
-	cfg                         config.Config
-	chainStatus                 ChainStatusReader
+	taskTrace      *tasktrace.Trace
+	Reconciler     *Reconciler
+	ServiceAddress string
+	ServicePubkey  string
+	WorkloadTx     txclient.Client
+	ProtocolTx     *ProtocolTxAdapters
+	workloadMu     sync.RWMutex
+	cfg            config.Config
+	chainStatus    ChainStatusReader
+	// ChainTip follows the chain height for the whole process once its Run is
+	// started; nil when the chain clients were injected.
+	ChainTip                    *ChainTip
 	signingClient               signer.Signer
 	trustInjectedSignerForTests bool
 	signerProofMu               sync.Mutex
@@ -277,6 +280,11 @@ type ChainStatusReader interface {
 	ChainStatus(context.Context) (uint64, string, error)
 }
 
+// committedHeightRefresher is the Keeper client ChainTip reads through.
+type committedHeightRefresher interface {
+	RefreshCommittedHeight(context.Context) (uint64, error)
+}
+
 type ReadinessProbe interface {
 	Probe(context.Context) error
 }
@@ -413,8 +421,10 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		applyDependencyError(&deps, "model_service", transportErr.Error())
 	}
 	keeperEvents := opts.KeeperEvents
+	chainStatus := opts.ChainStatus
+	var chainTip *ChainTip
 	if keeperEvents == nil && cfg.UsesRealDependencies() {
-		keeperEvents = chainclient.NewCometEventClient(chainclient.CometEventClientConfig{
+		comet := chainclient.NewCometEventClient(chainclient.CometEventClientConfig{
 			RPCURL:           cfg.Node.RPCEndpoint,
 			ChainID:          cfg.ChainID,
 			Transport:        nodeTransport,
@@ -422,8 +432,16 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			FetchConcurrency: cfg.Keeper.EventFetchConcurrency,
 			FinalityDepth:    cfg.Keeper.ReadBehindBlocks,
 		})
+		keeperEvents = comet
+		if keeper, ok := keeperClient.(committedHeightRefresher); ok && chainStatus == nil {
+			chainTip = NewChainTip(ChainTipConfig{
+				Interval:  ChainTipInterval(runtimePollInterval(cfg.Keeper.PollIntervalMS)),
+				Committed: keeper.RefreshCommittedHeight, Status: comet,
+			})
+			comet.FollowTip(chainTip)
+			chainStatus = chainTip
+		}
 	}
-	chainStatus := opts.ChainStatus
 	if chainStatus == nil {
 		chainStatus, _ = keeperEvents.(ChainStatusReader)
 	}
@@ -696,6 +714,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		Reconciler:                  reconciler,
 		cfg:                         cfg,
 		chainStatus:                 chainStatus,
+		ChainTip:                    chainTip,
 		signingClient:               signingClient,
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,

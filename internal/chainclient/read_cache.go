@@ -169,6 +169,16 @@ func WithHeightMaxAge(ctx context.Context, maxAge time.Duration) context.Context
 	return context.WithValue(ctx, heightMaxAgeKey{}, maxAge)
 }
 
+type freshHeightKey struct{}
+
+// RefreshCommittedHeight reads /abci_info now and publishes the answer to
+// every CommittedHeight caller of this client. It is for the one loop that
+// follows the chain (daemon.ChainTip); with it running, the others find the
+// height already held. It may join a read that is in flight.
+func (c *KeeperABCIClient) RefreshCommittedHeight(ctx context.Context) (uint64, error) {
+	return c.committedHeight(context.WithValue(ctx, freshHeightKey{}, true))
+}
+
 func heightMaxAge(ctx context.Context, own time.Duration) time.Duration {
 	if maxAge, _ := ctx.Value(heightMaxAgeKey{}).(time.Duration); maxAge > own {
 		return maxAge
@@ -209,7 +219,8 @@ func (c *KeeperABCIClient) committedHeight(ctx context.Context) (uint64, error) 
 		cache.mu.Unlock()
 		return height, nil
 	}
-	if cache.height != 0 && time.Since(cache.heightReadAt) < heightMaxAge(ctx, cache.heightMaxAge) {
+	fresh, _ := ctx.Value(freshHeightKey{}).(bool)
+	if !fresh && cache.height != 0 && time.Since(cache.heightReadAt) < heightMaxAge(ctx, cache.heightMaxAge) {
 		height := cache.height
 		cache.mu.Unlock()
 		return height, nil
