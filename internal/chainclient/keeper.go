@@ -23,8 +23,10 @@ const (
 	taskQuery = "/task.v1.Query/"
 )
 
-// ChainHeight reports CometBFT's block store height (/status
-// sync_info.latest_block_height). It answers liveness and lag questions only:
+// ChainHeight reports CometBFT's block store height: the height of the newest
+// /header, or of /status on a node that does not serve /header. /status loads
+// the validator set, which costs the node up to 100000 rounds of proposer
+// rotation since its last stored copy. It answers liveness and lag questions only:
 // "is this node moving, and how far behind is our cursor".
 //
 // It MUST NOT be used as a query height. CometBFT saves a block to the block
@@ -33,6 +35,19 @@ const (
 // the query with "cannot query with height in the future" (codespace "sdk" code
 // 26). Use CommittedHeight for that.
 func (c *KeeperABCIClient) ChainHeight(ctx context.Context) (uint64, error) {
+	var header cometRPCResponse
+	if err := c.getRPC(ctx, "/header", nil, &header); err == nil && header.Error == nil {
+		var latest struct {
+			Header struct {
+				Height string `json:"height"`
+			} `json:"header"`
+		}
+		if err := json.Unmarshal(header.Result, &latest); err == nil {
+			if height, err := strconv.ParseUint(latest.Header.Height, 10, 64); err == nil && height != 0 {
+				return height, nil
+			}
+		}
+	}
 	var rpc cometRPCResponse
 	if err := c.getRPC(ctx, "/status", nil, &rpc); err != nil {
 		return 0, err

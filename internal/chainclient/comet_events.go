@@ -96,7 +96,19 @@ type CometEventClient struct {
 	identifier       EventIdentifier
 	maxBlocksPerPage uint64
 	fetchConcurrency int
+	tip              CommittedTipSource
 }
+
+// CommittedTipSource answers the newest height the application has committed
+// and the chain id of the node it was read from, from a reading the process
+// already holds. ok is false when it holds none that is recent and identified.
+type CommittedTipSource interface {
+	CommittedTip() (height uint64, network string, ok bool)
+}
+
+// FollowTip makes FinalizedEvents take the tip from source instead of asking
+// /status on every scan. Call it before the client is used.
+func (c *CometEventClient) FollowTip(source CommittedTipSource) { c.tip = source }
 
 func NewCometEventClient(cfg CometEventClientConfig) *CometEventClient {
 	maxBlocks := cfg.MaxBlocksPerPage
@@ -147,9 +159,28 @@ func pooledTransport(base http.RoundTripper, concurrency int) http.RoundTripper 
 }
 
 func (c *CometEventClient) FinalizedEvents(ctx context.Context, after EventPosition) (KeeperEventsPage, error) {
-	chainHeight, network, err := c.status(ctx)
-	if err != nil {
-		return KeeperEventsPage{}, err
+	depth := c.finalityDepth
+	chainHeight, network, committed := uint64(0), "", false
+	if c.tip != nil {
+		chainHeight, network, committed = c.tip.CommittedTip()
+	}
+	if committed && after.Height <= chainHeight {
+		// CometBFT stores a block's results before the application commits
+		// it, so every committed height is readable. finalityDepth counts
+		// from the block store, which may already hold the next block: one
+		// block of it is covered by reading the committed height instead,
+		// and the scan never stops below where /status would have put it.
+		if depth > 0 {
+			depth--
+		}
+	} else {
+		// No recent reading, or one below the cursor: that can be a reading
+		// taken before the cursor moved, so only /status may decide that the
+		// chain went back.
+		var err error
+		if chainHeight, network, err = c.status(ctx); err != nil {
+			return KeeperEventsPage{}, err
+		}
 	}
 	if c.chainID == "" || network != c.chainID {
 		return KeeperEventsPage{}, fmt.Errorf("CometBFT chain id %q does not match configured %q", network, c.chainID)
@@ -167,10 +198,10 @@ func (c *CometEventClient) FinalizedEvents(ctx context.Context, after EventPosit
 		}
 	}
 	finalizedHeight := chainHeight
-	if c.finalityDepth >= finalizedHeight {
+	if depth >= finalizedHeight {
 		finalizedHeight = 0
 	} else {
-		finalizedHeight -= c.finalityDepth
+		finalizedHeight -= depth
 	}
 	page := KeeperEventsPage{ChainHeight: chainHeight, FinalizedHeight: finalizedHeight, ReadableHeight: finalizedHeight, RangeComplete: true}
 	if finalizedHeight == 0 || after.Height >= finalizedHeight {
@@ -318,6 +349,18 @@ func (c *CometEventClient) status(ctx context.Context) (uint64, string, error) {
 	return height, strings.TrimSpace(response.Result.NodeInfo.Network), nil
 }
 
+// onlyBareTxEvents reports whether events holds nothing but the "tx" and
+// "message" events the SDK writes for every transaction (fee, signature,
+// action). Nothing in this node reads the transaction hash of those.
+func onlyBareTxEvents(events []cometEvent) bool {
+	for _, event := range events {
+		if event.Type != "tx" && event.Type != "message" {
+			return false
+		}
+	}
+	return true
+}
+
 type cometAttribute struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
@@ -348,22 +391,37 @@ func (c *CometEventClient) blockEvents(ctx context.Context, height uint64) ([]Ke
 	}
 
 	// The block itself is read only for the bytes of successful transactions,
-	// to name each one by its hash. Most blocks carry none, and skipping the
-	// read for them halves the round trips of a catch-up. The chain identity
-	// the block header would confirm was already checked against /status for
-	// this page.
-	hasSuccessfulTx := false
+	// to name each one by its hash. Most blocks carry no event anything here
+	// names that way, and skipping the read for them halves the round trips.
+	// The chain identity the block header would confirm was already checked
+	// for this page.
+	needHashes := false
 	for _, result := range resultsResponse.Result.TxsResults {
-		if result.Code == 0 {
-			hasSuccessfulTx = true
+		if result.Code == 0 && !onlyBareTxEvents(result.Events) {
+			needHashes = true
 			break
 		}
 	}
-	if !hasSuccessfulTx {
-		if len(resultsResponse.Result.FinalizeBlockEvents) == 0 {
-			return nil, nil
+	if !needHashes {
+		var out []KeeperEvent
+		for txIndex, result := range resultsResponse.Result.TxsResults {
+			if result.Code != 0 {
+				continue
+			}
+			events, err := parseCometEvents(c.identifier, c.chainID, height, uint32(txIndex), "", result.Events)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, events...)
 		}
-		return parseCometEvents(c.identifier, c.chainID, height, ^uint32(0), "", resultsResponse.Result.FinalizeBlockEvents)
+		if len(resultsResponse.Result.FinalizeBlockEvents) == 0 {
+			return out, nil
+		}
+		events, err := parseCometEvents(c.identifier, c.chainID, height, ^uint32(0), "", resultsResponse.Result.FinalizeBlockEvents)
+		if err != nil {
+			return nil, err
+		}
+		return append(out, events...), nil
 	}
 
 	var blockResponse struct {

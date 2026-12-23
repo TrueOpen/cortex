@@ -801,6 +801,13 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 	poller := newKeeperPollerWithTaskRunner(cfg, rt, taskRunner)
 	if poller != nil {
 		runners = append(runners, poller.Run)
+		if tip := rt.ChainTip; tip != nil {
+			tip.OnNewBlock(func() { poller.Wake(daemon.WakeBlock) })
+			// The runner's deadlines are heights: judge them on each block.
+			// Wake is a no-op on a nil runner.
+			tip.OnNewBlock(taskRunner.Wake)
+			runners = append(runners, tip.Run)
+		}
 		// Keeps the configured Builders resolved ahead of the tasks that
 		// open output streams to them (see daemon.BuilderEndpointWarmer).
 		if warm := daemon.NewBuilderEndpointWarmer(rt.BuilderEndpoints, cfg.Dispatch.Builders, 0, nil); warm != nil {
