@@ -59,7 +59,8 @@ func (d *Dispatcher) warmOnce(ctx context.Context) {
 
 // warmReads are the order-independent reads of evaluateOffer at height: this
 // node's service key, node, bond and the liability params, the BuilderSet,
-// every configured Builder's service and VRF keys, the support scope of
+// every configured Builder's service key and, unless the one held for the
+// epoch still serves, VRF key (warmVrfKey), the support scope of
 // every supported profile, and the epoch beacon of height's own epoch.
 func (d *Dispatcher) warmReads(ctx context.Context, height uint64) []func(*dispatchFacts) error {
 	op := d.cfg.Operator
@@ -80,7 +81,7 @@ func (d *Dispatcher) warmReads(ctx context.Context, height uint64) []func(*dispa
 				_, err := c.CurrentServiceKey(ctx, chainclient.ParticipantTypeBuilder, b, height)
 				return err
 			},
-			func(c *dispatchFacts) error { _, err := c.BuilderVrfKeyAt(ctx, b, height); return err })
+			func(c *dispatchFacts) error { return d.chain.warmVrfKey(ctx, c, b, height) })
 	}
 	for _, sid := range d.recentSessions() {
 		reads = append(reads, func(c *dispatchFacts) error { c.readSession(ctx, sid, height); return nil })

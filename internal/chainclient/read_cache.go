@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	sharedv1 "github.com/TrueOpen/cortex/proto/shared/v1"
 )
 
@@ -459,4 +460,16 @@ func (cache *keeperReadCache) clearHeightMemosLocked() {
 	cache.serviceKeys, cache.serviceKeyCalls = nil, nil
 	cache.pinned, cache.pinnedCalls = nil, nil
 	cache.memoEpoch++
+}
+
+// hubParamsAt reads the Hub parameters at a committed height, once per height
+// for all callers. The response is shared: callers must not modify it.
+func (c *KeeperABCIClient) hubParamsAt(ctx context.Context, height uint64) (*hubv1.QueryHubParamsResponse, error) {
+	return memoPinned(ctx, c, pinnedReadKey{kind: "hub_params", height: height}, func(ctx context.Context) (*hubv1.QueryHubParamsResponse, error) {
+		response := &hubv1.QueryHubParamsResponse{}
+		if err := c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, response); err != nil {
+			return nil, err
+		}
+		return response, nil
+	})
 }

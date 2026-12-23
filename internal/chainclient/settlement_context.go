@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 
-	hubv1 "github.com/TrueOpen/cortex/proto/hub/v1"
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
 )
 
@@ -117,8 +116,8 @@ func (c *KeeperABCIClient) SettlementContext(ctx context.Context, taskID string)
 	if _, err := validateSelectedTaskBuilders(selection, taskIDBytes); err != nil {
 		return SettlementContext{}, fmt.Errorf("settlement %w", err)
 	}
-	var params hubv1.QueryHubParamsResponse
-	if err := c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, &params); err != nil {
+	params, err := c.hubParamsAt(ctx, height)
+	if err != nil {
 		return SettlementContext{}, err
 	}
 	grace, count, anchor := params.GetParams().GetBuilder().GetSettlementBuilderGraceBlocks(), uint64(selection.SelectedTaskBuilderCount), effective.RevealDeadlineHeight
