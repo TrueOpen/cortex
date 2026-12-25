@@ -5,11 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/TrueOpen/wire/dispatch"
 )
 
 // The kernel takes the whole file at once here, so only its acknowledgements
@@ -39,17 +36,13 @@ func TestUploadProgressFollowsTheReceiver(t *testing.T) {
 			srv.Start()
 		}
 		client := NewConnectTaskDataClient(srv.Client(), "", TaskDataTransport{AllowInsecureEndpoint: true})
-		data := make([]byte, 16<<20)
-		h32 := "0x" + strings.Repeat("11", 32)
-		proof := dispatch.InlineMediaDeliveryProofV1{
-			ChainID: "chain-A", SessionID: h32, TaskID: h32, TaskHash: h32, DispatchTicketHash: h32,
-			WorkerOperatorAddress: "worker", MediaType: "video/mp4", OutputHash: h32, OutputSizeBytes: uint64(len(data)),
-			WorkUnits: 1, AnchorRoot: h32, OpeningSizeBytes: 1, OutputFilePath: []string{h32}, ServiceSignature: strings.Repeat("22", 64),
-		}
+		delivery := timingDelivery()
+		delivery.Data = make([]byte, 16<<20)
+		delivery.Proof.OutputSizeBytes = uint64(len(delivery.Data))
 		p := NewUploadProgress()
 		done := make(chan error, 1)
 		go func() {
-			done <- client.DeliverInlineMedia(WithUploadProgress(context.Background(), p), srv.URL, InlineMediaDelivery{Proof: proof, Data: data})
+			done <- client.DeliverInlineMedia(WithUploadProgress(context.Background(), p), srv.URL, delivery)
 		}()
 		moving := true
 		var most time.Duration
@@ -57,6 +50,8 @@ func TestUploadProgressFollowsTheReceiver(t *testing.T) {
 			select {
 			case <-pause:
 				moving = false
+			case err := <-done:
+				t.Fatalf("tls=%v: ended before the receiver had read it: %v", tlsOn, err)
 			case <-time.After(5 * time.Millisecond):
 				most = max(most, p.Idle())
 			}
