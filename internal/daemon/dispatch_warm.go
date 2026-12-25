@@ -33,7 +33,15 @@ const (
 // complete set (dispatchFacts.Warm). An offer is then evaluated at that
 // height and answered without waiting on the chain for them: the Builder's
 // accept window is a few hundred ms, shorter than a chain stall (#107).
+//
+// An audit-only node never takes an order: its configuration, not its load,
+// makes it refuse every offer. Nothing would use the held set there, so it
+// reads nothing ahead.
 func (d *Dispatcher) RunWarm(ctx context.Context) error {
+	if d.cfg.AuditOnly {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	tick := time.NewTicker(d.cfg.WarmEvery)
 	defer tick.Stop()
 	for {

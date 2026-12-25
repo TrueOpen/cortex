@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/store/layout"
 
 	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
@@ -211,5 +212,64 @@ func TestDispatchWarmKeepsASessionAcrossADispatchEpoch(t *testing.T) {
 	x.now = x.now.Add(recentSessionTTL)
 	if got := x.d.recentSessions(); len(got) != 0 {
 		t.Fatalf("a Session past recentSessionTTL is still read ahead: %v", got)
+	}
+}
+
+// Only a node configured never to take an order skips the read-ahead: a Worker
+// keeps it, and so does a Worker that also serves audits.
+func TestReadAheadByRole(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		audit config.AuditDutyConfig
+		ahead bool
+	}{
+		{"worker", config.AuditDutyConfig{}, true},
+		{"worker and audits", config.AuditDutyConfig{Enabled: true}, true},
+		{"audits only", config.AuditDutyConfig{Enabled: true, Only: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{Verifier: config.VerifierConfig{Audit: tc.audit}}
+			x := newPlaneE2E(t, func(c *DispatchPlaneConfig) {
+				c.AuditOnly = cfg.AuditOnly()
+				if tc.audit.Enabled {
+					c.Panel = newPanelHarness(t).p
+				}
+			})
+			facts := x.plane.dispatcher.chain
+			deadline := time.Now().Add(3 * x.plane.dispatcher.cfg.WarmEvery)
+			for facts.WarmHeight() == 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := facts.WarmHeight() != 0; got != tc.ahead {
+				t.Fatalf("read ahead %v, want %v", got, tc.ahead)
+			}
+			if !tc.ahead {
+				// The offer path is the only reader of the held set, and it
+				// still refuses the order by the node's role.
+				if d := x.plane.dispatcher; !d.cfg.AuditOnly || d.warmHeight() != 0 {
+					t.Fatal("an audit-only node holds read-ahead facts")
+				}
+			}
+		})
+	}
+}
+
+// RunWarm on an audit-only node makes no chain read and ends with its context.
+func TestAuditOnlyRunWarmReadsNothing(t *testing.T) {
+	var slow *slowDispatchChain
+	x := newDispatchHarness(t, 2, func(cfg *DispatcherConfig) {
+		slow = &slowDispatchChain{DispatchChainView: cfg.Chain}
+		cfg.Chain, cfg.AuditOnly, cfg.WarmEvery = slow, true, time.Millisecond
+	})
+	before := slow.readCount()
+	heights, _ := x.chain.reads()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := x.d.RunWarm(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunWarm = %v, want the context's error", err)
+	}
+	after, _ := x.chain.reads()
+	if slow.readCount() != before || after != heights {
+		t.Fatalf("an audit-only node read the chain ahead: %d reads, %d heights", slow.readCount()-before, after-heights)
 	}
 }
