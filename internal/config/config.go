@@ -211,6 +211,14 @@ type DiffusionConfig struct {
 	// 0 (the default) turns inline multimedia delivery off; 2097152 (2 MiB) is the
 	// recommended limit when enabled; MaxInlineOutputBytes (16 MiB) is the ceiling.
 	InlineOutputMaxBytes uint64 `yaml:"inline_output_max_bytes"`
+	// InlineUploadMaxMS bounds one inline delivery end to end. An upload that
+	// still moves after 5 s goes on until then; 0 is 9000. It must stay below
+	// the Builder's own limit (inline_media.upload_timeout there, 10 s unless
+	// set) with room for the way there. 5000 ends every upload at 5 s.
+	InlineUploadMaxMS uint64 `yaml:"inline_upload_max_ms"`
+	// InlineUploadStallMS is how long an inline upload past its first 5 s may
+	// go without the Builder's side receiving more of it; 0 is 2000.
+	InlineUploadStallMS uint64 `yaml:"inline_upload_stall_ms"`
 	// ReleaseSlotAtDelivery gives a dispatched order's slot back once its
 	// output has reached the dispatch Builder (the inline relay accepted it,
 	// or the upload to the dispatch Builder was confirmed) instead of when the
@@ -378,12 +386,18 @@ func (c DiffusionConfig) HeldDeliveryBytes() uint64 {
 	return c.FinishingMaxBytes
 }
 
+// maxInlineUploadMS keeps a typing error from holding an upload for minutes.
+const maxInlineUploadMS = 60_000
+
 // Validate refuses a half-configured diffusion Worker: a node that offered an
 // image profile and could not serve the opening of a sampled task would be
 // timed out and slashed for it.
 func (c DiffusionConfig) Validate() error {
 	if c.InlineOutputMaxBytes > dispatch.MaxInlineOutputBytes {
 		return fmt.Errorf("diffusion.inline_output_max_bytes must not exceed %d; 0 turns it off", dispatch.MaxInlineOutputBytes)
+	}
+	if c.InlineUploadMaxMS > maxInlineUploadMS || c.InlineUploadStallMS > maxInlineUploadMS {
+		return fmt.Errorf("diffusion.inline_upload_max_ms and inline_upload_stall_ms must not exceed %d; 0 is the default", maxInlineUploadMS)
 	}
 	if c.FinishingPerSlot > maxFinishingPerSlot {
 		return fmt.Errorf("diffusion.finishing_per_slot must not exceed %d; 0 is %d", maxFinishingPerSlot, DefaultFinishingPerSlot)
@@ -1940,6 +1954,8 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_INTAKE_GATE_MAX_AGE_S":              "intake_gate_max_age_s",
 	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
 	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
+	"CORTEX_INLINE_UPLOAD_MAX_MS":               "inline_upload_max_ms",
+	"CORTEX_INLINE_UPLOAD_STALL_MS":             "inline_upload_stall_ms",
 	"CORTEX_RELEASE_SLOT_AT_DELIVERY":           "release_slot_at_delivery",
 	"CORTEX_FINISHING_PER_SLOT":                 "finishing_per_slot",
 	"CORTEX_FINISHING_MAX_BYTES":                "finishing_max_bytes",
@@ -2154,6 +2170,18 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Diffusion.InlineOutputMaxBytes = parsed
+	case "inline_upload_max_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineUploadMaxMS = parsed
+	case "inline_upload_stall_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineUploadStallMS = parsed
 	case "release_slot_at_delivery":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {

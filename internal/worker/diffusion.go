@@ -653,8 +653,8 @@ const (
 	inlineDeliveredKind = "worker-inline-media-delivered"
 )
 
-// inlineDeliveryTimeout bounds one whole inline delivery (key lookup, signing, upload and its
-// single retry). The Builder gives an upload 10 s; the Worker lets go earlier.
+// inlineDeliveryTimeout is what every inline delivery gets (key lookup, signing, upload and its
+// single retry). One whose upload still moves then goes on, see inline_deadline.go.
 var inlineDeliveryTimeout = 5 * time.Second
 
 // inlineRetryBackoff is the pause before the single retry of a retryable upload failure.
@@ -758,9 +758,12 @@ func (w *Worker) startInlineMediaDelivery(
 	go func() {
 		defer w.inlineDeliveries.Done()
 		defer stopReads()
-		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+		ictx, cancel := w.inlineDeadline(context.WithoutCancel(ctx))
 		defer cancel()
 		err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash, reads, timing)
+		if cause := context.Cause(ictx); err != nil && cause != nil {
+			err = fmt.Errorf("%w: %w", cause, err)
+		}
 		w.traceInlineTiming(event.TaskID, len(file), timing, err)
 		if err != nil {
 			skip("delivery_failed", err)
@@ -790,6 +793,7 @@ func (w *Worker) deliverInlineMedia(
 	reads *inlineReads,
 	timing *inlineTiming,
 ) error {
+	startedAt := time.Now()
 	ctx = builderclient.WithUploadTimer(ctx, &timing.upload)
 	if codec.HashBytes(delivery.File) != outputHash {
 		// The bytes changed under the hash this node recorded: send nothing.
@@ -870,7 +874,8 @@ func (w *Worker) deliverInlineMedia(
 			err = send(relay)
 		}
 	}
-	if err != nil && builderclient.IsRetryable(err) && ctx.Err() == nil {
+	// A second try starts the file from its beginning: only within the time every delivery gets.
+	if err != nil && builderclient.IsRetryable(err) && ctx.Err() == nil && time.Since(startedAt)+inlineRetryBackoff < inlineDeliveryTimeout {
 		select {
 		case <-ctx.Done():
 			return err

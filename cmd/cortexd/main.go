@@ -1082,6 +1082,8 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		AsyncFramePersistence:      cfg.TaskExecution.AsyncOutputFramePersistence,
 		AttachBillingTokenMetadata: cfg.TaskExecution.AttachBillingTokenMetadata,
 		InlineOutputMaxBytes:       cfg.Diffusion.InlineOutputMaxBytes,
+		InlineUploadMax:            time.Duration(cfg.Diffusion.InlineUploadMaxMS) * time.Millisecond,
+		InlineUploadStall:          time.Duration(cfg.Diffusion.InlineUploadStallMS) * time.Millisecond,
 		SegmentParsers:             rt.Dependencies.Manifests,
 		InputResolver:              rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
