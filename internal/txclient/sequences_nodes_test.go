@@ -91,7 +91,12 @@ func TestTransactionsInFlightWhenTheChainNodeChanges(t *testing.T) {
 	for i := range 3 {
 		outs = append(outs, send(fmt.Sprintf("task-%d", i)))
 	}
-	first.until(t, "three in the first node's mempool", func() bool { return len(first.pool) == 3 })
+	account := shared.of("cortex1operator")
+	first.until(t, "three waiting for a block", func() bool {
+		account.mu.Lock()
+		defer account.mu.Unlock()
+		return len(account.waiting) == 3
+	})
 	a.CloseClientConnections()
 	a.Close()
 	defer second.run()()

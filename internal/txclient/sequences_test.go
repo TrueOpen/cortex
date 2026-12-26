@@ -572,9 +572,12 @@ func TestTransactionsInFlightAreBounded(t *testing.T) {
 func TestAMessageWaitsForASequenceUntilItsWindowCloses(t *testing.T) {
 	node, shared := newMempoolNode(5), NewAccountSequences()
 	defer shared.of("cortex1operator").hold(5, 0)()
+	dated := node.send(t, shared, manyPolls, "dated", 160)
+	node.until(t, "a refusal for the sequence", func() bool { return node.refused > 0 })
+	time.Sleep(20 * time.Millisecond)
 	defer node.run()()
 	var passed *DeadlinePassedError
-	if r := <-node.send(t, shared, manyPolls, "dated", 160); !errors.As(r.err, &passed) || passed.Height < 160 {
+	if r := <-dated; !errors.As(r.err, &passed) || passed.Height < 160 {
 		t.Errorf("Submit = %+v, %v; want its window closed", r.obs, r.err)
 	}
 	if r := <-node.send(t, shared, 5, "undated", 0); r.err != nil || !r.obs.Rejected {
