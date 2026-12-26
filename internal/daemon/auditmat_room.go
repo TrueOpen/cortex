@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/TrueOpen/cortex/internal/auditmat"
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -19,6 +22,11 @@ type MaterialRoom interface {
 	// Resize sets a reservation to the size of the delivered material; it
 	// never refuses (the order is already taken).
 	Resize(taskID [32]byte, bytes int64)
+	// Release drops a task's reservation and reports whether it had one.
+	// Material already written is not affected.
+	Release(taskID layout.StoredHash) (bool, error)
+	// Reserved lists the tasks that hold a reservation.
+	Reserved() []layout.StoredHash
 }
 
 // Bounds of the room held for one order's material.
@@ -103,6 +111,129 @@ func (r *AuditMaterialRoom) Resize(taskID [32]byte, bytes int64) {
 	}
 	if keys := r.keys.Load(); keys != nil {
 		keys.Resize(taskID, bytes)
+	}
+}
+
+// Release implements MaterialRoom.
+func (r *AuditMaterialRoom) Release(taskID layout.StoredHash) (bool, error) {
+	if r == nil {
+		return false, nil
+	}
+	keys := r.keys.Load()
+	if keys == nil {
+		return false, nil
+	}
+	return keys.Unreserve([32]byte(taskID))
+}
+
+// Reserved implements MaterialRoom.
+func (r *AuditMaterialRoom) Reserved() []layout.StoredHash {
+	if r == nil {
+		return nil
+	}
+	keys := r.keys.Load()
+	if keys == nil {
+		return nil
+	}
+	ids := keys.Reserved()
+	out := make([]layout.StoredHash, len(ids))
+	for i, id := range ids {
+		out[i] = layout.StoredHash(id)
+	}
+	return out
+}
+
+// materialRoomCheckEvery spaces the sweep's pass over the reservations held
+// (sweepMaterialRoom).
+const materialRoomCheckEvery = time.Minute
+
+// releaseMaterialRoom gives back the room held for taskID's audit material
+// once no ticket of the task can come to need it. It is called wherever a
+// ticket's responsibility ends and decides from the stored records alone, so
+// calling it early, twice, or for a task another ticket still works is
+// harmless. endedHere is set when the task's inference ended on this node
+// without a signed receipt. A failure is logged, never returned: giving room
+// back must not hold up an answer, and sweepMaterialRoom tries again. Until
+// then the reservation is bounded by its expiry height as before.
+func (d *Dispatcher) releaseMaterialRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) {
+	if !d.cfg.AuditMaterial || d.cfg.MaterialRoom == nil || taskID.IsZero() {
+		return
+	}
+	released, err := d.releaseUnneededRoom(ctx, taskID, endedHere)
+	if err != nil {
+		d.cfg.Logger.Warn("audit material room not given back; the sweep tries again", "task", taskID.String(), "err", err)
+		return
+	}
+	if released {
+		// The room may have been what stopped this node taking orders.
+		d.cfg.Handraise.Notify()
+	}
+}
+
+func (d *Dispatcher) releaseUnneededRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) (bool, error) {
+	// Decided and released in one step against HandleOffer's Reserve, which
+	// takes the ticket's lease first: a reservation just made is either not
+	// there yet or its lease is seen here.
+	d.roomMu.Lock()
+	defer d.roomMu.Unlock()
+	recs, err := layout.DispatchRecordsForTask(ctx, d.cfg.Store, taskID)
+	if err != nil {
+		return false, fmt.Errorf("records for task: %w", err)
+	}
+	if len(recs) == 0 {
+		return false, nil // nothing known about the task: its expiry decides
+	}
+	for _, rec := range recs {
+		if needs, err := d.mayNeedMaterial(ctx, rec, endedHere); err != nil || needs {
+			return false, err
+		}
+	}
+	return d.cfg.MaterialRoom.Release(taskID)
+}
+
+// mayNeedMaterial reports whether rec's ticket can still lead to a sampled
+// receipt of this node. A signed receipt always can, whatever became of the
+// ticket since: its draw may come until the reservation's expiry height.
+func (d *Dispatcher) mayNeedMaterial(ctx context.Context, rec layout.DispatchRecord, endedHere bool) (bool, error) {
+	if len(rec.Receipt) > 0 {
+		return true, nil
+	}
+	switch {
+	case rec.State == layout.DispatchOffered:
+		// Being answered while it holds its lease; without one it was dropped.
+		return layout.HasWorkerLease(ctx, d.cfg.Store, rec.TicketHash)
+	case rec.State == layout.DispatchRecorded && endedHere:
+		return false, nil
+	case rec.State.HoldsDuty():
+		failed, err := d.inferFailedHere(ctx, rec)
+		return !failed, err
+	}
+	return false, nil
+}
+
+// sweepMaterialRoom releases reservations no ticket needs any more, on the
+// first sweep that finds the key directory open and every
+// materialRoomCheckEvery after. It covers what the release at each exit cannot:
+// a stop between a ticket's end and its release, a release that failed, and
+// reservations an earlier build left behind (they are kept across restarts).
+// The caller holds the work lock.
+func (d *Dispatcher) sweepMaterialRoom(ctx context.Context, now time.Time) {
+	if !d.cfg.AuditMaterial || d.cfg.MaterialRoom == nil {
+		return
+	}
+	if !d.roomCheckedAt.IsZero() && now.Sub(d.roomCheckedAt) < materialRoomCheckEvery {
+		return
+	}
+	held := d.cfg.MaterialRoom.Reserved()
+	if len(held) == 0 {
+		return // none, or the key directory is not open yet
+	}
+	d.roomCheckedAt = now
+	for _, taskID := range held {
+		if ctx.Err() != nil {
+			return
+		}
+		d.releaseMaterialRoom(ctx, taskID, false)
 	}
 }
 
