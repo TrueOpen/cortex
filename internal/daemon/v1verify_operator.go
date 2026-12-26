@@ -62,7 +62,7 @@ func NewOperatorTx(cfg config.Config, keyRef string, opts signer.OpenOptions) (O
 	}
 	b := txclient.NewBroadcaster(txclient.BroadcasterConfig{
 		Heights: keeper, ChainID: cfg.ChainID, GasPayer: address, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
-		MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: time.Second, GasLimit: cfg.Tx.GasLimit,
+		MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: time.Second, GasLimit: cfg.Tx.GasLimit, RebroadcastBlocks: cfg.Tx.RebroadcastBlocks,
 		GasPrice:  cfg.Tx.GasPriceRat(),
 		Signer:    txclient.NewCosmosSigner(txclient.CosmosSignerConfig{Client: s, KeyRef: keyRef, SignerAddress: address}),
 		RPC:       txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: transport}),
