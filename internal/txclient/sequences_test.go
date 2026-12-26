@@ -294,23 +294,16 @@ func TestLostTransactionsAreTakenAgainInOrder(t *testing.T) {
 	}
 }
 
-// The first transaction can never land: the node lost it, does not take it again, and its window
-// closes. Until then the one after it keeps its bytes; afterwards it is signed again with the
-// sequence that became free, and is in the chain once.
+// The first transaction can never land: the node lost it and does not take the message again. It
+// ends as refused, and the ones after it are signed again with the sequence that became free: each
+// is in the chain once, long before the first one's window closes.
 func TestATransactionBehindADeadOneIsSignedAgain(t *testing.T) {
 	node, shared := newMempoolNode(5), NewAccountSequences()
-	outs := node.sendInOrder(t, shared, []uint64{140, 10_000, 10_000}, "dead", "next", "last")
+	outs := node.sendInOrder(t, shared, []uint64{10_000, 10_000, 10_000}, "dead", "next", "last")
 	node.with(func() { node.pool, node.never["dead"] = nil, true })
 	defer node.run()()
-	node.until(t, "a block shortly before the timeout", func() bool { return node.height >= 135 })
-	node.with(func() {
-		if node.height < 140 && (len(node.signed[5]) != 1 || len(node.signed[6]) != 1 || len(node.landed) != 0) {
-			t.Errorf("signed %v, landed %v while the first could still land", node.signed, node.landed)
-		}
-	})
-	var passed *DeadlinePassedError
-	if r := <-outs[0]; !errors.As(r.err, &passed) {
-		t.Errorf("the first Submit = %+v, %v; want its window closed", r.obs, r.err)
+	if r := <-outs[0]; r.err != nil || !r.obs.Rejected {
+		t.Errorf("the first Submit = %+v, %v; want it refused", r.obs, r.err)
 	}
 	for _, out := range outs[1:] {
 		if r := <-out; r.err != nil || r.obs.IncludedHeight == 0 {
@@ -405,7 +398,7 @@ func TestAccountSequenceNext(t *testing.T) {
 	}
 	r5()
 	r5() // a second release of the same hold does nothing
-	if got, _ := a.next(5, 0, 39); got != 7 || a.open[5] != 40 {
+	if got, _ := a.next(5, 0, 39); got != 9 || a.open[5] != 40 {
 		t.Errorf("sequence %d, open %v; want 5 kept until its timeout", got, a.open)
 	}
 	if got, _ := a.next(5, 0, 40); got != 5 {

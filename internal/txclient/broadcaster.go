@@ -332,10 +332,15 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	payloadDigest := codec.HashWithDomain("TRUEOPEN_TXCLIENT_REQUEST_V1", []byte(req.TaskID), []byte(req.Kind), req.Payload)
 	// A transaction of this very message that an earlier Submit broadcast and never saw end is
 	// taken up again before anything new is signed.
+	// differ: the next signature must not be the previous one again, which the same sequence with
+	// the same timeout height would be. The chain's index and the node's mempool know those bytes
+	// by how they ended.
+	differ := false
 	if p, ok := b.pendingFor(payloadDigest); ok {
 		if obs, done, err := b.resumePending(ctx, req, payloadDigest, p); done {
 			return obs, err
 		}
+		differ = true
 	}
 	sequence := uint64(0)
 	requestedSequence := req.AccountSequence
@@ -375,6 +380,10 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			}
 			return Observation{}, err
 		}
+		if differ && b.cfg.Sequences != nil && timeout > 0 {
+			timeout--
+		}
+		differ = false
 		if err := turn.take(ctx); err != nil {
 			return Observation{}, err
 		}
@@ -527,6 +536,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				if done || err != nil {
 					return out, err
 				}
+				differ = true
 				unpin()
 			}
 		}
@@ -552,6 +562,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			out, err := b.awaitPending(ctx, req, payloadDigest, obs)
 			if errors.Is(err, errTxRefused) {
 				pinned, pinnedAt, release = true, sequence, held
+				gasSized = false
 			} else {
 				held()
 			}
@@ -559,7 +570,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				seenHeight = max(seenHeight, out.IncludedHeight)
 				lastRejected = obs
 				lastRejected.RejectReason = err.Error()
-				sequence = 0
+				sequence, differ = 0, true
 				continue
 			}
 			return out, err

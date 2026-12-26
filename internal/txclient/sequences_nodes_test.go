@@ -94,6 +94,7 @@ func TestTransactionsInFlightWhenTheChainNodeChanges(t *testing.T) {
 	first.until(t, "three in the first node's mempool", func() bool { return len(first.pool) == 3 })
 	a.CloseClientConnections()
 	a.Close()
+	defer second.run()()
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
 		if state, _ := nodes.State(); state[1].InUse {
 			break
@@ -102,7 +103,6 @@ func TestTransactionsInFlightWhenTheChainNodeChanges(t *testing.T) {
 			t.Fatal("the chain node does not change")
 		}
 	}
-	defer second.run()()
 	outs = append(outs, send("after"))
 	for _, out := range outs {
 		select {
