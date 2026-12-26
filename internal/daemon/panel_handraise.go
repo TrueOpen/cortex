@@ -74,7 +74,10 @@ type PanelHandraiserConfig struct {
 	ProfileSpecs   map[string]handraise.ProfileSpec
 	CurrentHeight  func(ctx context.Context) uint64
 	WorkUnits      func(ctx context.Context, taskID string, modelID []byte, profileVersion uint32) uint64
-	Logger         *slog.Logger
+	// Ready, when set, holds every hand back while it answers false: a node that is not ready
+	// finishes the rounds it is in and joins no other. The round stays pending.
+	Ready  func() bool
+	Logger *slog.Logger
 }
 
 // firstPanelRound is the lowest verify round that is a panel round.
@@ -91,6 +94,8 @@ const maxPanelPending = 4096
 // a closed window: the Builder may have seen the chain's next candidate window
 // before this node's view of the chain has.
 const reopenClosedAttempts = 30
+
+var errNotReadyForDuty = errors.New("this node is not ready: it takes no new duty")
 
 type panelOpen struct {
 	taskID, worker   string
@@ -248,6 +253,9 @@ func (p *PanelHandraiser) Step(ctx context.Context) {
 // raise sends the hand-raise of one round. finished is true when nothing more
 // is to be tried for it: sent, the window closed, or this node is not in it.
 func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished bool, err error) {
+	if p.cfg.Ready != nil && !p.cfg.Ready() {
+		return false, errNotReadyForDuty
+	}
 	member, err := p.cfg.Members.VerifierCandidateMember(ctx, open.taskID, open.round, p.cfg.Operator)
 	switch {
 	case errors.Is(err, chainclient.ErrVerifierWindowNotReady):

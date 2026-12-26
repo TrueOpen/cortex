@@ -804,6 +804,30 @@ func (c *KeeperABCIClient) SupportSigningScopeAt(ctx context.Context, height uin
 	if err != nil {
 		return 0, 0, err
 	}
+	return supportSigningScope(response, height)
+}
+
+// SupportSigningExpiry is the expiry height SupportSigningScopeAt answers at the first height of
+// epoch, which the node read may not have reached yet: the parameters are those of its own
+// committed state.
+func (c *KeeperABCIClient) SupportSigningExpiry(ctx context.Context, epoch uint64) (uint64, error) {
+	committed, err := c.CommittedHeight(ctx)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.hubParamsAt(ctx, committed)
+	if err != nil {
+		return 0, err
+	}
+	length := response.Params.Epoch.EpochLengthBlocks
+	if epoch == 0 || length == 0 || epoch > ^uint64(0)/length {
+		return 0, fmt.Errorf("support epoch %d has no first height", epoch)
+	}
+	_, expiryHeight, err := supportSigningScope(response, epoch*length)
+	return expiryHeight, err
+}
+
+func supportSigningScope(response *hubv1.QueryHubParamsResponse, height uint64) (epoch, expiryHeight uint64, err error) {
 	epochLength := response.Params.Epoch.EpochLengthBlocks
 	maxExpiry := response.Params.Service.MaxServiceMaterialExpiryBlocks
 	if epochLength == 0 || maxExpiry == 0 {

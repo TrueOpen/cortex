@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -215,5 +216,57 @@ func TestNewSupportRenewerRefusesAnIncompleteConfiguration(t *testing.T) {
 				t.Fatal("NewSupportRenewer accepted an incomplete configuration")
 			}
 		})
+	}
+}
+
+// A renewal that keeps failing is reported apart once an eighth of the window is left, and again
+// only after SupportOverdueReport.
+func TestSupportRenewerReportsAnOverdueRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		elapsed uint64
+		want    int
+	}{{800, 0}, {880, 1}, {1200, 1}} {
+		renewer, confirmer := renewalFixture(t, 1000, tc.elapsed, nil)
+		now := time.Unix(1000, 0)
+		var told []uint64
+		renewer.cfg.Now = func() time.Time { return now }
+		renewer.cfg.OnOverdue = func(_ string, remaining uint64) { told = append(told, remaining) }
+		confirmer.err = errors.New("refused")
+		renewer.RunOnce(context.Background())
+		renewer.RunOnce(context.Background())
+		if len(told) != tc.want || len(confirmer.calls) != 2 {
+			t.Fatalf("elapsed %d of 1000: told %v after %d renewals, want %d reports and 2 renewals", tc.elapsed, told, len(confirmer.calls), tc.want)
+		}
+		now = now.Add(SupportOverdueReport)
+		renewer.RunOnce(context.Background())
+		if len(told) != 2*tc.want {
+			t.Fatalf("elapsed %d of 1000: told %v, want it repeated after %s", tc.elapsed, told, SupportOverdueReport)
+		}
+	}
+}
+
+// Support that expired although it was being renewed is still reported; support never declared,
+// or withdrawn while it was fresh, is not.
+func TestSupportRenewerReportsSupportThatExpired(t *testing.T) {
+	for _, overdue := range []bool{true, false} {
+		elapsed := uint64(100)
+		if overdue {
+			elapsed = 950
+		}
+		renewer, confirmer := renewalFixture(t, 1000, elapsed, nil)
+		now := time.Unix(1000, 0)
+		var told []uint64
+		renewer.cfg.Now = func() time.Time { return now }
+		renewer.cfg.OnOverdue = func(_ string, remaining uint64) { told = append(told, remaining) }
+		confirmer.err = errors.New("refused")
+		renewer.RunOnce(context.Background())
+		reader := renewer.cfg.Keeper.(staticKeeperIdentityReader)
+		reader.support.DeclaredSupport, reader.support.SupportActive = false, false
+		renewer.cfg.Keeper = reader
+		now = now.Add(SupportOverdueReport)
+		renewer.RunOnce(context.Background())
+		if want := []uint64{50, 0}; overdue && !slices.Equal(told, want) || !overdue && len(told) != 0 {
+			t.Fatalf("overdue %v: told %v", overdue, told)
+		}
 	}
 }

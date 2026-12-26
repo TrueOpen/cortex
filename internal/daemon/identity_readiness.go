@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TrueOpen/cortex/internal/chainclient"
@@ -17,6 +19,14 @@ type KeeperIdentityReader interface {
 	ModelCapability(context.Context, string, string) (chainclient.ModelCapabilitySnapshot, error)
 	ModelSupport(context.Context, string, string) (chainclient.ModelSupportSnapshot, error)
 }
+
+// errIdentityEnded marks a refusal that is a fact of the chain and not of this read: the operator
+// left the network, or its service key is revoked.
+var errIdentityEnded = errors.New("this node's identity on the chain has ended")
+
+// endedBondStatuses are the exits after which the operator owes nothing: an UNBONDING one still
+// has its open duties.
+var endedBondStatuses = []string{"EXITED", "TOMBSTONED"}
 
 func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentityConfig, reader KeeperIdentityReader, currentHeight uint64) (chainclient.ServiceKeySnapshot, error) {
 	if reader == nil {
@@ -36,6 +46,9 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 
 	node, err := reader.CortexNode(ctx, operator)
 	if err != nil {
+		if errors.Is(err, chainclient.ErrNotFound) {
+			return chainclient.ServiceKeySnapshot{}, fmt.Errorf("query Keeper Cortex node: %w: %w", errIdentityEnded, err)
+		}
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("query Keeper Cortex node: %w", err)
 	}
 	if err := node.Validate(); err != nil {
@@ -45,7 +58,7 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper Cortex node operator %q does not match configured %q", node.OperatorAddress, operator)
 	}
 	if node.Status != "ACTIVE" {
-		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper Cortex node status %q is not ACTIVE", node.Status)
+		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper Cortex node status %q is not ACTIVE: %w", node.Status, errIdentityEnded)
 	}
 	bond, err := reader.ServiceBond(ctx, operator)
 	if err != nil {
@@ -61,6 +74,9 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 	// staked today is REGISTERED, and it reaches ACTIVE only by completing a duty
 	// it would never be allowed to start under the stricter test. See
 	// chainclient.CandidateEligible.
+	if slices.Contains(endedBondStatuses, bond.Status) {
+		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service bond status is %q: %w", bond.Status, errIdentityEnded)
+	}
 	if !bond.CandidateEligible() {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf(
 			"Keeper service bond status %q does not admit work (need one of: %s)",
@@ -84,7 +100,7 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 	// so the cutoff decides before the status does.
 	if revoked := key.RevokedHeight.Uint64(); revoked != 0 {
 		if revoked <= currentHeight {
-			return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key was revoked at height %d", revoked)
+			return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key was revoked at height %d: %w", revoked, errIdentityEnded)
 		}
 	} else if !strings.EqualFold(key.Status, "ACTIVE") {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service key status %q is not ACTIVE", key.Status)

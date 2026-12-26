@@ -67,9 +67,19 @@ func TestReadinessControllerStartsStopsAndRestartsWorkloadOnTransitions(t *testi
 	time.Sleep(10 * time.Millisecond)
 	assertControllerCount(t, &mu, &starts, 1, "starts")
 
-	setReadinessState(&mu, &state, workloadReadiness(false))
+	// Not ready any more, or the chain not readable: the workload finishes what it holds.
+	for _, unready := range []WorkloadReadiness{workloadReadiness(false), {}} {
+		setReadinessState(&mu, &state, unready)
+		time.Sleep(10 * time.Millisecond)
+		assertControllerCount(t, &mu, &stops, 0, "stops")
+	}
+	assertControllerCount(t, &mu, &starts, 1, "starts")
+
+	setReadinessState(&mu, &state, endedReadiness())
 	waitForControllerCount(t, stopped, 1)
 	waitForControllerCount(t, deactivated, 1)
+	time.Sleep(10 * time.Millisecond)
+	assertControllerCount(t, &mu, &starts, 1, "starts under an ended identity")
 	setReadinessState(&mu, &state, workloadReadiness(true))
 	waitForControllerCount(t, started, 2)
 
@@ -134,6 +144,7 @@ func TestReadinessControllerRestartsWorkloadWhenCurrentServiceAddressChanges(t *
 
 	mu.Lock()
 	state.ServiceAddress = "trueopen1service2"
+	state.BoundServiceAddress = "trueopen1service2"
 	mu.Unlock()
 	select {
 	case <-stopped:
@@ -160,13 +171,18 @@ func TestReadinessControllerRestartsWorkloadWhenCurrentServiceAddressChanges(t *
 	}
 }
 
+func endedReadiness() WorkloadReadiness {
+	return WorkloadReadiness{DependenciesReady: true, IdentityEnded: "the service key was revoked"}
+}
+
 func workloadReadiness(ready bool) WorkloadReadiness {
 	return WorkloadReadiness{
-		ServiceAddress:    "trueopen1service",
-		Identity:          diagnostics.DependencyStatus{Name: "keeper_identity", Ready: ready},
-		ModelSupport:      diagnostics.DependencyStatus{Name: "model_support", Ready: ready},
-		ChainSync:         diagnostics.DependencyStatus{Name: "chain_sync", Ready: ready},
-		DependenciesReady: ready,
+		ServiceAddress:      "trueopen1service",
+		BoundServiceAddress: "trueopen1service",
+		Identity:            diagnostics.DependencyStatus{Name: "keeper_identity", Ready: ready},
+		ModelSupport:        diagnostics.DependencyStatus{Name: "model_support", Ready: ready},
+		ChainSync:           diagnostics.DependencyStatus{Name: "chain_sync", Ready: ready},
+		DependenciesReady:   ready,
 	}
 }
 
@@ -245,8 +261,8 @@ func TestReadinessControllerReportsWorkloadLifecycle(t *testing.T) {
 	waitForControllerCount(t, started, 1)
 	waitForWorkloadReport(t, transitions, true)
 
-	// Losing readiness must be reported, not just acted on.
-	setReadinessState(&mu, &state, workloadReadiness(false))
+	// Losing the workload must be reported, not just acted on.
+	setReadinessState(&mu, &state, endedReadiness())
 	waitForWorkloadReport(t, transitions, false)
 
 	cancel()

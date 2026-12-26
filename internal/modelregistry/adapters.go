@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"sync"
@@ -44,9 +45,13 @@ type TxSupportConfirmerOptions struct {
 	ServiceKeyRef   string
 	ServiceAddress  string
 	ServiceIdentity func(context.Context) (serviceAuthorizationNonce, committedHeight, epoch, expiryHeight uint64, err error)
-	GasPayer        string
-	FeeCap          txclient.Coin
-	FeeGrant        string
+	// EpochExpiry answers the expiry height to sign for an epoch later than the one ServiceIdentity
+	// read. Set, a daily confirmation the chain refuses for its epoch is signed again for the epoch
+	// the refusal names, once. Nil: the refusal is returned.
+	EpochExpiry func(ctx context.Context, epoch uint64) (uint64, error)
+	GasPayer    string
+	FeeCap      txclient.Coin
+	FeeGrant    string
 	// SupportedModels is every model this node is configured to support
 	// (the models of local_identity.supported_model_profiles), in any order.
 	// Node keeps one daily support record per (epoch, operator), so each daily
@@ -178,40 +183,68 @@ func (c txSupportConfirmer) ConfirmSupport(ctx context.Context, material Support
 		if nonce == 0 || committedHeight == 0 || committedHeight == ^uint64(0) || expiryHeight < committedHeight {
 			return "", fmt.Errorf("current service identity nonce, committed height, and expiry are required")
 		}
-		material.EpochIndex = epoch
-		digest, err := keepercontract.DailySupportConfirmation(
-			c.options.ChainID, c.options.OperatorAddress, material.EpochIndex, nonce, expiryHeight, models,
-		)
-		if err != nil {
-			return "", err
+		confirmed, err := c.confirmDaily(ctx, material, models, nonce, epoch, expiryHeight, relayed)
+		if current := currentEpochOf(err); current > epoch && c.options.EpochExpiry != nil {
+			// The node read is behind the chain, or the epoch ended before the transaction landed.
+			if expiryHeight, eerr := c.options.EpochExpiry(ctx, current); eerr == nil {
+				return c.confirmDaily(ctx, material, models, nonce, current, expiryHeight, relayed)
+			}
 		}
-		signature, err := c.sign(ctx, digest)
-		if err != nil {
-			return "", err
-		}
-		material.SupportDigest = hex.EncodeToString(digest[:])
-		material.SignedEnvelope = signature
-		if relayed {
-			return c.relay(ctx, material, models, nonce, expiryHeight, digest, signature)
-		}
-		supportedModels := make([]txclient.ProtoBytes32, len(models))
-		for i, model := range models {
-			supportedModels[i] = txclient.ProtoBytes32(model)
-		}
-		confirmations := []txclient.ModelSupportConfirmation{{
-			OperatorAddress:           c.options.OperatorAddress,
-			SupportedModels:           supportedModels,
-			ServiceAuthorizationNonce: txclient.ProtoUint64(nonce), ExpiryHeight: txclient.ProtoUint64(expiryHeight),
-			ServiceSignature: txclient.ProtoBytes(signature),
-		}}
-		message := txclient.BatchConfirmModelSupportMessage{SubmitterAddress: c.options.ServiceAddress, EpochIndex: txclient.ProtoUint64(material.EpochIndex), Confirmations: confirmations}
-		// The confirmation is one record per (epoch, operator), so that is the
-		// identity the tx is tracked under, not the model it was requested for.
-		taskID := "model-support-daily:" + c.options.OperatorAddress + ":" + strconv.FormatUint(material.EpochIndex, 10)
-		return c.submitAndConfirm(ctx, material, taskID, txclient.MsgBatchConfirmModelSupport, message, digest)
+		return confirmed, err
 	default:
 		return "", fmt.Errorf("unsupported model support mode %q", material.SupportMode)
 	}
+}
+
+var epochRefusal = regexp.MustCompile(`epoch_index \d+ does not match current epoch (\d+)`)
+
+// currentEpochOf is the current epoch the chain named when it refused a confirmation for its
+// epoch, 0 for any other error.
+func currentEpochOf(err error) uint64 {
+	if err == nil {
+		return 0
+	}
+	m := epochRefusal.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.ParseUint(m[1], 10, 64)
+	return n
+}
+
+// confirmDaily signs and sends the daily confirmation of models for one epoch.
+func (c txSupportConfirmer) confirmDaily(ctx context.Context, material SupportMaterial, models []string, nonce, epoch, expiryHeight uint64, relayed bool) (string, error) {
+	material.EpochIndex = epoch
+	digest, err := keepercontract.DailySupportConfirmation(
+		c.options.ChainID, c.options.OperatorAddress, material.EpochIndex, nonce, expiryHeight, models,
+	)
+	if err != nil {
+		return "", err
+	}
+	signature, err := c.sign(ctx, digest)
+	if err != nil {
+		return "", err
+	}
+	material.SupportDigest = hex.EncodeToString(digest[:])
+	material.SignedEnvelope = signature
+	if relayed {
+		return c.relay(ctx, material, models, nonce, expiryHeight, digest, signature)
+	}
+	supportedModels := make([]txclient.ProtoBytes32, len(models))
+	for i, model := range models {
+		supportedModels[i] = txclient.ProtoBytes32(model)
+	}
+	confirmations := []txclient.ModelSupportConfirmation{{
+		OperatorAddress:           c.options.OperatorAddress,
+		SupportedModels:           supportedModels,
+		ServiceAuthorizationNonce: txclient.ProtoUint64(nonce), ExpiryHeight: txclient.ProtoUint64(expiryHeight),
+		ServiceSignature: txclient.ProtoBytes(signature),
+	}}
+	message := txclient.BatchConfirmModelSupportMessage{SubmitterAddress: c.options.ServiceAddress, EpochIndex: txclient.ProtoUint64(material.EpochIndex), Confirmations: confirmations}
+	// The confirmation is one record per (epoch, operator), so that is the
+	// identity the tx is tracked under, not the model it was requested for.
+	taskID := "model-support-daily:" + c.options.OperatorAddress + ":" + strconv.FormatUint(material.EpochIndex, 10)
+	return c.submitAndConfirm(ctx, material, taskID, txclient.MsgBatchConfirmModelSupport, message, digest)
 }
 
 // route picks how a confirmation reaches the chain: this node's own

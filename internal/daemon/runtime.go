@@ -764,7 +764,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		setDependencyStatus(&runtime.Dependencies, readiness.Identity)
 		setDependencyStatus(&runtime.Dependencies, readiness.ModelSupport)
 		setDependencyStatus(&runtime.Dependencies, readiness.BuilderDescriptor)
-		if readiness.Ready() {
+		if readiness.CanStart() {
 			if err := runtime.ActivateWorkload(readiness.ServiceAddress, readiness.ServicePubkey); err != nil {
 				_ = runtime.Close()
 				return nil, err

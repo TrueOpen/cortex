@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -351,4 +353,72 @@ func (r *recordingTxClient) Submit(_ context.Context, req txclient.Request) (txc
 		return r.obs, nil
 	}
 	return txclient.Observation{}, errors.New("recording txclient observation not configured")
+}
+
+// epochChain refuses a confirmation for another epoch than its current one, as Node does.
+type epochChain struct {
+	current uint64
+	epochs  []uint64
+	expiry  []uint64
+}
+
+func (e *epochChain) Submit(_ context.Context, req txclient.Request) (txclient.Observation, error) {
+	var batch txclient.BatchConfirmModelSupportMessage
+	if err := json.Unmarshal(req.Payload, &batch); err != nil {
+		return txclient.Observation{}, err
+	}
+	epoch := uint64(batch.EpochIndex)
+	e.epochs = append(e.epochs, epoch)
+	e.expiry = append(e.expiry, uint64(batch.Confirmations[0].ExpiryHeight))
+	if epoch != e.current {
+		return txclient.Observation{Rejected: true, IncludedHeight: 55, RejectReason: fmt.Sprintf(
+			"failed to execute message; message index: 0: epoch_index %d does not match current epoch %d: invalid support batch", epoch, e.current)}, nil
+	}
+	return txclient.Observation{Accepted: true, Status: txclient.LifecycleKeeperConfirmed, IncludedHeight: 55}, nil
+}
+
+// The node read is behind the chain and answers an epoch that has ended: the confirmation is
+// signed again for the epoch the chain names, once, and never for an earlier one.
+func TestDailySupportFollowsTheEpochTheChainNames(t *testing.T) {
+	const model = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+	material := SupportMaterial{ModelID: model, ProfileVersion: "1", SupportMode: SupportModeDaily, Supported: true}
+	options := func(expiry func(context.Context, uint64) (uint64, error)) TxSupportConfirmerOptions {
+		return TxSupportConfirmerOptions{
+			ChainID: "chain-1", OperatorAddress: "trueopen15zs69gay5kn2029f4246etdw47ctrv4ns6facc",
+			Signer: signer.DigestSignerFunc(func(context.Context, signer.DigestRequest) ([]byte, error) {
+				return []byte(strings.Repeat("s", 64)), nil
+			}),
+			ServiceKeyRef: "kms://service", ServiceAddress: "trueopen1service", GasPayer: "trueopen1service",
+			ServiceIdentity: func(context.Context) (uint64, uint64, uint64, uint64, error) { return 3, 550, 5, 599, nil },
+			EpochExpiry:     expiry, SupportedModels: []string{model},
+		}
+	}
+	ends := func(_ context.Context, epoch uint64) (uint64, error) { return epoch*100 + 99, nil }
+
+	for _, tc := range []struct {
+		name    string
+		current uint64
+		expiry  func(context.Context, uint64) (uint64, error)
+		epochs  []uint64
+		fails   bool
+	}{
+		{"same epoch", 5, ends, []uint64{5}, false},
+		{"node behind", 7, ends, []uint64{5, 7}, false},
+		{"node ahead", 4, ends, []uint64{5}, true},
+		{"no expiry reader", 7, nil, []uint64{5}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &epochChain{current: tc.current}
+			_, err := NewTxSupportConfirmer(chain, options(tc.expiry)).ConfirmSupport(context.Background(), material)
+			if (err != nil) != tc.fails {
+				t.Fatalf("ConfirmSupport error = %v, want failure %v", err, tc.fails)
+			}
+			if !slices.Equal(chain.epochs, tc.epochs) {
+				t.Fatalf("signed for epochs %v, want %v", chain.epochs, tc.epochs)
+			}
+			if last := len(chain.epochs) - 1; chain.expiry[last] != chain.epochs[last]*100+99 {
+				t.Fatalf("expiry %v for epochs %v", chain.expiry, chain.epochs)
+			}
+		})
+	}
 }
