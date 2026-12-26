@@ -3,6 +3,7 @@ package txclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -188,5 +189,74 @@ func TestSubmitAsksAgainWhenTheNodeTakesNothingYet(t *testing.T) {
 	obs, err := newBlockBroadcaster(node, signer, 0).Submit(context.Background(), pendingCommitRequest(t))
 	if err != nil || !obs.Accepted || obs.AccountSequence != 5 || len(node.broadcasts) != 3 {
 		t.Fatalf("Submit = %+v, %v after %d broadcasts; want acceptance at sequence 5 on the third", obs, err, len(node.broadcasts))
+	}
+}
+
+// The node the seat reads is far behind the chain, stays behind for a while
+// and then catches up many blocks at a time. Until it reaches the block that
+// decides, its height, sequence and lookups say nothing: the message is not
+// signed again and only the same bytes are repeated, whatever it answers.
+func TestRebroadcastThroughALagThatIsCaughtUp(t *testing.T) {
+	const start, slow, step = 1000, 30, 20
+	answers := []uint32{CodeOK, CodeTxInMempoolCache, CodeWrongSequence, CodeMempoolFull}
+	for _, lag := range []uint64{100, 200, 330} {
+		for _, taken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lag=%d taken=%v", lag, taken), func(t *testing.T) {
+				node, signer := &blockNode{}, &seqSigner{}
+				node.sequence, node.height = 5, start
+				// The block that uses up sequence 5: with the transaction itself,
+				// or (taken) with an earlier one of the account that the node has
+				// not executed yet.
+				decided := uint64(start) + lag + 1
+				if taken {
+					decided = start + lag/2
+				}
+				repeats := 0
+				node.onBroadcast = func(n int, tx []byte) BroadcastResult {
+					if strings.Contains(string(tx), "seq=6") {
+						if node.height < decided {
+							t.Errorf("signed again at height %d, before the node reached %d", node.height, decided)
+						}
+						node.catchUp(tx, node.height+1)
+						return BroadcastResult{Code: CodeOK}
+					}
+					if string(tx) != string(node.broadcasts[0]) {
+						t.Errorf("broadcast %d sent other bytes: %q", n, tx)
+					}
+					if n == 1 {
+						return BroadcastResult{Code: CodeOK}
+					}
+					repeats++
+					return BroadcastResult{Code: answers[n%len(answers)], Log: "still behind"}
+				}
+				node.onBlock = func(h uint64) {
+					if h > start+slow && h < start+lag {
+						node.height = min(h+step, start+lag)
+					}
+					switch {
+					case node.height < decided:
+					case node.sequence == 5:
+						node.sequence = 6
+					case !taken && len(node.visible) == 0: // the indexer, one block later
+						node.sequence--
+						node.catchUp(node.broadcasts[0], decided)
+					}
+				}
+				obs, err := newBlockBroadcaster(node, signer, 0).Submit(context.Background(), pendingCommitRequest(t))
+				if err != nil || !obs.Accepted || obs.Rejected {
+					t.Fatalf("Submit = %+v, %v; want acceptance", obs, err)
+				}
+				signed, sequence := 1, uint64(5)
+				if taken {
+					signed, sequence = 2, 6
+				}
+				if len(signer.requests) != signed || obs.AccountSequence != sequence {
+					t.Fatalf("signed %d times, accepted at sequence %d; want %d and %d", len(signer.requests), obs.AccountSequence, signed, sequence)
+				}
+				if repeats < len(answers) {
+					t.Fatalf("only %d repeats while the node was behind", repeats)
+				}
+			})
+		}
 	}
 }
