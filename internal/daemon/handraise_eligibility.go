@@ -26,6 +26,8 @@ type KeeperHandraiseEligibilityConfig struct {
 	VerifyDeadlineDelta uint64
 	CapabilityGate      *handraise.NodeCapabilityGate
 	ProfileSpecs        map[string]handraise.ProfileSpec
+	// Ready, when set, refuses (to be tried again) while it answers false.
+	Ready func() bool
 }
 
 type KeeperHandraiseReader interface {
@@ -51,6 +53,9 @@ func NewKeeperHandraiseEligibility(cfg KeeperHandraiseEligibilityConfig) Handrai
 func (e keeperHandraiseEligibility) Verifier(ctx context.Context, candidate VerifierHandraiseCandidate) (policy.VerifierPrecheckInput, error) {
 	if candidate.TaskID == "" || candidate.SessionID == "" || candidate.ModelID == "" || candidate.ProfileVersion == 0 || strings.TrimSpace(candidate.Capability) == "" || candidate.WorkerAddress == "" || candidate.OpenHeight == 0 {
 		return policy.VerifierPrecheckInput{}, fmt.Errorf("Verifier handraise identity, model, profile, capability, worker, and open height are required")
+	}
+	if e.cfg.Ready != nil && !e.cfg.Ready() {
+		return policy.VerifierPrecheckInput{}, builderclient.Retryable(errNotReadyForDuty)
 	}
 	height, support, supportState, freshnessWindow, _, availableSlots, err := e.facts(ctx, candidate.ModelID, candidate.ProfileVersion, candidate.Capability, "VERIFIER")
 	if err != nil {

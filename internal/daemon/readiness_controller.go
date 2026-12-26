@@ -14,7 +14,14 @@ type WorkloadReadiness struct {
 	ServiceAddress string
 	// ServicePubkey is the compressed secp256k1 public key Keeper binds to the
 	// current service address. Nexus role signatures carry it.
-	ServicePubkey     string
+	ServicePubkey string
+	// BoundServiceAddress is the service address the chain binds to this operator, whenever that
+	// was read, also when the node cannot work under it. "" is not known.
+	BoundServiceAddress string
+	// IdentityEnded says why this node can no longer act as its operator at all: the service key
+	// is revoked, or the operator left the network. "" while it can, and while the chain could not
+	// be read.
+	IdentityEnded     string
 	Identity          diagnostics.DependencyStatus
 	ModelSupport      diagnostics.DependencyStatus
 	ModelService      diagnostics.DependencyStatus
@@ -55,6 +62,20 @@ type WorkloadReadiness struct {
 
 func (r WorkloadReadiness) Ready() bool {
 	return r.DependenciesReady && r.Identity.Ready && r.ModelSupport.Ready && r.ChainSync.Ready && r.ServiceAddress != ""
+}
+
+// CanStart reports whether the workload may start. That needs less than Ready: a node whose model
+// support has expired takes no new work, but it has to finish the work it holds.
+func (r WorkloadReadiness) CanStart() bool {
+	return r.DependenciesReady && r.Identity.Ready && r.ChainSync.Ready && r.ServiceAddress != "" && r.IdentityEnded == ""
+}
+
+// EndsWorkload reports whether a workload running as serviceAddress must stop. Only the end of its
+// identity does that. A node that is not ready for another reason (support expired, behind the
+// chain, a dependency down) stops taking new work -- every admission reads Ready -- and goes on
+// with the orders and seats it accepted: missing them is a fault on the chain.
+func (r WorkloadReadiness) EndsWorkload(serviceAddress string) bool {
+	return r.IdentityEnded != "" || r.BoundServiceAddress != "" && r.BoundServiceAddress != serviceAddress
 }
 
 // DependencyStatuses lists every boundary this snapshot probed, in the order it
@@ -150,10 +171,10 @@ func (c *ReadinessController) Run(ctx context.Context) error {
 		if c.cfg.Observe != nil {
 			c.cfg.Observe(readiness)
 		}
-		if workloadCancel != nil && (!readiness.Ready() || readiness.ServiceAddress != activeServiceAddress) {
+		if workloadCancel != nil && readiness.EndsWorkload(activeServiceAddress) {
 			stopWorkload()
 		}
-		if readiness.Ready() && workloadCancel == nil {
+		if workloadCancel == nil && readiness.CanStart() {
 			var cancel context.CancelFunc
 			workloadCtx, cancel = context.WithCancel(ctx)
 			done := make(chan error, 1)

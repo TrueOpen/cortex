@@ -1054,7 +1054,7 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 			handraiseEligibility = daemon.NewKeeperHandraiseEligibility(daemon.KeeperHandraiseEligibilityConfig{
 				ChainStatus: rt, Keeper: keeper, Model: rt.Dependencies.Model,
 				ChainID: cfg.ChainID, OperatorAddress: cfg.LocalIdentity.OperatorAddress, ModelServiceID: cfg.LocalIdentity.ModelServiceID,
-				CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates,
+				CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates, Ready: rt.LastWorkloadReady,
 			})
 		}
 	}
@@ -1310,7 +1310,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime, v1Judge v1JudgeHold
 		registryConfig.SupportConfirmer = modelregistry.NewTxSupportConfirmer(nil, modelregistry.TxSupportConfirmerOptions{
 			ChainID: cfg.ChainID, OperatorAddress: cfg.LocalIdentity.OperatorAddress,
 			Signer: signingClient, ServiceKeyRef: cfg.LocalIdentity.ServiceKeyRef,
-			Workload: rt.WorkloadSubmitter,
+			Workload: rt.SupportSubmitter,
 			TxUnavailable: func() string {
 				if !canSubmit {
 					return "the configured signer cannot sign Cosmos transactions; daily model support renewal needs a Cosmos-capable service signer"
@@ -1330,6 +1330,15 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime, v1Judge v1JudgeHold
 				}
 				epoch, expiry, err := reader.SupportSigningScopeAt(ctx, height)
 				return nonce, height, epoch, expiry, err
+			},
+			EpochExpiry: func(ctx context.Context, epoch uint64) (uint64, error) {
+				reader, ok := rt.Dependencies.Keeper.(interface {
+					SupportSigningExpiry(context.Context, uint64) (uint64, error)
+				})
+				if !ok {
+					return 0, fmt.Errorf("Keeper support signing scope reader is required")
+				}
+				return reader.SupportSigningExpiry(ctx, epoch)
 			},
 			FeeCap:          modelregistryTxFeeCap(cfg),
 			SupportedModels: dailySupportModels(cfg),
@@ -1424,6 +1433,10 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 			// queue, and the renewer keeps reading the chain until it shows.
 			slog.Info("submitted daily model support confirmation",
 				slog.String("model", modelID), slog.Uint64("remaining_before_renewal", remaining))
+		},
+		OnOverdue: func(modelID string, remaining uint64) {
+			slog.Error("daily model support is not renewed and about to expire; once it has (remaining 0) this node gets no new work until the operator declares the support again",
+				slog.String("alert", "model_support_renewal_overdue"), slog.String("model", modelID), slog.Uint64("remaining", remaining))
 		},
 		OnFailure: func(modelID string, err error) {
 			slog.Error("daily model support renewal failed",

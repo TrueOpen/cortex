@@ -160,8 +160,12 @@ func (r *Runtime) CheckWorkloadReadiness(ctx context.Context) WorkloadReadiness 
 		readiness.Identity.Error = chainStatus.Error
 	} else {
 		binding, identityErr := checkKeeperCoreServiceKey(ctx, r.cfg.LocalIdentity, identityReader, chainHeight)
+		readiness.BoundServiceAddress = binding.ServiceAddress
 		if identityErr != nil {
 			readiness.Identity.Error = identityErr.Error()
+			if errors.Is(identityErr, errIdentityEnded) {
+				readiness.IdentityEnded = identityErr.Error()
+			}
 		} else if signerErr := r.ensureWorkloadSignerProof(ctx, binding); signerErr != nil {
 			readiness.Identity.Error = signerErr.Error()
 		} else {

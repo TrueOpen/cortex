@@ -33,6 +33,13 @@ type SupportRenewer struct {
 	// withdrawnAt spaces the withdrawals of support for models this node
 	// cannot judge, per model.
 	withdrawnAt map[string]time.Time
+	// overdueAt is when OnOverdue was last told, per model.
+	overdueAt map[string]time.Time
+	// failures counts the renewals that failed in a row; the next one waits until retryAt.
+	failures int
+	retryAt  time.Time
+	// unreadAt is when a chain that cannot be read was last reported, zero while it can.
+	unreadAt time.Time
 	// nextCheck is when Run reads the chain for freshness again; zero means at
 	// the next tick.
 	nextCheck time.Time
@@ -68,6 +75,11 @@ type SupportRenewerConfig struct {
 	// OnRenewal and OnFailure report what happened. Failures are reported
 	// rather than returned: see Run.
 	OnRenewal func(modelID string, remaining uint64)
+	// OnOverdue reports, once per SupportOverdueReport, support that is still not renewed with
+	// less than 1/SupportOverdueThreshold of its window left (remaining and window in blocks or
+	// epochs, as the chain counts it). 0 left is expired: the chain has withdrawn the declaration
+	// or is about to, and only the operator can declare the support again.
+	OnOverdue func(modelID string, remaining uint64)
 	OnFailure func(modelID string, err error)
 	// Judge, when set, is asked before a model's support is renewed (a V1
 	// Verifier, package C round 3 R1): nil means this node can judge the
@@ -95,6 +107,10 @@ const SupportResubmitInterval = 2 * time.Minute
 // SupportWithdrawRetry spaces the tries of a withdrawal that failed.
 const SupportWithdrawRetry = 15 * time.Second
 
+// SupportRetryFirst is the wait after a renewal that failed; it doubles with every failure in a
+// row, up to ResubmitAfter.
+const SupportRetryFirst = 2 * time.Second
+
 // SupportRenewalThreshold is the fraction of the freshness window that must
 // remain for support to be left alone. Below it, renewal is attempted.
 //
@@ -103,6 +119,13 @@ const SupportWithdrawRetry = 15 * time.Second
 // quarter of the current 180-epoch window is still tens of epochs of retry
 // budget.
 const SupportRenewalThreshold = 4
+
+// SupportOverdueThreshold is the fraction of the window left at which a renewal that has not worked
+// is reported as overdue: half of the retry budget is used.
+const SupportOverdueThreshold = 2 * SupportRenewalThreshold
+
+// SupportOverdueReport spaces the reports of one model's overdue renewal.
+const SupportOverdueReport = 5 * time.Minute
 
 // supportNearBlocks is how many blocks before a renewal is due Run goes back to
 // checking on every tick, so that a renewal is sent as early as without
@@ -178,12 +201,15 @@ func (r *SupportRenewer) RunOnce(ctx context.Context) (settled bool) {
 	}
 	height, err := r.cfg.Height(ctx)
 	if err != nil || height == 0 {
+		r.reportUnread(profiles[0].ModelID, "height", err)
 		return false
 	}
 	params, err := r.cfg.Keeper.Params(ctx)
 	if err != nil {
+		r.reportUnread(profiles[0].ModelID, "parameters", err)
 		return false
 	}
+	r.unreadAt = time.Time{}
 	window := params.DailySupportWindowBlocks.Uint64()
 	if window == 0 {
 		return false
@@ -200,31 +226,44 @@ func (r *SupportRenewer) RunOnce(ctx context.Context) (settled bool) {
 			settled = false
 			continue
 		}
-		remaining, slack, needed, err := r.remainingFreshness(ctx, profile.ModelID, profile.ProfileVersion, height, window)
+		remaining, whole, slack, needed, lapsed, err := r.remainingFreshness(ctx, profile.ModelID, profile.ProfileVersion, height, window)
 		if err != nil {
 			r.report(profile.ModelID, err)
 			return false
 		}
 		if !needed {
+			if lapsed {
+				// The chain withdraws a declaration that expired; a daily confirmation does not
+				// bring it back.
+				r.reportOverdue(profile.ModelID, 0, 0, r.cfg.Now())
+			} else {
+				delete(r.overdueAt, profile.ModelID)
+			}
 			settled = settled && slack > supportNearBlocks
 			continue
 		}
 		now := r.cfg.Now()
+		r.reportOverdue(profile.ModelID, remaining, whole, now)
 		if !r.submittedAt.IsZero() && now.Sub(r.submittedAt) < r.cfg.ResubmitAfter {
 			// The last submission has not shown on chain yet.
 			return false
 		}
+		if now.Before(r.retryAt) {
+			return false
+		}
 		if err := r.cfg.Confirmer.RenewDailySupport(ctx, profile.ModelID); err != nil {
+			r.retryAt = r.cfg.Now().Add(min(SupportRetryFirst<<min(r.failures, 10), r.cfg.ResubmitAfter))
+			r.failures++
 			r.report(profile.ModelID, fmt.Errorf("renew daily support: %w", err))
 			return false
 		}
-		r.submittedAt = now
+		r.submittedAt, r.failures = now, 0
 		if r.cfg.OnRenewal != nil {
 			r.cfg.OnRenewal(profile.ModelID, remaining)
 		}
 		return false
 	}
-	r.submittedAt = time.Time{}
+	r.submittedAt, r.failures, r.retryAt = time.Time{}, 0, time.Time{}
 	return settled
 }
 
@@ -289,51 +328,80 @@ func (r *SupportRenewer) withdrawUnjudgeable(ctx context.Context, profiles []con
 // a renewer using a different rule from the one that judges staleness would
 // report support as fresh right up until the handraise that refuses it.
 //
-// slack is the blocks until a renewal is due; zero when it is due or this read
-// cannot tell.
-func (r *SupportRenewer) remainingFreshness(ctx context.Context, modelID string, profileVersion uint32, height, window uint64) (left, slack uint64, needed bool, err error) {
+// whole is the window in the unit of left (blocks or epochs). slack is the blocks until a renewal is due; zero when it is due or this read
+// cannot tell. lapsed reports a declaration the chain withdrew: there was support once.
+func (r *SupportRenewer) remainingFreshness(ctx context.Context, modelID string, profileVersion uint32, height, window uint64) (left, whole, slack uint64, needed, lapsed bool, err error) {
 	support, err := r.cfg.Keeper.ModelSupport(ctx, r.cfg.Identity.OperatorAddress, modelID)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, false, err
 	}
 	if !support.DeclaredSupport {
 		// Never declared, or withdrawn. Renewal confirms an existing
 		// declaration and is not the operation that creates one.
-		return 0, math.MaxUint64, false, nil
+		return 0, 0, math.MaxUint64, false, support.LastRefreshHeight.Uint64() > 0 || support.SupportFreshUntilEpoch.Uint64() > 0, nil
 	}
 	if r.cfg.EpochLength > 0 && support.SupportFreshUntilEpoch.Uint64() > 0 {
 		currentEpoch := height / r.cfg.EpochLength
+		windowEpochs := window / r.cfg.EpochLength
 		freshUntil := support.SupportFreshUntilEpoch.Uint64()
 		if currentEpoch >= freshUntil {
-			return 0, 0, true, nil
+			return 0, windowEpochs, 0, true, false, nil
 		}
 		remainingEpochs := freshUntil - currentEpoch
-		windowEpochs := window / r.cfg.EpochLength
 		if windowEpochs == 0 {
-			return remainingEpochs, 0, false, nil
+			return remainingEpochs, 0, 0, false, false, nil
 		}
 		if remainingEpochs*SupportRenewalThreshold <= windowEpochs {
-			return remainingEpochs, 0, true, nil
+			return remainingEpochs, windowEpochs, 0, true, false, nil
 		}
 		// The current epoch may be about to end.
-		return remainingEpochs, (remainingEpochs - windowEpochs/SupportRenewalThreshold - 1) * r.cfg.EpochLength, false, nil
+		return remainingEpochs, windowEpochs, (remainingEpochs - windowEpochs/SupportRenewalThreshold - 1) * r.cfg.EpochLength, false, false, nil
 	}
 	last := support.LastRefreshHeight.Uint64()
 	// A refresh height ahead of the tip is not a freshness question; it means
 	// this read and the height came from different views of the chain. Leaving
 	// it alone is right: the next tick reads a consistent pair.
 	if last == 0 || last > height {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	elapsed := height - last
 	if elapsed >= window {
-		return 0, 0, true, nil
+		return 0, window, 0, true, false, nil
 	}
 	remaining := window - elapsed
 	if remaining*SupportRenewalThreshold <= window {
-		return remaining, 0, true, nil
+		return remaining, window, 0, true, false, nil
 	}
-	return remaining, remaining - window/SupportRenewalThreshold, false, nil
+	return remaining, window, remaining - window/SupportRenewalThreshold, false, false, nil
+}
+
+// reportOverdue tells OnOverdue when a renewal that is due has little of the window left.
+func (r *SupportRenewer) reportOverdue(modelID string, remaining, whole uint64, now time.Time) {
+	if r.cfg.OnOverdue == nil || remaining*SupportOverdueThreshold > whole {
+		return
+	}
+	if at, ok := r.overdueAt[modelID]; ok && now.Sub(at) < SupportOverdueReport {
+		return
+	}
+	if r.overdueAt == nil {
+		r.overdueAt = map[string]time.Time{}
+	}
+	r.overdueAt[modelID] = now
+	r.cfg.OnOverdue(modelID, remaining)
+}
+
+// reportUnread reports, once per SupportOverdueReport, that the chain cannot be read, so that
+// nobody knows whether a renewal is due.
+func (r *SupportRenewer) reportUnread(modelID, what string, err error) {
+	now := r.cfg.Now()
+	if !r.unreadAt.IsZero() && now.Sub(r.unreadAt) < SupportOverdueReport {
+		return
+	}
+	r.unreadAt = now
+	if err == nil {
+		err = errors.New("the chain node answers none")
+	}
+	r.report(modelID, fmt.Errorf("read the chain's %s to decide on a renewal: %w", what, err))
 }
 
 func (r *SupportRenewer) report(modelID string, err error) {

@@ -607,7 +607,14 @@ func TestRuntimeRunnersGateAndRestartWorkloadWhileKeepingReadinessCurrent(t *tes
 	if status, ok := rt.DiagnosticsSnapshot().Dependency("model_service"); !ok || status.Ready {
 		t.Fatalf("live model_service diagnostics = %#v ok=%v, want unready", status, ok)
 	}
-	waitForWorkloadDeactivation(t, rt)
+	// The identity is intact, so the workload goes on with the work it holds and
+	// only admission closes.
+	if !rt.WorkloadActive() {
+		t.Fatal("the workload stopped because the model service is down")
+	}
+	if rt.HandraiseLocal().WorkloadReady(ctx) {
+		t.Fatal("new work is admitted while the model service is down")
+	}
 	modelClient.SetHealthy(true)
 	waitForReadyzStatus(t, health, http.StatusOK)
 	if status, ok := rt.DiagnosticsSnapshot().Dependency("model_service"); !ok || !status.Ready {

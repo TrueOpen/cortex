@@ -74,7 +74,10 @@ type PanelHandraiserConfig struct {
 	ProfileSpecs   map[string]handraise.ProfileSpec
 	CurrentHeight  func(ctx context.Context) uint64
 	WorkUnits      func(ctx context.Context, taskID string, modelID []byte, profileVersion uint32) uint64
-	Logger         *slog.Logger
+	// Ready, when set, holds every hand back while it answers false: a node that is not ready
+	// finishes the rounds it is in and joins no other. The round stays pending.
+	Ready  func() bool
+	Logger *slog.Logger
 }
 
 // firstPanelRound is the lowest verify round that is a panel round.
@@ -92,6 +95,8 @@ const maxPanelPending = 4096
 // before this node's view of the chain has.
 const reopenClosedAttempts = 30
 
+var errNotReadyForDuty = errors.New("this node is not ready: it takes no new duty")
+
 type panelOpen struct {
 	taskID, worker   string
 	round            uint32
@@ -100,6 +105,7 @@ type panelOpen struct {
 	outputHash       []byte
 	inferReceiptHash []byte
 	attempts         int
+	arrived          uint64 // the order the rounds were announced in
 	// heldBack is set once the round was held back at capacity, so that is
 	// logged and counted once per round, not at every pass.
 	heldBack bool
@@ -126,6 +132,7 @@ type PanelHandraiser struct {
 
 	mu      sync.Mutex
 	pending map[string]*panelOpen
+	arrived uint64
 	// done holds the rounds answered, with the window raised in ("" for none).
 	done map[string]string
 }
@@ -177,13 +184,23 @@ func (p *PanelHandraiser) OpenVerify(m *nexusv1.OpenVerifyV1) error {
 	// of the one already answered.
 	raisedWindow, reopened := p.done[key]
 	if len(p.pending) >= maxPanelPending {
-		return builderclient.Retryable(errors.New("panel handraiser: too many rounds are waiting for their window"))
+		// The oldest round goes, whose window is the likeliest to be over. A retryable error would
+		// end the Builder's stream, and with it the orders this node works on.
+		oldest := ""
+		for k, o := range p.pending {
+			if oldest == "" || o.arrived < p.pending[oldest].arrived {
+				oldest = k
+			}
+		}
+		delete(p.pending, oldest)
+		p.log.Warn("panel round dropped: too many rounds are waiting for their window", "round", oldest)
 	}
+	p.arrived++
 	p.pending[key] = &panelOpen{
 		taskID: taskID, worker: m.GetWorkerOperatorAddress(), round: m.GetVerifyRound(),
 		modelID: append([]byte(nil), m.GetModelId()...), profileVersion: m.GetProfileVersion(),
 		outputHash: append([]byte(nil), m.GetOutputHash()...), inferReceiptHash: append([]byte(nil), m.GetInferReceiptHash()...),
-		reopened: reopened, raisedWindow: raisedWindow,
+		arrived: p.arrived, reopened: reopened, raisedWindow: raisedWindow,
 	}
 	return nil
 }
@@ -223,7 +240,9 @@ func (p *PanelHandraiser) Step(ctx context.Context) {
 		}
 		finished, err := p.raise(ctx, open)
 		p.mu.Lock()
-		open.attempts++
+		if !errors.Is(err, errNotReadyForDuty) {
+			open.attempts++
+		}
 		if finished {
 			delete(p.pending, key)
 			window := open.sentWindow
@@ -248,6 +267,9 @@ func (p *PanelHandraiser) Step(ctx context.Context) {
 // raise sends the hand-raise of one round. finished is true when nothing more
 // is to be tried for it: sent, the window closed, or this node is not in it.
 func (p *PanelHandraiser) raise(ctx context.Context, open *panelOpen) (finished bool, err error) {
+	if p.cfg.Ready != nil && !p.cfg.Ready() {
+		return false, errNotReadyForDuty
+	}
 	member, err := p.cfg.Members.VerifierCandidateMember(ctx, open.taskID, open.round, p.cfg.Operator)
 	switch {
 	case errors.Is(err, chainclient.ErrVerifierWindowNotReady):

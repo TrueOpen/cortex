@@ -429,9 +429,6 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 	}
 	h.observeHeight(height, h.cfg.Now())
 	paused := h.cfg.ChainPause.Refusal(ctx)
-	if !h.gates.local.WorkloadReady(ctx) {
-		return h.decideAndSend(ctx, height, nil, true, paused)
-	}
 	// Chain facts a few blocks old serve a pass that only holds or shrinks
 	// the offer; anything that offers more, or keeps an offer alive longer,
 	// is decided again on facts read at this height.
@@ -489,19 +486,14 @@ func (h *StandingHandraiser) clockState() (height uint64, known bool) {
 // decideAndSend is the decision and send half of a pass, under sendMu: the
 // local inputs (free slots above all) are read here, right before the
 // handraises are signed, so a slot taken while the chain was read is never
-// offered. f nil means the workload is not ready (H1). With fresh false, a
+// offered. With fresh false, a
 // decision other than holding, shrinking or withdrawing returns
 // errNeedFreshFacts before anything is sent for that Builder.
 func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f *chainFacts, fresh bool, paused error) error {
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	_, known := h.clockState()
-	var g gateResult
-	if f == nil {
-		g = gateResult{why: "H1: workload not ready"}
-	} else {
-		g = h.gates.evaluateWith(ctx, f, height, known)
-	}
+	g := h.gates.evaluateWith(ctx, f, height, known)
 	now := h.cfg.Now()
 	tm := h.timing()
 	var errs []error

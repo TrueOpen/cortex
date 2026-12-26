@@ -174,8 +174,8 @@ func NewDispatchPlane(ctx context.Context, cfg DispatchPlaneConfig) (*DispatchPl
 // Verifier panel rounds of anchor audits.
 func (p *DispatchPlane) ServesPanelRounds() bool { return p != nil && p.cfg.Panel != nil }
 
-// Runners are the plane's workload loops; they stop with the workload, so a
-// node that is not ready sends no handraise (CD §4.2.2).
+// Runners are the plane's workload loops; they stop with the workload. A node
+// that is not ready withdraws its standing handraise (CD §4.2.2).
 func (p *DispatchPlane) Runners() []func(context.Context) error {
 	out := []func(context.Context) error{p.runStreams, p.handraiser.Run, p.dispatcher.Run, p.dispatcher.RunWarm}
 	if p.omission != nil {

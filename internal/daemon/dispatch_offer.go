@@ -154,6 +154,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 				return err
 			}
 		}
+		if ev.verdict.class == classNodeIneligible {
+			d.withdrawBeforeReject(ctx, rec)
+		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, ev.verdict)
 	}
 	inline := d.usableInlineInput(offer, so.GetOrder())
@@ -306,15 +309,16 @@ func (d *Dispatcher) usableInlineInput(offer *nexusv1.DispatchOfferV1, o *taskv1
 //
 // The Dispatcher reads the gate on every offer, the standing handraise once
 // per evaluation pass, so an offer can meet the closed gate while the last
-// handraise this Builder holds still lists the Profile with free slots. A
-// Builder counts a signed reject against the Worker's reject rate only when
-// its current handraise advertises a free slot, so the reject must not reach
-// it ahead of the handraise that takes the Profile back: one evaluation runs
-// now, and what it signs enters the same Builder outbox before the reject. A
-// node whose only servable Profiles require kind 5 withdraws there (zero free
-// slots), and the reject that follows is not a reject-rate sample. Once the
-// current handraise is a withdrawal or no longer lists the Profile there is
-// nothing to re-sign.
+// handraise this Builder holds still lists the Profile with free slots. One
+// evaluation runs now, and what it signs enters the same Builder outbox before
+// the reject. A node whose only servable Profiles require kind 5 withdraws
+// there (zero free slots). Once the current handraise is a withdrawal or no
+// longer lists the Profile there is nothing to re-sign.
+//
+// This ends the offers that follow; it does not take back this one. The
+// gateway notes whether the Worker had a free slot when it issues the ticket,
+// and counts a signed reject against the reject rate by that note, so an offer
+// issued before the withdrawal reached it is counted.
 func (d *Dispatcher) closeHandraiseBeforeAdmissionReject(ctx context.Context, builder string, rec layout.DispatchRecord) error {
 	p, err := profileOf(rec.ModelID, rec.ProfileVersion)
 	if err != nil {
@@ -328,6 +332,17 @@ func (d *Dispatcher) closeHandraiseBeforeAdmissionReject(ctx context.Context, bu
 		return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before an anchor admission reject: %w", err))
 	}
 	return nil
+}
+
+// withdrawBeforeReject takes the standing handraise back before an offer is refused because this
+// node takes no new work, so that the Builder stops offering. The refused offer still counts in
+// the reject rate when its ticket was issued before the withdrawal arrived
+// (closeHandraiseBeforeAdmissionReject). It is refused either way: a handraise that cannot be
+// signed now expires.
+func (d *Dispatcher) withdrawBeforeReject(ctx context.Context, rec layout.DispatchRecord) {
+	if err := d.closeHandraiseBeforeAdmissionReject(ctx, rec.Builder, rec); err != nil {
+		d.cfg.Logger.Warn("the standing handraise could not be withdrawn before the reject", "builder", rec.Builder, "ticket", rec.TicketHash.String(), "err", err)
+	}
 }
 
 // offerEval is what one offer evaluation read and decided before the lock.

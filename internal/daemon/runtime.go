@@ -133,6 +133,8 @@ type Runtime struct {
 	Dispatch *DispatchStreams
 	// lastReady is the last CheckWorkloadReadiness verdict.
 	lastReady atomic.Bool
+	// workloadSerial: see WorkloadSerial.
+	workloadSerial sync.Mutex
 
 	// verifyRoundObserver is the audit duty's view of accepted-commit and
 	// reveal-phase events (SetVerifyRoundObserver).
@@ -764,7 +766,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		setDependencyStatus(&runtime.Dependencies, readiness.Identity)
 		setDependencyStatus(&runtime.Dependencies, readiness.ModelSupport)
 		setDependencyStatus(&runtime.Dependencies, readiness.BuilderDescriptor)
-		if readiness.Ready() {
+		if readiness.CanStart() {
 			if err := runtime.ActivateWorkload(readiness.ServiceAddress, readiness.ServicePubkey); err != nil {
 				_ = runtime.Close()
 				return nil, err

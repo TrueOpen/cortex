@@ -106,13 +106,14 @@ func TestSupportCheckRetriesAFailedReadAtTheNextTick(t *testing.T) {
 	if f.reads != 11 {
 		t.Fatalf("%d reads after recovery, want 1", f.reads-10)
 	}
-	// So does a renewal that failed.
+	// After a renewal that failed the chain is still read at every tick; the renewal itself backs off.
+	reads := f.reads
 	f.height = 100_000 + 90_000
 	f.nextCheck = time.Time{}
 	f.confirmer.err = errors.New("every Builder refused")
 	f.run(5 * time.Second)
-	if len(f.confirmer.calls) != 10 {
-		t.Fatalf("%d renewals tried in 10 ticks, want 10", len(f.confirmer.calls))
+	if f.reads != reads+10 || len(f.confirmer.calls) != 2 {
+		t.Fatalf("%d reads and %d renewals in 10 ticks, want 10 and 2", f.reads-reads, len(f.confirmer.calls))
 	}
 }
 
