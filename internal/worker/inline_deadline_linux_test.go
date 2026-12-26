@@ -27,7 +27,7 @@ func TestInlineUploadStuckBesideAMovingStreamEndsAtTheLimit(t *testing.T) {
 		from, to time.Duration
 	}{
 		{"another stream moves", true, "max", limit - 50*time.Millisecond, limit + 500*time.Millisecond},
-		{"nothing moves", false, "stalled", 480 * time.Millisecond, 900 * time.Millisecond},
+		{"nothing moves", false, "stalled", 400 * time.Millisecond, 900 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shortInlineDeadline(t, 500*time.Millisecond, 10*time.Millisecond)

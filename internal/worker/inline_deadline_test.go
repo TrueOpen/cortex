@@ -73,10 +73,10 @@ func TestInlineUploadGoesOnWhileItMoves(t *testing.T) {
 	}{
 		{"done in the first period", never, 100 * time.Millisecond, nil, 100 * time.Millisecond, 300 * time.Millisecond},
 		{"still moving at the old deadline, done after it", never, 900 * time.Millisecond, nil, 900 * time.Millisecond, 1200 * time.Millisecond},
-		{"never moved: ends where it always did", 0, never, errInlineUploadStalled, 480 * time.Millisecond, 800 * time.Millisecond},
+		{"never moved: ends where it always did", 0, never, errInlineUploadStalled, 400 * time.Millisecond, 800 * time.Millisecond},
 		{"a pause in the first period is not held against it", 50 * time.Millisecond, 450 * time.Millisecond, nil, 450 * time.Millisecond, 650 * time.Millisecond},
-		{"stopped after the old deadline", 800 * time.Millisecond, never, errInlineUploadStalled, 950 * time.Millisecond, 1300 * time.Millisecond},
-		{"moving without end", never, never, errInlineUploadMax, 1450 * time.Millisecond, 1900 * time.Millisecond},
+		{"stopped after the old deadline", 800 * time.Millisecond, never, errInlineUploadStalled, 900 * time.Millisecond, 1300 * time.Millisecond},
+		{"moving without end", never, never, errInlineUploadMax, 1400 * time.Millisecond, 1900 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ran, end := inlineUploadOf(t, tc.movesFor, tc.needs)

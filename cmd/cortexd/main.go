@@ -150,6 +150,8 @@ type daemonFlags struct {
 	intakeGateMaxAgeS            string
 	billingAttachTokenMetadata   bool
 	inlineOutputMaxBytes         string
+	inlineUploadMaxMS            string
+	inlineUploadStallMS          string
 	releaseSlotAtDelivery        string
 	finishingPerSlot             string
 	finishingMaxBytes            string
@@ -210,6 +212,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"intake-gate-max-age-s":           "intake_gate_max_age_s",
 				"billing-attach-token-metadata":   "billing_attach_token_metadata",
 				"inline-output-max-bytes":         "inline_output_max_bytes",
+				"inline-upload-max-ms":            "inline_upload_max_ms",
+				"inline-upload-stall-ms":          "inline_upload_stall_ms",
 				"release-slot-at-delivery":        "release_slot_at_delivery",
 				"finishing-per-slot":              "finishing_per_slot",
 				"finishing-max-bytes":             "finishing_max_bytes",
@@ -287,6 +291,8 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.intakeGateMaxAgeS, "intake-gate-max-age-s", "", "oldest intake signal still trusted, in seconds; 0 takes the default of 15 (dispatch.intake_gate.max_age_s)")
 	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
 	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
+	flags.StringVar(&values.inlineUploadMaxMS, "inline-upload-max-ms", "", "longest one inline upload may take while it moves, in ms; 0 is 9000, 5000 is the old fixed deadline (diffusion.inline_upload_max_ms)")
+	flags.StringVar(&values.inlineUploadStallMS, "inline-upload-stall-ms", "", "after the first 5 s an inline upload ends when nothing moved for this many ms; 0 is 2000 (diffusion.inline_upload_stall_ms)")
 	flags.StringVar(&values.releaseSlotAtDelivery, "release-slot-at-delivery", "", "give a diffusion order's slot back once its output reached the dispatch Builder; the receipt path finishes off the slot (diffusion.release_slot_at_delivery)")
 	flags.StringVar(&values.finishingPerSlot, "finishing-per-slot", "", "orders finishing off their slot at once, per model slot; 0 is 4 (diffusion.finishing_per_slot)")
 	flags.StringVar(&values.finishingMaxBytes, "finishing-max-bytes", "", "memory bound of the deliveries held for finishing orders; 0 is 512 MiB (diffusion.finishing_max_bytes)")
