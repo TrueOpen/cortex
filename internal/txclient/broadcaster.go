@@ -625,8 +625,12 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				lastRejected = obs
 				continue
 			}
-			return obs, &DeadlinePassedError{TaskID: req.TaskID, Kind: req.Kind, DeadlineHeight: timeout,
+			passed := &DeadlinePassedError{TaskID: req.TaskID, Kind: req.Kind, DeadlineHeight: timeout,
 				WindowCloseHeight: windowClose(req), Height: seenHeight, TxHash: obs.TxHash}
+			if sequenceWaits > 0 {
+				account.giveUp(req, sequenceWaits, passed)
+			}
+			return obs, passed
 		default:
 			if pinned {
 				// Neither signature is taken: the sequence is for the transactions after it.
