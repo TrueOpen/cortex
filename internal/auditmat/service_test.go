@@ -1040,3 +1040,42 @@ func TestReuploadIsResealedFromTheRetainedEnvelope(t *testing.T) {
 		t.Fatalf("receipts = %d", f.heldReceipts())
 	}
 }
+
+// A holder that rules an honest bundle bad does not get the next one while
+// another selected Task Builder has not ruled: the re-upload goes elsewhere,
+// and the late upload to the third.
+func TestReuploadAvoidsTheHoldersThatRuled(t *testing.T) {
+	f := newFixture(t)
+	second, third := f.addBuilder(0x24), f.addBuilder(0x25)
+	f.chain.builders[f.task.TaskID] = []string{f.builder.operator, second.operator, third.operator}
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	if puts, _ := f.builder.counts(); puts != 1 {
+		t.Fatal("the dispatching Builder was not used first")
+	}
+	f.chain.material(f.task.TaskID, func(m *taskv1.MaterialLockState) {
+		m.Phase, m.ReuploadUsed, m.AwaitingReuploadReceipt = taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_REUPLOAD, true, true
+		m.HolderBuilder, m.ReuploadRequestedHeight, m.DueHeight = f.builder.operator, 140, 290
+	})
+	f.chain.head = 150
+	f.advance(time.Minute)
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	if puts, _ := second.counts(); puts != 1 {
+		t.Fatal("the re-upload did not go to a Task Builder that has not ruled")
+	}
+	f.chain.material(f.task.TaskID, func(m *taskv1.MaterialLockState) {
+		m.Phase, m.HolderBuilder = taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_LATE, second.operator
+		m.ReuploadRequestedHeight, m.DueHeight = 160, 9000
+	})
+	f.chain.head = 170
+	f.advance(time.Minute)
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	if puts, _ := third.counts(); puts != 1 {
+		t.Fatal("the late upload did not go to the remaining Task Builder")
+	}
+}

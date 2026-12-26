@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -654,11 +655,20 @@ func (s *Service) upload(ctx context.Context, st *taskState, task TaskRef, m *ta
 	if err != nil {
 		return err
 	}
+	last := maps.Clone(st.refused)
+	if reupload {
+		// The holder ruled the last bundle bad. The ruling is its word alone,
+		// so the new bundle goes to a Task Builder that has not ruled yet: the
+		// holder of the new lock is the only one who can rule on it.
+		if err := s.addPastHolders(task.TaskID, m, last); err != nil {
+			return err
+		}
+	}
 	slices.SortStableFunc(builders, func(a, b string) int {
 		switch {
-		case st.refused[a] == st.refused[b]:
+		case last[a] == last[b]:
 			return 0
-		case st.refused[b]:
+		case last[b]:
 			return -1
 		}
 		return 1
@@ -693,6 +703,28 @@ func (s *Service) upload(ctx context.Context, st *taskState, task TaskRef, m *ta
 		errs = append([]error{errAllRefused}, errs...)
 	}
 	return errors.Join(errs...)
+}
+
+// addPastHolders adds the holder the chain names and every Task Builder whose
+// receipt this Worker still keeps: during a re-upload those are the holders of
+// the earlier bundles.
+func (s *Service) addPastHolders(taskID [32]byte, m *taskv1.MaterialLockState, set map[string]bool) error {
+	set[m.GetHolderBuilder()] = true
+	fps, err := s.cfg.Keys.Fingerprints(taskID)
+	if err != nil {
+		return err
+	}
+	for _, fp := range fps {
+		raw, ok, err := s.cfg.Keys.Receipt(taskID, fp)
+		if err != nil {
+			return err
+		}
+		r := &taskv1.SignedMaterialReceiptV1{}
+		if ok && proto.Unmarshal(raw, r) == nil {
+			set[r.GetBuilderOperatorAddress()] = true
+		}
+	}
+	return nil
 }
 
 // uploadTo runs ticket → PUT → confirm → receipt check with one Task Builder.

@@ -85,6 +85,15 @@ func (s *Service) NextWork(id [32]byte) time.Time {
 
 // offerRound offers the locked envelope to each selected Task Builder.
 func (s *Service) offerRound(ctx context.Context, task TaskRef, m *taskv1.MaterialLockState) error {
+	if key, _, err := s.lockedMaterial(task.TaskID, m); err != nil {
+		// After a restart the envelope may be gone; otherwise a Task Builder
+		// attested a bundle this Worker never sent.
+		s.cfg.Log.Error("the locked audit material is not one this Worker holds; no copy can be offered",
+			"task", fmt.Sprintf("%x", task.TaskID), "locked_bundle", fmt.Sprintf("%x", m.GetBundleHash()), "holder", m.GetHolderBuilder(), "error", err)
+		return nil
+	} else {
+		key.Zero()
+	}
 	builders, err := s.chain.TaskBuilders(ctx, task.TaskID)
 	if err != nil {
 		return err
