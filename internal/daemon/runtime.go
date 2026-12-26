@@ -113,6 +113,8 @@ type Runtime struct {
 	// this node's chain (the reference Verifier's operator key, V1 package C);
 	// nil when this node cannot broadcast.
 	operatorBroadcaster func(txclient.Signer, string) txclient.Client
+	// TxSequences is nil unless tx.shared_sequences is set.
+	TxSequences *txclient.AccountSequences
 	// v1Readiness is the V1 Verifier's judgeability check (round 2, N3).
 	v1Readiness      v1ReadinessHolder
 	txProbe          ReadinessProbe
@@ -455,6 +457,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	if chainStatus == nil {
 		chainStatus, _ = keeperEvents.(ChainStatusReader)
 	}
+	var sequences *txclient.AccountSequences
 	var workloadTxFactory func(string) txclient.Client
 	var operatorBroadcaster func(txclient.Signer, string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
@@ -466,11 +469,16 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// One REST client for every broadcaster of this node: it caches the chain's minimum
 			// gas price, which every transaction's fee is its gas × (I3 item 2).
 			cosmosRPC := txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport})
+			// One per node: every transaction of an account takes its sequence here, whichever
+			// path sends it and however often the workload is activated. nil: not shared.
+			if cfg.Tx.SharedSequences {
+				sequences = txclient.NewAccountSequences()
+			}
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
 				// Every submission of this node carries a fee cap: a caller
 				// that sets none gets tx.max_fee_amount (round 1, 问题 14).
 				return withConfiguredFeeCap(cfg, txclient.NewBroadcaster(txclient.BroadcasterConfig{
-					Heights: heights,
+					Heights: heights, Sequences: sequences,
 					ChainID: cfg.ChainID, GasPayer: gasPayer, MaxFeeAmount: cfg.Tx.MaxFeeAmount, FeeDenom: cfg.Tx.FeeDenom,
 					MaxAttempts: cfg.Tx.MaxAttempts, PollAttempts: cfg.Tx.PollAttempts, PollInterval: runtimePollInterval(cfg.Keeper.PollIntervalMS), GasLimit: cfg.Tx.GasLimit, RebroadcastBlocks: cfg.Tx.RebroadcastBlocks, GasPrice: cfg.Tx.GasPriceRat(),
 					Signer: txSigner, RPC: cosmosRPC,
@@ -730,6 +738,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
 		operatorBroadcaster:         operatorBroadcaster,
+		TxSequences:                 sequences,
 		txProbe:                     firstReadinessProbe(opts.TxReadinessProbe, cosmosTxCapableProbe(signingClient, readinessProbeFrom(deps.Tx))),
 		diffusionProbe:              opts.DiffusionProbe,
 		closers:                     runtimeClosers(constructed...),

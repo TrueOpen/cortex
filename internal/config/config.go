@@ -1415,7 +1415,13 @@ type TxConfig struct {
 	// RebroadcastBlocks is how many blocks a broadcast transaction that is in no block yet is
 	// waited for before the same signed bytes are sent again. Left out or 0, it is 5.
 	RebroadcastBlocks uint64 `yaml:"rebroadcast_blocks"`
-	GasLimit     uint64 `yaml:"gas_limit"`
+	// SharedSequences lets every path of this process that signs as one account take its sequence
+	// from one place, and have several transactions of the account in flight. Off (the default),
+	// each path reads the account from the node and a seat's transactions go one at a time.
+	// Another process that signs as the same account (cortexctl) is not covered: do not run one
+	// next to the node.
+	SharedSequences bool   `yaml:"shared_sequences"`
+	GasLimit        uint64 `yaml:"gas_limit"`
 	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"): the least price a
 	// transaction pays. Every transaction pays its gas limit (its simulated gas with margin) ×
 	// max(gas_price, the node's minimum-gas-prices read from /cosmos/base/node/v1beta1/config),

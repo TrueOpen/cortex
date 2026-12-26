@@ -3,6 +3,7 @@ package txclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 )
@@ -27,6 +28,11 @@ const CodeMempoolFull uint32 = 20
 // signed again.
 var errTxDead = errors.New("the broadcast transaction can no longer be included")
 
+// errTxRefused is an errTxDead whose bytes the node keeps refusing for another reason than the
+// sequence. Another node may still hold them, so the message is signed again at the same sequence:
+// the chain takes one of the two.
+var errTxRefused = fmt.Errorf("%w: the node keeps refusing it", errTxDead)
+
 // rebroadcaster repeats one pending transaction while its inclusion is waited for.
 type rebroadcaster struct {
 	b    *Broadcaster
@@ -34,6 +40,8 @@ type rebroadcaster struct {
 	p    pendingTx
 	last uint64 // height of the last round, 0 before the first read
 	dead bool   // the last round found the transaction could no longer be included
+	gap  bool   // the last round found a sequence before this one that nothing will use
+	bad  bool   // the node refused the bytes in the last round, not for the sequence
 }
 
 // tick runs after a lookup that did not find the transaction. It returns errTxDead when the
@@ -69,7 +77,7 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 		why = "the chain is at or past its timeout height"
 	} else if account, err := r.b.cfg.RPC.Account(ctx, r.p.address); err != nil {
 		return nil
-	} else if account.Sequence > r.p.obs.AccountSequence {
+	} else if r.b.cfg.Sequences.of(r.p.address).lower(account.Sequence, height); account.Sequence > r.p.obs.AccountSequence {
 		why = "its account sequence was used by another transaction"
 	}
 	if why != "" {
@@ -82,6 +90,8 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 		return errTxDead
 	}
 	r.dead = false
+	gap, bad := r.gap, r.bad
+	r.gap, r.bad = false, false
 
 	result, err := r.b.cfg.RPC.BroadcastTx(ctx, r.p.signed)
 	if err != nil {
@@ -91,12 +101,45 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 	case CodeOK:
 		slog.Warn("broadcast transaction was no longer in the node's mempool; the same bytes were taken again",
 			"kind", string(r.req.Kind), "task_id", r.req.TaskID, "tx_hash", r.p.obs.TxHash, "sequence", r.p.obs.AccountSequence, "height", height)
-	case CodeTxInMempoolCache, CodeWrongSequence, CodeMempoolFull:
+	case CodeWrongSequence:
+		return r.refused(result.Log, height, every, gap)
+	case CodeTxInMempoolCache, CodeMempoolFull:
 		// Still held, counted by the node's mempool or just included, or not taken right now.
 	default:
 		// Not an end by itself: the first broadcast may be in another node's mempool.
 		slog.Info("the node refuses the broadcast transaction's bytes now; still waiting for it",
 			"kind", string(r.req.Kind), "task_id", r.req.TaskID, "tx_hash", r.p.obs.TxHash, "code", result.Code, "log", strings.TrimSpace(result.Log))
+		if r.b.cfg.Sequences != nil {
+			if bad {
+				return errTxRefused
+			}
+			r.bad = true
+		}
 	}
 	return nil
+}
+
+// refused handles a refusal of the bytes for their sequence. Usually the node's mempool already
+// counts it, or it has just been included. With AccountSequences the node may also ask for an
+// earlier one: it lost the transactions before this one too. They are sent again by their own
+// Submits, and this one follows a block later rather than a whole round. When nothing can use an
+// earlier sequence any more, no block will ever take this transaction (nor does another node hold
+// it: a mempool drops it with the one before it), and after two rounds the message is signed again
+// at a sequence that is free.
+func (r *rebroadcaster) refused(log string, height, every uint64, gap bool) error {
+	account, expected := r.b.cfg.Sequences.of(r.p.address), expectedSequence(log)
+	if account == nil || expected == 0 || expected >= r.p.obs.AccountSequence {
+		return nil
+	}
+	if account.filled(expected, r.p.obs.AccountSequence, height) {
+		r.last = height + 1 - min(every, height)
+		return nil
+	}
+	if !gap {
+		r.gap = true
+		return nil
+	}
+	slog.Warn("a sequence before the broadcast transaction's is no longer used by any transaction; signing the message again",
+		"kind", string(r.req.Kind), "task_id", r.req.TaskID, "tx_hash", r.p.obs.TxHash, "sequence", r.p.obs.AccountSequence, "node_expects", expected)
+	return errTxDead
 }

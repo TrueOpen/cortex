@@ -50,6 +50,9 @@ type NodeState struct {
 	// back while a profile's first tokenizer load ran; nil without a local
 	// model service.
 	TokenizerWarmupRefusals *uint64
+	// SequenceWaitsGivenUp counts the messages given up while they waited for an account
+	// sequence; nil unless tx.shared_sequences is set.
+	SequenceWaitsGivenUp *uint64
 }
 
 // ProfileTokenizerRow is one profile's tokenizer vocabulary state: State is
@@ -153,6 +156,7 @@ var (
 	scrapeErrorDesc     = prometheus.NewDesc("cortex_node_state_scrape_error", "The node state could not be read.", nil, nil)
 	panelOpenDesc       = prometheus.NewDesc("cortex_panel_open_duties", "Open panel duties: assigned rounds not committed yet plus hand-raised rounds not drawn yet; absent when the audit capability is off.", nil, nil)
 	panelMaxDesc        = prometheus.NewDesc("cortex_panel_max_open_duties", "verifier.audit.max_open_panel_duties in effect.", nil, nil)
+	sequenceGaveUpDesc  = prometheus.NewDesc("cortex_tx_sequence_waits_given_up_total", "Messages given up while they waited for an account sequence, since process start.", nil, nil)
 	panelSkippedDesc    = prometheus.NewDesc("cortex_panel_handraises_held_back_total", "Panel rounds whose hand-raise was held back because the open panel duties were at capacity, since process start.", nil, nil)
 	tokenizerStateDesc  = prometheus.NewDesc("cortex_profile_tokenizer_state", "1 for the current tokenizer vocabulary state of each configured text profile, 0 for the others; any state but ok means its committed outputs are built from the engine's per-token bytes.", []string{"model_id", "profile_version", "state"}, nil)
 	tokenizerLoadDesc   = prometheus.NewDesc("cortex_profile_tokenizer_load_seconds", "Duration of the latest tokenizer vocabulary load of each configured text profile (fetch, hash, parse); absent before the first load ends.", []string{"model_id", "profile_version"}, nil)
@@ -179,7 +183,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, chainNodeInUseDesc, chainNodeUpDesc, chainNodeHeightDesc, chainNodeMovesDesc, chainNodeFailedDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, chainNodeInUseDesc, chainNodeUpDesc, chainNodeHeightDesc, chainNodeMovesDesc, chainNodeFailedDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, sequenceGaveUpDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -250,6 +254,9 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	if n := state.EngineGenerationsInFlight; n != nil {
 		gauge(engineInFlightDesc, float64(*n))
+	}
+	if n := state.SequenceWaitsGivenUp; n != nil {
+		ch <- prometheus.MustNewConstMetric(sequenceGaveUpDesc, prometheus.CounterValue, float64(*n))
 	}
 	if p := state.PanelDuties; p != nil {
 		gauge(panelOpenDesc, float64(p.Open))

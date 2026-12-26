@@ -59,6 +59,10 @@ tx:
   # Blocks a broadcast transaction that is in no block yet is waited for before the same signed
   # bytes are sent again; left out: 5.
   rebroadcast_blocks: 5
+  # true: the transactions this node sends as one account take different account sequences and are
+  # sent without waiting for each other. Do not send transactions as this node's service account
+  # from another process (cortexctl) while it runs.
+  shared_sequences: false
   gas_limit: 250000
 artifacts:
   root: @@NODE_ROOT@@/data/evidence

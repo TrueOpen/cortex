@@ -476,8 +476,10 @@ func (t V1VerifyTx) referenceSerial() *sync.Mutex {
 	return t.ReferenceSerial
 }
 
-func lockSerial(m *sync.Mutex) func() {
-	if m == nil {
+// serial locks one signer's transactions. With tx.shared_sequences the Broadcaster gives them
+// different sequences, so none waits for the inclusion of another one.
+func (t V1VerifyTx) serial(m *sync.Mutex) func() {
+	if m == nil || t.Runtime != nil && t.Runtime.cfg.Tx.SharedSequences {
 		return func() {}
 	}
 	m.Lock()
@@ -518,7 +520,7 @@ func (t V1VerifyTx) SubmitCommit(ctx context.Context, c nodewire.VerifyCommitV1,
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.WorkloadSerial)
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(c.TaskID), Kind: txclient.MsgSubmitVerifyCommit, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash),
 		V1Panel: true})
@@ -576,7 +578,7 @@ func (t V1VerifyTx) SubmitResult(ctx context.Context, r nodewire.ResultReceiptV3
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.WorkloadSerial)
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(r.TaskID), Kind: txclient.MsgSubmitVerifyResult, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
 	unlock()
@@ -602,7 +604,7 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.WorkloadSerial)
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgReportDataUnavailable, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
 	unlock()
@@ -623,7 +625,7 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.referenceSerial())
+	unlock := t.serial(t.referenceSerial())
 	if open != nil {
 		// I5 item 2: the last check, under the signer's lock, right before
 		// signing (the verdict may have waited for this node's other

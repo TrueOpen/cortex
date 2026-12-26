@@ -73,3 +73,15 @@ func TestTxRebroadcastBlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestTxSharedSequences(t *testing.T) {
+	for yaml, want := range map[string]bool{"": false, "tx:\n  shared_sequences: true\n": true} {
+		cfg, err := LoadFileWithOverrides(writeConfig(t, txPollAttemptsBase+yaml), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Tx.SharedSequences != want {
+			t.Fatalf("tx.shared_sequences = %v with %q, want %v", cfg.Tx.SharedSequences, yaml, want)
+		}
+	}
+}
