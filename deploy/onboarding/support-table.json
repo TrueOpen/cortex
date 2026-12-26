@@ -1,0 +1,340 @@
+{
+ "format": 1,
+ "updated": "2026-12-26",
+ "notes": [
+  "Only pairs listed under support are supported. Every other card or model is unsupported (未支持), including a card whose name differs only by edition (Workstation, Max-Q).",
+  "calibrated: honest and altered outputs were measured on this card and the check thresholds set from them. registered: the chain has a model whose registration names this card.",
+  "onboarding open: the check was compared across hosts of this card. ask_first: it was not, or the check needs seats on the engine's host. The installer refuses ask_first pairs without --accept-ask-first.",
+  "needs.disk_gb and needs.ram_gb are planning values, not measured minimums. driver_min is the CUDA runtime's requirement."
+ ],
+ "cards": [
+  {
+   "id": "rtx-4090",
+   "gpu_name": "NVIDIA GeForce RTX 4090",
+   "vram_mib": [
+    24000,
+    25000
+   ]
+  },
+  {
+   "id": "rtx-pro-6000-server",
+   "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+   "vram_mib": [
+    96000,
+    99500
+   ]
+  }
+ ],
+ "models": [
+  {
+   "id": "illustrious-xl-2.0-image",
+   "label": {
+    "zh": "图片 Illustrious-XL 2.0",
+    "en": "Image, Illustrious-XL 2.0"
+   },
+   "engine": "image",
+   "profile_kind": "diffusion_image_v1",
+   "needs": {
+    "driver_min": "570.26",
+    "free_vram_mib": 13000,
+    "disk_gb": 80,
+    "ram_gb": 32
+   },
+   "max_opening_bytes": 50331648,
+   "measured": {
+    "vram_peak_mib": 11122
+   },
+   "weights": {
+    "repo": "OnomaAIResearch/Illustrious-XL-v2.0",
+    "revision": "69459c1fe6f46db41ab31e6114f05acc0e06bcaa",
+    "other_repo": {
+     "repo": "stabilityai/stable-diffusion-xl-base-1.0",
+     "revision": "462165984030d82259a11f4367a4eed129e94a7b",
+     "suffixes": [
+      ".json",
+      ".txt"
+     ]
+    },
+    "extra": [
+     [
+      "SmilingWolf/wd-eva02-large-tagger-v3",
+      "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+      "model.safetensors",
+      "74f05b0aad869d9f91fbc597bc8d157d98abdead573d5c23509a195dbb8a7ef5"
+     ],
+     [
+      "SmilingWolf/wd-eva02-large-tagger-v3",
+      "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+      "config.json",
+      "1db05aefb1a245533818e33bea22852300ac647a64636854095d1a313cd2e9dc"
+     ],
+     [
+      "SmilingWolf/wd-eva02-large-tagger-v3",
+      "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+      "selected_tags.csv",
+      "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217"
+     ],
+     [
+      "prithivMLmods/open-age-detection",
+      "65bdfec470b7562cebb2d28daa034b3b5a203d96",
+      "model.safetensors",
+      "9496500de8132e5557aa7849756e59a5aa4b7f28495dc3e2b98a70bf697eced9"
+     ],
+     [
+      "prithivMLmods/open-age-detection",
+      "65bdfec470b7562cebb2d28daa034b3b5a203d96",
+      "config.json",
+      "043cfa3d3ee98b2fe26db507503376dc4b336845ab2431d2712ec6360915f6e3"
+     ],
+     [
+      "prithivMLmods/open-age-detection",
+      "65bdfec470b7562cebb2d28daa034b3b5a203d96",
+      "preprocessor_config.json",
+      "9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc"
+     ],
+     [
+      "LukeJacob2023/nsfw-image-detector",
+      "d6c321d7b1c6e2ff6e8f338bf610ce782cfae19b",
+      "model.safetensors",
+      "54d25f4f8fe459481c52a7edfdde251a1211bfc62cf05102ea435c001610fa1f"
+     ],
+     [
+      "LukeJacob2023/nsfw-image-detector",
+      "d6c321d7b1c6e2ff6e8f338bf610ce782cfae19b",
+      "config.json",
+      "70498699d4b747577e468ce684aaf0c6ec7a97547c3effca944b7ac54003709c"
+     ],
+     [
+      "LukeJacob2023/nsfw-image-detector",
+      "d6c321d7b1c6e2ff6e8f338bf610ce782cfae19b",
+      "preprocessor_config.json",
+      "b09d2030f83f2a59d12c717d41a9135a3f0c1ba0a2a5df694dbc40f77735daed"
+     ]
+    ]
+   }
+  },
+  {
+   "id": "qwen3-tts-1.7b-speech",
+   "label": {
+    "zh": "语音 Qwen3-TTS 1.7B CustomVoice",
+    "en": "Speech, Qwen3-TTS 1.7B CustomVoice"
+   },
+   "engine": "speech",
+   "profile_kind": "speech_tts_v1",
+   "needs": {
+    "driver_min": "570.26",
+    "free_vram_mib": 7000,
+    "disk_gb": 60,
+    "ram_gb": 32
+   },
+   "max_opening_bytes": 50331648,
+   "measured": {
+    "vram_peak_mib": 5430
+   },
+   "weights": {
+    "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    "revision": "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+   }
+  },
+  {
+   "id": "wan2.2-i2v-480p-video",
+   "label": {
+    "zh": "视频 Wan 2.2 图生视频 480p",
+    "en": "Video, Wan 2.2 image-to-video 480p"
+   },
+   "engine": "video",
+   "profile_kind": "llm_text_v1",
+   "needs": {
+    "driver_min": "580.0",
+    "free_vram_mib": 90000,
+    "disk_gb": 100,
+    "ram_gb": 64
+   },
+   "max_opening_bytes": 100663296,
+   "measured": {
+    "vram_peak_mib": 88900
+   },
+   "weights": {
+    "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+    "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+    "path_prefix": "split_files/"
+   }
+  },
+  {
+   "id": "wan2.2-i2v-720p-video",
+   "label": {
+    "zh": "视频 Wan 2.2 图生视频 720p",
+    "en": "Video, Wan 2.2 image-to-video 720p"
+   },
+   "engine": "video",
+   "profile_kind": "llm_text_v1",
+   "needs": {
+    "driver_min": "580.0",
+    "free_vram_mib": 90000,
+    "disk_gb": 100,
+    "ram_gb": 64
+   },
+   "max_opening_bytes": 100663296,
+   "measured": {
+    "vram_peak_mib": 88900
+   },
+   "weights": {
+    "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+    "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+    "path_prefix": "split_files/"
+   }
+  }
+ ],
+ "support": [
+  {
+   "card": "rtx-4090",
+   "model": "illustrious-xl-2.0-image",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "a1e747174c7483860f100be9bbfe285aa3b13fc208de59559aaef888ef8c4991",
+   "profile_version": 1,
+   "env_class_id": "6dcdcff5971e5e9368733cc68b5052da3f69a59b9c2ed928759524cc07c049e8",
+   "registry_entry": "illustrious-xl",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/image-prodspec-rtx4090/registry.json",
+   "registry_sha256": "ef4ec1a8d1c99c13d00147bd573666101f35067d792d49a937d1a937853271ee",
+   "min_price_bid": 757750,
+   "cpu_model": "AMD EPYC 7443P 24-Core Processor",
+   "onboarding": "ask_first",
+   "ask_first_reason": {
+    "zh": "图片的核验结果目前随 CPU 型号变化，抽查必须由和引擎同机的检查席位完成，而席位名单要治理加入。请先联系 TrueOpen，不要直接接单，否则诚实的结果也可能被判不合格。",
+    "en": "Image checking currently depends on the CPU model: sampled orders are checked by seats on the same host as the engine, and seats are added by governance. Contact TrueOpen before taking orders, or an honest result may fail its check."
+   }
+  },
+  {
+   "card": "rtx-pro-6000-server",
+   "model": "illustrious-xl-2.0-image",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "489bff0aead96da364969d88e07c151df2765ffd8400c6a8f56a8dc3dd17f49e",
+   "profile_version": 1,
+   "env_class_id": "4ebee84b9e62de5964ef90a2c271f7eb0decfbd9271e62e1ee291942c0d3cfb9",
+   "registry_entry": "illustrious-xl",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/image-prodspec-pro6000s/registry.json",
+   "registry_sha256": "4ade2c9d5ab900acf3807f39595dcc401aa72861bae9ee63e5e29bb185f33eb8",
+   "min_price_bid": 757750,
+   "cpu_model": "Intel(R) Xeon(R) 6960P",
+   "onboarding": "ask_first",
+   "ask_first_reason": {
+    "zh": "图片的核验结果目前随 CPU 型号变化，抽查必须由和引擎同机的检查席位完成，而席位名单要治理加入。请先联系 TrueOpen，不要直接接单，否则诚实的结果也可能被判不合格。",
+    "en": "Image checking currently depends on the CPU model: sampled orders are checked by seats on the same host as the engine, and seats are added by governance. Contact TrueOpen before taking orders, or an honest result may fail its check."
+   }
+  },
+  {
+   "card": "rtx-pro-6000-server",
+   "model": "illustrious-xl-2.0-image",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "05b73acd7cab07a7b8b213662bca307ad9deb4dfd6e7805a4d0280eb80a61623",
+   "profile_version": 1,
+   "env_class_id": "7301323f7e98b359855dd752ec766e89371fce5191aaa8bd7a01f0ec4fce46b0",
+   "registry_entry": "illustrious-xl",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/image-prodspec-pro6000s-amd/registry.json",
+   "registry_sha256": "78a147809c73d69cdfce89cc6120bab8ddcc6d258f57ef1aadf5b691522d8175",
+   "min_price_bid": 757750,
+   "cpu_model": "AMD EPYC Processor (with IBPB)",
+   "onboarding": "ask_first",
+   "ask_first_reason": {
+    "zh": "图片的核验结果目前随 CPU 型号变化，抽查必须由和引擎同机的检查席位完成，而席位名单要治理加入。请先联系 TrueOpen，不要直接接单，否则诚实的结果也可能被判不合格。",
+    "en": "Image checking currently depends on the CPU model: sampled orders are checked by seats on the same host as the engine, and seats are added by governance. Contact TrueOpen before taking orders, or an honest result may fail its check."
+   }
+  },
+  {
+   "card": "rtx-pro-6000-server",
+   "model": "qwen3-tts-1.7b-speech",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "218266bf929cf58ba6108f17a208851f010df647ae5a251db9a4300607e1b21c",
+   "profile_version": 1,
+   "env_class_id": "5cd22869000fcc50bf45f62f32be74e54356fd53157ebecd8396c8fef042403e",
+   "registry_entry": "qwen3tts-1.7b-custom-pro6000s",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/audio-qwen3tts-pro6000s/registry.json",
+   "registry_sha256": "5595559a42b1960058616b87cfa7aac89d32a45b9e1bba00aa223a24007af1a7",
+   "min_price_bid": 363637,
+   "cpu_model": null,
+   "onboarding": "ask_first",
+   "ask_first_reason": {
+    "zh": "语音在这种卡上还没有做过跨机器的核验比对。请先联系 TrueOpen 做一次比对再接单。",
+    "en": "Speech has not been compared across hosts on this card. Contact TrueOpen for that comparison before taking orders."
+   }
+  },
+  {
+   "card": "rtx-pro-6000-server",
+   "model": "wan2.2-i2v-480p-video",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "09e827718f959ef1f272457413e1fd78bedaeb03657325ecc6e8c92a9d1b1ffd",
+   "profile_version": 2,
+   "env_class_id": "df8b488f7b0a1a05bfbdd5770f8bdcb175e10f9671adffa4bdaf728044386095",
+   "registry_entry": "wan22-i2v-a14b",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/video-pro6000s/v2/registry.json",
+   "registry_sha256": "2f24d3dda204647cdd799febaf274a631b9af5c7f8d0fd9d852339231a2e6834",
+   "min_price_bid": 6928601,
+   "cpu_model": null,
+   "onboarding": "open"
+  },
+  {
+   "card": "rtx-pro-6000-server",
+   "model": "wan2.2-i2v-720p-video",
+   "network": "trueopen-testnet-1",
+   "calibrated": true,
+   "registered": true,
+   "chain_model_id": "896c8983457c4560e53f299f17c5b171f68331830ace87c43bee2aabe0f5e78d",
+   "profile_version": 1,
+   "env_class_id": "df8b488f7b0a1a05bfbdd5770f8bdcb175e10f9671adffa4bdaf728044386095",
+   "registry_entry": "wan22-i2v-a14b-720p",
+   "registry_url": "https://raw.githubusercontent.com/TrueOpen/public-model-registry/main/models/testnet/video-pro6000s/v2/registry.json",
+   "registry_sha256": "2f24d3dda204647cdd799febaf274a631b9af5c7f8d0fd9d852339231a2e6834",
+   "min_price_bid": 8970615,
+   "cpu_model": null,
+   "onboarding": "open"
+  }
+ ],
+ "known_unsupported_examples": [
+  {
+   "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA GeForce RTX 5090",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA GeForce RTX 5080",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA GeForce RTX 4080",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA GeForce RTX 3090",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA L40S",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA A100-SXM4-80GB",
+   "status": "unsupported"
+  },
+  {
+   "gpu_name": "NVIDIA H100 80GB HBM3",
+   "status": "unsupported"
+  }
+ ]
+}

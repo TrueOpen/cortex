@@ -1,0 +1,19 @@
+{
+ "format": 1,
+ "chain_id": "trueopen-testnet-1",
+ "address_prefix": "trueopen",
+ "fee_denom": "uusdc",
+ "rpc_endpoint": "https://RPC_HOST",
+ "rest_endpoint": "https://REST_HOST",
+ "node_tls_pubkey_hash": "",
+ "second_rpc_endpoint": "",
+ "programs": {
+  "cortexd": {"url": "", "sha256": ""},
+  "cortexctl": {"url": "", "sha256": ""}
+ },
+ "engines": {
+  "image": {"url": "", "sha256": ""},
+  "speech": {"url": "", "sha256": ""},
+  "video": {"url": "", "sha256": ""}
+ }
+}
