@@ -414,12 +414,26 @@ func newTimedInferExecutor(st *store.Store) *timedInferExecutor {
 	}
 }
 
+// RunInfer records when it was called, once the ticket's input is marked
+// committed. startCommittedInput wakes the runner before it records
+// InputCommitted, so the call can come first; it waits for the mark, since a
+// plain failure would be retried only after the default RetryDelay of a minute.
 func (e *timedInferExecutor) RunInfer(ctx context.Context, _ codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
-	rec, err := layout.GetDispatchRecord(ctx, e.st, layout.StoredHash(task.DispatchTicketHash))
-	if err != nil || !rec.InputCommitted {
-		return task, false, fmt.Errorf("input of ticket %s not committed: %v", task.DispatchTicketHash, err)
-	}
 	now := time.Now()
+	for {
+		rec, err := layout.GetDispatchRecord(ctx, e.st, layout.StoredHash(task.DispatchTicketHash))
+		if err != nil {
+			return task, false, fmt.Errorf("read the record of ticket %s: %w", task.DispatchTicketHash, err)
+		}
+		if rec.InputCommitted {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return task, false, fmt.Errorf("input of ticket %s not committed: %w", task.DispatchTicketHash, ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
 	ticketHex := task.DispatchTicketHash.String()
 	e.mu.Lock()
 	if _, exists := e.started[ticketHex]; !exists {
