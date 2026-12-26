@@ -1,6 +1,16 @@
-# cortex
+# TrueOpen GPU node
 
-Cortex is an integration-ready control plane for TrueOpen model execution. It wires
+The TrueOpen GPU node (formerly cortex) runs inference for orders and, as a
+checker, re-checks sampled orders.
+
+> This repository was previously named `TrueOpen/cortex`. Only the name has
+> changed so far: the programs are still `cortexd` and `cortexctl`, and the Go
+> module path, configuration keys and `CORTEX_*` environment variables are the
+> same as before. The gateway was previously called nexus and the validator
+> repository was previously `TrueOpen/node`; their program and setting names are
+> unchanged too.
+
+It is an integration-ready control plane for TrueOpen model execution. It wires
 model registration, Worker inference, Verifier commit/reveal, settlement
 material, evidence retention, challenge verifier state, and operator diagnostics
 around explicit local or real infrastructure boundaries.
@@ -8,9 +18,9 @@ around explicit local or real infrastructure boundaries.
 The repository is useful in two modes:
 
 - **Developer mode** uses fake boundaries so the end-to-end control-plane path
-  can run without live Keeper, Nexus, node RPC, signer, or model-management
+  can run without live Keeper, gateway, node RPC, signer, or model-management
   services.
-- **Real mode** connects to configured Keeper, Nexus, tx broadcaster, signer,
+- **Real mode** connects to configured Keeper, gateway, tx broadcaster, signer,
   model-management, evidence, store, and admin socket boundaries. Readiness is
   fail-closed: missing dependencies are reported through diagnostics instead of
   being silently replaced by fake services.
@@ -27,12 +37,12 @@ The repository is useful in two modes:
 - Keeper is the chain-facing event/query boundary. The daemon reads finalized
   CometBFT blocks, applies each block idempotently, then advances one durable
   last-processed height after every relevant effect succeeds.
-- Nexus is the Builder boundary. Phase 1 dispatch runs one direct
+- The gateway (formerly nexus) is the Builder boundary. Phase 1 dispatch runs one direct
   `IngressAPI.DispatchStream` per Builder in `dispatch.builders`, dialled only
   at the Builder's on-chain service descriptor (endpoint and TLS pin), with
   persisted cursors, acks, keepalive and reconnect. Task data and receipts use
   the same ingress over unary calls.
-- The model-management service is the LLM execution boundary. Cortex supports
+- The model-management service is the LLM execution boundary. The GPU node supports
   fake, gRPC, and local in-process adapter modes.
 - Pebble stores only restart-critical local state: signed handraise candidates,
   active infer and verify responsibility documents, the last processed Keeper
@@ -71,7 +81,7 @@ socket:
 bin/cortexctl --admin-socket /tmp/cortexd.sock diagnostics --format json
 ```
 
-Fake mode uses local fake Keeper, Builder/Nexus, tx, and model-service
+Fake mode uses local fake Keeper, Builder/gateway, tx, and model-service
 boundaries. It is the default path for local development and integration-ready
 tests.
 
@@ -151,7 +161,7 @@ go test ./... -count=1
 
 ## Configuration
 
-Cortex config files are strict YAML decoded with `yaml.v3`; unknown fields fail
+GPU node config files are strict YAML decoded with `yaml.v3`; unknown fields fail
 startup and lists use normal YAML sequence syntax. Deployment configuration is
 resolved in this order: built-in defaults, YAML, `CORTEX_*` environment
 variables, then explicitly set `cortexd` flags. Environment values and flags
@@ -423,7 +433,7 @@ docs/NODE_INVENTORY_REPORT.md). It is display data for explorers: it never
 enters dispatch or settlement, and a failure to report is logged and retried
 without touching readiness. The report carries each card's driver-reported
 name and memory and a hash of its UUID (so a card several nodes on one host
-share is counted once), the driver and CUDA versions, the Cortex version and
+share is counted once), the driver and CUDA versions, the GPU node version and
 the optional `inventory.region` (upper-case ISO 3166-1 alpha-2).
 
 A report is valid for `inventory.validity_blocks` (default 1800, the validity
@@ -486,7 +496,7 @@ Core sections:
   via ABCI (`api_url` remains a deprecated compatibility setting).
 - `task_execution`: retry delay plus `input_resolver`, which selects where a
   Worker reads task input. `nexus` resolves the receiving Builder's verified
-  descriptor, authenticates with the current Cortex service key, reads metadata,
+  descriptor, authenticates with the current GPU node service key, reads metadata,
   streams ranged `FetchTaskData`, and verifies the complete size and
   Keeper-accepted payload hash. It requires `model_management.transport` `grpc`
   or `local` and is the production Worker shape. `fixture` reads from a local
@@ -511,7 +521,7 @@ Core sections:
 - `tx`: fee, gas, retry, inclusion, and Keeper-confirmation settings.
 - `evidence` and `store`: durable local evidence root and Pebble `path`.
 - `signer`: HTTP signer endpoint exposing only the current online service key.
-- `local_identity`: stable operator address (the Cortex node identity), duty
+- `local_identity`: stable operator address (the GPU node identity), duty
   set, service key reference, supported model/profile pairs, and model service ID.
 - `nexus.builder_operator_address` and `nexus.allow_insecure_descriptor`: the
   operator address is an optional narrowing filter, not the authority over who
@@ -558,7 +568,7 @@ bin/cortexd -config configs/dev.yaml
 ### Real Mode
 
 Real mode is configured through `configs/real.example.yaml` and keeps the same
-package interfaces while using explicit Keeper, Nexus, tx broadcaster, signer,
+package interfaces while using explicit Keeper, gateway, tx broadcaster, signer,
 model-management gRPC, evidence, store, and admin socket boundaries.
 
 Run it with:
@@ -573,12 +583,12 @@ ready. Otherwise no Builder stream runs (unacknowledged stream frames are
 replayed from their cursors on reconnect), active local responsibilities
 remain in Pebble, and diagnostics report the configuration error.
 
-Keeper accepted events remain authoritative. Nexus delivery alone does not
+Keeper accepted events remain authoritative. Gateway delivery alone does not
 start Worker or Verifier jobs without accepted Keeper effects.
 
 ## Model-Service Integration
 
-`model_management.transport` selects how Cortex calls the LLM execution
+`model_management.transport` selects how the GPU node calls the LLM execution
 boundary:
 
 - `fake`: in-memory fake service for local tests and fake mode.
@@ -595,11 +605,11 @@ diagnostics through `Health`.
 
 `ListCapabilities.resource_snapshot` must report `queue_depth` and
 `max_concurrency` in real mode. Queue depth counts admitted jobs currently
-consuming that concurrency budget. Cortex computes free handraise capacity
+consuming that concurrency budget. The GPU node computes free handraise capacity
 from those values and fails closed when they are missing, inconsistent, or
 exhausted; `loaded_models` alone is not capacity authority.
 
-`model_management.max_concurrency` is also Cortex's local TaskRunner dispatch
+`model_management.max_concurrency` is also the GPU node's local TaskRunner dispatch
 ceiling. The configuration default is zero ("unset"). For `local`, validation
 rejects zero; for `grpc` and `fake`, the TaskRunner conservatively normalizes
 zero to one concurrent row. Start at one unless the exact model, profile, GPU,
@@ -623,7 +633,7 @@ modelservice local adapter not implemented
 ```
 
 Use `local` when another engineer will implement the LLM `infer`, `verify`, and
-artifact behavior inside the Cortex process instead of exposing it over gRPC.
+artifact behavior inside the GPU node process instead of exposing it over gRPC.
 `model_management.endpoint` is not required for `local`.
 
 ## Operator CLI
@@ -705,15 +715,15 @@ Automatic deadline-driven invocation of those handlers is not yet wired and is
 tracked by issue #108.
 
 Production task output uses the same runtime-owned task-data client and current
-service-key authenticator as input. After inference Cortex waits for the
+service-key authenticator as input. After inference the GPU node waits for the
 `SubmitInferReceipt` relay ack, sends `UploadTaskResultData` through FIN, verifies
 and persists the receiving Builder's signed storage confirmation, and only then
 publishes `OUTPUT_AVAILABLE`. Input and output currently use the single receiving
 Builder named by the assignment; three-Builder fan-out and 2-of-3 confirmation
-tracking require an immutable task Builder list from the Node. Real integration
-also remains gated on Nexus merging current Cortex service-key authorization,
+tracking require an immutable task Builder list from the validator node. Real integration
+also remains gated on the gateway merging current GPU node service-key authorization,
 including the generic method/body/nonce/height-bound auth path for
-`SubmitInferReceipt`; Cortex does not fall back to an operator key.
+`SubmitInferReceipt`; the GPU node does not fall back to an operator key.
 
 Builder control messages travel on the per-Builder DispatchStream (wire
 b30fba8, `proto/CHAIN_BINDINGS.md` "Phase 1 dispatch"). The first frame binds
@@ -738,7 +748,7 @@ with fixed leaf ordering, `leaf_count_by_type`, manifest hash binding,
 worker/verifier opening leaves, and full-result reveal references. Mismatch,
 double-sign, and verdict-fraud observations are retained as local evidence
 under `fault_id`. Their former proof type URLs are audit labels only: the
-current Keeper does not register those messages, so Cortex has no encoder,
+current Keeper does not register those messages, so the GPU node has no encoder,
 adapter, or broadcast path for them.
 
 Challenge verifier mode is disabled by default and alert-only when not enabled.
@@ -761,7 +771,7 @@ content-addressed evidence filesystem.
 
 `store.path`, `CORTEX_STORE_PATH`, and `--store-path` replace the old
 legacy settings with no aliases. An existing SQLite or bbolt file is rejected
-with migration/drain guidance; Cortex does not import it.
+with migration/drain guidance; the GPU node does not import it.
 Before upgrading, stop the old daemon at a finalized Keeper boundary, drain or
 explicitly account for active task responsibilities, and make a backup copy of
 the old SQLite or bbolt file for rollback. Configure a new Pebble sibling
@@ -808,11 +818,11 @@ Use `configs/real.example.yaml` as the production boundary checklist.
 Required real-mode boundaries include:
 
 - CometBFT RPC (ABCI state queries plus finalized block results)
-- Nexus ingress and one DispatchStream per configured Builder
+- gateway ingress and one DispatchStream per configured Builder
 - model-management gRPC or local model service
 - tx broadcaster configuration
 - signer URI
-- stable Cortex node/operator identity, ServiceKey, and model service ID
+- stable GPU node/operator identity, ServiceKey, and model service ID
 - durable evidence root and Pebble KV path
 - admin socket and health endpoint
 - `model_manifest.hf_hub_cache` for a Worker on `transport: local`: the
@@ -943,7 +953,7 @@ cleanup, challenge verifier state, observability projections, and operator
 diagnostics.
 
 `./test/fakes` exercises the end-to-end `llm_text_v1` control-plane path using
-fake Keeper/Builder/Nexus/tx/model-service boundaries, Pebble store, and a local
+fake Keeper/Builder/gateway/tx/model-service boundaries, Pebble store, and a local
 evidence root.
 
 `./test/integration` exercises the adapter-backed final loop: registration and
@@ -965,14 +975,14 @@ assembles the same SIGN_MODE_DIRECT transaction), and message-specific Keeper qu
 successful mempool response as protocol completion. Operator lifecycle actions
 are offline; cortexd uses the current service key for task material and for
 every direct Cosmos transaction it sends, including the verifier commit exit —
-whose outer Tx signer must be this operator's current Cortex service address.
+whose outer Tx signer must be this operator's current GPU node service address.
 Real-mode automatic **deadline-risk** self-rescue remains disabled until issue
 #108 supplies the durable deadline scheduler; the commit exit is not part of
 that, because relay unavailability is known synchronously and needs no
 scheduler.
 
 Remaining deployment-specific integrations are live infrastructure concerns:
-external Keeper and Nexus availability, signer/HSM policy, node RPC
+external Keeper and gateway availability, signer/HSM policy, node RPC
 credentials/rate limits, Builder discovery policy, TLS/auth policy, and
 deployment policy for long-running Worker/Verifier capacity. The durable,
 restart-safe deadline scheduling tracked by issue #108 is also required before
