@@ -116,7 +116,8 @@ func TestTheSequenceARefusalNamesIsUsed(t *testing.T) {
 }
 
 // The node lost a transaction that a Submit is still waiting for. Another message does not take
-// its sequence: it waits until the first is sent again, then takes the next one.
+// its sequence: it waits until the first is sent again, for more polls than it has attempts, then
+// takes the next one.
 func TestAWaitingTransactionKeepsItsSequence(t *testing.T) {
 	node, shared := newMempoolNode(5), NewAccountSequences()
 	release := shared.of("cortex1operator").hold(5) // sent earlier, lost by the node since
@@ -125,7 +126,16 @@ func TestAWaitingTransactionKeepsItsSequence(t *testing.T) {
 		_, err := node.broadcaster(2, shared).Submit(context.Background(), pendingCommitRequest(t))
 		done <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
+	for refused := 0; refused < 10; time.Sleep(time.Millisecond) { // MaxAttempts is 3
+		select {
+		case err := <-done:
+			t.Fatalf("Submit ended after %d refusals while sequence 5 was held: %v", refused, err)
+		default:
+		}
+		node.mu.Lock()
+		refused = node.refused
+		node.mu.Unlock()
+	}
 	node.mu.Lock()
 	if len(node.signed[5]) != 0 || node.accepted != 0 {
 		t.Errorf("signed %v, accepted %d while sequence 5 was held", node.signed, node.accepted)

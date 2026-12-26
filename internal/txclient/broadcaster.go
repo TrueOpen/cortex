@@ -401,7 +401,9 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 					if sequenceWaits++; sequenceWaits > maxSequenceWaits {
 						break
 					}
-					attempt--
+					// Neither this wait nor the refusal that led to it is a used attempt: the other
+					// Submit sends its transaction again only every few blocks.
+					attempt -= 2
 					sequence = 0
 					turn.give()
 					if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
