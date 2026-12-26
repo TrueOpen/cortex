@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TrueOpen/cortex/internal/builderclient"
@@ -12,8 +13,15 @@ import (
 
 // inlineUploadOf runs one inline delivery whose upload moves every step until
 // movesFor has passed and is complete after needs. It returns how long the
-// upload was allowed to run and why it ended (nil: it completed).
-func inlineUploadOf(t *testing.T, movesFor, needs time.Duration) (time.Duration, error) {
+// upload was allowed to run and why it ended (nil: it completed). It runs on a
+// fake clock, so the times are those of the deadlines and not of the machine.
+func inlineUploadOf(t *testing.T, movesFor, needs time.Duration) (ran time.Duration, end error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) { ran, end = inlineUploadInBubble(t, movesFor, needs) })
+	return ran, end
+}
+
+func inlineUploadInBubble(t *testing.T, movesFor, needs time.Duration) (time.Duration, error) {
 	t.Helper()
 	shortInlineDeadline(t, 500*time.Millisecond, 10*time.Millisecond)
 	dh, rec := inlineHarness(t, bytes.Repeat([]byte{0x5a}, 32<<10), "video/mp4", 7)

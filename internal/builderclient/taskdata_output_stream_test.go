@@ -5,10 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"github.com/TrueOpen/cortex/internal/hfields"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -328,91 +331,151 @@ func TestOutputStreamLiveSendingUsesPinnedTLSHTTP2(t *testing.T) {
 	}
 }
 
+// On the fake clock the 50 ms limit covers only the silence of the peer: the TLS
+// handshake, the signatures and the 8 MiB write take none of it, however slow
+// the machine is.
 func TestOutputStreamTimesOutSilentAcknowledgementsAndBlockedWrites(t *testing.T) {
 	for _, stage := range []string{"Header acknowledgement", "Fin acknowledgement", "send frame", "caller cancellation"} {
 		t.Run(stage, func(t *testing.T) {
-			text := "output"
-			if stage == "send frame" || stage == "caller cancellation" {
-				text = strings.Repeat("x", 8<<20)
-			}
-			request := outputStreamFixture(t, text)
-			finish := outputFinFixture(t, request, nodewire.FinishReasonV1EosToken)
-			chunk := request.ReplayChunks[0]
-			request.ReplayChunks = nil
-			handlerDone := make(chan struct{})
-			server := outputTestServer(t, false, &taskDataTestHandler{output: func(ctx context.Context, s *connect.BidiStream[nexusv1.UploadTaskOutputStreamRequest, nexusv1.UploadTaskOutputStreamResponse]) error {
-				defer close(handlerDone)
-				if _, err := s.Receive(); err != nil {
-					return err
+			synctest.Test(t, func(t *testing.T) {
+				text := "output"
+				if stage == "send frame" || stage == "caller cancellation" {
+					text = strings.Repeat("x", 8<<20)
 				}
-				if stage != "Header acknowledgement" {
-					if err := s.Send(&nexusv1.UploadTaskOutputStreamResponse{Reply: &nexusv1.UploadTaskOutputStreamResponse_Progress{Progress: &nexusv1.OutputStreamProgressV1{}}}); err != nil {
+				request := outputStreamFixture(t, text)
+				finish := outputFinFixture(t, request, nodewire.FinishReasonV1EosToken)
+				chunk := request.ReplayChunks[0]
+				request.ReplayChunks = nil
+				handlerDone := make(chan struct{})
+				server, httpClient := outputPipeServer(t, &taskDataTestHandler{output: func(ctx context.Context, s *connect.BidiStream[nexusv1.UploadTaskOutputStreamRequest, nexusv1.UploadTaskOutputStreamResponse]) error {
+					defer close(handlerDone)
+					if _, err := s.Receive(); err != nil {
 						return err
 					}
-				}
-				if stage == "Fin acknowledgement" {
-					for i := 0; i < 2; i++ {
-						if _, err := s.Receive(); err != nil {
+					if stage != "Header acknowledgement" {
+						if err := s.Send(&nexusv1.UploadTaskOutputStreamResponse{Reply: &nexusv1.UploadTaskOutputStreamResponse_Progress{Progress: &nexusv1.OutputStreamProgressV1{}}}); err != nil {
 							return err
 						}
 					}
-				}
-				<-ctx.Done()
-				return ctx.Err()
-			}})
-			client := newTestTaskDataClient(server.Client(), "")
-			client.outputIOTimeout = 50 * time.Millisecond
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if stage == "caller cancellation" {
-				client.outputIOTimeout = 5 * time.Second
-			}
-			started := time.Now()
-			stream, err := client.OpenTaskOutputStream(ctx, server.URL, request)
-			if stage != "Header acknowledgement" {
-				if err != nil {
-					t.Fatal(err)
-				}
-				cancelDone := make(chan struct{})
-				var cancelTimer *time.Timer
+					if stage == "Fin acknowledgement" {
+						for i := 0; i < 2; i++ {
+							if _, err := s.Receive(); err != nil {
+								return err
+							}
+						}
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}})
+				client := newTestTaskDataClient(httpClient, "")
+				defer client.outputHTTPClient.(*http.Client).CloseIdleConnections()
+				client.outputIOTimeout = 50 * time.Millisecond
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 				if stage == "caller cancellation" {
-					cancelTimer = time.AfterFunc(50*time.Millisecond, func() { cancel(); close(cancelDone) })
+					client.outputIOTimeout = 5 * time.Second
 				}
-				err = stream.SendChunk(chunk)
-				if cancelTimer != nil && !cancelTimer.Stop() {
-					<-cancelDone
-				}
-				if stage == "Fin acknowledgement" {
+				started := time.Now()
+				stream, err := client.OpenTaskOutputStream(ctx, server.URL, request)
+				if stage != "Header acknowledgement" {
 					if err != nil {
 						t.Fatal(err)
 					}
-					_, err = stream.Finish(finish)
+					cancelDone := make(chan struct{})
+					var cancelTimer *time.Timer
+					if stage == "caller cancellation" {
+						cancelTimer = time.AfterFunc(50*time.Millisecond, func() { cancel(); close(cancelDone) })
+					}
+					err = stream.SendChunk(chunk)
+					if cancelTimer != nil && !cancelTimer.Stop() {
+						<-cancelDone
+					}
+					if stage == "Fin acknowledgement" {
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = stream.Finish(finish)
+					}
+					if err == nil {
+						_ = stream.Close()
+						t.Fatal("silent peer did not time out")
+					}
+					if nextErr := stream.SendChunk(chunk); nextErr == nil {
+						t.Fatal("timed-out stream remained writable")
+					}
 				}
-				if err == nil {
-					_ = stream.Close()
-					t.Fatal("silent peer did not time out")
+				if stage == "caller cancellation" {
+					if !errors.Is(err, context.Canceled) || IsRetryable(err) {
+						t.Fatalf("caller cancellation classification: %v", err)
+					}
+				} else if !IsRetryable(err) || !errors.Is(err, errOutputStreamIOTimeout) || !strings.Contains(err.Error(), stage) {
+					t.Fatalf("timeout classification: %v", err)
 				}
-				if nextErr := stream.SendChunk(chunk); nextErr == nil {
-					t.Fatal("timed-out stream remained writable")
+				if time.Since(started) > 2*time.Second {
+					t.Fatal("network I/O deadline did not bound the call")
 				}
-			}
-			if stage == "caller cancellation" {
-				if !errors.Is(err, context.Canceled) || IsRetryable(err) {
-					t.Fatalf("caller cancellation classification: %v", err)
+				select {
+				case <-handlerDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed-out stream did not cancel its handler")
 				}
-			} else if !IsRetryable(err) || !errors.Is(err, errOutputStreamIOTimeout) || !strings.Contains(err.Error(), stage) {
-				t.Fatalf("timeout classification: %v", err)
-			}
-			if time.Since(started) > 2*time.Second {
-				t.Fatal("network I/O deadline did not bound the call")
-			}
-			select {
-			case <-handlerDone:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed-out stream did not cancel its handler")
-			}
+			})
 		})
 	}
+}
+
+// pipeListener is an in-memory listener. Inside a synctest bubble a socket read
+// keeps the fake clock from moving; a net.Pipe read does not, so with it timers
+// fire only when both ends have nothing left to do.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error { l.once.Do(func() { close(l.closed) }); return nil }
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	near, far := net.Pipe()
+	select {
+	case l.conns <- far:
+		return near, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// outputPipeServer is outputTestServer (TLS, HTTP/2) over an in-memory listener,
+// for a test on a synctest clock, with a client that dials it.
+func outputPipeServer(t *testing.T, handler nexusv1connect.IngressAPIHandler) (*httptest.Server, *http.Client) {
+	t.Helper()
+	path, h := nexusv1connect.NewIngressAPIHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	listener := newPipeListener()
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: mux}, EnableHTTP2: true}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.DialContext = listener.DialContext
+	return server, &http.Client{Transport: transport}
 }
 
 func TestOutputStreamNetworkDeadlineDoesNotTimeOutModelGeneration(t *testing.T) {

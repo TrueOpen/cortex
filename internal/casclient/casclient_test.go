@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TrueOpen/wire/dispatch"
@@ -540,6 +542,44 @@ func TestTVP2AsymmetricEnvelopeTypedErrorsNoRedirectAndCleanStaleSpool(t *testin
 	}
 }
 
+// pipeListener is an in-memory listener. Inside a synctest bubble a socket read
+// keeps the fake clock from moving; a net.Pipe read does not, so with it timers
+// fire only when both ends have nothing left to do.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error { l.once.Do(func() { close(l.closed) }); return nil }
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	near, far := net.Pipe()
+	select {
+	case l.conns <- far:
+		return near, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func TestOpenTVP2StreamChunkedFetchAndStageDynamicTimeoutsAndFlockSpoolSafety(t *testing.T) {
 	recipientPriv, err := secp256k1.GeneratePrivateKey()
 	if err != nil {
@@ -567,70 +607,79 @@ func TestOpenTVP2StreamChunkedFetchAndStageDynamicTimeoutsAndFlockSpoolSafety(t 
 		t.Fatalf("unexpected chunked TVP2 header: %x", chunkedEnvelope[:5])
 	}
 
-	var stallMidStream atomic.Bool
-	casSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		acl := TaskAccessACL{
-			ChainID:            "trueopen-devnet-1",
-			TaskID:             taskID,
-			WinnerWorkerPubKey: recipientPriv.PubKey().SerializeCompressed(),
-		}
-		if err := VerifyMediaCASReadRequest(r, KindLoRA, loraSHA, acl, 5*time.Minute, time.Now()); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
-		// Drip chunks every 20ms: total ~100ms > 65ms idle timeout, proving active progress keeps transfer alive!
-		step := len(chunkedEnvelope) / 5
-		for off := 0; off < len(chunkedEnvelope); off += step {
-			end := min(len(chunkedEnvelope), off+step)
-			_, _ = w.Write(chunkedEnvelope[off:end])
-			if flusher != nil {
-				flusher.Flush()
+	// The 20 ms drip and the 65 ms idle limit run on a fake clock: a slow machine
+	// cannot stretch a gap between two chunks into a stall.
+	synctest.Test(t, func(t *testing.T) {
+		var stallMidStream atomic.Bool
+		listener := newPipeListener()
+		casSrv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			acl := TaskAccessACL{
+				ChainID:            "trueopen-devnet-1",
+				TaskID:             taskID,
+				WinnerWorkerPubKey: recipientPriv.PubKey().SerializeCompressed(),
 			}
-			if stallMidStream.Load() && off > 0 {
-				time.Sleep(140 * time.Millisecond)
+			if err := VerifyMediaCASReadRequest(r, KindLoRA, loraSHA, acl, 5*time.Minute, time.Now()); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
 				return
 			}
-			time.Sleep(20 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			// Drip chunks every 20ms: total ~100ms > 65ms idle timeout, proving active progress keeps transfer alive!
+			step := len(chunkedEnvelope) / 5
+			for off := 0; off < len(chunkedEnvelope); off += step {
+				end := min(len(chunkedEnvelope), off+step)
+				_, _ = w.Write(chunkedEnvelope[off:end])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if stallMidStream.Load() && off > 0 {
+					time.Sleep(140 * time.Millisecond)
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})}}
+		casSrv.Start()
+		defer casSrv.Close()
+		transport := &http.Transport{DialContext: listener.DialContext}
+		defer transport.CloseIdleConnections()
+
+		client := NewClient(ClientConfig{
+			RegionalCASEndpoint:  casSrv.URL,
+			RegionalHTTPClient:   &http.Client{Transport: transport},
+			ChainID:              "trueopen-devnet-1",
+			DefaultSignerPrivKey: recipientPriv,
+			RegionalIdleTimeout:  65 * time.Millisecond,
+		})
+		casKey, cred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer casSrv.Close()
 
-	client := NewClient(ClientConfig{
-		RegionalCASEndpoint:  casSrv.URL,
-		ChainID:              "trueopen-devnet-1",
-		DefaultSignerPrivKey: recipientPriv,
-		RegionalIdleTimeout:  65 * time.Millisecond,
+		destDir := t.TempDir()
+		destPath := filepath.Join(destDir, hex.EncodeToString(loraSHA[:])+".safetensors")
+		if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, casKey, cred, uint64(len(loraPlain)+1024), destPath, 0o644); err != nil {
+			t.Fatalf("FetchAndStageDecryptedFile(alg=0x02 progressing stream): %v", err)
+		}
+		stagedBytes, err := os.ReadFile(destPath)
+		if err != nil || !bytes.Equal(stagedBytes, loraPlain) {
+			t.Fatalf("staged alg=0x02 LoRA bytes mismatch: err=%v", err)
+		}
+		info, err := os.Stat(destPath)
+		if err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("staged LoRA perm = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
+		}
+
+		// Mid-stream stall > RegionalIdleTimeout MUST abort promptly with ErrCASServerFault and leave no partial dest2 file!
+		stallMidStream.Store(true)
+		destStalled := filepath.Join(destDir, "stalled.safetensors")
+		if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destStalled, 0o644); !errors.Is(err, ErrCASServerFault) {
+			t.Fatalf("expected stalled transfer to abort with ErrCASServerFault, got %v", err)
+		}
+		if _, err := os.Stat(destStalled); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no partial file at %s after stalled stream, stat err=%v", destStalled, err)
+		}
 	})
-	casKey, cred, err := client.ResolveAuthAndKey(RoleWinnerWorker, taskID, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	destDir := t.TempDir()
-	destPath := filepath.Join(destDir, hex.EncodeToString(loraSHA[:])+".safetensors")
-	if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, casKey, cred, uint64(len(loraPlain)+1024), destPath, 0o644); err != nil {
-		t.Fatalf("FetchAndStageDecryptedFile(alg=0x02 progressing stream): %v", err)
-	}
-	stagedBytes, err := os.ReadFile(destPath)
-	if err != nil || !bytes.Equal(stagedBytes, loraPlain) {
-		t.Fatalf("staged alg=0x02 LoRA bytes mismatch: err=%v", err)
-	}
-	info, err := os.Stat(destPath)
-	if err != nil || info.Mode().Perm() != 0o644 {
-		t.Fatalf("staged LoRA perm = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
-	}
-
-	// Mid-stream stall > RegionalIdleTimeout MUST abort promptly with ErrCASServerFault and leave no partial dest2 file!
-	stallMidStream.Store(true)
-	destStalled := filepath.Join(destDir, "stalled.safetensors")
-	if _, err := client.FetchAndStageDecryptedFile(context.Background(), KindLoRA, loraSHA, [32]byte{}, cred, uint64(len(loraPlain)+1024), destStalled, 0o644); !errors.Is(err, ErrCASServerFault) {
-		t.Fatalf("expected stalled transfer to abort with ErrCASServerFault, got %v", err)
-	}
-	if _, err := os.Stat(destStalled); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected no partial file at %s after stalled stream, stat err=%v", destStalled, err)
-	}
 
 	// 3. Verify static CASDir mode (no endpoints) NEVER sweeps SpoolDir, and active flock protects running dirs (R2-CX-04).
 	sharedSpool := t.TempDir()
