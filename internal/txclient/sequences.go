@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+
+	"github.com/TrueOpen/cortex/internal/codec"
 )
 
 // Several paths of one node sign as the same account: a Verifier seat's commits, reveals and
@@ -44,7 +46,7 @@ func (s *AccountSequences) of(address string) *accountSequence {
 	defer s.mu.Unlock()
 	a := s.accounts[address]
 	if a == nil {
-		a = &accountSequence{turn: make(chan struct{}, 1), waiting: map[uint64]*heldSequence{}, open: map[uint64]uint64{}}
+		a = &accountSequence{turn: make(chan struct{}, 1), waiting: map[uint64]*heldSequence{}, open: map[uint64]uint64{}, used: map[signedAs]struct{}{}}
 		s.accounts[address] = a
 	}
 	return a
@@ -64,6 +66,53 @@ type accountSequence struct {
 	// another chain node), or the transaction did not use its sequence; lower tells them apart.
 	floor, floorHeight uint64
 	gaveUp             uint64
+	// used has what was sent before, oldest first in usedOrder (unusedTimeout).
+	used      map[signedAs]struct{}
+	usedOrder []signedAs
+}
+
+// signedAs is what makes the bytes of one message's transaction differ from those of the last.
+type signedAs struct {
+	message           codec.Hash
+	sequence, timeout uint64
+}
+
+// maxUsed bounds the remembered transactions of one account; past it the oldest goes.
+const maxUsed = 1024
+
+// sent records that a node was given message's transaction signed with sequence and timeout.
+func (a *accountSequence) sent(message codec.Hash, sequence, timeout uint64) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	k := signedAs{message, sequence, timeout}
+	if _, ok := a.used[k]; ok {
+		return
+	}
+	a.used[k] = struct{}{}
+	if a.usedOrder = append(a.usedOrder, k); len(a.usedOrder) > maxUsed {
+		delete(a.used, a.usedOrder[0])
+		a.usedOrder = a.usedOrder[1:]
+	}
+}
+
+// unusedTimeout is timeout, or the first height below it that message was not yet sent with at
+// sequence, by this Submit or an earlier one. The same timeout would give the same bytes, and
+// the chain's index and the node's mempool know those by how they ended before.
+func (a *accountSequence) unusedTimeout(message codec.Hash, sequence, timeout uint64) uint64 {
+	if a == nil {
+		return timeout
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for t := timeout; t > 0; t-- {
+		if _, ok := a.used[signedAs{message, sequence, t}]; !ok {
+			return t
+		}
+	}
+	return timeout
 }
 
 type heldSequence struct {

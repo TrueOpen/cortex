@@ -22,6 +22,8 @@ type mempoolNode struct {
 	never     map[string]bool // task IDs the node refuses for another reason than the sequence
 	silent    bool            // broadcasts reach the mempool and are not answered
 	refused   int
+	void      bool                // transactions are in blocks without effect (Code 30)
+	taken     []string            // hashes of the transactions the mempool took, in order
 	onRefused func()              // runs with every refusal for the sequence, under mu
 	signed    map[uint64][]string // task IDs signed per sequence
 	landed    []string            // task IDs in blocks, in order
@@ -83,7 +85,7 @@ func (n *mempoolNode) BroadcastTx(_ context.Context, tx []byte) (BroadcastResult
 		return BroadcastResult{Code: CodeWrongSequence, TxHash: p.hash,
 			Log: fmt.Sprintf("account sequence mismatch, expected %d, got %d: incorrect account sequence", want, p.seq)}, nil
 	}
-	n.pool = append(n.pool, p)
+	n.pool, n.taken = append(n.pool, p), append(n.taken, p.hash)
 	if n.silent {
 		return BroadcastResult{}, fmt.Errorf("%w: no answer", ErrRetryableCosmos)
 	}
@@ -112,7 +114,7 @@ func (n *mempoolNode) block(include bool) {
 		// the block: a transaction they refuse is in the block and does not use its sequence.
 		r := InclusionResult{TxHash: p.hash, Height: n.height}
 		switch {
-		case p.timeout != 0 && n.height > p.timeout:
+		case n.void || p.timeout != 0 && n.height > p.timeout:
 			r.Code, r.Log = CodeTxTimeoutHeight, "tx timeout height"
 		case p.seq != n.committed:
 			r.Code, r.Log = CodeWrongSequence, "account sequence mismatch"
@@ -641,4 +643,80 @@ func TestRenewalAmongVerifierTransactions(t *testing.T) {
 			t.Errorf("landed %v, want each of the %d once", node.landed, len(reqs))
 		}
 	})
+}
+
+// A message whose transactions were in blocks without effect is submitted again: the new
+// transaction has other bytes than all before, whose results the node still answers by hash.
+func TestALaterSubmitDoesNotSignTheSameBytesAgain(t *testing.T) {
+	onceEach := func(t *testing.T, node *mempoolNode, sent int) {
+		t.Helper()
+		node.with(func() {
+			hashes := slices.Clone(node.taken)
+			slices.Sort(hashes)
+			if len(hashes) != sent || len(slices.Compact(hashes)) != sent {
+				t.Errorf("%d transactions sent, want %d, all different: %v", len(node.taken), sent, node.taken)
+			}
+			if !slices.Equal(node.landed, []string{"again"}) {
+				t.Errorf("landed %v, want the message once", node.landed)
+			}
+		})
+	}
+	for _, deadline := range []uint64{10_000, 0} {
+		t.Run(fmt.Sprintf("every attempt used, deadline %d", deadline), func(t *testing.T) {
+			node, shared := newMempoolNode(5), NewAccountSequences()
+			node.void = true
+			defer node.run()()
+			if r := <-node.send(t, shared, manyPolls, "again", deadline); r.err != nil || !r.obs.Rejected {
+				t.Fatalf("the first Submit = %+v, %v; want it rejected", r.obs, r.err)
+			}
+			node.with(func() { node.void = false })
+			included(t, node.send(t, shared, manyPolls, "again", deadline), 5)
+			onceEach(t, node, 4)
+		})
+	}
+	t.Run("the wait ran out", func(t *testing.T) {
+		node, shared := newMempoolNode(5), NewAccountSequences()
+		node.void = true
+		req := pendingCommitRequest(t)
+		req.TaskID, req.DeadlineHeight = "again", 10_000
+		b := node.broadcaster(500, shared)
+		first := make(chan sent, 1)
+		go func() {
+			obs, err := b.Submit(context.Background(), req)
+			first <- sent{obs, err}
+		}()
+		node.until(t, "the first transaction", func() bool { return len(node.pool) == 1 })
+		node.block(true)
+		node.until(t, "the second transaction", func() bool { return len(node.taken) == 2 })
+		if r := <-first; !errors.Is(r.err, ErrInclusionTimeout) {
+			t.Fatalf("the first Submit = %+v, %v; want its wait to run out", r.obs, r.err)
+		}
+		node.block(true)
+		node.with(func() { node.void = false })
+		defer node.run()()
+		if obs, err := b.Submit(context.Background(), req); err != nil || !obs.Accepted {
+			t.Fatalf("the second Submit = %+v, %v; want it accepted", obs, err)
+		}
+		onceEach(t, node, 3)
+	})
+}
+
+// The node, not this process, finds that the window of a message that waits has closed.
+func TestAMessageTheNodeFindsTooLateAfterAWaitIsCounted(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	defer shared.of("cortex1operator").hold(5, 0)()
+	b := node.broadcaster(manyPolls, shared)
+	b.cfg.Heights = nil
+	req := pendingCommitRequest(t)
+	req.TaskID, req.DeadlineHeight = "dated", 160
+	out := make(chan error, 1)
+	go func() {
+		_, err := b.Submit(context.Background(), req)
+		out <- err
+	}()
+	node.until(t, "a second refusal for the sequence", func() bool { return node.refused > 1 })
+	node.with(func() { node.height = 200 })
+	if err := <-out; !IsDeadlinePassed(err) || shared.GaveUp() != 1 {
+		t.Errorf("Submit = %v with %d given up; want its window closed and 1", err, shared.GaveUp())
+	}
 }

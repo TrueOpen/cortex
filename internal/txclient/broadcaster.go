@@ -332,15 +332,10 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	payloadDigest := codec.HashWithDomain("TRUEOPEN_TXCLIENT_REQUEST_V1", []byte(req.TaskID), []byte(req.Kind), req.Payload)
 	// A transaction of this very message that an earlier Submit broadcast and never saw end is
 	// taken up again before anything new is signed.
-	// differ: the next signature must not be the previous one again, which the same sequence with
-	// the same timeout height would be. The chain's index and the node's mempool know those bytes
-	// by how they ended.
-	differ := false
 	if p, ok := b.pendingFor(payloadDigest); ok {
 		if obs, done, err := b.resumePending(ctx, req, payloadDigest, p); done {
 			return obs, err
 		}
-		differ = true
 	}
 	sequence := uint64(0)
 	requestedSequence := req.AccountSequence
@@ -380,10 +375,6 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			}
 			return Observation{}, err
 		}
-		if differ && b.cfg.Sequences != nil && timeout > 0 {
-			timeout--
-		}
-		differ = false
 		if err := turn.take(ctx); err != nil {
 			return Observation{}, err
 		}
@@ -446,6 +437,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				}
 			}
 		}
+		timeout = account.unusedTimeout(payloadDigest, sequence, timeout)
 		price := b.gasPrice(ctx, fee.Denom)
 		exemptAt := func(gas uint64) bool {
 			return zeroFee && price != nil && price.Sign() > 0 && gas <= ProtocolFeeExemptMaxGas
@@ -509,6 +501,9 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
 		}
+		if unanswered || result.Code == CodeOK {
+			account.sent(payloadDigest, sequence, timeout)
+		}
 		if unanswered {
 			// The chain may already have this transaction. Unless the node judged these very
 			// bytes and refused them, keep them: signing the message again could put it on the
@@ -536,7 +531,6 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				if done || err != nil {
 					return out, err
 				}
-				differ = true
 				unpin()
 			}
 		}
@@ -549,10 +543,12 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		switch {
 		case result.Code == CodeOK:
 			if strings.TrimSpace(obs.TxHash) == "" {
+				account.hold(sequence, timeout)() // it may still land
 				return Observation{}, fmt.Errorf("BroadcastTx response transaction hash is required")
 			}
 			obs.Status = LifecycleBroadcast
 			if err := b.record(ctx, req, obs, LifecycleBroadcast, 0, ""); err != nil {
+				account.hold(sequence, timeout)() // it may still land
 				return obs, err
 			}
 			b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
@@ -570,7 +566,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				seenHeight = max(seenHeight, out.IncludedHeight)
 				lastRejected = obs
 				lastRejected.RejectReason = err.Error()
-				sequence, differ = 0, true
+				sequence = 0
 				continue
 			}
 			return out, err
