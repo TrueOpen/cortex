@@ -1331,6 +1331,31 @@ type NodeConfig struct {
 	// rest_endpoint, which must then both be https://. Left empty, those
 	// connections verify against the system root CAs.
 	TLS NodeTLSConfig `yaml:"tls"`
+	// Backups are other nodes of the same chain, in order of preference. With
+	// any set, the node above is left when it stops answering or falls more
+	// than SwitchLagBlocks behind the best of them, and used again once it has
+	// kept up for ReturnAfterMS. One node serves everything at any moment.
+	Backups         []NodeBackupConfig `yaml:"backups"`
+	SwitchLagBlocks uint64             `yaml:"switch_lag_blocks"`
+	ReturnAfterMS   uint64             `yaml:"return_after_ms"`
+}
+
+// NodeBackupConfig is one of node.backups.
+type NodeBackupConfig struct {
+	RPCEndpoint  string        `yaml:"rpc_endpoint"`
+	RESTEndpoint string        `yaml:"rest_endpoint"`
+	TLS          NodeTLSConfig `yaml:"tls"`
+}
+
+// DefaultSwitchLagBlocks is node.switch_lag_blocks when the file leaves it out.
+const DefaultSwitchLagBlocks = 15
+
+// EffectiveSwitchLagBlocks is node.switch_lag_blocks or its default.
+func (n NodeConfig) EffectiveSwitchLagBlocks() uint64 {
+	if n.SwitchLagBlocks == 0 {
+		return DefaultSwitchLagBlocks
+	}
+	return n.SwitchLagBlocks
 }
 
 // PeerTLSConfig names how cortex trusts a peer that serves a self-signed
@@ -2715,10 +2740,10 @@ func (t PeerTLSConfig) validate(field string) error {
 // configured node.tls is never silently unused because an endpoint is
 // plaintext.
 func (c *Config) nodeTLSProblems() []string {
+	problems := c.nodeBackupProblems()
 	if !c.Node.TLS.Enabled() {
-		return nil
+		return problems
 	}
-	var problems []string
 	if err := c.Node.TLS.validate("node.tls"); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -2733,6 +2758,34 @@ func (c *Config) nodeTLSProblems() []string {
 	return problems
 }
 
+// nodeBackupProblems checks node.backups in every mode.
+func (c *Config) nodeBackupProblems() []string {
+	var problems []string
+	seen := map[string]string{strings.TrimRight(strings.TrimSpace(c.Node.RPCEndpoint), "/"): "node.rpc_endpoint"}
+	for i, b := range c.Node.Backups {
+		field := fmt.Sprintf("node.backups[%d]", i)
+		if b.TLS.Enabled() {
+			if err := b.TLS.validate(field + ".tls"); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+		for _, e := range []struct{ name, value string }{{".rpc_endpoint", b.RPCEndpoint}, {".rest_endpoint", b.RESTEndpoint}} {
+			value := strings.TrimSpace(e.value)
+			if value == "" {
+				problems = append(problems, field+e.name+" is required")
+			} else if b.TLS.Enabled() && !strings.HasPrefix(strings.ToLower(value), "https://") {
+				problems = append(problems, fmt.Sprintf("%s.tls is set but %s%s %q is not https://", field, field, e.name, value))
+			}
+		}
+		rpc := strings.TrimRight(strings.TrimSpace(b.RPCEndpoint), "/")
+		if other, ok := seen[rpc]; ok && rpc != "" {
+			problems = append(problems, fmt.Sprintf("%s.rpc_endpoint repeats %s", field, other))
+		}
+		seen[rpc] = field + ".rpc_endpoint"
+	}
+	return problems
+}
+
 // realModeTransportProblems is the deployment security baseline's transport check
 // in real mode:
 //   - a non-loopback node.rpc_endpoint / rest_endpoint must be https://;
@@ -2743,9 +2796,15 @@ func (c *Config) nodeTLSProblems() []string {
 // and is allowed.
 func (c *Config) realModeTransportProblems(modelTransport string) []string {
 	var problems []string
-	for _, endpoint := range []struct{ field, value string }{
+	endpoints := []struct{ field, value string }{
 		{"node.rpc_endpoint", c.Node.RPCEndpoint}, {"node.rest_endpoint", c.Node.RESTEndpoint},
-	} {
+	}
+	for i, b := range c.Node.Backups {
+		endpoints = append(endpoints,
+			struct{ field, value string }{fmt.Sprintf("node.backups[%d].rpc_endpoint", i), b.RPCEndpoint},
+			struct{ field, value string }{fmt.Sprintf("node.backups[%d].rest_endpoint", i), b.RESTEndpoint})
+	}
+	for _, endpoint := range endpoints {
 		if err := requireHTTPSUnlessLoopback(endpoint.field, endpoint.value); err != nil {
 			problems = append(problems, err.Error())
 		}

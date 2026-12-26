@@ -552,6 +552,13 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		if g, ok := rt.IntakeGate().Status(); ok {
 			state.IntakeGate = &observability.IntakeGateState{Accepting: g.Accepting, Changes: g.Changes}
 		}
+		if s := rt.NodeSwitch; s != nil {
+			nodes, changes := s.State()
+			state.ChainNodes = &observability.ChainNodesState{Changes: changes}
+			for _, n := range nodes {
+				state.ChainNodes.Nodes = append(state.ChainNodes.Nodes, observability.ChainNodeRow{InUse: n.InUse, Answered: n.Answered, Height: n.Height})
+			}
+		}
 		if n, ok := rt.EngineGenerations(); ok {
 			state.EngineGenerationsInFlight = &n
 		}
@@ -805,6 +812,9 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 		return runs
 	}
 	poller := newKeeperPollerWithTaskRunner(cfg, rt, taskRunner)
+	if rt.NodeSwitch != nil {
+		runners = append(runners, rt.NodeSwitch.Run)
+	}
 	if poller != nil {
 		runners = append(runners, poller.Run)
 		if tip := rt.ChainTip; tip != nil {

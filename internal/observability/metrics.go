@@ -3,6 +3,7 @@ package observability
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -30,6 +31,8 @@ type NodeState struct {
 	AnchorAdmission *AnchorAdmissionState
 	// IntakeGate is nil unless dispatch.intake_gate.file is set.
 	IntakeGate *IntakeGateState
+	// ChainNodes is nil unless node.backups is set.
+	ChainNodes *ChainNodesState
 	// EngineGenerationsInFlight is the diffusion Worker's generation requests
 	// out to its engine now; nil when no diffusion Worker runs here.
 	EngineGenerationsInFlight *int64
@@ -87,6 +90,20 @@ type IntakeGateState struct {
 	Changes   uint64
 }
 
+// ChainNodesState is the configured chain nodes in order (the first is the
+// preferred one) and how often the one in use changed since the process
+// started.
+type ChainNodesState struct {
+	Nodes   []ChainNodeRow
+	Changes uint64
+}
+
+// ChainNodeRow is one chain node as last polled.
+type ChainNodeRow struct {
+	InUse, Answered bool
+	Height          uint64
+}
+
 // DispatchAnswerRow counts retained tickets one Builder sent this node by
 // how they were answered (S4 Q16); side is "builder" for a CD §5.1 2a
 // Builder-side reject, which does not count toward this node's reject rate.
@@ -126,6 +143,10 @@ var (
 	anchorFreeDesc      = prometheus.NewDesc("cortex_anchor_admission_free_slots", "Audit slots not held: what the node may still accept under a Profile requiring WORKER_ANCHOR_OPENING.", nil, nil)
 	intakeAcceptingDesc = prometheus.NewDesc("cortex_intake_gate_accepting", "1 when the operator's intake signal lets this node take new orders, 0 while the node drains; absent when no gate is configured.", nil, nil)
 	intakeChangesDesc   = prometheus.NewDesc("cortex_intake_gate_changes_total", "Times the intake gate closed or opened, since process start.", nil, nil)
+	chainNodeInUseDesc  = prometheus.NewDesc("cortex_chain_node_in_use", "1 for the configured chain node this process reads from and submits to; node 0 is the preferred one. Absent without node.backups.", []string{"node"}, nil)
+	chainNodeUpDesc     = prometheus.NewDesc("cortex_chain_node_up", "1 when the chain node answered the last poll.", []string{"node"}, nil)
+	chainNodeHeightDesc = prometheus.NewDesc("cortex_chain_node_height", "Last height read from the chain node.", []string{"node"}, nil)
+	chainNodeMovesDesc  = prometheus.NewDesc("cortex_chain_node_changes_total", "Times the chain node in use changed, since process start.", nil, nil)
 	engineInFlightDesc  = prometheus.NewDesc("cortex_diffusion_engine_generations_in_flight", "Generation requests of network orders this node has out to its diffusion engine now; absent when no diffusion Worker runs here.", nil, nil)
 	scrapeErrorDesc     = prometheus.NewDesc("cortex_node_state_scrape_error", "The node state could not be read.", nil, nil)
 	panelOpenDesc       = prometheus.NewDesc("cortex_panel_open_duties", "Open panel duties: assigned rounds not committed yet plus hand-raised rounds not drawn yet; absent when the audit capability is off.", nil, nil)
@@ -156,7 +177,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, chainNodeInUseDesc, chainNodeUpDesc, chainNodeHeightDesc, chainNodeMovesDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -210,6 +231,15 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 			gauge(anchorReservedDesc, float64(a.Reserved))
 			gauge(anchorFreeDesc, float64(a.Free))
 		}
+	}
+	if c := state.ChainNodes; c != nil {
+		for i, n := range c.Nodes {
+			id := strconv.Itoa(i)
+			gauge(chainNodeInUseDesc, boolGauge(n.InUse), id)
+			gauge(chainNodeUpDesc, boolGauge(n.Answered), id)
+			gauge(chainNodeHeightDesc, float64(n.Height), id)
+		}
+		ch <- prometheus.MustNewConstMetric(chainNodeMovesDesc, prometheus.CounterValue, float64(c.Changes))
 	}
 	if g := state.IntakeGate; g != nil {
 		gauge(intakeAcceptingDesc, boolGauge(g.Accepting))

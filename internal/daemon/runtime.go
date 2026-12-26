@@ -23,6 +23,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/kvmirror"
 	"github.com/TrueOpen/cortex/internal/lorahotswap"
 	"github.com/TrueOpen/cortex/internal/modelservice"
+	"github.com/TrueOpen/cortex/internal/nodeswitch"
 	"github.com/TrueOpen/cortex/internal/observability"
 	"github.com/TrueOpen/cortex/internal/openingda"
 	"github.com/TrueOpen/cortex/internal/segmentring"
@@ -94,6 +95,9 @@ type Runtime struct {
 	// ChainTip follows the chain height for the whole process once its Run is
 	// started; nil when the chain clients were injected.
 	ChainTip                    *ChainTip
+	// NodeSwitch moves between the configured chain nodes while its Run is
+	// running; nil without node.backups.
+	NodeSwitch                  *nodeswitch.Switch
 	signingClient               signer.Signer
 	trustInjectedSignerForTests bool
 	signerProofMu               sync.Mutex
@@ -377,6 +381,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			return failRuntime(err)
 		}
 	}
+	nodeSwitch, _ := nodeTransport.(*nodeswitch.Switch)
 	keeperClient := opts.Keeper
 	if keeperClient == nil && cfg.UsesRealDependencies() {
 		keeperClient = tuneKeeperClient(chainclient.NewKeeperABCIClientWithTransport(cfg.Node.RPCEndpoint, nodeTransport))
@@ -715,6 +720,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		cfg:                         cfg,
 		chainStatus:                 chainStatus,
 		ChainTip:                    chainTip,
+		NodeSwitch:                  nodeSwitch,
 		signingClient:               signingClient,
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
