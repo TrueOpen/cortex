@@ -55,6 +55,10 @@ func (c *CosmosHTTPClient) Account(ctx context.Context, address string) (Account
 		Account json.RawMessage `json:"account"`
 	}
 	if err := c.get(ctx, "/cosmos/auth/v1beta1/accounts/"+url.PathEscape(address), &response); err != nil {
+		var missing *cosmosNotFoundError
+		if errors.As(err, &missing) && missing.noAccount(address) {
+			return Account{}, &AccountMissingError{Address: address}
+		}
 		return Account{}, err
 	}
 	var value any
@@ -204,6 +208,12 @@ func (c *CosmosHTTPClient) do(ctx context.Context, method, path string, payload 
 	if response.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/cosmos/tx/v1beta1/txs/") {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxCosmosResponseBytes))
 		return ErrTxNotFound
+	}
+	if response.StatusCode == http.StatusNotFound {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, maxCosmosResponseBytes))
+		notFound := &cosmosNotFoundError{}
+		_ = json.Unmarshal(body, notFound)
+		return notFound
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxCosmosResponseBytes))
