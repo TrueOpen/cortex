@@ -1348,7 +1348,9 @@ type NodeBackupConfig struct {
 }
 
 // DefaultSwitchLagBlocks is node.switch_lag_blocks when the file leaves it out.
-const DefaultSwitchLagBlocks = 15
+// It is well below keeper.max_lag_blocks (20 by default), so that a node that
+// falls behind is left before intake stops.
+const DefaultSwitchLagBlocks = 8
 
 // EffectiveSwitchLagBlocks is node.switch_lag_blocks or its default.
 func (n NodeConfig) EffectiveSwitchLagBlocks() uint64 {

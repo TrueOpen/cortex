@@ -554,7 +554,7 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		}
 		if s := rt.NodeSwitch; s != nil {
 			nodes, changes := s.State()
-			state.ChainNodes = &observability.ChainNodesState{Changes: changes}
+			state.ChainNodes = &observability.ChainNodesState{Changes: changes, Failed: s.Failed()}
 			for _, n := range nodes {
 				state.ChainNodes.Nodes = append(state.ChainNodes.Nodes, observability.ChainNodeRow{InUse: n.InUse, Answered: n.Answered, Height: n.Height})
 			}

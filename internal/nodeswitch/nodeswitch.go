@@ -40,6 +40,8 @@ const (
 	probeTimeout = 1500 * time.Millisecond
 	// badPolls is how many polls in a row must find the node in use bad.
 	badPolls = 3
+	// failedPause spaces the tries after a change that failed.
+	failedPause = 10 * time.Second
 	// closeLag is how close to the best node another must be to be moved to.
 	closeLag = 3
 	// identityEvery spaces the chain id checks of a node that keeps answering.
@@ -107,6 +109,8 @@ type Switch struct {
 	returnedAt  time.Time
 	returnAfter time.Duration
 	moves       uint64
+	failed      uint64
+	retryAt     time.Time // no change is tried before it, after one that failed
 }
 
 // New returns the Switch of cfg, which must name at least two nodes.
@@ -319,6 +323,9 @@ func (s *Switch) poll(ctx context.Context) {
 	returnAfter := s.returnAfter
 	s.mu.Unlock()
 
+	if now.Before(s.retryAt) {
+		return
+	}
 	if bad >= badPolls {
 		for i, n := range s.nodes {
 			if i != s.current && near(n, best) && s.move(ctx, i, why) {
@@ -338,7 +345,8 @@ func (s *Switch) poll(ctx context.Context) {
 
 func near(n *node, best uint64) bool { return n.answered && best-n.height <= closeLag }
 
-// read updates n's height. A node of another chain counts as not answering.
+// read updates n's height. A node of another chain, or without a transaction
+// index, counts as not answering.
 func (s *Switch) read(ctx context.Context, n *node) {
 	h, err := s.height(ctx, n)
 	now := s.cfg.Now()
@@ -349,6 +357,10 @@ func (s *Switch) read(ctx context.Context, n *node) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err != nil && n.err == nil && ctx.Err() == nil {
+		s.cfg.Logger.Warn("chain node cannot be used", "component", "chain_node_switch", "alert", "chain_node_unusable",
+			"rpc", n.rpc.Redacted(), "in_use", n == s.nodes[s.current], "err", err)
+	}
 	n.answered, n.err = err == nil, err
 	if err == nil {
 		n.height, n.readAt = h, now
@@ -376,10 +388,20 @@ func (s *Switch) move(ctx context.Context, to int, why string) bool {
 		}
 		if ctx.Err() != nil || !time.Now().Before(end) {
 			s.cfg.Logger.Warn("chain node not changed: the other node did not reach the height of the one in use", "component", "chain_node_switch",
-				"from", s.current, "to", to, "needed_height", floor, "height", h, "err", err)
+				"from", s.current, "to", to, "needed_height", floor, "height", h, "err", err, "alert", "chain_node_change_failed", "failed_changes", s.gaveUp())
 			return false
 		}
 	}
+}
+
+// gaveUp counts a change that failed and spaces the next try: every try holds
+// new requests.
+func (s *Switch) gaveUp() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failed++
+	s.retryAt = s.cfg.Now().Add(failedPause)
+	return s.failed
 }
 
 func (s *Switch) moved(to int, height uint64, why string) {
@@ -421,6 +443,13 @@ func (s *Switch) State() ([]NodeState, uint64) {
 	return out, s.moves
 }
 
+// Failed is how many changes were tried and given up since start.
+func (s *Switch) Failed() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failed
+}
+
 // height is the height n's application has committed (/abci_info; /status
 // loads the validator set and is much dearer).
 func (s *Switch) height(ctx context.Context, n *node) (uint64, error) {
@@ -446,6 +475,9 @@ func (s *Switch) identify(ctx context.Context, n *node) error {
 		Result struct {
 			NodeInfo struct {
 				Network string `json:"network"`
+				Other   struct {
+					TxIndex string `json:"tx_index"`
+				} `json:"other"`
 			} `json:"node_info"`
 		} `json:"result"`
 	}
@@ -454,6 +486,9 @@ func (s *Switch) identify(ctx context.Context, n *node) error {
 	}
 	if got := r.Result.NodeInfo.Network; got != s.cfg.ChainID {
 		return fmt.Errorf("it serves chain %q, not %q", got, s.cfg.ChainID)
+	}
+	if got := r.Result.NodeInfo.Other.TxIndex; got != "on" {
+		return fmt.Errorf("it does not index transactions (tx_index is %q, not \"on\"), so the result of a submission cannot be read from it", got)
 	}
 	return nil
 }

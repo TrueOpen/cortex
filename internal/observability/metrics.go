@@ -96,6 +96,7 @@ type IntakeGateState struct {
 type ChainNodesState struct {
 	Nodes   []ChainNodeRow
 	Changes uint64
+	Failed  uint64 // changes tried and given up
 }
 
 // ChainNodeRow is one chain node as last polled.
@@ -146,6 +147,7 @@ var (
 	chainNodeInUseDesc  = prometheus.NewDesc("cortex_chain_node_in_use", "1 for the configured chain node this process reads from and submits to; node 0 is the preferred one. Absent without node.backups.", []string{"node"}, nil)
 	chainNodeUpDesc     = prometheus.NewDesc("cortex_chain_node_up", "1 when the chain node answered the last poll.", []string{"node"}, nil)
 	chainNodeHeightDesc = prometheus.NewDesc("cortex_chain_node_height", "Last height read from the chain node.", []string{"node"}, nil)
+	chainNodeFailedDesc = prometheus.NewDesc("cortex_chain_node_failed_changes_total", "Changes of the chain node that were tried and given up, since process start.", nil, nil)
 	chainNodeMovesDesc  = prometheus.NewDesc("cortex_chain_node_changes_total", "Times the chain node in use changed, since process start.", nil, nil)
 	engineInFlightDesc  = prometheus.NewDesc("cortex_diffusion_engine_generations_in_flight", "Generation requests of network orders this node has out to its diffusion engine now; absent when no diffusion Worker runs here.", nil, nil)
 	scrapeErrorDesc     = prometheus.NewDesc("cortex_node_state_scrape_error", "The node state could not be read.", nil, nil)
@@ -177,7 +179,7 @@ type nodeCollector struct {
 }
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
-	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, chainNodeInUseDesc, chainNodeUpDesc, chainNodeHeightDesc, chainNodeMovesDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
+	for _, desc := range []*prometheus.Desc{buildInfoDesc, chainCursorDesc, chainTipDesc, chainLagDesc, readyDesc, dependencyReadyDesc, taskQueueRowsDesc, autoHaltedDesc, dispatchAnswersDesc, anchorAcceptingDesc, anchorRefusedDesc, anchorSlotsDesc, anchorReservedDesc, anchorFreeDesc, intakeAcceptingDesc, intakeChangesDesc, chainNodeInUseDesc, chainNodeUpDesc, chainNodeHeightDesc, chainNodeMovesDesc, chainNodeFailedDesc, engineInFlightDesc, scrapeErrorDesc, panelOpenDesc, panelMaxDesc, panelSkippedDesc, tokenizerStateDesc, tokenizerLoadDesc, unknownIDDesc, warmupRefusalsDesc} {
 		ch <- desc
 	}
 }
@@ -240,6 +242,7 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 			gauge(chainNodeHeightDesc, float64(n.Height), id)
 		}
 		ch <- prometheus.MustNewConstMetric(chainNodeMovesDesc, prometheus.CounterValue, float64(c.Changes))
+		ch <- prometheus.MustNewConstMetric(chainNodeFailedDesc, prometheus.CounterValue, float64(c.Failed))
 	}
 	if g := state.IntakeGate; g != nil {
 		gauge(intakeAcceptingDesc, boolGauge(g.Accepting))
