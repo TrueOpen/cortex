@@ -47,10 +47,16 @@ func TestHandraiseGates(t *testing.T) {
 			t.Fatalf("state %+v", r.state)
 		}
 	})
-	t.Run("H1 workload not ready is not a fact", func(t *testing.T) {
+	t.Run("H1 workload not ready is a fact, whatever could be read", func(t *testing.T) {
 		chain, local := open()
 		local.ready = false
-		stopped(t, newTestGates(t, chain, local, hrBids()).evaluate(ctx, 100, true), false)
+		r := newTestGates(t, chain, local, hrBids()).evaluate(ctx, 100, true)
+		stopped(t, r, true)
+		if len(r.drainProfiles) != 3 {
+			t.Fatalf("withdraws with %d Profiles, want the 3 eligible ones", len(r.drainProfiles))
+		}
+		chain.nodeErr = errors.New("rpc down")
+		stopped(t, newTestGates(t, chain, local, hrBids()).evaluate(ctx, 100, true), true)
 	})
 	t.Run("H1 failed chain read is not a fact", func(t *testing.T) {
 		chain, local := open()

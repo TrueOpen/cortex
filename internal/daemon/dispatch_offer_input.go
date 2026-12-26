@@ -293,7 +293,13 @@ func (d *Dispatcher) answerOfferInputCheck(ctx context.Context, c *offerInputChe
 	} else {
 		d.cfg.Logger.Info("offer-stage input check passed", "builder", rec.Builder, "ticket", rec.TicketHash.String(), "elapsed_ms", elapsed)
 	}
-	err = d.accept(ctx, enq, rec, c.ticket, c.nonce)
+	// The node may have stopped taking new work while the input was checked.
+	if v := d.localStop(ctx, rec); v != nil {
+		d.withdrawBeforeReject(ctx, rec)
+		err = d.reject(ctx, enq, rec, c.ticket, c.nonce, v)
+	} else {
+		err = d.accept(ctx, enq, rec, c.ticket, c.nonce)
+	}
 	if errors.Is(err, ErrOfferDropped) {
 		return nil
 	}

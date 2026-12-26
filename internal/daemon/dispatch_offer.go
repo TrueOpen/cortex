@@ -154,6 +154,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 				return err
 			}
 		}
+		if ev.verdict.class == classNodeIneligible {
+			d.withdrawBeforeReject(ctx, rec)
+		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, ev.verdict)
 	}
 	inline := d.usableInlineInput(offer, so.GetOrder())
@@ -328,6 +331,15 @@ func (d *Dispatcher) closeHandraiseBeforeAdmissionReject(ctx context.Context, bu
 		return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before an anchor admission reject: %w", err))
 	}
 	return nil
+}
+
+// withdrawBeforeReject takes the standing handraise back before an offer is refused because this
+// node takes no new work, for the reason closeHandraiseBeforeAdmissionReject gives. The offer is
+// refused either way: a handraise that cannot be signed now expires.
+func (d *Dispatcher) withdrawBeforeReject(ctx context.Context, rec layout.DispatchRecord) {
+	if err := d.closeHandraiseBeforeAdmissionReject(ctx, rec.Builder, rec); err != nil {
+		d.cfg.Logger.Warn("the standing handraise could not be withdrawn before the reject", "builder", rec.Builder, "ticket", rec.TicketHash.String(), "err", err)
+	}
 }
 
 // offerEval is what one offer evaluation read and decided before the lock.

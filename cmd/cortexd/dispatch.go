@@ -172,7 +172,7 @@ func newPanelHandraiser(cfg config.Config, rt *daemon.Runtime) (*daemon.PanelHan
 			return key.AuthorizationNonce.Uint64(), nil
 		},
 		Sign: rt.DispatchSigner(), Sender: rt.Dispatch.Fanout(), Capacity: panelCap, Fit: fit,
-		Ready: rt.LastWorkloadReady,
+		Ready:          rt.LastWorkloadReady,
 		CapabilityGate: rt.CapabilityGate, ProfileSpecs: rt.ProfileGates,
 		CurrentHeight: func(ctx context.Context) uint64 {
 			if h := rt.ChainTipHeight(); h > 0 {

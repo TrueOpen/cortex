@@ -80,7 +80,7 @@ type gateResult struct {
 	base     handraiseState // member, nonce and free slots of an open result
 	profiles []profileVerdict
 
-	// drainProfiles is set when the stop is the node-wide drain: the Profiles
+	// drainProfiles is set when the stop is the node-wide drain or a node that is not ready: the Profiles
 	// the chain facts still allow. The withdrawal keeps those of them the
 	// last handraise offered, with no free slot (see drainWithdrawal).
 	drainProfiles []HandraiseProfile
@@ -230,26 +230,29 @@ func newHandraiseGates(operator string, chain HandraiseChainView, local Handrais
 // computed yet. Chain facts come from the per-height memo; the local inputs
 // are read every pass.
 func (g *handraiseGates) evaluate(ctx context.Context, height uint64, intervalKnown bool) gateResult {
-	if !g.local.WorkloadReady(ctx) {
-		return gateResult{why: "H1: workload not ready"}
-	}
 	return g.evaluateWith(ctx, g.chainFacts(ctx, height), height, intervalKnown)
 }
 
 // evaluateWith is evaluate on chain facts already read: it reads only local
 // inputs (drain, the capability gate, free slots, the anchor admission
 // signal). height is the pass's committed height (the capability gate's
-// from_height); f may be from an earlier one. The caller has checked
-// WorkloadReady where it matters.
+// from_height); f may be from an earlier one.
+//
+// A node that is not ready refuses every offer, whatever the reason, so its
+// handraise is withdrawn as for a drain, also when a chain read failed.
 func (g *handraiseGates) evaluateWith(ctx context.Context, f *chainFacts, height uint64, intervalKnown bool) gateResult {
 	res := gateResult{authNonce: f.authNonce, authKnown: f.authKnown}
+	ready := g.local.WorkloadReady(ctx)
 	if f.stop != "" {
-		res.why, res.factual = f.stop, f.factual
+		res.why, res.factual = f.stop, f.factual || !ready
 		return res
 	}
 	drainNode, drainProfiles := g.local.Draining()
-	if drainNode {
+	if drainNode || !ready {
 		res.why, res.factual = "draining", true
+		if !ready {
+			res.why = "H1: workload not ready"
+		}
 		if f.memberErr == "" {
 			for _, v := range f.profiles {
 				if v.class == profileEligible {

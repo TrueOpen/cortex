@@ -67,8 +67,8 @@ func (r *Runtime) SetDiffusionProbe(probe ReadinessProbe) {
 }
 
 // checkDiffusionServiceReadiness reads the ivc worker service's health on
-// every readiness pass, so a service that stops answering takes a
-// diffusion-only node's workload down and one that comes back brings it up,
+// every readiness pass, so a diffusion-only node whose service stops answering
+// takes no new work until it comes back,
 // rather than being checked once at startup. It returns a status with no name
 // for a node without a diffusion block, which is then not reported at all.
 func (r *Runtime) checkDiffusionServiceReadiness(ctx context.Context) diagnostics.DependencyStatus {

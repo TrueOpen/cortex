@@ -168,17 +168,40 @@ func TestSupportRenewerSpacesResubmissionsWhileTheChainCatchesUp(t *testing.T) {
 	}
 }
 
-// A failed submission queued nothing, so it is not spaced: the next tick tries again.
-func TestSupportRenewerRetriesAFailureOnTheNextTick(t *testing.T) {
+// A failed submission is tried again after a wait that doubles, up to the spacing of submissions.
+func TestSupportRenewerBacksOffAfterFailures(t *testing.T) {
 	renewer, confirmer := renewalFixture(t, 1000, 900, nil)
-	renewer.cfg.Now = func() time.Time { return time.Unix(1000, 0) }
-	renewer.cfg.ResubmitAfter = time.Minute
+	now := time.Unix(1000, 0)
+	renewer.cfg.Now = func() time.Time { return now }
+	renewer.cfg.ResubmitAfter = 10 * time.Second
 	confirmer.err = errors.New("every Builder refused")
+	var at []int
+	for second := range 40 {
+		before := len(confirmer.calls)
+		renewer.RunOnce(context.Background())
+		if len(confirmer.calls) != before {
+			at = append(at, second)
+		}
+		now = now.Add(time.Second)
+	}
+	if want := []int{0, 2, 6, 14, 24, 34}; !slices.Equal(at, want) {
+		t.Fatalf("tried at seconds %v, want %v", at, want)
+	}
+}
 
+// A chain that cannot be read leaves open whether a renewal is due: that is reported, spaced.
+func TestSupportRenewerReportsAChainItCannotRead(t *testing.T) {
+	renewer, _ := renewalFixture(t, 1000, 900, nil)
+	now, told := time.Unix(1000, 0), 0
+	renewer.cfg.Now = func() time.Time { return now }
+	renewer.cfg.OnFailure = func(string, error) { told++ }
+	renewer.cfg.Height = func(context.Context) (uint64, error) { return 0, errors.New("connection refused") }
 	renewer.RunOnce(context.Background())
 	renewer.RunOnce(context.Background())
-	if len(confirmer.calls) != 2 {
-		t.Fatalf("renewals = %v, want a retry on every tick after a failure", confirmer.calls)
+	now = now.Add(SupportOverdueReport)
+	renewer.RunOnce(context.Background())
+	if told != 2 {
+		t.Fatalf("reported %d times, want at once and after %s", told, SupportOverdueReport)
 	}
 }
 
@@ -233,6 +256,7 @@ func TestSupportRenewerReportsAnOverdueRenewal(t *testing.T) {
 		renewer.cfg.OnOverdue = func(_ string, remaining uint64) { told = append(told, remaining) }
 		confirmer.err = errors.New("refused")
 		renewer.RunOnce(context.Background())
+		now = now.Add(SupportRetryFirst)
 		renewer.RunOnce(context.Background())
 		if len(told) != tc.want || len(confirmer.calls) != 2 {
 			t.Fatalf("elapsed %d of 1000: told %v after %d renewals, want %d reports and 2 renewals", tc.elapsed, told, len(confirmer.calls), tc.want)
@@ -245,28 +269,35 @@ func TestSupportRenewerReportsAnOverdueRenewal(t *testing.T) {
 	}
 }
 
-// Support that expired although it was being renewed is still reported; support never declared,
-// or withdrawn while it was fresh, is not.
+// Support the chain withdrew is reported, also by a process that started afterwards; support that
+// was never declared is not.
 func TestSupportRenewerReportsSupportThatExpired(t *testing.T) {
-	for _, overdue := range []bool{true, false} {
-		elapsed := uint64(100)
-		if overdue {
-			elapsed = 950
-		}
-		renewer, confirmer := renewalFixture(t, 1000, elapsed, nil)
+	for _, before := range []bool{true, false} {
+		renewer, confirmer := renewalFixture(t, 1000, 1100, func(r *staticKeeperIdentityReader) {
+			r.support.DeclaredSupport, r.support.SupportActive = false, false
+			if !before {
+				r.support.LastRefreshHeight = 0
+			}
+		})
 		now := time.Unix(1000, 0)
-		var told []uint64
+		told := 0
 		renewer.cfg.Now = func() time.Time { return now }
-		renewer.cfg.OnOverdue = func(_ string, remaining uint64) { told = append(told, remaining) }
-		confirmer.err = errors.New("refused")
+		renewer.cfg.OnOverdue = func(_ string, remaining uint64) {
+			if remaining != 0 {
+				t.Errorf("remaining %d of an expired support", remaining)
+			}
+			told++
+		}
 		renewer.RunOnce(context.Background())
-		reader := renewer.cfg.Keeper.(staticKeeperIdentityReader)
-		reader.support.DeclaredSupport, reader.support.SupportActive = false, false
-		renewer.cfg.Keeper = reader
+		renewer.RunOnce(context.Background())
 		now = now.Add(SupportOverdueReport)
 		renewer.RunOnce(context.Background())
-		if want := []uint64{50, 0}; overdue && !slices.Equal(told, want) || !overdue && len(told) != 0 {
-			t.Fatalf("overdue %v: told %v", overdue, told)
+		want := 0
+		if before {
+			want = 2
+		}
+		if told != want || len(confirmer.calls) != 0 {
+			t.Fatalf("declared before %v: told %d times, %d renewals; want %d and none", before, told, len(confirmer.calls), want)
 		}
 	}
 }

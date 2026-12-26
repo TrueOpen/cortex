@@ -184,7 +184,7 @@ func (c txSupportConfirmer) ConfirmSupport(ctx context.Context, material Support
 			return "", fmt.Errorf("current service identity nonce, committed height, and expiry are required")
 		}
 		confirmed, err := c.confirmDaily(ctx, material, models, nonce, epoch, expiryHeight, relayed)
-		if current := currentEpochOf(err); current > epoch && c.options.EpochExpiry != nil {
+		if current := currentEpochOf(err); current > epoch && current-epoch <= maxEpochsAhead && c.options.EpochExpiry != nil {
 			// The node read is behind the chain, or the epoch ended before the transaction landed.
 			if expiryHeight, eerr := c.options.EpochExpiry(ctx, current); eerr == nil {
 				return c.confirmDaily(ctx, material, models, nonce, current, expiryHeight, relayed)
@@ -195,6 +195,10 @@ func (c txSupportConfirmer) ConfirmSupport(ctx context.Context, material Support
 		return "", fmt.Errorf("unsupported model support mode %q", material.SupportMode)
 	}
 }
+
+// maxEpochsAhead bounds how far a chain node's refusal can move the epoch a confirmation is signed
+// for: no node may have a confirmation signed for any epoch it likes to name.
+const maxEpochsAhead = 2
 
 var epochRefusal = regexp.MustCompile(`epoch_index \d+ does not match current epoch (\d+)`)
 

@@ -12,6 +12,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/modelservice"
 	"github.com/TrueOpen/cortex/internal/nodewire"
+	"github.com/TrueOpen/cortex/internal/store/layout"
 	"github.com/TrueOpen/cortex/internal/txclient"
 )
 
@@ -251,4 +252,99 @@ func TestANodeStartsItsWorkloadWithExpiredSupport(t *testing.T) {
 	if _, address := rt.WorkloadSubmitter(); address != readyServiceAddress {
 		t.Fatalf("service address %q, want %s", address, readyServiceAddress)
 	}
+}
+
+// The node stops being ready while the input of an image order is checked: the accept is not
+// signed, the offer is refused and its slot freed.
+func TestAnOfferIsNotAcceptedOnceTheNodeIsNotReady(t *testing.T) {
+	for name, stop := range map[string]func(*fakeHandraiseLocal){
+		"not ready": func(l *fakeHandraiseLocal) { l.ready = false },
+		"draining":  func(l *fakeHandraiseLocal) { l.drain = true },
+	} {
+		h := newOfferInputHarness(t, nil)
+		h.offered(t)
+		h.local.with(stop)
+		h.deliver(t, h.fx.input)
+		if rec := h.answered(t); rec.State != layout.DispatchRejected || rec.RejectClass != classNodeIneligible {
+			t.Errorf("%s: the offer ends %s (%s), want refused", name, rec.State, rec.RejectClass)
+		}
+		if h.leaseHeld(t) || len(h.infer.starts()) != 0 {
+			t.Errorf("%s: the refused offer keeps its slot or started", name)
+		}
+	}
+}
+
+// A node that stops being ready takes its standing handraise back, and offers again when it is
+// ready. Its Builder would otherwise go on offering, and count every refusal against it.
+func TestStandingHandraiseIsWithdrawnWhileNotReady(t *testing.T) {
+	x := newHRHarness(t, nil)
+	x.warm()
+	x.local.with(func(l *fakeHandraiseLocal) { l.ready = false })
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
+	hs := x.a.handraises()
+	if last := hs[len(hs)-1]; last.GetFreeSlotCount() != 0 || len(last.GetProfiles()) == 0 {
+		t.Fatalf("not ready: the last handraise is %v, want no free slot", last)
+	}
+	x.local.with(func(l *fakeHandraiseLocal) { l.ready = true })
+	x.step(time.Second, 102)
+	hs = x.a.handraises()
+	if last := hs[len(hs)-1]; last.GetFreeSlotCount() == 0 {
+		t.Fatalf("ready again: the last handraise is %v, want free slots", last)
+	}
+}
+
+// Panel rounds that wait while the node is not ready spend no attempt and never end the Builder's
+// stream: a full queue drops its oldest round.
+func TestPanelRoundsWaitWhileNotReady(t *testing.T) {
+	h := newPanelHarness(t)
+	ready := false
+	h.p.cfg.Ready = func() bool { return ready }
+	for round := uint32(2); round < maxPanelPending+3; round++ {
+		if err := h.p.OpenVerify(panelOpenVerify(round)); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+	}
+	h.p.Step(context.Background())
+	if len(h.p.pending) != maxPanelPending || len(h.sender.sent) != 0 {
+		t.Fatalf("%d rounds wait, %d hand-raises sent; want %d and none", len(h.p.pending), len(h.sender.sent), maxPanelPending)
+	}
+	task := ""
+	for key, open := range h.p.pending {
+		if open.attempts != 0 {
+			t.Fatalf("round %s spent %d attempts", key, open.attempts)
+		}
+		task = open.taskID
+	}
+	if h.p.pending[panelKey(task, 2)] != nil || h.p.pending[panelKey(task, 3)] == nil {
+		t.Fatal("the oldest round was kept, or another one dropped")
+	}
+	ready = true
+	h.p.Step(context.Background())
+	if len(h.sender.sent) != maxPanelPending {
+		t.Fatalf("%d hand-raises once ready, want %d", len(h.sender.sent), maxPanelPending)
+	}
+}
+
+// A confirmation that does not land holds the seats' transactions for a bounded time only.
+func TestSupportConfirmationDoesNotHoldTheSeatsForEver(t *testing.T) {
+	var serial sync.Mutex
+	entered, end := make(chan struct{}), make(chan struct{})
+	tx := serialTx{serial: &serial, hold: 30 * time.Millisecond, tx: submitFunc(func(context.Context, txclient.Request) (txclient.Observation, error) {
+		close(entered)
+		<-end
+		return txclient.Observation{Accepted: true}, nil
+	})}
+	done := make(chan error, 1)
+	go func() { _, err := tx.Submit(context.Background(), txclient.Request{}); done <- err }()
+	<-entered
+	if serial.TryLock() {
+		t.Error("a seat's transaction may be signed while the confirmation is sent")
+		serial.Unlock()
+	}
+	hrEventually(t, "the seats' turn", serial.TryLock)
+	close(end)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	serial.Unlock() // still this test's: the confirmation gave its own hold back once only
 }

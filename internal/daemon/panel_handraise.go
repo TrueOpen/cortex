@@ -105,6 +105,7 @@ type panelOpen struct {
 	outputHash       []byte
 	inferReceiptHash []byte
 	attempts         int
+	arrived          uint64 // the order the rounds were announced in
 	// heldBack is set once the round was held back at capacity, so that is
 	// logged and counted once per round, not at every pass.
 	heldBack bool
@@ -131,6 +132,7 @@ type PanelHandraiser struct {
 
 	mu      sync.Mutex
 	pending map[string]*panelOpen
+	arrived uint64
 	// done holds the rounds answered, with the window raised in ("" for none).
 	done map[string]string
 }
@@ -182,13 +184,23 @@ func (p *PanelHandraiser) OpenVerify(m *nexusv1.OpenVerifyV1) error {
 	// of the one already answered.
 	raisedWindow, reopened := p.done[key]
 	if len(p.pending) >= maxPanelPending {
-		return builderclient.Retryable(errors.New("panel handraiser: too many rounds are waiting for their window"))
+		// The oldest round goes, whose window is the likeliest to be over. A retryable error would
+		// end the Builder's stream, and with it the orders this node works on.
+		oldest := ""
+		for k, o := range p.pending {
+			if oldest == "" || o.arrived < p.pending[oldest].arrived {
+				oldest = k
+			}
+		}
+		delete(p.pending, oldest)
+		p.log.Warn("panel round dropped: too many rounds are waiting for their window", "round", oldest)
 	}
+	p.arrived++
 	p.pending[key] = &panelOpen{
 		taskID: taskID, worker: m.GetWorkerOperatorAddress(), round: m.GetVerifyRound(),
 		modelID: append([]byte(nil), m.GetModelId()...), profileVersion: m.GetProfileVersion(),
 		outputHash: append([]byte(nil), m.GetOutputHash()...), inferReceiptHash: append([]byte(nil), m.GetInferReceiptHash()...),
-		reopened: reopened, raisedWindow: raisedWindow,
+		arrived: p.arrived, reopened: reopened, raisedWindow: raisedWindow,
 	}
 	return nil
 }
@@ -228,7 +240,9 @@ func (p *PanelHandraiser) Step(ctx context.Context) {
 		}
 		finished, err := p.raise(ctx, open)
 		p.mu.Lock()
-		open.attempts++
+		if !errors.Is(err, errNotReadyForDuty) {
+			open.attempts++
+		}
 		if finished {
 			delete(p.pending, key)
 			window := open.sentWindow

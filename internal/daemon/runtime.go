@@ -133,6 +133,8 @@ type Runtime struct {
 	Dispatch *DispatchStreams
 	// lastReady is the last CheckWorkloadReadiness verdict.
 	lastReady atomic.Bool
+	// workloadSerial: see WorkloadSerial.
+	workloadSerial sync.Mutex
 
 	// verifyRoundObserver is the audit duty's view of accepted-commit and
 	// reveal-phase events (SetVerifyRoundObserver).

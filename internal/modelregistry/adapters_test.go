@@ -404,6 +404,7 @@ func TestDailySupportFollowsTheEpochTheChainNames(t *testing.T) {
 	}{
 		{"same epoch", 5, ends, []uint64{5}, false},
 		{"node behind", 7, ends, []uint64{5, 7}, false},
+		{"node far behind, or lying", 8, ends, []uint64{5}, true},
 		{"node ahead", 4, ends, []uint64{5}, true},
 		{"no expiry reader", 7, nil, []uint64{5}, true},
 	} {

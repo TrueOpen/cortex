@@ -1310,7 +1310,7 @@ func newModelRegistry(cfg config.Config, rt *daemon.Runtime, v1Judge v1JudgeHold
 		registryConfig.SupportConfirmer = modelregistry.NewTxSupportConfirmer(nil, modelregistry.TxSupportConfirmerOptions{
 			ChainID: cfg.ChainID, OperatorAddress: cfg.LocalIdentity.OperatorAddress,
 			Signer: signingClient, ServiceKeyRef: cfg.LocalIdentity.ServiceKeyRef,
-			Workload: rt.WorkloadSubmitter,
+			Workload: rt.SupportSubmitter,
 			TxUnavailable: func() string {
 				if !canSubmit {
 					return "the configured signer cannot sign Cosmos transactions; daily model support renewal needs a Cosmos-capable service signer"
