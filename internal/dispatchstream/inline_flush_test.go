@@ -61,7 +61,20 @@ func TestInlineCapabilityDoesNotWidenTheFrameBound(t *testing.T) {
 // working. It reports true only for a message this process wrote.
 func TestFlushWritesBeforeTheHandlerReturns(t *testing.T) {
 	ctx := context.Background()
-	h := startSession(t, nil)
+	// The Session connects on its own as soon as it runs; the binding needs the
+	// service authorization nonce, so holding that back holds the binding back.
+	allowBinding := make(chan struct{})
+	h := startSession(t, func(c *Config) {
+		nonce := c.AuthNonce
+		c.AuthNonce = func(ctx context.Context) (uint64, error) {
+			select {
+			case <-allowBinding:
+				return nonce(ctx)
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+	})
 	s := h.current()
 
 	// No binding yet: nothing can be written.
@@ -73,6 +86,7 @@ func TestFlushWritesBeforeTheHandlerReturns(t *testing.T) {
 		t.Fatal("Flush reported a write without a binding")
 	}
 
+	close(allowBinding)
 	c, nonce := h.bind(t)
 	if f := c.recvSkippingKeepalive(); f.GetReject() == nil {
 		t.Fatalf("replayed frame = %v, want the first reject", f)
