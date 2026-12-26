@@ -153,12 +153,18 @@ type inlineTiming struct {
 	sign                 time.Duration
 	resolve, resolveWait time.Duration
 	upload               builderclient.UploadTimer
+	// total is the whole delivery beside the receipt path, end how it ended
+	// (inlineEnd), measured whether the kernel told the acknowledged bytes.
+	total    time.Duration
+	end      string
+	measured bool
 }
 
 func (w *Worker) traceInlineTiming(taskID string, size int, t *inlineTiming, err error) {
 	u := t.upload.Timing()
 	w.cfg.Trace.Event("diffusion_inline_timing",
 		tasktrace.Str("task", taskID), tasktrace.Int("output_size_bytes", size), tasktrace.Bool("ok", err == nil),
+		tasktrace.Millis("total_ms", t.total), tasktrace.Str("end", t.end), tasktrace.Bool("progress_measured", t.measured),
 		tasktrace.Millis("record_ms", t.record),
 		tasktrace.Millis("binding_ms", t.binding), tasktrace.Millis("binding_wait_ms", t.bindingWait),
 		tasktrace.Millis("sign_ms", t.sign),

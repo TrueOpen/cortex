@@ -65,7 +65,7 @@ func TestUploadProgressFollowsTheReceiver(t *testing.T) {
 		if idle := p.Idle(); idle < 500*time.Millisecond {
 			t.Errorf("tls=%v: idle for %s only, a second after the receiver stopped", tlsOn, idle)
 		}
-		if !p.measured {
+		if !p.Measured() {
 			t.Errorf("tls=%v: the connection was not measured", tlsOn)
 		}
 		close(resume)

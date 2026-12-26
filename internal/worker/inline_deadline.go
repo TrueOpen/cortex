@@ -57,3 +57,19 @@ func (w *Worker) inlineDeadline(parent context.Context) (context.Context, contex
 	}()
 	return ctx, func() { cancel(nil) }
 }
+
+// inlineEnd names how an inline delivery ended, for the timing trace: "ok", cut
+// off here as "stalled" or at the "max" limit, or "other" (refused, the
+// connection broke, nothing was sent).
+func inlineEnd(err, cause error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(cause, errInlineUploadStalled):
+		return "stalled"
+	case errors.Is(cause, errInlineUploadMax):
+		return "max"
+	default:
+		return "other"
+	}
+}

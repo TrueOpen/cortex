@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ func inlineUploadOf(t *testing.T, movesFor, needs time.Duration) (time.Duration,
 	shortInlineDeadline(t, 500*time.Millisecond, 10*time.Millisecond)
 	dh, rec := inlineHarness(t, bytes.Repeat([]byte{0x5a}, 32<<10), "video/mp4", 7)
 	dh.worker.cfg.InlineUploadMax, dh.worker.cfg.InlineUploadStall = 1500*time.Millisecond, 200*time.Millisecond
+	lines := &traceLines{}
+	dh.worker.cfg.Trace = lines.trace()
 	var ran time.Duration
 	var end error
 	rec.inlineHook = func(ctx context.Context, _ int) error {
@@ -52,6 +55,10 @@ func inlineUploadOf(t *testing.T, movesFor, needs time.Duration) (time.Duration,
 	dh.worker.inlineDeliveries.Wait()
 	if n := len(rec.inlineCalls()); n != 1 {
 		t.Fatalf("inline attempts = %d, want 1", n)
+	}
+	want := map[error]string{nil: "ok", errInlineUploadStalled: "stalled", errInlineUploadMax: "max"}[end]
+	if line := lines.one(t, "diffusion_inline_timing"); !strings.Contains(line, `end="`+want+`"`) || !strings.Contains(line, "progress_measured=false") {
+		t.Fatalf("want end %s, not measured: %s", want, line)
 	}
 	return ran, end
 }

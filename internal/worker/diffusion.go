@@ -761,9 +761,12 @@ func (w *Worker) startInlineMediaDelivery(
 		ictx, cancel := w.inlineDeadline(context.WithoutCancel(ctx))
 		defer cancel()
 		err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash, reads, timing)
-		if cause := context.Cause(ictx); err != nil && cause != nil {
+		cause := context.Cause(ictx)
+		if err != nil && cause != nil {
 			err = fmt.Errorf("%w: %w", cause, err)
 		}
+		timing.total, timing.end = time.Since(startedAt), inlineEnd(err, cause)
+		timing.measured = builderclient.UploadProgressFrom(ictx).Measured()
 		w.traceInlineTiming(event.TaskID, len(file), timing, err)
 		if err != nil {
 			skip("delivery_failed", err)

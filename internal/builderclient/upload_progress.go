@@ -16,6 +16,12 @@ import (
 // to the kernel are not one: a send buffer can take a whole file at once and
 // then drain it, or fail to, for seconds. Elsewhere the reads of the body are
 // all there is to go by. Create one with NewUploadProgress.
+//
+// What moves is the connection, not this file alone. Over HTTP/2 the uploads to
+// one Builder share it, the receipt path's copy of the same file among them, and
+// the kernel counts them together. An upload that stands still beside one that
+// moves is therefore taken to move, so whoever waits on this needs a limit of
+// its own as well.
 type UploadProgress struct {
 	mu       sync.Mutex
 	movedAt  time.Time
@@ -64,6 +70,14 @@ func (p *UploadProgress) Idle() time.Duration {
 		}
 	}
 	return time.Since(p.movedAt)
+}
+
+// Measured says whether the kernel told the acknowledged bytes of the
+// connection the last attempt went out on.
+func (p *UploadProgress) Measured() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.measured
 }
 
 // watch takes the connection an attempt goes out on. Having got one is a move.
