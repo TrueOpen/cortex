@@ -521,6 +521,24 @@ func TestWorkerRejectsInvalidReceiptSignatureBeforeRelay(t *testing.T) {
 	}
 }
 
+// A refused self-rescue is an error, not a rescue that was sent.
+func TestARefusedReceiptSelfRescueIsTriedAgain(t *testing.T) {
+	h := newHarness(t)
+	tx := &recordingTxClient{obs: txclient.Observation{Rejected: true, RejectReason: "account sequence mismatch"}}
+	h.worker.cfg.Tx = tx
+	h.worker.RecordReceipt(ReceiptState{
+		TaskID: "task-1", InferReceiptAccepted: true, WorkerRevealDeadline: 300, SelfRescueMargin: 5,
+		ReceiptOnlyRescue: testSubmitInferReceiptMessage("task-1", h.worker.cfg.SignerAddress),
+	})
+	if sent, err := h.worker.CheckReceiptOnlySelfRescue(context.Background(), 295); sent || err == nil {
+		t.Fatalf("refused self-rescue = %v, %v; want not sent and an error", sent, err)
+	}
+	tx.obs = txclient.Observation{Accepted: true, TxHash: "0xreceipt-rescue"}
+	if sent, err := h.worker.CheckReceiptOnlySelfRescue(context.Background(), 296); !sent || err != nil {
+		t.Fatalf("second self-rescue = %v, %v; want sent", sent, err)
+	}
+}
+
 func TestReceiptOnlySelfRescueTriggersAtMarginWhenOpenVerifyNotAccepted(t *testing.T) {
 	h := newHarness(t)
 	tx := &recordingTxClient{obs: txclient.Observation{Accepted: true, TxHash: "0xreceipt-rescue"}}

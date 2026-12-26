@@ -1644,6 +1644,9 @@ func (w *Worker) CheckReceiptOnlySelfRescue(ctx context.Context, currentHeight u
 		if err != nil {
 			return false, err
 		}
+		if obs.Rejected {
+			return false, fmt.Errorf("receipt self-rescue of task %s refused: %s", taskID, strings.TrimSpace(obs.RejectReason))
+		}
 		state.SelfRescueTx = obs
 		state.SelfRescueSubmitted = true
 		w.receiptsMu.Lock()

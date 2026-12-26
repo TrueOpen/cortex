@@ -19,7 +19,8 @@ import (
 // whose signed receipt the chain has not accepted once infer_deadline_height
 // is within ReceiptRescueMarginBlocks (CD §5.2 W13, §8.2). The receipt goes
 // out exactly as signed; only the outer Tx signer differs (CD §8.3). One
-// rescue per receipt. The caller holds the work lock.
+// rescue per receipt; one the chain or the node refused is tried again by the
+// next sweep until the deadline. The caller holds the work lock.
 func (d *Dispatcher) rescueReceipts(ctx context.Context, height uint64) error {
 	tx, addr := d.submitter()
 	if tx == nil || addr == "" {
@@ -51,6 +52,10 @@ func (d *Dispatcher) rescueReceipts(ctx context.Context, height uint64) error {
 		obs, err := d.submitRescue(ctx, rec, tx, addr)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("ticket %s rescue: %w", rec.TicketHash, err))
+			continue
+		}
+		if obs.Rejected {
+			errs = append(errs, fmt.Errorf("ticket %s rescue refused: %s", rec.TicketHash, strings.TrimSpace(obs.RejectReason)))
 			continue
 		}
 		hash := obs.TxHash
