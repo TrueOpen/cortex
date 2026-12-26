@@ -557,18 +557,72 @@ func TestPreviousBuilderKeyIsAcceptedOnlyBeforeItsRetirement(t *testing.T) {
 	}
 }
 
-func TestInvalidBundleIsNotUploadedAgain(t *testing.T) {
+// Every Task Builder refuses the bundle: the Worker cannot tell a lie from a
+// bad bundle, so it keeps the upload open with a growing wait (a really bad
+// bundle is not resent every retry interval), and a Task Builder that comes to
+// its senses, or the late window, still gets a receipt out of it.
+func TestBundleRefusedByEveryTaskBuilderIsRetriedWithBackoff(t *testing.T) {
 	f := newFixture(t)
-	f.builder.failItem = 4
-	if err := f.step(); err == nil {
-		t.Fatal("refused bundle reported no error")
+	second := f.addBuilder(0x24)
+	f.chain.builders[f.task.TaskID] = []string{f.builder.operator, second.operator}
+	for _, b := range []*fakeBuilder{f.builder, second} {
+		b.with(func(b *fakeBuilder) { b.failItem = 4 })
 	}
-	for i := 0; i < 3; i++ {
-		f.advance(time.Hour)
+	status, err := f.svc.Advance(context.Background(), f.task)
+	if !errors.Is(err, errAllRefused) || status != StatusPending {
+		t.Fatalf("status %v, %v", status, err)
+	}
+	start := f.now
+	for f.now.Sub(start) < time.Hour {
+		f.advance(5 * time.Second)
 		_ = f.step()
 	}
-	if puts, _ := f.builder.counts(); puts != 1 {
-		t.Fatalf("invalid bundle uploaded %d times", puts)
+	if puts, _ := second.counts(); puts < 5 || puts > 25 {
+		t.Fatalf("refused bundle uploaded %d times in an hour", puts)
+	}
+	f.chain.material(f.task.TaskID, func(m *taskv1.MaterialLockState) {
+		m.Phase, m.DueHeight = taskv1.V1MaterialPhaseV1_V1_MATERIAL_PHASE_V1_AWAITING_LATE, 5000
+	})
+	second.with(func(b *fakeBuilder) { b.failItem = 0 })
+	f.advance(maxRefusedRetry)
+	if err := f.step(); err != nil || f.heldReceipts() != 1 {
+		t.Fatalf("no receipt once a Task Builder answers honestly: %v", err)
+	}
+}
+
+// One lying Task Builder does not end the phase: the next one takes the same
+// bytes in the same step, well inside the upload window.
+func TestALyingTaskBuilderDoesNotStopTheUpload(t *testing.T) {
+	f := newFixture(t)
+	honest := f.addBuilder(0x26)
+	f.chain.builders[f.task.TaskID] = []string{f.builder.operator, honest.operator}
+	f.builder.with(func(b *fakeBuilder) { b.failItem = 3 })
+	if err := f.step(); err != nil {
+		t.Fatal(err)
+	}
+	if puts, confirms := honest.counts(); puts != 1 || confirms != 1 || f.heldReceipts() != 1 {
+		t.Fatalf("honest Task Builder puts=%d confirms=%d receipts=%d", puts, confirms, f.heldReceipts())
+	}
+	if !bytes.Equal(f.builder.bodies[0], honest.bodies[0]) {
+		t.Fatal("the Task Builders were sent different envelopes")
+	}
+	// The honest one is down for a moment: the liar neither ends the phase nor
+	// takes the retry before it.
+	g := newFixture(t)
+	honest = g.addBuilder(0x26)
+	g.chain.builders[g.task.TaskID] = []string{g.builder.operator, honest.operator}
+	g.builder.with(func(b *fakeBuilder) { b.failItem = 3 })
+	honest.with(func(b *fakeBuilder) { b.unavailable = true })
+	if err := g.step(); err == nil || errors.Is(err, errAllRefused) {
+		t.Fatalf("one refusal, one outage: %v", err)
+	}
+	honest.with(func(b *fakeBuilder) { b.unavailable = false })
+	g.advance(time.Minute)
+	if err := g.step(); err != nil || g.heldReceipts() != 1 {
+		t.Fatalf("no receipt after the outage: %v", err)
+	}
+	if puts, _ := g.builder.counts(); puts != 1 {
+		t.Fatalf("the refusing Task Builder was sent the bundle %d times", puts)
 	}
 }
 
@@ -758,17 +812,6 @@ func TestUploadFailsOverToTheOtherSelectedTaskBuilders(t *testing.T) {
 				t.Fatalf("order %v", dialed)
 			}
 		})
-	}
-	// A bundle refused as invalid is not sent to another Builder.
-	f := newFixture(t)
-	other := f.addBuilder(0x26)
-	f.chain.builders[f.task.TaskID] = []string{f.builder.operator, other.operator}
-	f.builder.with(func(b *fakeBuilder) { b.failItem = 3 })
-	if err := f.step(); err == nil {
-		t.Fatal("refused bundle reported no error")
-	}
-	if puts, _ := other.counts(); puts != 0 {
-		t.Fatal("refused bundle sent to another Builder")
 	}
 	// Without a local hint the chain's order is used.
 	g := newFixture(t)

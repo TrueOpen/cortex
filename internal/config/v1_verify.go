@@ -21,10 +21,11 @@ type V1VerifyConfig struct {
 	MaxConcurrent         int `yaml:"max_concurrent"`
 	MaxDownloads          int `yaml:"max_downloads"`
 	MaxDownloadsPerHolder int `yaml:"max_downloads_per_holder"`
-	// FetchRetry and ReportAfterBlocks are kept for configuration
-	// compatibility and no longer used: a download that fails in transport
-	// is retried until ReportMarginBlocks before the seat's deadline and only
-	// then reported; a material that fails a check against the chain is
+	// A download that fails in transport at every Task Builder of the task
+	// is reported after FetchRetry failures over the longer of
+	// ReportAfterBlocks and a quarter of the seat's window, and at the latest
+	// ReportMarginBlocks before the seat's deadline; it is still retried after
+	// the report, and a commit withdraws it. A material that fails a check against the chain is
 	// reported at once (package C round 1, 问题 9). Every download attempt
 	// ends at the deadline less ReportMarginBlocks, so a stalled holder
 	// still leaves time for the report to land.
