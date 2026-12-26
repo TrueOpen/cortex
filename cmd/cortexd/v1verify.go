@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/TrueOpen/wire/dispatch"
@@ -61,7 +60,7 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	}
 	fetcher.RPCTimeout = time.Duration(v.DownloadRPCTimeoutMS) * time.Millisecond
 	fetcher.DownloadHosts, fetcher.AllowPrivateHosts = v.DownloadHosts, v.AllowPrivateDownloadHosts
-	tx := daemon.V1VerifyTx{Runtime: rt, WorkloadSerial: &sync.Mutex{}, ReferenceSerial: &sync.Mutex{}}
+	tx := daemon.V1VerifyTx{Runtime: rt}
 	if v.Reference {
 		// The only operator key cortexd loads: on a reference node only, from
 		// its own files (0600), never logged (LEAD_DECISIONS 第 7 条).

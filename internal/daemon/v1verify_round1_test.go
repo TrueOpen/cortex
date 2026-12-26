@@ -7,7 +7,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -152,41 +151,6 @@ func TestMissingBillingQueryOnlyWhereDeclaredOff(t *testing.T) {
 		if _, err := (V1VerifyChain{Keeper: k}).Facts(ctx, [32]byte{1}); !errors.Is(err, v1verify.ErrLocalFault) {
 			t.Fatalf("%+v: a missing billing query must not read as no record: %v", k, err)
 		}
-	}
-}
-
-type serialProbe struct {
-	in, max atomic.Int32
-}
-
-func (s *serialProbe) Submit(context.Context, txclient.Request) (txclient.Observation, error) {
-	n := s.in.Add(1)
-	if m := s.max.Load(); n > m {
-		s.max.Store(n)
-	}
-	time.Sleep(10 * time.Millisecond)
-	s.in.Add(-1)
-	return txclient.Observation{Accepted: true}, nil
-}
-
-// Round 1 问题 11: one signer's transactions go one at a time.
-func TestV1TransactionsAreSerialisedPerSigner(t *testing.T) {
-	op, _ := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{8}, 20))
-	probe := &serialProbe{}
-	rt := &Runtime{cfg: config.Config{Tx: config.TxConfig{MaxFeeAmount: 1000, FeeDenom: "uusdc"}}}
-	rt.WorkloadTx, rt.ServiceAddress = probe, op
-	tx := V1VerifyTx{Runtime: rt, WorkloadSerial: &sync.Mutex{}}
-	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			_, _ = tx.SubmitReport(context.Background(), [32]byte{byte(i)}, v1verify.ReasonBuilderUnavailable, 50)
-		}(i)
-	}
-	wg.Wait()
-	if probe.max.Load() != 1 {
-		t.Fatalf("%d transactions of one signer in flight at once", probe.max.Load())
 	}
 }
 

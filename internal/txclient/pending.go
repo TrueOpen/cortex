@@ -109,6 +109,7 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		b.forgetPending(digest)
 		return Observation{}, false, nil
 	}
+	defer b.cfg.Sequences.of(p.address).hold(p.obs.AccountSequence)()
 	hash := p.obs.TxHash
 	visible := func() (bool, error) {
 		_, err := b.cfg.RPC.Tx(ctx, hash)

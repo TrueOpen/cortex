@@ -239,6 +239,9 @@ type BroadcasterConfig struct {
 	// waited for before the same bytes are sent again; 0 means DefaultRebroadcastBlocks. It needs
 	// Heights.
 	RebroadcastBlocks uint64
+	// Sequences is shared by the Broadcasters that may sign as the same account; nil: this
+	// Broadcaster's own.
+	Sequences *AccountSequences
 }
 
 type Broadcaster struct {
@@ -258,6 +261,9 @@ func NewBroadcaster(cfg BroadcasterConfig) *Broadcaster {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 100 * time.Millisecond
+	}
+	if cfg.Sequences == nil {
+		cfg.Sequences = NewAccountSequences()
 	}
 	return &Broadcaster{cfg: cfg}
 }
@@ -349,6 +355,12 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 	// (ProtocolFeeExempt); a node that refuses it for its fee turns this off for the remaining
 	// attempts, which pay gas × price as before.
 	zeroFee := ProtocolFeeExempt(req.Kind)
+	// The turn covers the account read, the signature and the broadcast, never a wait.
+	account := b.cfg.Sequences.of(address)
+	turn := &sendTurn{account: account}
+	defer turn.give()
+	var expected uint64
+	sequenceWaits := 0
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Observation{}, err
@@ -359,9 +371,13 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		if timeout, err = b.timeoutFor(ctx, req, timeout, seenHeight); err != nil {
 			return Observation{}, err
 		}
+		if err := turn.take(ctx); err != nil {
+			return Observation{}, err
+		}
 		if sequence == 0 || attempt > 0 {
-			account, err := b.cfg.RPC.Account(ctx, address)
+			state, err := b.cfg.RPC.Account(ctx, address)
 			if err != nil {
+				turn.give()
 				if retryableDependencyError(err) && attempt+1 < b.cfg.MaxAttempts {
 					if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 						return Observation{}, err
@@ -370,11 +386,24 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				}
 				return Observation{}, err
 			}
-			sequence = account.Sequence
-			accountNumber = account.AccountNumber
+			accountNumber = state.AccountNumber
 			if useRequestedSequence {
 				sequence = requestedSequence
 				useRequestedSequence = false
+			} else {
+				var free bool
+				if sequence, free = account.next(state.Sequence, expected); !free && sequenceWaits < maxSequenceWaits {
+					// The transaction that has this sequence is sent again by its own Submit.
+					sequenceWaits++
+					attempt--
+					sequence = 0
+					turn.give()
+					if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
+						return Observation{}, err
+					}
+					continue
+				}
+				expected = 0
 			}
 		}
 		price := b.gasPrice(ctx, fee.Denom)
@@ -418,6 +447,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		}
 		if err != nil {
 			if retryableDependencyError(err) && attempt+1 < b.cfg.MaxAttempts {
+				turn.give()
 				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 					return Observation{}, err
 				}
@@ -452,6 +482,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			if err == nil && result.Code == CodeWrongSequence {
 				// This transaction, by now in a block or in the node's mempool, or another one
 				// took the sequence. Give the index of the block time to appear, then find out.
+				turn.give()
 				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 					return obs, err
 				}
@@ -474,7 +505,10 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				return obs, err
 			}
 			b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
+			release := account.hold(sequence)
+			turn.give()
 			out, err := b.awaitPending(ctx, req, payloadDigest, obs)
+			release()
 			if errors.Is(err, errTxDead) {
 				lastRejected = obs
 				lastRejected.RejectReason = err.Error()
@@ -487,6 +521,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			// has not run a block yet). The sequence is unused.
 			lastRejected = obs
 			sequence = 0
+			turn.give()
 			if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 				return obs, err
 			}
@@ -494,6 +529,9 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 		case retryableBroadcastCode(result.Code):
 			lastRejected = obs
 			sequence = 0
+			if result.Code == CodeWrongSequence {
+				expected = expectedSequence(result.Log)
+			}
 			continue
 		case result.Code == CodeInsufficientFee && exempt:
 			// The chain did not exempt this zero-fee protocol transaction (this signer does not
