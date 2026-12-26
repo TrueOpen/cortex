@@ -421,10 +421,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			}
 			return Observation{}, err
 		}
-		result, err := b.broadcastSigned(ctx, signed)
-		if err != nil {
-			return Observation{}, err
-		}
+		result, unanswered, err := b.broadcastSigned(ctx, signed)
 		obs := Observation{
 			TaskID:          req.TaskID,
 			Kind:            req.Kind,
@@ -436,6 +433,32 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			GasPayer:        gasPayer,
 			DeadlineHeight:  timeout,
 			MaterialDigest:  req.MaterialDigest,
+		}
+		if unanswered {
+			// The chain may already have this transaction. Unless the node answered for these
+			// bytes as it would for any, keep them: signing the message again could put it on
+			// the chain twice.
+			obs.TxHash = cosmosTxHash(signed)
+			if err != nil || result.Code == CodeWrongSequence || result.Code == CodeTxInMempoolCache {
+				b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
+			}
+			if err == nil && result.Code == CodeTxInMempoolCache {
+				result = BroadcastResult{Code: CodeOK, TxHash: obs.TxHash}
+			}
+			if err == nil && result.Code == CodeWrongSequence {
+				// This transaction, by now in a block or in the node's mempool, or another one
+				// took the sequence. Give the index of the block time to appear, then find out.
+				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
+					return obs, err
+				}
+				p, _ := b.pendingFor(payloadDigest)
+				if out, done, err := b.resumePending(ctx, req, payloadDigest, p); done || err != nil {
+					return out, err
+				}
+			}
+		}
+		if err != nil {
+			return Observation{}, err
 		}
 		switch {
 		case result.Code == CodeOK:
@@ -599,16 +622,18 @@ func (b *Broadcaster) sizeGas(ctx context.Context, req Request, signed []byte, c
 	return min(need, uint64(maxSimulatedGas))
 }
 
-func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (BroadcastResult, error) {
+// broadcastSigned broadcasts signed, again after a transport failure. The bool reports that an
+// attempt ended without an answer, so the node may hold the transaction whatever came after.
+func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (BroadcastResult, bool, error) {
 	expectedHash := cosmosTxHash(signed)
 	var lastErr error
 	for attempt := 0; attempt < b.cfg.MaxAttempts; attempt++ {
 		result, err := b.cfg.RPC.BroadcastTx(ctx, signed)
 		if err == nil {
-			return result, nil
+			return result, attempt > 0, nil
 		}
 		if !retryableDependencyError(err) {
-			return BroadcastResult{}, err
+			return BroadcastResult{}, attempt > 0 || ctx.Err() != nil, err
 		}
 		lastErr = err
 
@@ -617,20 +642,20 @@ func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (Broad
 		included, txErr := b.cfg.RPC.Tx(ctx, expectedHash)
 		if txErr == nil {
 			if !strings.EqualFold(strings.TrimSpace(included.TxHash), expectedHash) {
-				return BroadcastResult{}, fmt.Errorf("included transaction hash mismatch")
+				return BroadcastResult{}, true, fmt.Errorf("included transaction hash mismatch")
 			}
-			return BroadcastResult{Code: CodeOK, TxHash: expectedHash}, nil
+			return BroadcastResult{Code: CodeOK, TxHash: expectedHash}, true, nil
 		}
 		if !errors.Is(txErr, ErrTxNotFound) && !retryableDependencyError(txErr) {
-			return BroadcastResult{}, txErr
+			return BroadcastResult{}, true, txErr
 		}
 		if attempt+1 < b.cfg.MaxAttempts {
 			if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
-				return BroadcastResult{}, err
+				return BroadcastResult{}, true, err
 			}
 		}
 	}
-	return BroadcastResult{}, lastErr
+	return BroadcastResult{}, true, lastErr
 }
 
 func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req Request, obs Observation) (Observation, error) {

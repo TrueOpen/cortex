@@ -376,7 +376,9 @@ func TestGRPCCommittedHeight(t *testing.T) {
 
 	for name, setup := range map[string]func(*fakeSDKGRPC){
 		"unimplemented": func(f *fakeSDKGRPC) {
-			f.answer = func(string, uint64, []byte) ([]byte, error) { return nil, status.Error(codes.Unimplemented, "unknown service") }
+			f.answer = func(string, uint64, []byte) ([]byte, error) {
+				return nil, status.Error(codes.Unimplemented, "unknown service")
+			}
 		},
 		"no header": func(f *fakeSDKGRPC) {
 			f.answer = func(string, uint64, []byte) ([]byte, error) { return nil, nil }
@@ -493,5 +495,47 @@ func TestRawCodecRoundTrip(t *testing.T) {
 	}
 	if _, err := (rawCodec{}).Marshal("not a frame"); err == nil {
 		t.Fatal("marshalled a non-frame")
+	}
+}
+
+// With several nodes a gRPC read goes to the node in use. One that is out when
+// its node is left, or that finds a node without a gRPC endpoint, is answered
+// over CometBFT RPC.
+func TestGRPCStateReadsFollowTheNodeInUse(t *testing.T) {
+	rpc := startFakeCometRPC(t, nil, 900)
+	client := NewKeeperABCIClient(rpc.server.URL)
+	var conns []*grpc.ClientConn
+	for _, height := range []uint64{100, 200} {
+		opts := append(startFakeSDKGRPC(t, &fakeSDKGRPC{committed: height, answer: func(string, uint64, []byte) ([]byte, error) { return nil, nil }}), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(grpcMaxRecvMsgSize)))
+		conn, err := grpc.NewClient("passthrough:///bufnet", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+	}
+	inUse, left, held := 0, context.Background(), 0
+	client.grpcReads = &keeperGRPC{endpoint: "test", conns: append(conns, nil), hold: func() (int, context.Context, func()) {
+		held++
+		return inUse, left, func() { held-- }
+	}}
+	t.Cleanup(func() { _ = client.Close() })
+	read := func(want uint64) {
+		t.Helper()
+		got, err := client.readCommittedHeight(context.Background())
+		if err != nil || got != want {
+			t.Fatalf("node %d: height %d, %v; want %d", inUse, got, err, want)
+		}
+	}
+	read(100)
+	inUse = 1
+	read(200)
+	gone, leave := context.WithCancel(context.Background())
+	leave()
+	left = gone
+	read(900)
+	inUse, left = 2, context.Background()
+	read(900)
+	if held != 0 {
+		t.Fatalf("%d reads still hold their node", held)
 	}
 }

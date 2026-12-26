@@ -256,7 +256,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	// Phase 1: every pre-record fact comes from the accepted ticket and its
 	// signed order (S4 Q12); the record is checked against the chain once, by
 	// the Dispatcher. Delivery waits on the ticket's record (S5).
-	wcfg.TaskFacts, wcfg.SnapshotReader, wcfg.Dispatch = dispatched, dispatched, dispatchGate{st: e.cfg.Store}
+	wcfg.TaskFacts, wcfg.SnapshotReader, wcfg.Dispatch = dispatched, dispatched, dispatchGate{st: e.cfg.Store, storeReceipt: e.cfg.StoreDispatchReceipt}
 	// The generation parameters come from the same signed order; an injected
 	// reader only replaces it in tests.
 	wcfg.GenerationReader = dispatched
@@ -267,6 +267,15 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	wcfg.AsyncFramePersistence = e.cfg.AsyncFramePersistence
 	wcfg.AttachBillingTokenMetadata = e.cfg.AttachBillingTokenMetadata
 	wcfg.InlineOutputMaxBytes = e.cfg.InlineOutputMaxBytes
+	wcfg.InlineUploadMax, wcfg.InlineUploadStall = e.cfg.InlineUploadMax, e.cfg.InlineUploadStall
+	// Release at delivery (task_runner_finishing.go): the delivery is held
+	// for the re-entries, the runner is told when it reached the dispatch
+	// Builder, and an attempt without a model slot must use the held one.
+	if hooks, ok := inferSlotHooksFrom(ctx); ok {
+		wcfg.HeldDeliveries = e.cfg.HeldDeliveries
+		wcfg.OnDelivered = hooks.delivered
+		wcfg.RequireHeldDelivery = hooks.withoutSlot
+	}
 	wcfg.SegmentParserSpec = segmentParserSpec
 	if v1Reader, ok := e.cfg.TaskReader.(chainclient.TaskV1ProtocolReader); ok {
 		wcfg.V1SpeechReceiptMilliseconds = v1Reader.TaskV1ProtocolEnabled
@@ -336,8 +345,14 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 			result, err = worker.New(wcfg).HandleAssignmentFinalized(ctx, event)
 		}
 	}
-	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) {
-		// The protocol's clock, not a failure: no retry is spent (S5).
+	if errors.Is(err, worker.ErrAwaitingDispatchRecord) || errors.Is(err, worker.ErrDeliveryPaused) || errors.Is(err, worker.ErrHeldDeliveryGone) ||
+		errors.Is(err, worker.ErrReleasedDeliveryUnreadable) {
+		// The protocol's clock, not a failure: no retry is spent (S5). An
+		// attempt without a model slot whose held delivery is gone is not a
+		// failure either: the next one takes a slot. Nor is a released task
+		// whose file the step checker's store cannot give back yet (it is
+		// starting): the next attempt reads again, still without a slot, and
+		// the task's deadline bounds the wait.
 		return task, false, builderclient.Retryable(fmt.Errorf("%w: %w", errChainStateWaiting, err))
 	}
 	if err != nil {

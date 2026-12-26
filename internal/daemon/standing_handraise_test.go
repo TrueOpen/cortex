@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,10 @@ func (x *hrHarness) open() {
 	cfg := StandingHandraiseConfig{
 		ChainID: hrChainID, Operator: hrCortex, Profiles: hrProfileRefs(), MinPriceBid: hrBids(),
 		Heartbeat: 10 * time.Second, TTL: 30 * time.Second, MinChange: 2 * time.Second,
+		// The steps below were written for the Builder gap with the 50 ms
+		// margin: 1.05 s at this minimum interval (shrinkMarginFor's default
+		// would be 500 ms, a 1.5 s gap). TestShrinkMarginFor covers the default.
+		ShrinkMargin:    minShrinkMargin,
 		RetentionBlocks: 1_000, RootHistory: 4,
 		Chain: x.chain, Local: x.local, Sign: hrSigner(hrCortexKey), Store: x.st,
 		Builders: map[string]HandraiseEnqueuer{hrBuilderA: x.a, hrBuilderB: x.b},
@@ -156,8 +161,12 @@ func TestStandingHandraiseHeartbeatAndMinChangeInterval(t *testing.T) {
 	x.step(500*time.Millisecond, 101) // growth 1s after the last send: held
 	x.step(time.Second, 101)          // 2s: sent
 	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
-	x.step(100*time.Millisecond, 101) // shrink: sent at once
-	x.step(10*time.Second, 106)       // heartbeat at a new height
+	x.step(100*time.Millisecond, 101) // shrink 100 ms after the last send: held for the Builder gap
+	if n := len(x.a.handraises()); n != 2 {
+		t.Fatalf("a shrink inside the Builder gap (min_change_interval/2) went out: %d handraises", n)
+	}
+	x.step(time.Second, 101)    // 1.1 s: past the gap, sent
+	x.step(10*time.Second, 106) // heartbeat at a new height
 	for _, q := range []*fakeEnqueuer{x.a, x.b} {
 		var free []uint32
 		for _, m := range q.handraises() {
@@ -176,9 +185,9 @@ func TestStandingHandraiseRestartReboundAndRegression(t *testing.T) {
 	x := newHRHarness(t, nil)
 	x.warm()
 	x.open() // restart over the same store
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101)
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 0}, {101, 1}}) {
-		t.Fatalf("a restart resends with the next nonce at once (seeded interval): %v", got)
+		t.Fatalf("a restart resends with the next nonce once past the Builder gap (seeded interval): %v", got)
 	}
 	x.step(100*time.Millisecond, 101)
 	if len(x.a.handraises()) != 2 {
@@ -186,6 +195,10 @@ func TestStandingHandraiseRestartReboundAndRegression(t *testing.T) {
 	}
 	x.h.Rebound(hrBuilderA)
 	x.step(100*time.Millisecond, 99) // the chain view went backwards
+	if len(x.a.handraises()) != 2 {
+		t.Fatal("a resend right behind the binding (the outbox replay) went out inside the Builder gap")
+	}
+	x.step(time.Second, 99)
 	if got := issueOf(x.a); got[len(got)-1] != [2]uint64{101, 2} {
 		t.Fatalf("a rebound after a height regression continues from (101,1): %v", got)
 	}
@@ -206,7 +219,7 @@ func TestStandingHandraiseEnqueueFailureResendsWithoutReusingTheNonce(t *testing
 	if len(x.a.handraises()) != 0 {
 		t.Fatal("a retry must wait for the 1s backoff")
 	}
-	x.step(900*time.Millisecond, 101)
+	x.step(time.Second, 101) // past the backoff and the Builder gap (1.05 s), which counts from the failed send too
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 1}}) {
 		t.Fatalf("the retry is a fresh handraise with the next nonce, got %v", got)
 	}
@@ -222,6 +235,10 @@ func TestStandingHandraiseWithdrawsOnFactsAndStaysSilentOnReadFailures(t *testin
 	// lands with a new height, as it does on chain.
 	x.chain.with(func(f *fakeHandraiseChain) { f.cortexKey.HasPendingRotation = true })
 	x.step(100*time.Millisecond, 102)
+	if len(x.a.handraises()) != 1 {
+		t.Fatal("the withdrawal went out inside the Builder gap")
+	}
+	x.step(time.Second, 102) // 1.1 s: past the gap
 	w := x.a.handraises()[1]
 	if w.GetFreeSlotCount() != 0 || len(w.GetProfiles()) != 0 || w.GetIssuedHeight() != 102 || w.GetHandraiseNonce() != 0 || w.GetServiceAuthorizationNonce() != 7 {
 		t.Fatalf("withdrawal: %v", w)
@@ -243,14 +260,33 @@ func TestStandingHandraiseWithdrawsOnFactsAndStaysSilentOnReadFailures(t *testin
 }
 
 func TestStandingHandraiseRunResendsOnStartAndRebound(t *testing.T) {
-	x := newHRHarness(t, func(c *StandingHandraiseConfig) { c.EvalEvery = time.Hour })
+	// Run reads the clock from its own goroutine: once it runs, the clock
+	// moves through clk alone.
+	var clk atomic.Int64
+	var x *hrHarness
+	x = newHRHarness(t, func(c *StandingHandraiseConfig) {
+		c.EvalEvery = time.Hour
+		c.Now = func() time.Time {
+			if v := clk.Load(); v != 0 {
+				return time.UnixMilli(v)
+			}
+			return x.now
+		}
+	})
 	x.warm()
 	x.open()
+	clk.Store(x.now.Add(1100 * time.Millisecond).UnixMilli()) // past the Builder gap
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- x.h.Run(ctx) }()
 	hrEventually(t, "restart resend", func() bool { return len(x.a.handraises()) == 2 && len(x.b.handraises()) == 2 })
 	x.h.Rebound(hrBuilderA)
+	time.Sleep(50 * time.Millisecond)
+	if len(x.a.handraises()) != 2 {
+		t.Fatal("the rebound resend went out inside the Builder gap after the binding")
+	}
+	clk.Add(1100) // past the gap after the binding; the held resend is due
+	x.h.Notify()
 	hrEventually(t, "rebound resend", func() bool { return len(x.a.handraises()) == 3 })
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -266,7 +302,7 @@ func TestStandingHandraiseRetriesAWithdrawalWhoseEnqueueFailed(t *testing.T) {
 	x.warm()
 	x.chain.with(func(f *fakeHandraiseChain) { f.cortexKey.HasPendingRotation = true })
 	x.a.setFail(errors.New("outbox unwritable"))
-	if err := x.try(100*time.Millisecond, 102); err == nil {
+	if err := x.try(1100*time.Millisecond, 102); err == nil { // past the Builder gap
 		t.Fatal("a failed enqueue must surface")
 	}
 	x.a.setFail(nil)
@@ -289,8 +325,8 @@ func TestStandingHandraiseReboundDuringEnqueueIsNotLost(t *testing.T) {
 	x.a.during = func() { x.h.Rebound(hrBuilderA); x.a.during = nil }
 	x.a.mu.Unlock()
 	x.h.Rebound(hrBuilderA)
-	x.step(100*time.Millisecond, 101) // resend; a new binding lands mid-enqueue
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101) // resend past the Builder gap; a new binding lands mid-enqueue
+	x.step(1100*time.Millisecond, 101) // and past the gap after that binding
 	if got := issueOf(x.a); !slices.Equal(got, [][2]uint64{{101, 0}, {101, 1}, {101, 2}}) {
 		t.Fatalf("a Rebound during Enqueue must cause one more send, got %v", got)
 	}
@@ -346,7 +382,7 @@ func TestStandingHandraiseChainFactsAreReadOncePerHeight(t *testing.T) {
 	first := x.chain.calls()
 	x.step(100*time.Millisecond, 101)
 	x.local.with(func(l *fakeHandraiseLocal) { l.free = 1 })
-	x.step(100*time.Millisecond, 101) // local inputs are still re-read
+	x.step(1100*time.Millisecond, 101) // local inputs are still re-read (past the Builder gap)
 	if got := x.chain.calls(); got != first {
 		t.Fatalf("passes at the same height made %d more chain calls", got-first)
 	}
@@ -397,16 +433,18 @@ func TestNewStandingHandraiserRejectsANilEnqueuer(t *testing.T) {
 }
 
 func TestStandingHandraiseReboundClearsTheEnqueueBackoff(t *testing.T) {
-	x := newHRHarness(t, nil)
+	// A 200 ms minimum change interval: the Builder gap (150 ms) is well
+	// inside the first 1 s backoff.
+	x := newHRHarness(t, func(c *StandingHandraiseConfig) { c.MinChange = 200 * time.Millisecond })
 	x.warm()
 	x.a.setFail(errors.New("outbox unwritable"))
 	x.h.Rebound(hrBuilderA)
-	if err := x.try(100*time.Millisecond, 101); err == nil {
+	if err := x.try(200*time.Millisecond, 101); err == nil {
 		t.Fatal("a failed enqueue must surface")
 	}
 	x.a.setFail(nil)
 	x.h.Rebound(hrBuilderA) // a fresh binding: the outbox is writable again
-	x.step(100*time.Millisecond, 101)
+	x.step(200*time.Millisecond, 101)
 	if got := issueOf(x.a); len(got) != 2 {
 		t.Fatalf("a Rebound must not wait out the backoff: %v", got)
 	}

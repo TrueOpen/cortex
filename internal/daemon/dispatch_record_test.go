@@ -112,6 +112,7 @@ func TestRecordNoticeRecordedIsConfirmedOnChain(t *testing.T) {
 	ctx := context.Background()
 	x := newDispatchHarness(t, 2, nil)
 	rec := x.committed(t)
+	x.d.afterFunc = (&manualTimers{}).afterFunc // the sweep path alone; re-asks: dispatch_record_reask_test.go
 	if err := x.d.HandleRecordResult(ctx, hrBuilderA, dpNotice(t, x, taskv1.DispatchRecordStatusV1_DISPATCH_RECORD_STATUS_V1_RECORDED)); err != nil {
 		t.Fatal(err)
 	}

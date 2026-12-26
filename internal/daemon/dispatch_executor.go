@@ -117,7 +117,12 @@ func (d dispatchedInfer) localHeights(task store.InferTask) (from, until uint64)
 }
 
 // dispatchGate is worker.DispatchGate over the store's DispatchRecord.
-type dispatchGate struct{ st *store.Store }
+type dispatchGate struct {
+	st *store.Store
+	// storeReceipt wraps the write of the signed receipt (cortexd:
+	// Dispatcher.StoreReceipt through the link). Nil: the write alone.
+	storeReceipt func(ctx context.Context, ticket layout.StoredHash, store func() error) error
+}
 
 var _ worker.DispatchGate = dispatchGate{}
 
@@ -145,9 +150,15 @@ func (g dispatchGate) ReceiptSigned(ctx context.Context, ticket codec.Hash, rece
 	if err != nil {
 		return err
 	}
-	_, err = layout.UpdateDispatch(ctx, g.st, layout.StoredHash(ticket), func(r *layout.DispatchRecord) error {
-		r.Receipt = raw
-		return nil
-	})
-	return err
+	put := func() error {
+		_, err := layout.UpdateDispatch(ctx, g.st, layout.StoredHash(ticket), func(r *layout.DispatchRecord) error {
+			r.Receipt = raw
+			return nil
+		})
+		return err
+	}
+	if g.storeReceipt == nil {
+		return put()
+	}
+	return g.storeReceipt(ctx, layout.StoredHash(ticket), put)
 }

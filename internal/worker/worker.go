@@ -114,6 +114,22 @@ type Config struct {
 	// to the dispatching Builder immediately after generation without waiting for
 	// on-chain dispatch or receipt blocks. Off (0) by default.
 	InlineOutputMaxBytes uint64
+	// InlineUploadMax and InlineUploadStall bound an inline upload that is
+	// still moving after inlineDeliveryTimeout; zero is the default of each.
+	InlineUploadMax, InlineUploadStall time.Duration
+	// HeldDeliveries, when set, keeps a diffusion task's generated delivery in
+	// memory, so its re-entries (the record wait, a failed upload) do not ask
+	// the step checker again. Nil holds nothing: every re-entry asks again.
+	HeldDeliveries *HeldDeliveries
+	// OnDelivered is called once the task's output has reached the dispatch
+	// Builder: the inline relay accepted it, or the upload to the dispatch
+	// Builder was confirmed. It may be called from another goroutine and more
+	// than once. Nil: nothing is told.
+	OnDelivered func()
+	// RequireHeldDelivery is set on an attempt that runs without a model
+	// slot: it must find its delivery in HeldDeliveries and never calls the
+	// step checker (ErrHeldDeliveryGone otherwise).
+	RequireHeldDelivery bool
 	// SegmentParserSpec carries the profile's reasoning and tool-call parser configuration
 	// for canonical 3-segment (visible, reasoning, tool_calls) extraction.
 	SegmentParserSpec dispatch.SegmentParserSpecV1

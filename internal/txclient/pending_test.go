@@ -283,3 +283,79 @@ func TestBroadcasterBoundsItsPendingTransactions(t *testing.T) {
 		t.Fatalf("%d pending transactions, want the bound %d", n, maxPendingTxs)
 	}
 }
+
+// unansweredNode loses the answer of its first broadcasts, as a node does that
+// stops while it holds the request, and may have passed the transaction on.
+type unansweredNode struct {
+	*laggingNode
+	lost   int
+	onLost func(tx []byte)
+}
+
+func (n *unansweredNode) BroadcastTx(ctx context.Context, tx []byte) (BroadcastResult, error) {
+	if n.lost > 0 {
+		n.lost--
+		n.broadcasts = append(n.broadcasts, append([]byte(nil), tx...))
+		if n.onLost != nil {
+			n.onLost(tx)
+		}
+		return BroadcastResult{}, fmt.Errorf("%w: transport failure", ErrRetryableCosmos)
+	}
+	return n.laggingNode.BroadcastTx(ctx, tx)
+}
+
+func newUnanswered(lost int) (*unansweredNode, *seqSigner, *Broadcaster) {
+	node, signer := &unansweredNode{laggingNode: &laggingNode{sequence: 5}, lost: lost}, &seqSigner{}
+	b := newLaggingBroadcaster(node.laggingNode, signer)
+	b.cfg.RPC = node
+	return node, signer, b
+}
+
+func TestUnansweredBroadcastIsNotSignedAgain(t *testing.T) {
+	for _, code := range []uint32{CodeTxInMempoolCache, CodeWrongSequence} {
+		// The next node has the transaction in its mempool, then in a block.
+		node, signer, b := newUnanswered(1)
+		node.onBroadcast = func(n int, tx []byte) BroadcastResult {
+			if n == 3 || code == CodeTxInMempoolCache {
+				node.catchUp(tx, 9)
+			}
+			return BroadcastResult{Code: code}
+		}
+		obs, err := b.Submit(context.Background(), pendingCommitRequest(t))
+		if err != nil || len(signer.requests) != 1 || obs.TxHash != cosmosTxHash(node.broadcasts[0]) {
+			t.Fatalf("code %d: %+v, %v; signed %d times, want once", code, obs, err, len(signer.requests))
+		}
+	}
+}
+
+func TestUnansweredBroadcastIsTakenUpByTheNextSubmit(t *testing.T) {
+	node, signer, b := newUnanswered(3)
+	req := pendingCommitRequest(t)
+	if _, err := b.Submit(context.Background(), req); err == nil {
+		t.Fatal("a broadcast nobody answered succeeded")
+	}
+	node.catchUp(node.broadcasts[0], 9)
+	if _, err := b.Submit(context.Background(), req); err != nil || len(signer.requests) != 1 {
+		t.Fatalf("next Submit: %v, signed %d times, want once", err, len(signer.requests))
+	}
+}
+
+// Another transaction took the sequence: this one can never land and is signed
+// again with the next one.
+func TestUnansweredBroadcastWhoseSequenceIsTakenIsSignedAgain(t *testing.T) {
+	node, signer, b := newUnanswered(1)
+	node.onLost = func([]byte) { node.sequence++ }
+	node.onBroadcast = func(n int, tx []byte) BroadcastResult {
+		if n == 2 {
+			return BroadcastResult{Code: CodeWrongSequence}
+		}
+		node.catchUp(tx, 9)
+		return BroadcastResult{Code: CodeOK}
+	}
+	if _, err := b.Submit(context.Background(), pendingCommitRequest(t)); err != nil {
+		t.Fatal(err)
+	}
+	if len(signer.requests) != 2 || signer.requests[1].AccountSequence != 6 {
+		t.Fatalf("signed %+v, want a second time at sequence 6", signer.requests)
+	}
+}

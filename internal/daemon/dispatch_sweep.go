@@ -133,6 +133,7 @@ func (d *Dispatcher) Sweep(ctx context.Context) error {
 	if err := d.releaseStaleLeases(ctx, now); err != nil {
 		errs = append(errs, err)
 	}
+	d.sweepMaterialRoom(ctx, now)
 	d.pruneDeadlines(now)
 	if herr == nil {
 		if err := d.sweepRecords(ctx, height); err != nil {
@@ -171,6 +172,9 @@ func (d *Dispatcher) releaseStaleLeases(ctx context.Context, now time.Time) erro
 		if err := d.releaseLease(ctx, ticket); err != nil {
 			errs = append(errs, fmt.Errorf("lease %s: %w", ticket, err))
 			continue
+		}
+		if err == nil {
+			d.releaseMaterialRoom(ctx, rec.TaskID, false)
 		}
 		d.cfg.Logger.Info("released the lease of an offer left unanswered", "ticket", ticket.String())
 	}

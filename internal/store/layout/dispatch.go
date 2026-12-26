@@ -250,6 +250,16 @@ type WorkerLease struct {
 	Builder        string     `json:"builder_operator"`
 	// ExpiryHeight bounds a pre-record lease: D_ticket.
 	ExpiryHeight uint64 `json:"expiry_height"`
+	// Finishing marks a lease whose output has reached the dispatch Builder
+	// (inline relay or upload) and whose remaining work (the record wait, the
+	// receipt, the uploads to the other Task Builders) runs from a delivery
+	// the process holds in memory, without the model. It is not counted
+	// against capacity (AcquireWorkerLease); a separate bound limits how many
+	// there may be (MarkWorkerLeaseFinishing). The flag is cleared at start
+	// (ClearWorkerLeaseFinishing): the held delivery does not survive a
+	// restart, so the task may need the model again. A build that does not
+	// know the field reads it as a normal lease, the conservative reading.
+	Finishing bool `json:"finishing,omitempty"`
 }
 
 // DispatchOpenEntry is the open index value: what the sweep decides on, so
@@ -611,13 +621,14 @@ func openDispatches(ctx context.Context, s *store.Store) ([]DispatchRecord, erro
 }
 
 // AcquireWorkerLease takes the lease for lease.TicketHash if fewer than
-// capacity Worker leases exist. acquired: held after the call; created: this
-// call wrote it.
+// capacity Worker leases that are not finishing exist. acquired: held after
+// the call; created: this call wrote it.
 func AcquireWorkerLease(ctx context.Context, s *store.Store, lease WorkerLease, capacity uint32) (acquired, created bool, err error) {
 	if lease.TicketHash.IsZero() {
 		return false, false, fmt.Errorf("worker lease needs a dispatch_ticket_hash")
 	}
 	lease.SchemaVersion = defaultSchemaVersion(lease.SchemaVersion)
+	lease.Finishing = false
 	err = s.ApplyBatch(ctx, func(b *store.Batch) error {
 		if _, err := b.Get(WorkerTicketLeaseKey(lease.TicketHash)); err == nil {
 			acquired = true
@@ -625,15 +636,8 @@ func AcquireWorkerLease(ctx context.Context, s *store.Store, lease WorkerLease, 
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		it, err := b.NewIter([]byte(workerLeasePrefix))
+		held, _, err := countWorkerLeasesInBatch(b)
 		if err != nil {
-			return err
-		}
-		var held uint32
-		for ok := it.First(); ok; ok = it.Next() {
-			held++
-		}
-		if err := it.Close(); err != nil {
 			return err
 		}
 		if held >= capacity {
@@ -772,7 +776,12 @@ func DispatchEvidenceScope(taskHash, ticket StoredHash) StoredHash {
 	return out
 }
 
-// hasWorkerLease reports whether ticket holds a pre-record lease.
+// HasWorkerLease reports whether ticket holds a pre-record lease.
+func HasWorkerLease(ctx context.Context, s *store.Store, ticket StoredHash) (bool, error) {
+	return hasWorkerLease(ctx, s, ticket)
+}
+
+// hasWorkerLease is HasWorkerLease for this package.
 func hasWorkerLease(ctx context.Context, s *store.Store, ticket StoredHash) (bool, error) {
 	_, err := s.GetRaw(ctx, WorkerTicketLeaseKey(ticket))
 	if errors.Is(err, store.ErrNotFound) {
@@ -789,6 +798,137 @@ func CountWorkerLeases(ctx context.Context, s *store.Store) (uint32, error) {
 		return nil
 	})
 	return n, err
+}
+
+// leaseFinishing reports whether an encoded lease is finishing. A value that
+// does not decode counts as a normal lease: it then holds capacity, the
+// conservative reading.
+func leaseFinishing(value []byte) bool {
+	var lease WorkerLease
+	return json.Unmarshal(value, &lease) == nil && lease.Finishing
+}
+
+// countWorkerLeasesInBatch counts the Worker leases in b, pre- and post-record,
+// split into normal (held against capacity) and finishing.
+func countWorkerLeasesInBatch(b *store.Batch) (held, finishing uint32, err error) {
+	it, err := b.NewIter([]byte(workerLeasePrefix))
+	if err != nil {
+		return 0, 0, err
+	}
+	for ok := it.First(); ok; ok = it.Next() {
+		if leaseFinishing(it.Value()) {
+			finishing++
+		} else {
+			held++
+		}
+	}
+	if err := it.Close(); err != nil {
+		return 0, 0, err
+	}
+	return held, finishing, nil
+}
+
+// CountWorkerLeasesByKind counts every Worker lease, pre- and post-record,
+// split into normal (held against capacity) and finishing.
+func CountWorkerLeasesByKind(ctx context.Context, s *store.Store) (held, finishing uint32, err error) {
+	err = s.ScanPrefix(ctx, []byte(workerLeasePrefix), func(_, value []byte) error {
+		if leaseFinishing(value) {
+			finishing++
+		} else {
+			held++
+		}
+		return nil
+	})
+	return held, finishing, err
+}
+
+// MarkWorkerLeaseFinishing marks the lease ticket holds, on its ticket key or
+// on taskID's key, finishing, if fewer than limit finishing leases exist.
+// marked reports the lease is finishing after the call (true as well when it
+// already was). A ticket that holds no lease, or a full finishing bound,
+// leaves everything as it was and reports false.
+func MarkWorkerLeaseFinishing(ctx context.Context, s *store.Store, ticket, taskID StoredHash, limit uint32) (marked bool, err error) {
+	if ticket.IsZero() || limit == 0 {
+		return false, nil
+	}
+	err = s.ApplyBatch(ctx, func(b *store.Batch) error {
+		key := WorkerTicketLeaseKey(ticket)
+		var lease WorkerLease
+		err := getBatchJSON(b, key, &lease)
+		if errors.Is(err, store.ErrNotFound) && !taskID.IsZero() {
+			key = WorkerTaskLeaseKey(taskID)
+			err = getBatchJSON(b, key, &lease)
+			if err == nil && lease.TicketHash != ticket {
+				return nil // the task's lease belongs to another round
+			}
+		}
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil
+		case err != nil:
+			return err
+		case lease.Finishing:
+			marked = true
+			return nil
+		}
+		_, finishing, err := countWorkerLeasesInBatch(b)
+		if err != nil {
+			return err
+		}
+		if finishing >= limit {
+			return nil
+		}
+		lease.Finishing = true
+		marked = true
+		return putBatchJSON(b, key, lease)
+	})
+	if err != nil {
+		return false, err
+	}
+	return marked, nil
+}
+
+// ClearWorkerLeaseFinishing turns every finishing Worker lease back into a
+// normal one and reports how many it changed. It runs at start: the
+// deliveries finishing leases stood for were held in memory only.
+func ClearWorkerLeaseFinishing(ctx context.Context, s *store.Store) (int, error) {
+	var keys [][]byte
+	if err := s.ScanPrefix(ctx, []byte(workerLeasePrefix), func(key, value []byte) error {
+		if leaseFinishing(value) {
+			keys = append(keys, bytes.Clone(key))
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	cleared := 0
+	err := s.ApplyBatch(ctx, func(b *store.Batch) error {
+		cleared = 0
+		for _, key := range keys {
+			var current WorkerLease
+			if err := getBatchJSON(b, key, &current); errors.Is(err, store.ErrNotFound) {
+				continue // released since the scan
+			} else if err != nil {
+				return err
+			}
+			if !current.Finishing {
+				continue
+			}
+			current.Finishing = false
+			if err := putBatchJSON(b, key, current); err != nil {
+				return err
+			}
+			cleared++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return cleared, nil
 }
 
 // WorkerTicketLeases lists the tickets holding a pre-record lease.

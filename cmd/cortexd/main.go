@@ -151,6 +151,11 @@ type daemonFlags struct {
 	intakeGateMaxAgeS            string
 	billingAttachTokenMetadata   bool
 	inlineOutputMaxBytes         string
+	inlineUploadMaxMS            string
+	inlineUploadStallMS          string
+	releaseSlotAtDelivery        string
+	finishingPerSlot             string
+	finishingMaxBytes            string
 	asrEnforcePaidDurationCap    bool
 }
 
@@ -208,6 +213,11 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"intake-gate-max-age-s":           "intake_gate_max_age_s",
 				"billing-attach-token-metadata":   "billing_attach_token_metadata",
 				"inline-output-max-bytes":         "inline_output_max_bytes",
+				"inline-upload-max-ms":            "inline_upload_max_ms",
+				"inline-upload-stall-ms":          "inline_upload_stall_ms",
+				"release-slot-at-delivery":        "release_slot_at_delivery",
+				"finishing-per-slot":              "finishing_per_slot",
+				"finishing-max-bytes":             "finishing_max_bytes",
 				"asr-enforce-paid-duration-cap":   "asr_enforce_paid_duration_cap",
 			} {
 				if cmd.Flags().Changed(flagName) {
@@ -283,6 +293,11 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.intakeGateMaxAgeS, "intake-gate-max-age-s", "", "oldest intake signal still trusted, in seconds; 0 takes the default of 15 (dispatch.intake_gate.max_age_s)")
 	flags.BoolVar(&values.billingAttachTokenMetadata, "billing-attach-token-metadata", false, "attach engine-reported prompt_tokens and generated_token_ids to off-chain receipt metadata (task_execution.attach_billing_token_metadata)")
 	flags.StringVar(&values.inlineOutputMaxBytes, "inline-output-max-bytes", "", "max multimedia output bytes streamed inline without chain wait; 0 disables (diffusion.inline_output_max_bytes)")
+	flags.StringVar(&values.inlineUploadMaxMS, "inline-upload-max-ms", "", "longest one inline upload may take while it moves, in ms; 0 is 9000, 5000 is the old fixed deadline (diffusion.inline_upload_max_ms)")
+	flags.StringVar(&values.inlineUploadStallMS, "inline-upload-stall-ms", "", "after the first 5 s an inline upload ends when nothing moved for this many ms; 0 is 2000 (diffusion.inline_upload_stall_ms)")
+	flags.StringVar(&values.releaseSlotAtDelivery, "release-slot-at-delivery", "", "give a diffusion order's slot back once its output reached the dispatch Builder; the receipt path finishes off the slot (diffusion.release_slot_at_delivery)")
+	flags.StringVar(&values.finishingPerSlot, "finishing-per-slot", "", "orders finishing off their slot at once, per model slot; 0 is 4 (diffusion.finishing_per_slot)")
+	flags.StringVar(&values.finishingMaxBytes, "finishing-max-bytes", "", "memory bound of the deliveries held for finishing orders; 0 is 512 MiB (diffusion.finishing_max_bytes)")
 	flags.BoolVar(&values.asrEnforcePaidDurationCap, "asr-enforce-paid-duration-cap", false, "enforce paid duration budget cap on ASR inputs and attach measured_audio_duration_ms (diffusion.enforce_asr_paid_duration_cap)")
 	return cmd
 }
@@ -539,6 +554,13 @@ func nodeStateSource(rt *daemon.Runtime, health *observability.Health, tasks *da
 		if g, ok := rt.IntakeGate().Status(); ok {
 			state.IntakeGate = &observability.IntakeGateState{Accepting: g.Accepting, Changes: g.Changes}
 		}
+		if s := rt.NodeSwitch; s != nil {
+			nodes, changes := s.State()
+			state.ChainNodes = &observability.ChainNodesState{Changes: changes, Failed: s.Failed()}
+			for _, n := range nodes {
+				state.ChainNodes.Nodes = append(state.ChainNodes.Nodes, observability.ChainNodeRow{InUse: n.InUse, Answered: n.Answered, Height: n.Height})
+			}
+		}
 		if n, ok := rt.EngineGenerations(); ok {
 			state.EngineGenerationsInFlight = &n
 		}
@@ -792,8 +814,18 @@ func runtimeRunnersWithHealthAndTaskRunner(cfg config.Config, rt *daemon.Runtime
 		return runs
 	}
 	poller := newKeeperPollerWithTaskRunner(cfg, rt, taskRunner)
+	if rt.NodeSwitch != nil {
+		runners = append(runners, rt.NodeSwitch.Run)
+	}
 	if poller != nil {
 		runners = append(runners, poller.Run)
+		if tip := rt.ChainTip; tip != nil {
+			tip.OnNewBlock(func() { poller.Wake(daemon.WakeBlock) })
+			// The runner's deadlines are heights: judge them on each block.
+			// Wake is a no-op on a nil runner.
+			tip.OnNewBlock(taskRunner.Wake)
+			runners = append(runners, tip.Run)
+		}
 		// Keeps the configured Builders resolved ahead of the tasks that
 		// open output streams to them (see daemon.BuilderEndpointWarmer).
 		if warm := daemon.NewBuilderEndpointWarmer(rt.BuilderEndpoints, cfg.Dispatch.Builders, 0, nil); warm != nil {
@@ -1068,6 +1100,8 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		AsyncFramePersistence:      cfg.TaskExecution.AsyncOutputFramePersistence,
 		AttachBillingTokenMetadata: cfg.TaskExecution.AttachBillingTokenMetadata,
 		InlineOutputMaxBytes:       cfg.Diffusion.InlineOutputMaxBytes,
+		InlineUploadMax:            time.Duration(cfg.Diffusion.InlineUploadMaxMS) * time.Millisecond,
+		InlineUploadStall:          time.Duration(cfg.Diffusion.InlineUploadStallMS) * time.Millisecond,
 		SegmentParsers:             rt.Dependencies.Manifests,
 		InputResolver:              rt.TaskInputResolver,
 		TaskData:             rt.Dependencies.TaskData,
@@ -1083,6 +1117,9 @@ func newTaskRunnerWithDiffusion(cfg config.Config, rt *daemon.Runtime, diffusion
 		Diffusion:            diffusion,
 	}
 	link := wireDispatchRunnerConfig(&runnerCfg, rt)
+	if err := wireReleaseSlotAtDelivery(&runnerCfg, cfg, link); err != nil {
+		return nil, err
+	}
 	runner := daemon.NewTaskRunner(runnerCfg)
 	if link != nil {
 		plane, err := newDispatchPlane(cfg, rt, runner, evidenceStore, diffusion)
@@ -1378,11 +1415,10 @@ func newSupportRenewer(cfg config.Config, rt *daemon.Runtime, registry *modelreg
 		Height: func(ctx context.Context) (uint64, error) {
 			return rt.Dependencies.Keeper.ChainHeight(ctx)
 		},
-		// Checked on the Keeper poll cadence. The check is three cheap reads
-		// and renewal only fires near the end of a window measured in epochs,
-		// so the frequency costs nothing and bounds how long a missed renewal
-		// goes unnoticed.
-		Interval: intervalFromMillis(cfg.Keeper.PollIntervalMS),
+		// The Keeper poll cadence near a renewal and while one is pending; the
+		// longer interval otherwise, since a renewal is hours apart.
+		Interval:      intervalFromMillis(cfg.Keeper.PollIntervalMS),
+		CheckInterval: cfg.Keeper.SupportCheckInterval(),
 		OnRenewal: func(modelID string, remaining uint64) {
 			// Submitted, not yet renewed: through the relay this is a Builder's
 			// queue, and the renewer keeps reading the chain until it shows.

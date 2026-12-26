@@ -62,8 +62,26 @@ node:
   # Leave node.tls out to verify against the system root CAs.
   # tls:
   #   pubkey_hash: "<64 lowercase hex>"
+  # Other nodes of the same chain, in order of preference. The node above is left
+  # when it stops answering, or falls more than switch_lag_blocks (default 8)
+  # behind the best of them, for three polls (about 6 s); it is used again after
+  # it has kept up for return_after_ms (default 120000). One node serves every
+  # query and transaction at a time. Each has its own tls. Every node needs its
+  # transaction index on; one that has it off is reported in the log and not used.
+  # backups:
+  #   - rpc_endpoint: https://rpc2.trueopen.example.org
+  #     rest_endpoint: https://api2.trueopen.example.org
+  #     # grpc_endpoint: grpcs://grpc2.trueopen.example.org:9443   # give it when the first node has one
+  #     tls:
+  #       pubkey_hash: "<64 lowercase hex>"
+  # switch_lag_blocks: 8          # keep it below keeper.max_lag_blocks
+  # return_after_ms: 120000
 keeper:
   poll_interval_ms: 1000
+  # How often the freshness of this node's model support is read while its
+  # renewal is hours away (at most 60000, the default); near a renewal it is
+  # read every poll_interval_ms.
+  # support_check_interval_ms: 60000
   # max_lag_blocks is a block count, so it is a duration only once you know
   # the block time: 20 blocks is ~20 s at 1 s blocks and ~10 s at 0.5 s. On a
   # faster chain, raise it in proportion or a few seconds of catching up will

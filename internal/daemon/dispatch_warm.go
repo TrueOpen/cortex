@@ -33,7 +33,15 @@ const (
 // complete set (dispatchFacts.Warm). An offer is then evaluated at that
 // height and answered without waiting on the chain for them: the Builder's
 // accept window is a few hundred ms, shorter than a chain stall (#107).
+//
+// An audit-only node never takes an order: its configuration, not its load,
+// makes it refuse every offer. Nothing would use the held set there, so it
+// reads nothing ahead.
 func (d *Dispatcher) RunWarm(ctx context.Context) error {
+	if d.cfg.AuditOnly {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	tick := time.NewTicker(d.cfg.WarmEvery)
 	defer tick.Stop()
 	for {
@@ -59,7 +67,8 @@ func (d *Dispatcher) warmOnce(ctx context.Context) {
 
 // warmReads are the order-independent reads of evaluateOffer at height: this
 // node's service key, node, bond and the liability params, the BuilderSet,
-// every configured Builder's service and VRF keys, the support scope of
+// every configured Builder's service key and, unless the one held for the
+// epoch still serves, VRF key (warmVrfKey), the support scope of
 // every supported profile, and the epoch beacon of height's own epoch.
 func (d *Dispatcher) warmReads(ctx context.Context, height uint64) []func(*dispatchFacts) error {
 	op := d.cfg.Operator
@@ -80,7 +89,7 @@ func (d *Dispatcher) warmReads(ctx context.Context, height uint64) []func(*dispa
 				_, err := c.CurrentServiceKey(ctx, chainclient.ParticipantTypeBuilder, b, height)
 				return err
 			},
-			func(c *dispatchFacts) error { _, err := c.BuilderVrfKeyAt(ctx, b, height); return err })
+			func(c *dispatchFacts) error { return d.chain.warmVrfKey(ctx, c, b, height) })
 	}
 	for _, sid := range d.recentSessions() {
 		reads = append(reads, func(c *dispatchFacts) error { c.readSession(ctx, sid, height); return nil })

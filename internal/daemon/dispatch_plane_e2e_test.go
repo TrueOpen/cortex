@@ -87,8 +87,14 @@ type e2eInfer struct {
 
 func (e *e2eInfer) RunInfer(ctx context.Context, taskHash codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
 	rec, err := layout.GetDispatchRecord(ctx, e.st, layout.StoredHash(task.DispatchTicketHash))
-	if err != nil || !rec.InputCommitted {
-		return task, false, fmt.Errorf("input of ticket %s is not committed: %v", task.DispatchTicketHash, err)
+	if err != nil {
+		return task, false, err
+	}
+	if !rec.InputCommitted {
+		// startCommittedInput wakes the runner before it records
+		// InputCommitted, so an attempt can get here first. A plain failure
+		// would be retried after the default RetryDelay of a minute.
+		return task, false, builderclient.Retryable(fmt.Errorf("%w: input of ticket %s is not committed", errChainStateWaiting, task.DispatchTicketHash))
 	}
 	gate := dispatchGate{st: e.st}
 	s, err := gate.DeliveryState(ctx, task.DispatchTicketHash)
@@ -129,7 +135,7 @@ type planeE2E struct {
 	plane   *DispatchPlane
 }
 
-func newPlaneE2E(t *testing.T) *planeE2E {
+func newPlaneE2E(t *testing.T, tweak ...func(*DispatchPlaneConfig)) *planeE2E {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	st, err := store.Open(ctx, t.TempDir())
@@ -160,7 +166,7 @@ func newPlaneE2E(t *testing.T) *planeE2E {
 		VerifierSender: x.streams.Fanout(), VerifyNotices: x.streams.Fanout(),
 		DispatchRecords: link, DispatchEvents: link, ReleaseDispatchLease: link.ReleaseTaskLease,
 		PollInterval: 10 * time.Millisecond, DispatchWaitInterval: 10 * time.Millisecond, LocalWorkerAddress: hrCortex, ChainID: dpChainID})
-	x.plane, err = NewDispatchPlane(ctx, DispatchPlaneConfig{
+	planeCfg := DispatchPlaneConfig{
 		Streams: x.streams, Runner: x.runner, Evidence: ev, Store: st,
 		ChainID: dpChainID, Operator: hrCortex, FeeDenom: dpFeeDenom, Profiles: hrProfileRefs(),
 		Dispatch: config.DispatchConfig{EvidenceRetentionBlocks: 1_000, MinPriceBid: hrBids(), ReceiptRescueMarginBlocks: 2,
@@ -170,7 +176,11 @@ func newPlaneE2E(t *testing.T) *planeE2E {
 		Submitter:      func() (txclient.Client, string) { return x.tx, e2eServiceAddress },
 		HandraiseChain: x.hc, DispatchChain: x.dc, VerifierChain: x.hc,
 		EvalEvery: 10 * time.Millisecond, SweepEvery: 10 * time.Millisecond,
-	})
+	}
+	for _, f := range tweak {
+		f(&planeCfg)
+	}
+	x.plane, err = NewDispatchPlane(ctx, planeCfg)
 	if err != nil {
 		t.Fatal(err)
 	}

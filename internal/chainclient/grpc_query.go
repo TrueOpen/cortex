@@ -93,11 +93,50 @@ func (rawCodec) Name() string { return "proto" }
 
 type keeperGRPC struct {
 	endpoint string
-	conn     *grpc.ClientConn
+	// conns has one connection per chain node, nil for a node without a gRPC
+	// endpoint. hold, set when there are several nodes, says which is in use.
+	conns []*grpc.ClientConn
+	hold  HoldNode
 
 	logMu      sync.Mutex
 	lastLogged time.Time
 	suppressed uint64
+}
+
+// GRPCNode is the gRPC endpoint of one chain node (empty: it has none) and the
+// TLS trust for it, as EnableGRPC takes them.
+type GRPCNode struct {
+	Endpoint string
+	TLS      *tls.Config
+}
+
+// HoldNode returns the index of the chain node in use, a context that ends when
+// that node is left, and what to call when the read is over.
+type HoldNode func() (node int, left context.Context, done func())
+
+// EnableGRPCNodes is EnableGRPC for several chain nodes of which one is in use
+// at a time, so that gRPC reads come from the same node as everything else. A
+// read out when its node is left, and one while the node in use has no gRPC
+// endpoint, goes to CometBFT RPC, which follows the node in use as well.
+func (c *KeeperABCIClient) EnableGRPCNodes(nodes []GRPCNode, hold HoldNode) (*KeeperABCIClient, error) {
+	conns := make([]*grpc.ClientConn, len(nodes))
+	for i, n := range nodes {
+		one, err := (&KeeperABCIClient{}).EnableGRPC(n.Endpoint, n.TLS)
+		if err != nil {
+			for _, conn := range conns {
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+			return nil, err
+		}
+		if one.grpcReads != nil {
+			conns[i] = one.grpcReads.conns[0]
+		}
+	}
+	_ = c.Close()
+	c.grpcReads = &keeperGRPC{endpoint: nodes[0].Endpoint, conns: conns, hold: hold}
+	return c, nil
 }
 
 // EnableGRPC sends Keeper state reads (every /abci_query, and the committed
@@ -133,10 +172,8 @@ func (c *KeeperABCIClient) enableGRPCWithOptions(endpoint, target string, opts .
 	if err != nil {
 		return nil, fmt.Errorf("node gRPC endpoint %q: %w", endpoint, err)
 	}
-	if c.grpcReads != nil {
-		_ = c.grpcReads.conn.Close()
-	}
-	c.grpcReads = &keeperGRPC{endpoint: endpoint, conn: conn}
+	_ = c.Close()
+	c.grpcReads = &keeperGRPC{endpoint: endpoint, conns: []*grpc.ClientConn{conn}}
 	slog.Info("keeper state reads use the node gRPC endpoint", "grpc_endpoint", endpoint, "fallback_rpc_endpoint", c.rpcURL)
 	return c, nil
 }
@@ -144,13 +181,19 @@ func (c *KeeperABCIClient) enableGRPCWithOptions(endpoint, target string, opts .
 // GRPCEnabled reports whether state reads go to a gRPC endpoint first.
 func (c *KeeperABCIClient) GRPCEnabled() bool { return c != nil && c.grpcReads != nil }
 
-// Close releases the gRPC connection, if any. Reads made afterwards get no
+// Close releases the gRPC connections, if any. Reads made afterwards get no
 // gRPC answer and fall back to CometBFT RPC.
 func (c *KeeperABCIClient) Close() error {
 	if c == nil || c.grpcReads == nil {
 		return nil
 	}
-	return c.grpcReads.conn.Close()
+	var errs []error
+	for _, conn := range c.grpcReads.conns {
+		if conn != nil {
+			errs = append(errs, conn.Close())
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // errGRPCNoAnswer marks a gRPC read that got no answer from the application;
@@ -163,6 +206,15 @@ var errGRPCNoAnswer = errors.New("node gRPC read got no answer")
 func (g *keeperGRPC) invoke(ctx context.Context, serviceMethod string, height uint64, requestBytes []byte) ([]byte, uint64, error) {
 	callCtx, cancel := context.WithTimeout(ctx, keeperQueryTimeout)
 	defer cancel()
+	conn := g.conns[0]
+	if g.hold != nil {
+		i, left, done := g.hold()
+		defer done()
+		if conn = g.conns[i]; conn == nil {
+			return nil, 0, fmt.Errorf("%w: chain node %d has no gRPC endpoint", errGRPCNoAnswer, i)
+		}
+		defer context.AfterFunc(left, cancel)()
+	}
 	// A pinned read must not inherit some other height header from ctx.
 	callCtx = metadata.NewOutgoingContext(callCtx, metadata.MD{})
 	if height != 0 {
@@ -170,7 +222,7 @@ func (g *keeperGRPC) invoke(ctx context.Context, serviceMethod string, height ui
 	}
 	var header metadata.MD
 	response := &rawFrame{}
-	err := g.conn.Invoke(callCtx, serviceMethod, &rawFrame{data: requestBytes}, response, grpc.ForceCodec(rawCodec{}), grpc.Header(&header))
+	err := conn.Invoke(callCtx, serviceMethod, &rawFrame{data: requestBytes}, response, grpc.ForceCodec(rawCodec{}), grpc.Header(&header))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// The caller gave up; the RPC path would not get further.

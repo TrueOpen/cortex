@@ -36,6 +36,8 @@ const (
 	WakeStartup WakeSource = "startup"
 	// WakeTick is the ordinary interval scan.
 	WakeTick WakeSource = "tick"
+	// WakeBlock is a scan the followed height asked for (ChainTip).
+	WakeBlock WakeSource = "block"
 	// WakeNotify is a scan a frame asked for, because the frame referred to
 	// chain state this node has not scanned up to yet.
 	// Reserved: the dispatch stream (S2+) wakes the poller.

@@ -76,6 +76,19 @@ type DiffusionGenerator interface {
 	GenerateDiffusion(ctx context.Context, task DiffusionTask) (DiffusionDelivery, error)
 }
 
+// DiffusionFileReader is implemented by a DiffusionGenerator that can read the
+// delivered file of a task it already committed back from its store without
+// generating: no GPU, and nothing that queues behind another order's
+// generation. A released task (HeldDeliveries.MarkReleased) whose delivery is
+// no longer in memory, after a restart, is finished from it.
+//
+// ReadDiffusionFile returns an error wrapping ErrCommittedFileGone only when
+// the store definitively has no such file; any other error is taken as
+// passing (the store not reachable yet, a 5xx, a timeout).
+type DiffusionFileReader interface {
+	ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error)
+}
+
 // diffusionMediaType is the media type a task type's delivered file is
 // uploaded with (section 4.4).
 func diffusionMediaType(taskType uint32) (string, error) {
@@ -149,22 +162,55 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	if state, err := w.deliveryState(ctx, event); err == nil && !state.Paused && state.InferDeadlineHeight != 0 {
 		task.InferDeadlineHeight, task.InferDeadlineRecorded = state.InferDeadlineHeight, true
 	}
-	generatedAt := time.Now()
-	delivery, err := generator.GenerateDiffusion(ctx, task)
-	if err != nil {
-		return InferResult{}, err
+	// A delivery held from an earlier attempt of this ticket is used as it is:
+	// the re-entry needs neither the step checker nor the GPU. An attempt
+	// running without a model slot must find one.
+	delivery, held := w.cfg.HeldDeliveries.Load(event.TaskID, w.cfg.DispatchTicketHash)
+	if !held && w.cfg.HeldDeliveries.Released(event.TaskID, w.cfg.DispatchTicketHash) {
+		// Released by an earlier process: the file is read back from the step
+		// checker's store, still without the GPU.
+		var restoreErr error
+		if delivery, held, restoreErr = w.restoreReleasedDelivery(ctx, event.TaskID, generator, mediaType); restoreErr != nil {
+			return InferResult{}, restoreErr
+		}
 	}
-	if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
-		return InferResult{}, err
+	if !held && w.cfg.RequireHeldDelivery {
+		return InferResult{}, ErrHeldDeliveryGone
 	}
-	outputHash := codec.HashBytes(delivery.File)
-	w.cfg.Trace.Event("diffusion_generated",
-		tasktrace.Str("task", event.TaskID), tasktrace.Uint("work_units", task.WorkUnits()),
-		tasktrace.Uint("task_type", uint64(generation.TaskType)),
-		tasktrace.Hash("output_hash", outputHash), tasktrace.Int("output_size_bytes", len(delivery.File)),
-		tasktrace.Hash("anchor_root", codec.Hash(delivery.AnchorRoot)),
-		tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
-		tasktrace.Millis("generate_ms", time.Since(generatedAt)))
+	var outputHash codec.Hash
+	if held {
+		outputHash = codec.HashBytes(delivery.File)
+		w.cfg.Trace.Event("diffusion_delivery_reused",
+			tasktrace.Str("task", event.TaskID), tasktrace.Hash("output_hash", outputHash),
+			tasktrace.Int("output_size_bytes", len(delivery.File)))
+	} else {
+		generatedAt := time.Now()
+		stopWarming := w.warmInlineDelivery(ctx, event)
+		delivery, err = generator.GenerateDiffusion(ctx, task)
+		stopWarming()
+		if err != nil {
+			return InferResult{}, err
+		}
+		if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
+			return InferResult{}, err
+		}
+		outputHash = codec.HashBytes(delivery.File)
+		w.cfg.Trace.Event("diffusion_generated",
+			tasktrace.Str("task", event.TaskID), tasktrace.Uint("work_units", task.WorkUnits()),
+			tasktrace.Uint("task_type", uint64(generation.TaskType)),
+			tasktrace.Hash("output_hash", outputHash), tasktrace.Int("output_size_bytes", len(delivery.File)),
+			tasktrace.Hash("anchor_root", codec.Hash(delivery.AnchorRoot)),
+			tasktrace.Hash("opening_hash", codec.Hash(delivery.OpeningHash)), tasktrace.Uint("opening_size_bytes", delivery.OpeningSizeBytes),
+			tasktrace.Millis("generate_ms", time.Since(generatedAt)))
+		// Held before the inline relay starts, so the relay's acceptance can
+		// release the slot (OnDelivered) knowing the rest needs no model.
+		if w.cfg.HeldDeliveries != nil && !w.cfg.HeldDeliveries.Hold(event.TaskID, w.cfg.DispatchTicketHash, delivery) {
+			count, bytes, limit := w.cfg.HeldDeliveries.Usage()
+			w.cfg.Trace.Event("diffusion_delivery_not_held",
+				tasktrace.Str("task", event.TaskID), tasktrace.Int("output_size_bytes", len(delivery.File)),
+				tasktrace.Int("held_deliveries", count), tasktrace.Uint("held_bytes", bytes), tasktrace.Uint("held_max_bytes", limit))
+		}
+	}
 
 	// Inline media relay is a best-effort zero-chain-wait acceleration path. It runs beside
 	// the receipt path, never in front of it: the upload has its own short deadline and its
@@ -210,6 +256,63 @@ func (w *Worker) handleDiffusionAssignment(ctx context.Context, event chainclien
 	}
 	w.results.set(event.TaskID, result)
 	return result, nil
+}
+
+// restoreReleasedDelivery rebuilds the delivery of a task released from its
+// slot by an earlier process from its release note and the file the step
+// checker keeps.
+//
+// The note is removed only on a definitive answer: the generator cannot read
+// a file back, the store says it has no such task (ErrCommittedFileGone), or
+// the bytes are not the ones released. The next attempt then takes a slot and
+// asks the step checker as before. Any other read failure (the store not up
+// yet after a reboot, a 5xx, a timeout, a cancelled context) keeps the note
+// and stops the attempt with ErrReleasedDeliveryUnreadable, so the next
+// attempt again runs without a slot: a slot would not help, the step checker
+// answers from the same store, and the order admitted on the slot this task
+// gave back may be in a long generation.
+func (w *Worker) restoreReleasedDelivery(ctx context.Context, taskID string, generator DiffusionGenerator, mediaType string) (DiffusionDelivery, bool, error) {
+	held, ticket := w.cfg.HeldDeliveries, w.cfg.DispatchTicketHash
+	startedAt := time.Now()
+	drop := func(err error) (DiffusionDelivery, bool, error) {
+		held.UnmarkReleased(taskID, ticket)
+		w.cfg.Trace.Event("diffusion_delivery_not_restored", tasktrace.Str("task", taskID),
+			tasktrace.Bool("note_kept", false), tasktrace.Err("error", err))
+		return DiffusionDelivery{}, false, nil
+	}
+	reader, ok := generator.(DiffusionFileReader)
+	if !ok {
+		return drop(errors.New("the step checker cannot read a committed file back"))
+	}
+	file, err := reader.ReadDiffusionFile(ctx, taskID)
+	if errors.Is(err, ErrCommittedFileGone) {
+		return drop(err)
+	}
+	if err != nil {
+		w.cfg.Trace.Event("diffusion_delivery_not_restored", tasktrace.Str("task", taskID),
+			tasktrace.Bool("note_kept", true), tasktrace.Err("error", err))
+		return DiffusionDelivery{}, false, fmt.Errorf("%w: %w", ErrReleasedDeliveryUnreadable, err)
+	}
+	delivery, err := held.Restore(taskID, ticket, file)
+	if err != nil {
+		return drop(err) // Restore removed the note
+	}
+	if err := w.checkDiffusionDelivery(delivery, mediaType); err != nil {
+		held.Drop(taskID)
+		return drop(err)
+	}
+	w.cfg.Trace.Event("diffusion_delivery_restored", tasktrace.Str("task", taskID),
+		tasktrace.Hash("output_hash", codec.HashBytes(delivery.File)), tasktrace.Int("output_size_bytes", len(delivery.File)),
+		tasktrace.Millis("restore_ms", time.Since(startedAt)))
+	return delivery, true, nil
+}
+
+// delivered tells Config.OnDelivered that the task's output has reached the
+// dispatch Builder.
+func (w *Worker) delivered() {
+	if w.cfg.OnDelivered != nil {
+		w.cfg.OnDelivered()
+	}
 }
 
 // checkDiffusionDelivery refuses a delivery the Builders or the chain would
@@ -392,6 +495,11 @@ func (w *Worker) deliverDiffusion(ctx context.Context, event chainclient.Assignm
 	}
 	if len(ordered) > 0 && ordered[0].OperatorAddress == ref.AssignedBuilderOperator {
 		upload(0)
+		if errs[0] == nil {
+			// The dispatch Builder holds the file and its receipt: the order is
+			// delivered whatever the other Task Builders answer.
+			w.delivered()
+		}
 	}
 	var wg sync.WaitGroup
 	for i := range ordered {
@@ -545,8 +653,8 @@ const (
 	inlineDeliveredKind = "worker-inline-media-delivered"
 )
 
-// inlineDeliveryTimeout bounds one whole inline delivery (key lookup, signing, upload and its
-// single retry). The Builder gives an upload 10 s; the Worker lets go earlier.
+// inlineDeliveryTimeout is what every inline delivery gets (key lookup, signing, upload and its
+// single retry). One whose upload still moves then goes on, see inline_deadline.go.
 var inlineDeliveryTimeout = 5 * time.Second
 
 // inlineRetryBackoff is the pause before the single retry of a retryable upload failure.
@@ -627,12 +735,19 @@ func (w *Worker) startInlineMediaDelivery(
 		return
 	}
 	acceptedTaskHash := codec.Hash(facts.AcceptedTaskHash)
+	recordAt := time.Now()
+	// The two chain-backed reads of the delivery run beside the write below.
+	// Nothing is signed before that write is on disk.
+	rctx, stopReads := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+	reads := w.startInlineReads(rctx, event)
 	if err := w.cfg.Persistence.WriteEvidence(ctx, EvidenceRecord{
 		TaskID: event.TaskID, Kind: inlineSignedOutputKind, Data: []byte(outputHash.String()),
 	}); err != nil {
+		stopReads()
 		skip("record_signed_output", err)
 		return
 	}
+	timing := &inlineTiming{record: time.Since(recordAt)}
 	// The goroutine owns its copy: the receipt path keeps using delivery.File, and a generator
 	// may recycle that buffer once the task is done.
 	file := append([]byte(nil), delivery.File...)
@@ -642,9 +757,18 @@ func (w *Worker) startInlineMediaDelivery(
 	w.inlineDeliveries.Add(1)
 	go func() {
 		defer w.inlineDeliveries.Done()
-		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inlineDeliveryTimeout)
+		defer stopReads()
+		ictx, cancel := w.inlineDeadline(context.WithoutCancel(ctx))
 		defer cancel()
-		if err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash); err != nil {
+		err := w.deliverInlineMedia(ictx, deliverer, event, delivery, mediaType, workUnits, outputHash, acceptedTaskHash, reads, timing)
+		cause := context.Cause(ictx)
+		if err != nil && cause != nil {
+			err = fmt.Errorf("%w: %w", cause, err)
+		}
+		timing.total, timing.end = time.Since(startedAt), inlineEnd(err, cause)
+		timing.measured = builderclient.UploadProgressFrom(ictx).Measured()
+		w.traceInlineTiming(event.TaskID, len(file), timing, err)
+		if err != nil {
 			skip("delivery_failed", err)
 			return
 		}
@@ -653,6 +777,7 @@ func (w *Worker) startInlineMediaDelivery(
 			tasktrace.Hash("output_hash", outputHash),
 			tasktrace.Int("output_size_bytes", len(file)),
 			tasktrace.Millis("inline_ms", time.Since(startedAt)))
+		w.delivered()
 	}()
 }
 
@@ -668,15 +793,22 @@ func (w *Worker) deliverInlineMedia(
 	workUnits uint64,
 	outputHash codec.Hash,
 	acceptedTaskHash codec.Hash,
+	reads *inlineReads,
+	timing *inlineTiming,
 ) error {
+	startedAt := time.Now()
+	ctx = builderclient.WithUploadTimer(ctx, &timing.upload)
 	if codec.HashBytes(delivery.File) != outputHash {
 		// The bytes changed under the hash this node recorded: send nothing.
 		return errors.New("the delivered file no longer matches its recorded output hash")
 	}
-	nonce, _, err := w.cfg.TaskDataAuth.CommittedServiceBinding(ctx)
+	waitedAt := time.Now()
+	nonce, err := reads.nonce.get(ctx)
+	timing.bindingWait, timing.binding = time.Since(waitedAt), reads.nonce.took()
 	if err != nil {
 		return err
 	}
+	signedAt := time.Now()
 	pathHex := make([]string, 0, len(delivery.FilePath))
 	for _, sib := range delivery.FilePath {
 		pathHex = append(pathHex, "0x"+hex.EncodeToString(sib[:]))
@@ -722,9 +854,12 @@ func (w *Worker) deliverInlineMedia(
 	if err := signer.VerifyDigestSignature(w.cfg.SignerPubkey, chunkDigest, chunkSig); err != nil {
 		return fmt.Errorf("locally verify inline output chunk signature: %w", err)
 	}
+	timing.sign = time.Since(signedAt)
 
 	ref := receivingBuilderRef(event)
-	relay, err := w.receivingBuilder(ctx, ref)
+	waitedAt = time.Now()
+	relay, err := reads.builder.get(ctx)
+	timing.resolveWait, timing.resolve = time.Since(waitedAt), reads.builder.took()
 	if err != nil {
 		return err
 	}
@@ -742,7 +877,8 @@ func (w *Worker) deliverInlineMedia(
 			err = send(relay)
 		}
 	}
-	if err != nil && builderclient.IsRetryable(err) && ctx.Err() == nil {
+	// A second try starts the file from its beginning: only within the time every delivery gets.
+	if err != nil && builderclient.IsRetryable(err) && ctx.Err() == nil && time.Since(startedAt)+inlineRetryBackoff < inlineDeliveryTimeout {
 		select {
 		case <-ctx.Done():
 			return err

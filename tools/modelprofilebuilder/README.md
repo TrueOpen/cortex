@@ -249,7 +249,7 @@ of a 480p 6-step Wan 2.2 order is about 50.3 MB.
 ```
 
 Every entry is refused when it holds a floating-point number or a `kind`
-other than `image`, `video` or `speech`: cortex, nexus and the SDK refuse
+other than `image`, `video` or `speech`: the GPU node (formerly cortex), the gateway (formerly nexus) and the SDK refuse
 both, so the model id would name an entry no other reader can use. The chain
 refuses a `registration_fee` other than the hub's
 `treasury.model_profile_registration_fee` (1,000,000 uusdc by default), so the

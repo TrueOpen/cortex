@@ -20,7 +20,7 @@ func selfSignedNode(t *testing.T) *httptest.Server {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"trueopen-devnet-1"},"sync_info":{"latest_block_height":"42"}}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"trueopen-devnet-1","other":{"tx_index":"on"}},"sync_info":{"latest_block_height":"42"}}}`))
 		case "/cosmos/auth/v1beta1/accounts/trueopen1service":
 			_, _ = w.Write([]byte(`{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"trueopen1service","account_number":"7","sequence":"9"}}`))
 		default:

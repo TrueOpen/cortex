@@ -48,6 +48,9 @@ type StandingHandraiseConfig struct {
 	Sign            dispatchwire.DigestSigner
 	Store           *store.Store
 	Builders        map[string]HandraiseEnqueuer
+	// ShrinkMargin overrides the margin added to half of MinChange for the
+	// Builder gap (builderGap); zero means shrinkMarginFor(MinChange).
+	ShrinkMargin time.Duration
 	// Retiring names Builders being removed (CD §15.3): each gets one
 	// withdrawal (zero free slots, no profiles) and then silence.
 	Retiring map[string]bool
@@ -79,6 +82,10 @@ type StandingHandraiseConfig struct {
 	// AuditMaterial is the V1 audit material plane switch: on, a Profile
 	// whose audit material this node cannot build is left out (C4 N3).
 	AuditMaterial bool
+	// FactsMaxAgeBlocks is dispatch.handraise.chain_facts_max_age_blocks: a
+	// pass that only holds or shrinks the offer reuses chain facts up to this
+	// many blocks old; 0 or 1 reads them at every new height (as before).
+	FactsMaxAgeBlocks uint64
 }
 
 // StandingHandraiser keeps one current StandingHandraiseV1 per Builder and
@@ -90,14 +97,28 @@ type StandingHandraiser struct {
 	builders    []string // sorted
 	wake        chan struct{}
 	passTimeout time.Duration
-	// clock (and the gates' memo) is touched only under evalMu, by Refresh
-	// (from Run or the Dispatcher) or a test calling evaluate; pruneFrom and
-	// pruneMore only by Run's goroutine.
+	// clock is guarded by clockMu (a full pass observes heights, a send
+	// reads the interval); pruneFrom and pruneMore are touched only by Run's
+	// goroutine.
 	clock     blockClock
 	pruneFrom []byte // where the next prune batch resumes
 	pruneMore bool   // the last batch was full
 	// evalMu runs one evaluation at a time.
 	evalMu sync.Mutex
+	// sendMu covers the decision and send half of a pass and the fast
+	// shrink, so local inputs are read right before what they decide is
+	// signed, and the chain reads of a full pass never hold up a shrink.
+	sendMu sync.Mutex
+	// clockMu guards clock and lastHeight, which a full pass writes and the
+	// fast shrink reads.
+	clockMu    sync.Mutex
+	lastHeight uint64
+	shrinkWake chan struct{}
+	// shrinkSkip holds the Builders the next ShrinkSoon leaves out (guarded
+	// by clockMu): each just offered the slot that was taken, so it is not
+	// offering it again, and a handraise reaching it then would sit ahead of
+	// the offer's input read on its stream.
+	shrinkSkip map[string]bool
 
 	mu      sync.Mutex
 	current map[string]*CurrentHandraise
@@ -109,7 +130,11 @@ type StandingHandraiser struct {
 	// enqueue failed, or this process restarted after persisting it. A
 	// withdrawal is retried while it is set; a Rebound alone does not set it,
 	// because the outbox replays what it holds (Q3: one withdrawal).
-	unsent    map[string]bool
+	unsent map[string]bool
+	// boundAt is when each Builder's stream last bound (Rebound). The outbox
+	// replays every unacked handraise as a stream binds, so for the Builder
+	// gap a binding counts as a send (gapStart).
+	boundAt   map[string]time.Time
 	backoff   map[string]*enqueueBackoff
 	admission map[string]HeldRoot
 }
@@ -181,14 +206,15 @@ func NewStandingHandraiser(ctx context.Context, cfg StandingHandraiseConfig) (*S
 	}
 	gates.anchor, gates.admission, gates.diffusion = cfg.Anchor, cfg.AnchorAdmission, cfg.Diffusion
 	gates.capGate, gates.profileSpecs, gates.auditMaterial = cfg.CapabilityGate, cfg.ProfileSpecs, cfg.AuditMaterial
+	gates.factsMaxAge = cfg.FactsMaxAgeBlocks
 	h := &StandingHandraiser{
 		cfg: cfg, gates: gates, db: handraiseStore{st: cfg.Store},
-		builders: slices.Sorted(maps.Keys(cfg.Builders)), wake: make(chan struct{}, 1),
+		builders: slices.Sorted(maps.Keys(cfg.Builders)), wake: make(chan struct{}, 1), shrinkWake: make(chan struct{}, 1),
 		// A pass must end well inside a handraise's lifetime.
 		passTimeout: max(cfg.TTL/4, time.Second),
 		clock:       blockClock{maxAge: 4 * cfg.TTL},
 		current:     map[string]*CurrentHandraise{}, gen: map[string]uint64{}, sentGen: map[string]uint64{},
-		unsent: map[string]bool{}, backoff: map[string]*enqueueBackoff{}, admission: map[string]HeldRoot{},
+		unsent: map[string]bool{}, boundAt: map[string]time.Time{}, backoff: map[string]*enqueueBackoff{}, admission: map[string]HeldRoot{},
 	}
 	var newest *CurrentHandraise
 	var notAdmitted []HeldRoot
@@ -235,11 +261,15 @@ func (h *StandingHandraiser) Notify() {
 // Rebound requests a fresh handraise to builder. It is the
 // dispatchstream.Config.OnBound of that Builder's session (through
 // dispatchRouter.onBound). A new
-// binding also ends any enqueue backoff: the next attempt goes out at once.
+// binding also ends any enqueue backoff: the next attempt goes out at once,
+// but no sooner than the Builder gap after the binding, behind the outbox's
+// replay (gapStart).
 func (h *StandingHandraiser) Rebound(builder string) {
+	now := h.cfg.Now()
 	h.mu.Lock()
 	if _, ok := h.gen[builder]; ok {
 		h.gen[builder]++
+		h.boundAt[builder] = now
 		if bo := h.backoff[builder]; bo != nil {
 			bo.retryAt = time.Time{}
 		}
@@ -262,6 +292,16 @@ func (h *StandingHandraiser) Current(builder string) (CurrentHandraise, bool) {
 // handraise evidence one batch per PruneEvery tick (and one more per
 // evaluation tick while batches come back full), until ctx ends.
 func (h *StandingHandraiser) Run(ctx context.Context) error {
+	shrinkCtx, stopShrinks := context.WithCancel(ctx)
+	shrinksDone := make(chan struct{})
+	go func() {
+		defer close(shrinksDone)
+		h.runShrinks(shrinkCtx)
+	}()
+	defer func() {
+		stopShrinks()
+		<-shrinksDone
+	}()
 	tick := time.NewTicker(h.cfg.EvalEvery)
 	defer tick.Stop()
 	prune := time.NewTicker(h.cfg.PruneEvery)
@@ -382,21 +422,94 @@ func (h *StandingHandraiser) pruneStep(ctx context.Context) {
 func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, h.passTimeout)
 	defer cancel()
-	now := h.cfg.Now()
 	height, err := h.cfg.Chain.CommittedHeight(ctx)
 	if err != nil {
 		// Nothing is sent; what was sent expires by height (CD §4.2.0).
 		return fmt.Errorf("standing handraise: committed height: %w", err)
 	}
-	h.clock.observe(height, now)
-	_, known := h.clock.interval()
-	g := h.gates.evaluate(ctx, height, known)
-	tm := handraiseTiming{Heartbeat: h.cfg.Heartbeat, MinChange: h.cfg.MinChange}
+	h.observeHeight(height, h.cfg.Now())
 	paused := h.cfg.ChainPause.Refusal(ctx)
+	if !h.gates.local.WorkloadReady(ctx) {
+		return h.decideAndSend(ctx, height, nil, true, paused)
+	}
+	// Chain facts a few blocks old serve a pass that only holds or shrinks
+	// the offer; anything that offers more, or keeps an offer alive longer,
+	// is decided again on facts read at this height.
+	f, fresh := h.gates.reusableFacts(ctx, height)
+	err = h.decideAndSend(ctx, height, f, fresh, paused)
+	if !errors.Is(err, errNeedFreshFacts) {
+		return err
+	}
+	return errors.Join(withoutNeedFresh(err), h.decideAndSend(ctx, height, h.gates.readFacts(ctx, height), true, paused))
+}
+
+// withoutNeedFresh is err without errNeedFreshFacts.
+func withoutNeedFresh(err error) error {
+	if errors.Is(err, errNeedFreshFacts) && !isJoined(err) {
+		return nil
+	}
+	j, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return err
+	}
+	var rest []error
+	for _, e := range j.Unwrap() {
+		if !errors.Is(e, errNeedFreshFacts) {
+			rest = append(rest, e)
+		}
+	}
+	return errors.Join(rest...)
+}
+
+func isJoined(err error) bool {
+	_, ok := err.(interface{ Unwrap() []error })
+	return ok
+}
+
+// errNeedFreshFacts stops a pass decided on reused chain facts that would
+// send something they may not stand for; the pass is decided again on facts
+// read at its height.
+var errNeedFreshFacts = errors.New("standing handraise: the decision needs chain facts read at this height")
+
+// observeHeight feeds the block clock and remembers the newest height seen.
+func (h *StandingHandraiser) observeHeight(height uint64, now time.Time) {
+	h.clockMu.Lock()
+	defer h.clockMu.Unlock()
+	h.clock.observe(height, now)
+	h.lastHeight = max(h.lastHeight, height)
+}
+
+func (h *StandingHandraiser) clockState() (height uint64, known bool) {
+	h.clockMu.Lock()
+	defer h.clockMu.Unlock()
+	_, known = h.clock.interval()
+	return h.lastHeight, known
+}
+
+// decideAndSend is the decision and send half of a pass, under sendMu: the
+// local inputs (free slots above all) are read here, right before the
+// handraises are signed, so a slot taken while the chain was read is never
+// offered. f nil means the workload is not ready (H1). With fresh false, a
+// decision other than holding, shrinking or withdrawing returns
+// errNeedFreshFacts before anything is sent for that Builder.
+func (h *StandingHandraiser) decideAndSend(ctx context.Context, height uint64, f *chainFacts, fresh bool, paused error) error {
+	h.sendMu.Lock()
+	defer h.sendMu.Unlock()
+	_, known := h.clockState()
+	var g gateResult
+	if f == nil {
+		g = gateResult{why: "H1: workload not ready"}
+	} else {
+		g = h.gates.evaluateWith(ctx, f, height, known)
+	}
+	now := h.cfg.Now()
+	tm := h.timing()
 	var errs []error
+	needFresh := false
 	for _, b := range h.builders {
 		h.mu.Lock()
 		last, gen, sentGen, unsent, bo := h.current[b], h.gen[b], h.sentGen[b], h.unsent[b], h.backoff[b]
+		gapLast := gapStart(last, h.boundAt[b])
 		h.mu.Unlock()
 		if bo != nil && now.Before(bo.retryAt) {
 			continue
@@ -416,11 +529,11 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 			want, canWithdraw, why = nil, true, AuditOnlyReason
 		}
 		if want != nil {
-			if err := h.gates.builder(ctx, height, b); err != nil {
+			if err := h.gates.builderAt(ctx, f, height, b); err != nil {
 				want, canWithdraw, why = nil, false, err.Error()
 			}
 		}
-		act, reason := decideHandraise(now, height, last, want, canWithdraw, gen != sentGen, tm)
+		act, reason := decideHandraise(now, height, gapLast, want, canWithdraw, gen != sentGen, tm)
 		if act == handraiseNone && want == nil && canWithdraw && unsent && last != nil && last.Withdrawn && height <= last.ExpiryHeight {
 			act, reason = handraiseWithdraw, "withdraw again: the last one may not be enqueued"
 		}
@@ -434,6 +547,10 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 		switch act {
 		case handraiseSend:
 			st = *want
+			if !fresh && (last == nil || last.Withdrawn || reason != "shrink" || !st.dominatedBy(last.State)) {
+				needFresh = true
+				continue
+			}
 		case handraiseWithdraw:
 			st = handraiseState{Member: last.State.Member, AuthNonce: last.State.AuthNonce}
 			if drained, ok := g.drainWithdrawal(last.State); ok {
@@ -447,13 +564,231 @@ func (h *StandingHandraiser) evaluate(ctx context.Context) error {
 			if why != "" {
 				h.cfg.Logger.Debug("standing handraise held", "builder", b, "why", why)
 			}
+			if act == handraiseDefer && gapLast != nil {
+				// A shrink, withdrawal or resend held for the Builder gap is due at its end,
+				// not at the next tick (EvalEvery) or Notify.
+				if due := gapLast.sentAt().Add(builderGap(tm)).Sub(now); due > 0 && due <= builderGap(tm) {
+					time.AfterFunc(due, h.Notify)
+				}
+			}
 			continue
 		}
-		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, lapseOf, last, reason, gen); err != nil {
+		// A shrink decided on reused facts takes away in time too: it keeps
+		// the expiry of the handraise it replaces, so the offer never lives
+		// longer than facts read at a height said it may (staleFactsExpiry).
+		var expiryCap uint64
+		if act == handraiseSend && !fresh {
+			expiryCap = last.ExpiryHeight
+		}
+		if err := h.send(ctx, b, height, now, st, act == handraiseWithdraw, lapseOf, expiryCap, last, reason, gen); err != nil {
 			errs = append(errs, &handraiseBuilderError{builder: b, err: err})
 		}
 	}
+	if needFresh {
+		errs = append(errs, errNeedFreshFacts)
+	}
 	return errors.Join(errs...)
+}
+
+// minShrinkMargin is the least margin added to half of min_change_interval
+// before a handraise may follow the last one: a Builder refuses a handraise
+// that arrives within half the interval of the one before (nexus
+// handraise.Registry), and the refused handraise would leave it offering a
+// slot this node no longer has.
+const minShrinkMargin = 50 * time.Millisecond
+
+// shrinkMarginFor is the margin for a minimum change interval: a quarter of
+// it, at least minShrinkMargin. The margin covers the difference between when
+// two handraises leave this node and when they reach the Builder: the second
+// can arrive early relative to the first when the first waited behind other
+// frames on the stream (a large output upload) or in the Builder's reader.
+// 50 ms alone left handraises sent 300 ms apart arriving under the Builder's
+// 250 ms on the testnet lab (min_change_interval 500 ms) about once per 15
+// orders under load; a quarter of the interval gives 125 ms there.
+func shrinkMarginFor(minChange time.Duration) time.Duration {
+	return max(minShrinkMargin, minChange/4)
+}
+
+// timing is the configured handraise timing.
+func (h *StandingHandraiser) timing() handraiseTiming {
+	return handraiseTiming{Heartbeat: h.cfg.Heartbeat, MinChange: h.cfg.MinChange, Margin: h.cfg.ShrinkMargin}
+}
+
+// ShrinkSoon asks for a fast shrink (see shrinkNow) without waiting for it:
+// the Dispatcher calls it the moment a lease takes a slot for an offer from
+// offering, before the order's input is read and checked, so the other
+// Builders stop offering that slot at once rather than after the next full
+// pass. offering itself is left out: it is waiting on this node's answer, and
+// its handraise follows the accept as before. It never blocks.
+func (h *StandingHandraiser) ShrinkSoon(offering string) {
+	h.clockMu.Lock()
+	if h.shrinkSkip == nil {
+		h.shrinkSkip = map[string]bool{}
+	}
+	h.shrinkSkip[offering] = true
+	h.clockMu.Unlock()
+	select {
+	case h.shrinkWake <- struct{}{}:
+	default:
+	}
+}
+
+// runShrinks serves ShrinkSoon until ctx ends.
+func (h *StandingHandraiser) runShrinks(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.shrinkWake:
+		}
+		h.clockMu.Lock()
+		skip := h.shrinkSkip
+		h.shrinkSkip = nil
+		h.clockMu.Unlock()
+		targets := slices.DeleteFunc(slices.Clone(h.builders), func(b string) bool { return skip[b] })
+		if len(targets) == 0 {
+			continue
+		}
+		if _, err := h.shrinkNow(ctx, targets); err != nil && ctx.Err() == nil {
+			h.cfg.Logger.Debug("standing handraise fast shrink failed", "err", loggable(err))
+		}
+	}
+}
+
+// RefreshCapacity re-signs builder's handraise before a capacity reject (CD
+// §5.1), as Refresh does, but from the chain facts already held when the
+// change only takes away (fewer free slots, fewer Profiles): no chain read,
+// and no wait for a full pass that is reading the chain. The reject is sent
+// under the Dispatcher's work lock, so a Refresh there held every other
+// offer for as long as the chain reads took (2.8 s on the testnet). When the
+// fast path cannot decide (no facts yet, or the change is not a shrink), it
+// falls back to Refresh.
+func (h *StandingHandraiser) RefreshCapacity(ctx context.Context, builder string) error {
+	if _, ok := h.cfg.Builders[builder]; !ok {
+		return h.Refresh(ctx, builder)
+	}
+	done, err := h.shrinkNow(ctx, []string{builder})
+	if err == nil && done[builder] {
+		return nil
+	}
+	return h.Refresh(ctx, builder)
+}
+
+// shrinkNow is the fast shrink: for each of targets whose live handraise offers more than the node can now serve, it signs one
+// that offers less, from the newest chain facts held and the local inputs,
+// without reading the chain. It only ever takes away: a handraise that would
+// add a slot or a Profile, change the member or the key binding, reopen,
+// withdraw, or keep an offer alive is left to the full pass. done reports the
+// Builders whose newest handraise now matches the local capacity.
+func (h *StandingHandraiser) shrinkNow(ctx context.Context, targets []string) (done map[string]bool, err error) {
+	f := h.gates.lastFacts()
+	if f == nil {
+		return nil, nil
+	}
+	// A Builder refuses a re-sign that arrives within half the minimum
+	// change interval of the last, and this node never learns of the refusal:
+	// current would then record a handraise the Builder does not hold, and the
+	// next capacity refresh would find nothing to change while the Builder
+	// still counts the slot. So the gap is waited out outside the lock and
+	// checked again under it, where no other send can come in between: a
+	// handraise sent meanwhile (a full pass, another fast shrink) is waited
+	// out again, up to shrinkGapRetries times, and a Builder still inside the
+	// gap after that is left to the full pass (not done).
+	for attempt := 0; ; attempt++ {
+		if wait := h.shrinkGapWait(targets, h.cfg.Now()); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+			}
+		}
+		h.sendMu.Lock()
+		if attempt >= shrinkGapRetries || h.shrinkGapWait(targets, h.cfg.Now()) <= 0 {
+			break
+		}
+		h.sendMu.Unlock()
+	}
+	defer h.sendMu.Unlock()
+	f = h.gates.lastFacts() // the newest, now that the lock is held
+	height, known := h.clockState()
+	height = max(height, f.height)
+	g := h.gates.evaluateWith(ctx, f, height, known)
+	now := h.cfg.Now()
+	gap := builderGap(h.timing())
+	done = map[string]bool{}
+	var errs []error
+	for _, b := range targets {
+		if h.cfg.Retiring[b] || h.cfg.AuditOnly {
+			continue
+		}
+		h.mu.Lock()
+		last, sentGen, bo := h.current[b], h.sentGen[b], h.backoff[b]
+		gapLast := gapStart(last, h.boundAt[b])
+		h.mu.Unlock()
+		if last == nil || last.Withdrawn || height > last.ExpiryHeight || (bo != nil && now.Before(bo.retryAt)) {
+			continue
+		}
+		inGap := now.Before(gapLast.sentAt().Add(gap))
+		want, _, _ := g.offer(&last.State)
+		if want == nil {
+			continue
+		}
+		if want.equal(last.State) {
+			done[b] = true
+			continue
+		}
+		if !want.dominatedBy(last.State) || inGap {
+			continue
+		}
+		// Facts behind the height: the shrink keeps the expiry it replaces.
+		var expiryCap uint64
+		if f.height < height {
+			expiryCap = last.ExpiryHeight
+		}
+		// sentGen: a resend still pending stays pending for the full pass.
+		if err := h.send(ctx, b, height, now, *want, false, 0, expiryCap, last, "shrink (fast)", sentGen); err != nil {
+			errs = append(errs, &handraiseBuilderError{builder: b, err: err})
+			continue
+		}
+		done[b] = true
+	}
+	return done, errors.Join(errs...)
+}
+
+// shrinkGapRetries bounds how often a fast shrink waits out the Builder gap
+// again after a handraise was sent while it waited.
+const shrinkGapRetries = 2
+
+// shrinkGapWait is how long until every target's last handraise is half the
+// minimum change interval (plus the margin) old; 0 when all are.
+func (h *StandingHandraiser) shrinkGapWait(targets []string, now time.Time) time.Duration {
+	gap := builderGap(h.timing())
+	wait := time.Duration(0)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, b := range targets {
+		if cur := gapStart(h.current[b], h.boundAt[b]); cur != nil {
+			wait = max(wait, cur.sentAt().Add(gap).Sub(now))
+		}
+	}
+	return min(wait, gap)
+}
+
+// gapStart returns last as the Builder gap sees it: its send time moved to
+// bound when the stream bound later. The outbox replays every unacked
+// handraise the moment a stream binds, so a handraise following a binding
+// within the gap would reach the Builder right behind that replay, where the
+// Builder refuses it (re-signed faster than min_change_interval). Nothing
+// else of last changes; nil stays nil.
+func gapStart(last *CurrentHandraise, bound time.Time) *CurrentHandraise {
+	if last == nil || bound.UnixMilli() <= last.SentAtUnixMs {
+		return last
+	}
+	c := *last
+	c.SentAtUnixMs = bound.UnixMilli()
+	return &c
 }
 
 // drainLapse is the lifetime of the handraise that follows a drain withdrawal.
@@ -494,16 +829,31 @@ func lapsesNext(now time.Time, height uint64, last *CurrentHandraise, g gateResu
 // persisted nonce is never reused. gen is the resend generation the send was
 // decided under. A non-zero lapseOf signs the copy of the drain withdrawal
 // that expires at that height: its own lifetime is drainLapse instead of the
-// configured TTL.
-func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, lapseOf uint64, last *CurrentHandraise, reason string, gen uint64) error {
+// configured TTL. A non-zero expiryCap is the latest expiry_height the
+// handraise may carry (staleFactsExpiry).
+//
+// staleFactsExpiry: a handraise decided on chain facts not read at its height
+// (a fast shrink, or a pass reusing facts under chain_facts_max_age_blocks)
+// may stand on eligibility the node has since lost (jailed, bond slashed,
+// member or support scope gone, service key or Builder VRF key rotated). It
+// only takes away, so it is safe to send, but a fresh expiry would extend that
+// eligibility by a whole TTL: it keeps the expiry of the handraise it replaces
+// instead, and the offer is renewed ("expiring") on facts read at a height.
+func (h *StandingHandraiser) send(ctx context.Context, builder string, height uint64, now time.Time, st handraiseState, withdrawn bool, lapseOf, expiryCap uint64, last *CurrentHandraise, reason string, gen uint64) error {
 	issued, nonce := nextIssue(last, height)
 	ttl := h.cfg.TTL
 	if lapseOf != 0 {
 		ttl = min(drainLapse, ttl)
 	}
+	h.clockMu.Lock()
 	expiry, ok := h.clock.expiryHeight(issued, ttl)
+	interval, _ := h.clock.interval()
+	h.clockMu.Unlock()
 	if !ok {
 		return errors.New("block interval not observed yet")
+	}
+	if expiryCap != 0 {
+		expiry = min(expiry, max(expiryCap, issued))
 	}
 	msg := st.message(h.cfg.ChainID, builder, issued, expiry, nonce)
 	if err := dispatchwire.SignStandingHandraise(ctx, msg, h.cfg.Sign); err != nil {
@@ -517,10 +867,15 @@ func (h *StandingHandraiser) send(ctx context.Context, builder string, height ui
 	if err != nil {
 		return err
 	}
-	interval, _ := h.clock.interval()
+	// The send time is taken here, not at the start of the pass: a pass reads
+	// the committed height and runs the gates first, which on a busy node
+	// takes hundreds of milliseconds, and a send time from before that let the
+	// next change leave well inside min_change_interval of this one, where a
+	// Builder refuses it.
+	sentAt := h.cfg.Now()
 	cur := CurrentHandraise{
 		IssuedHeight: issued, Nonce: nonce, ExpiryHeight: expiry, Digest: digest, State: st,
-		Withdrawn: withdrawn, LapseOf: lapseOf, SentAtUnixMs: now.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
+		Withdrawn: withdrawn, LapseOf: lapseOf, SentAtUnixMs: sentAt.UnixMilli(), BlockIntervalMs: interval.Milliseconds(),
 	}
 	sent := sentHandraise{IssuedHeight: issued, ExpiryHeight: expiry, Nonce: nonce, Raw: raw}
 	if err := h.db.recordSend(ctx, builder, cur, sent, h.cfg.RetentionBlocks); err != nil {

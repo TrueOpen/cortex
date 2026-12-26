@@ -212,6 +212,34 @@ type DiffusionConfig struct {
 	// 0 (the default) turns inline multimedia delivery off; 2097152 (2 MiB) is the
 	// recommended limit when enabled; MaxInlineOutputBytes (16 MiB) is the ceiling.
 	InlineOutputMaxBytes uint64 `yaml:"inline_output_max_bytes"`
+	// InlineUploadMaxMS bounds one inline delivery end to end. An upload that
+	// still moves after 5 s goes on until then; 0 is 9000. It must stay below
+	// the Builder's own limit (inline_media.upload_timeout there, 10 s unless
+	// set) with room for the way there. 5000 ends every upload at 5 s.
+	InlineUploadMaxMS uint64 `yaml:"inline_upload_max_ms"`
+	// InlineUploadStallMS is how long an inline upload past its first 5 s may
+	// go without the Builder's side receiving more of it; 0 is 2000.
+	InlineUploadStallMS uint64 `yaml:"inline_upload_stall_ms"`
+	// ReleaseSlotAtDelivery gives a dispatched order's slot back once its
+	// output has reached the dispatch Builder (the inline relay accepted it,
+	// or the upload to the dispatch Builder was confirmed) instead of when the
+	// receipt path ends. The rest of the order (the wait for its dispatch
+	// record, the receipt, the uploads to the other Task Builders) runs from
+	// the delivery held in memory, without the GPU and without a model slot,
+	// so the handraise offers the slot again and the next order starts while
+	// it finishes. Off (the default): the slot is held until the receipt path
+	// ends, as before. Generations never outnumber
+	// model_management.max_concurrency either way.
+	ReleaseSlotAtDelivery bool `yaml:"release_slot_at_delivery"`
+	// FinishingPerSlot bounds the orders finishing off their slot at once to
+	// this many per model slot (max_concurrency); 0 is
+	// DefaultFinishingPerSlot. An order delivered while the bound is full
+	// keeps its slot until its receipt path ends, so a finishing backlog
+	// closes the handraise as a full engine does.
+	FinishingPerSlot uint32 `yaml:"finishing_per_slot"`
+	// FinishingMaxBytes bounds the memory the held deliveries take; 0 is
+	// DefaultFinishingMaxBytes. A delivery that does not fit keeps its slot.
+	FinishingMaxBytes uint64 `yaml:"finishing_max_bytes"`
 	// EnforceASRPaidDurationCap enables the hard paid-duration decode/inference cap
 	// (max_chunks * chunk_seconds) on SPEECH_TRANSCRIPTION audio inputs and attaches
 	// actual measured_audio_duration_ms to receipt delivery metadata. Off by default.
@@ -325,12 +353,55 @@ func (m MM7ModelURLMap) Entries() (map[string]string, error) {
 // Enabled reports whether the node is configured to work diffusion orders.
 func (c DiffusionConfig) Enabled() bool { return strings.TrimSpace(c.ServiceURL) != "" }
 
+// DefaultFinishingPerSlot and DefaultFinishingMaxBytes are the bounds of
+// diffusion.release_slot_at_delivery when it sets none.
+const (
+	DefaultFinishingPerSlot  = 4
+	DefaultFinishingMaxBytes = 512 << 20
+	maxFinishingPerSlot      = 64
+)
+
+// FinishingCapacity is how many dispatch leases may finish off their slot at
+// once for a node with slots model slots: 0 when release_slot_at_delivery is
+// off.
+func (c DiffusionConfig) FinishingCapacity(slots uint32) uint32 {
+	if !c.ReleaseSlotAtDelivery || slots == 0 {
+		return 0
+	}
+	per := c.FinishingPerSlot
+	if per == 0 {
+		per = DefaultFinishingPerSlot
+	}
+	return per * slots
+}
+
+// HeldDeliveryBytes is the memory bound of the held deliveries: 0 when
+// release_slot_at_delivery is off.
+func (c DiffusionConfig) HeldDeliveryBytes() uint64 {
+	if !c.ReleaseSlotAtDelivery {
+		return 0
+	}
+	if c.FinishingMaxBytes == 0 {
+		return DefaultFinishingMaxBytes
+	}
+	return c.FinishingMaxBytes
+}
+
+// maxInlineUploadMS keeps a typing error from holding an upload for minutes.
+const maxInlineUploadMS = 60_000
+
 // Validate refuses a half-configured diffusion Worker: a node that offered an
 // image profile and could not serve the opening of a sampled task would be
 // timed out and slashed for it.
 func (c DiffusionConfig) Validate() error {
 	if c.InlineOutputMaxBytes > dispatch.MaxInlineOutputBytes {
 		return fmt.Errorf("diffusion.inline_output_max_bytes must not exceed %d; 0 turns it off", dispatch.MaxInlineOutputBytes)
+	}
+	if c.InlineUploadMaxMS > maxInlineUploadMS || c.InlineUploadStallMS > maxInlineUploadMS {
+		return fmt.Errorf("diffusion.inline_upload_max_ms and inline_upload_stall_ms must not exceed %d; 0 is the default", maxInlineUploadMS)
+	}
+	if c.FinishingPerSlot > maxFinishingPerSlot {
+		return fmt.Errorf("diffusion.finishing_per_slot must not exceed %d; 0 is %d", maxFinishingPerSlot, DefaultFinishingPerSlot)
 	}
 	if !c.Enabled() {
 		return nil
@@ -892,6 +963,17 @@ type HandraiseConfig struct {
 	// RootHistory is how many of each Builder's newest roots HeldRootDigests
 	// answers from. Retention on disk is EvidenceRetentionBlocks.
 	RootHistory int `yaml:"root_history"`
+	// ChainFactsMaxAgeBlocks lets a pass that only holds or shrinks the offer
+	// reuse the gates' chain facts (service key, node, bond, member, support
+	// scopes, Builder VRF keys) up to this many blocks old instead of reading
+	// them at every new height. A pass that would offer more, re-offer after
+	// a withdrawal, or keep an offer alive (heartbeat, expiring, resend) still
+	// reads them at its height, and a handraise signed on reused facts keeps
+	// the expiry of the one it replaces. Keep it below one heartbeat's worth
+	// of blocks (heartbeat_ms / block interval): facts older than that are
+	// older than any live offer was decided on. 0 or 1: read at every height,
+	// as before; at most 64.
+	ChainFactsMaxAgeBlocks uint64 `yaml:"chain_facts_max_age_blocks"`
 }
 
 // MinPriceBidKey is the dispatch.min_price_bid key of one profile.
@@ -918,6 +1000,9 @@ func (d DispatchConfig) problems() []string {
 	var problems []string
 	if d.Handraise.RootHistory < 0 || d.Handraise.RootHistory > 4096 {
 		problems = append(problems, "dispatch.handraise.root_history must be 0 (default) or 1–4096")
+	}
+	if d.Handraise.ChainFactsMaxAgeBlocks > 64 {
+		problems = append(problems, "dispatch.handraise.chain_facts_max_age_blocks must be at most 64")
 	}
 	if d.AnchorAdmission.MaxAgeS > maxAnchorAdmissionMaxAgeS {
 		problems = append(problems, fmt.Sprintf("dispatch.anchor_admission.max_age_s must be at most %d", maxAnchorAdmissionMaxAgeS))
@@ -1254,6 +1339,34 @@ type NodeConfig struct {
 	// rest_endpoint and grpc_endpoint, which must then all use TLS. Left
 	// empty, those connections verify against the system root CAs.
 	TLS NodeTLSConfig `yaml:"tls"`
+	// Backups are other nodes of the same chain, in order of preference. With
+	// any set, the node above is left when it stops answering or falls more
+	// than SwitchLagBlocks behind the best of them, and used again once it has
+	// kept up for ReturnAfterMS. One node serves everything at any moment.
+	Backups         []NodeBackupConfig `yaml:"backups"`
+	SwitchLagBlocks uint64             `yaml:"switch_lag_blocks"`
+	ReturnAfterMS   uint64             `yaml:"return_after_ms"`
+}
+
+// NodeBackupConfig is one of node.backups.
+type NodeBackupConfig struct {
+	RPCEndpoint  string        `yaml:"rpc_endpoint"`
+	RESTEndpoint string        `yaml:"rest_endpoint"`
+	GRPCEndpoint string        `yaml:"grpc_endpoint"` // as node.grpc_endpoint; used only when that is set
+	TLS          NodeTLSConfig `yaml:"tls"`
+}
+
+// DefaultSwitchLagBlocks is node.switch_lag_blocks when the file leaves it out.
+// It is well below keeper.max_lag_blocks (20 by default), so that a node that
+// falls behind is left before intake stops.
+const DefaultSwitchLagBlocks = 8
+
+// EffectiveSwitchLagBlocks is node.switch_lag_blocks or its default.
+func (n NodeConfig) EffectiveSwitchLagBlocks() uint64 {
+	if n.SwitchLagBlocks == 0 {
+		return DefaultSwitchLagBlocks
+	}
+	return n.SwitchLagBlocks
 }
 
 // PeerTLSConfig names how cortex trusts a peer that serves a self-signed
@@ -1330,11 +1443,29 @@ func (t TxConfig) GasPriceRat() *big.Rat {
 // is the recommended value.
 const MinFastJoinLookbackBlocks = 7200
 
+// DefaultSupportCheckIntervalMS is keeper.support_check_interval_ms when the
+// file leaves it out.
+const DefaultSupportCheckIntervalMS = 60_000
+
+// SupportCheckInterval is keeper.support_check_interval_ms with its default.
+func (k KeeperConfig) SupportCheckInterval() time.Duration {
+	if k.SupportCheckIntervalMS == 0 {
+		return DefaultSupportCheckIntervalMS * time.Millisecond
+	}
+	return time.Duration(k.SupportCheckIntervalMS) * time.Millisecond
+}
+
 type KeeperConfig struct {
 	// APIURL is deprecated. Keeper reads use node.rpc_endpoint via ABCI query.
 	APIURL         string `yaml:"api_url"`
 	PollIntervalMS uint64 `yaml:"poll_interval_ms"`
-	MaxLagBlocks   uint64 `yaml:"max_lag_blocks"`
+	// SupportCheckIntervalMS is how often the freshness of this node's declared
+	// model support is read from the chain while its renewal is not near; close
+	// to a renewal it is read every poll_interval_ms. Zero takes
+	// DefaultSupportCheckIntervalMS, which is also the most accepted: a value
+	// at or below poll_interval_ms reads on every poll.
+	SupportCheckIntervalMS uint64 `yaml:"support_check_interval_ms"`
+	MaxLagBlocks           uint64 `yaml:"max_lag_blocks"`
 	// EventPageBlocks bounds how many blocks one event read covers while the
 	// node catches up; EventFetchConcurrency is how many of them are read at
 	// once. Zero takes the event client's default for either. Catch-up speed
@@ -1860,6 +1991,11 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_INTAKE_GATE_MAX_AGE_S":              "intake_gate_max_age_s",
 	"CORTEX_BILLING_ATTACH_TOKEN_METADATA":      "billing_attach_token_metadata",
 	"CORTEX_INLINE_OUTPUT_MAX_BYTES":            "inline_output_max_bytes",
+	"CORTEX_INLINE_UPLOAD_MAX_MS":               "inline_upload_max_ms",
+	"CORTEX_INLINE_UPLOAD_STALL_MS":             "inline_upload_stall_ms",
+	"CORTEX_RELEASE_SLOT_AT_DELIVERY":           "release_slot_at_delivery",
+	"CORTEX_FINISHING_PER_SLOT":                 "finishing_per_slot",
+	"CORTEX_FINISHING_MAX_BYTES":                "finishing_max_bytes",
 	"CORTEX_ASR_ENFORCE_PAID_DURATION_CAP":      "asr_enforce_paid_duration_cap",
 }
 
@@ -2073,6 +2209,39 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 			return err
 		}
 		cfg.Diffusion.InlineOutputMaxBytes = parsed
+	case "inline_upload_max_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineUploadMaxMS = parsed
+	case "inline_upload_stall_ms":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.InlineUploadStallMS = parsed
+	case "release_slot_at_delivery":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid release_slot_at_delivery %q: %w", value, err)
+		}
+		cfg.Diffusion.ReleaseSlotAtDelivery = parsed
+	case "finishing_per_slot":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		if parsed > maxFinishingPerSlot {
+			return fmt.Errorf("finishing_per_slot must not exceed %d", maxFinishingPerSlot)
+		}
+		cfg.Diffusion.FinishingPerSlot = uint32(parsed)
+	case "finishing_max_bytes":
+		parsed, err := parseEnvUint(value)
+		if err != nil {
+			return err
+		}
+		cfg.Diffusion.FinishingMaxBytes = parsed
 	case "asr_enforce_paid_duration_cap":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -2251,6 +2420,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Artifacts.MinimumRetentionBlocks == 0 {
 		c.Artifacts.MinimumRetentionBlocks = 100800
+	}
+	if c.Keeper.SupportCheckIntervalMS > DefaultSupportCheckIntervalMS {
+		problems = append(problems, fmt.Sprintf("keeper.support_check_interval_ms must be at most %d", DefaultSupportCheckIntervalMS))
 	}
 	if c.Keeper.FastJoinLookbackBlocks != 0 && c.Keeper.FastJoinLookbackBlocks < MinFastJoinLookbackBlocks {
 		problems = append(problems, fmt.Sprintf("keeper.fast_join_lookback_blocks must be 0 (replay from genesis) or at least %d; recommended %d (the evidence retention window)",
@@ -2583,10 +2755,10 @@ func (t PeerTLSConfig) validate(field string) error {
 // configured node.tls is never silently unused because an endpoint is
 // plaintext.
 func (c *Config) nodeTLSProblems() []string {
+	problems := c.nodeBackupProblems()
 	if !c.Node.TLS.Enabled() {
-		return nil
+		return problems
 	}
-	var problems []string
 	if err := c.Node.TLS.validate("node.tls"); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -2598,24 +2770,60 @@ func (c *Config) nodeTLSProblems() []string {
 			problems = append(problems, fmt.Sprintf("node.tls is set but %s %q is not https://: node.tls only applies to https endpoints", endpoint.field, value))
 		}
 	}
-	if value := strings.TrimSpace(c.Node.GRPCEndpoint); value != "" {
-		if useTLS, _, err := tlstrust.GRPCEndpoint(value); err == nil && !useTLS {
-			problems = append(problems, fmt.Sprintf("node.tls is set but node.grpc_endpoint %q is plaintext: use grpcs://", value))
-		}
-	}
 	return problems
 }
 
 // nodeGRPCProblems checks the shape of node.grpc_endpoint in every mode.
 func (c *Config) nodeGRPCProblems() []string {
-	value := strings.TrimSpace(c.Node.GRPCEndpoint)
+	return grpcEndpointProblems("node", c.Node.GRPCEndpoint, c.Node.TLS)
+}
+
+// grpcEndpointProblems checks field's grpc_endpoint and that its tls is used.
+func grpcEndpointProblems(field, value string, tls NodeTLSConfig) []string {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil
 	}
-	if _, _, err := tlstrust.GRPCEndpoint(value); err != nil {
-		return []string{"node.grpc_endpoint: " + err.Error()}
+	useTLS, _, err := tlstrust.GRPCEndpoint(value)
+	if err != nil {
+		return []string{field + ".grpc_endpoint: " + err.Error()}
+	}
+	if tls.Enabled() && !useTLS {
+		return []string{fmt.Sprintf("%s.tls is set but %s.grpc_endpoint %q is plaintext: use grpcs://", field, field, value)}
 	}
 	return nil
+}
+
+// nodeBackupProblems checks node.backups in every mode.
+func (c *Config) nodeBackupProblems() []string {
+	var problems []string
+	seen := map[string]string{strings.TrimRight(strings.TrimSpace(c.Node.RPCEndpoint), "/"): "node.rpc_endpoint"}
+	for i, b := range c.Node.Backups {
+		field := fmt.Sprintf("node.backups[%d]", i)
+		if b.TLS.Enabled() {
+			if err := b.TLS.validate(field + ".tls"); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+		for _, e := range []struct{ name, value string }{{".rpc_endpoint", b.RPCEndpoint}, {".rest_endpoint", b.RESTEndpoint}} {
+			value := strings.TrimSpace(e.value)
+			if value == "" {
+				problems = append(problems, field+e.name+" is required")
+			} else if b.TLS.Enabled() && !strings.HasPrefix(strings.ToLower(value), "https://") {
+				problems = append(problems, fmt.Sprintf("%s.tls is set but %s%s %q is not https://", field, field, e.name, value))
+			}
+		}
+		problems = append(problems, grpcEndpointProblems(field, b.GRPCEndpoint, b.TLS)...)
+		if strings.TrimSpace(b.GRPCEndpoint) != "" && strings.TrimSpace(c.Node.GRPCEndpoint) == "" {
+			problems = append(problems, field+".grpc_endpoint is set but node.grpc_endpoint is not")
+		}
+		rpc := strings.TrimRight(strings.TrimSpace(b.RPCEndpoint), "/")
+		if other, ok := seen[rpc]; ok && rpc != "" {
+			problems = append(problems, fmt.Sprintf("%s.rpc_endpoint repeats %s", field, other))
+		}
+		seen[rpc] = field + ".rpc_endpoint"
+	}
+	return problems
 }
 
 // realModeTransportProblems is the deployment security baseline's transport check
@@ -2628,16 +2836,27 @@ func (c *Config) nodeGRPCProblems() []string {
 // and is allowed.
 func (c *Config) realModeTransportProblems(modelTransport string) []string {
 	var problems []string
-	for _, endpoint := range []struct{ field, value string }{
+	endpoints := []struct{ field, value string }{
 		{"node.rpc_endpoint", c.Node.RPCEndpoint}, {"node.rest_endpoint", c.Node.RESTEndpoint},
-	} {
+	}
+	for i, b := range c.Node.Backups {
+		endpoints = append(endpoints,
+			struct{ field, value string }{fmt.Sprintf("node.backups[%d].rpc_endpoint", i), b.RPCEndpoint},
+			struct{ field, value string }{fmt.Sprintf("node.backups[%d].rest_endpoint", i), b.RESTEndpoint})
+	}
+	for _, endpoint := range endpoints {
 		if err := requireHTTPSUnlessLoopback(endpoint.field, endpoint.value); err != nil {
 			problems = append(problems, err.Error())
 		}
 	}
-	if value := strings.TrimSpace(c.Node.GRPCEndpoint); value != "" {
-		if useTLS, _, err := tlstrust.GRPCEndpoint(value); err == nil && !useTLS && !isLoopbackEndpoint(value) {
-			problems = append(problems, fmt.Sprintf("node.grpc_endpoint %q must use grpcs:// in real mode unless it is a loopback address", value))
+	grpcEndpoints := []struct{ field, value string }{{"node.grpc_endpoint", c.Node.GRPCEndpoint}}
+	for i, b := range c.Node.Backups {
+		grpcEndpoints = append(grpcEndpoints, struct{ field, value string }{fmt.Sprintf("node.backups[%d].grpc_endpoint", i), b.GRPCEndpoint})
+	}
+	for _, e := range grpcEndpoints {
+		value := strings.TrimSpace(e.value)
+		if useTLS, _, err := tlstrust.GRPCEndpoint(value); value != "" && err == nil && !useTLS && !isLoopbackEndpoint(value) {
+			problems = append(problems, fmt.Sprintf("%s %q must use grpcs:// in real mode unless it is a loopback address", e.field, value))
 		}
 	}
 	if modelTransport == "grpc" && !c.ModelManagement.TLS.Enabled() && !isLoopbackEndpoint(c.ModelManagement.Endpoint) {

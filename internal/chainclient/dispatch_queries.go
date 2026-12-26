@@ -42,8 +42,8 @@ func (c *KeeperABCIClient) DispatchEpochAt(ctx context.Context, earliestSubmitHe
 	if height == 0 {
 		return DispatchEpochSnapshot{}, fmt.Errorf("dispatch epoch query height is required")
 	}
-	var params hubv1.QueryHubParamsResponse
-	if err := c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, &params); err != nil {
+	params, err := c.hubParamsAt(ctx, height)
+	if err != nil {
 		return DispatchEpochSnapshot{}, err
 	}
 	length := params.GetParams().GetEpoch().GetEpochLengthBlocks()
@@ -55,7 +55,7 @@ func (c *KeeperABCIClient) DispatchEpochAt(ctx context.Context, earliestSubmitHe
 		return out, nil
 	}
 	var response hubv1.QueryBeaconResponse
-	err := c.query(ctx, hubQuery+"Beacon", height, &hubv1.QueryBeaconRequest{Height: out.BeaconHeight}, &response)
+	err = c.query(ctx, hubQuery+"Beacon", height, &hubv1.QueryBeaconRequest{Height: out.BeaconHeight}, &response)
 	if errors.Is(err, ErrNotFound) {
 		return out, nil
 	}
@@ -229,8 +229,8 @@ func (c *KeeperABCIClient) WorkerLiabilityParamsAt(ctx context.Context, height u
 	if height == 0 {
 		return WorkerLiabilityParamsSnapshot{}, fmt.Errorf("liability params query height is required")
 	}
-	var response hubv1.QueryHubParamsResponse
-	if err := c.query(ctx, hubQuery+"Params", height, &hubv1.QueryHubParamsRequest{}, &response); err != nil {
+	response, err := c.hubParamsAt(ctx, height)
+	if err != nil {
 		return WorkerLiabilityParamsSnapshot{}, err
 	}
 	s := response.GetParams().GetService()

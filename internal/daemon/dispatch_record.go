@@ -99,8 +99,11 @@ func (d *Dispatcher) HandleRecordResult(ctx context.Context, builder string, n *
 		return builderclient.Retryable(fmt.Errorf("record notice: %w", err))
 	}
 	if n.GetStatus() == taskv1.DispatchRecordStatusV1_DISPATCH_RECORD_STATUS_V1_RECORDED {
-		if err := d.confirmRecord(ctx, rec); err != nil && !builderclient.IsRetryable(err) {
-			return err
+		if err := d.confirmRecord(ctx, rec); err != nil {
+			if !builderclient.IsRetryable(err) {
+				return err
+			}
+			d.reaskRecord(rec.TicketHash) // the chain trails the notice: ask again shortly
 		}
 	}
 	return nil
@@ -125,7 +128,13 @@ func (d *Dispatcher) ObserveDispatchRecorded(ctx context.Context, f DispatchReco
 	}
 	snap, err := d.cfg.Chain.DispatchRecord(ctx, f.SessionID[:], f.OrderSequence)
 	if err != nil {
-		// NotFound included: the event is committed and the query lags.
+		// NotFound included: the event is committed and the query lags. The
+		// event is redelivered; the re-asks may get there first.
+		for _, rec := range recs {
+			if awaitsRecord(rec) {
+				d.reaskRecord(rec.TicketHash)
+			}
+		}
 		return builderclient.Retryable(fmt.Errorf("confirm dispatch_recorded for task %s: %w", f.TaskID, err))
 	}
 	if !bytes.Equal(snap.TaskID, f.TaskID[:]) || !bytes.Equal(snap.TicketHash, f.TicketHash[:]) || !bytes.Equal(snap.RecordHash, f.RecordHash[:]) ||

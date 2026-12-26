@@ -97,6 +97,8 @@ type TaskRunnerConfig struct {
 	MaxOutputBytes             uint64
 	AttachBillingTokenMetadata bool
 	InlineOutputMaxBytes       uint64
+	InlineUploadMax            time.Duration
+	InlineUploadStall          time.Duration
 	SegmentParsers             SegmentParserReader
 	// AsyncFramePersistence toggles asynchronous batched output-frame disk
 	// persistence on the Worker (nil or *true: enabled; *false: synchronous
@@ -140,6 +142,20 @@ type TaskRunnerConfig struct {
 	// ReleaseDispatchLease alone, which misses a lease not yet moved to the
 	// task.
 	ReleaseFailedInferLease func(ctx context.Context, taskID, ticket layout.StoredHash) error
+	// StoreDispatchReceipt runs the write of a signed receipt onto its
+	// dispatch record with room held for the task's audit material (cortexd:
+	// Dispatcher.StoreReceipt through the link). It is never called under the
+	// runner lock. Nil: the write alone.
+	StoreDispatchReceipt func(ctx context.Context, ticket layout.StoredHash, store func() error) error
+	// HeldDeliveries and MarkDispatchLeaseFinishing, both set, release a
+	// diffusion order's dispatch lease and model slot once its output has
+	// reached the dispatch Builder; the receipt path then finishes from the
+	// held delivery without a model slot (task_runner_finishing.go). Either
+	// nil keeps the slot until the receipt path ends, as before.
+	// MarkDispatchLeaseFinishing is cortexd's Dispatcher.MarkLeaseFinishing
+	// through the link; it is never called under the runner lock.
+	HeldDeliveries             *worker.HeldDeliveries
+	MarkDispatchLeaseFinishing func(ctx context.Context, taskID, ticket layout.StoredHash) (bool, error)
 	// DispatchWaitInterval spaces re-runs of an infer waiting for its record
 	// or paused by a REJECTED notice. Default 1s. It is the fallback: the
 	// record reaching this node (RecordDispatchedInfer) re-runs the waiting
@@ -242,6 +258,12 @@ type TaskRunner struct {
 	// cancels holds the cancel of each in-flight execution, so a stop reaches
 	// work already in the model (S6). Guarded by inflightMu.
 	cancels map[responsibilityKey]context.CancelFunc
+	// execSlots holds each in-flight execution's execSlot, through which a
+	// delivered infer gives its model slot back. Guarded by inflightMu.
+	execSlots map[responsibilityKey]*execSlot
+	// finishing holds the infer responsibilities released from their slot at
+	// delivery, by task hash, with the ticket released. Guarded by inflightMu.
+	finishing map[codec.Hash]codec.Hash
 
 	// failedLeasesSwept is set once this process has returned the leases of
 	// the infer records it found failed in the store (releaseFailedInferLeases).

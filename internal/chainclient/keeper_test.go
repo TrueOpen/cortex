@@ -639,8 +639,10 @@ func TestKeeperABCIClientClassifiesErrors(t *testing.T) {
 
 func TestKeeperABCIClientChainHeight(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// This node does not serve /header, so the height comes from /status.
 		if r.URL.Path != "/status" {
-			t.Fatalf("path = %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": -1, "result": map[string]any{"sync_info": map[string]any{"latest_block_height": "321"}}})
 	}))

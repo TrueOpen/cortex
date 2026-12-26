@@ -1,10 +1,10 @@
 # taskdataprobe
 
-One real, correctly signed `GetTaskDataMetadata` against a live Nexus Builder,
+One real, correctly signed `GetTaskDataMetadata` against a live gateway (formerly nexus) Builder,
 using this node's own `CORTEX_NODE` service key, printing exactly what came back.
 
 It is the live counterpart of `test/task_data_plane`: that harness proves the
-Cortex-side logic in-process against a fake Builder; this proves the real hop
+GPU-node-side logic in-process against a fake Builder; this proves the real hop
 over real HTTP against the real chain identity. Nothing is reimplemented here —
 the chain read (`internal/chainclient`), the request authority
 (`internal/taskdataauth`), the endpoint resolution (`internal/builderdirectory`)
@@ -39,7 +39,7 @@ hash and content hash. Both values must match the object stored by the Builder.
 
 The password is read from a file or an environment variable
 (`-signer-password-env`), never from the command line. The keystore password, the
-private key, the Nexus bearer token (`-nexus-token-file`) and NATS credentials
+private key, the gateway bearer token (`-nexus-token-file`) and NATS credentials
 are never printed. The service public key is printed, in full and as a sha256
 fingerprint.
 

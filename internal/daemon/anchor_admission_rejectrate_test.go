@@ -62,9 +62,14 @@ func TestStandingHandraiseWithdrawsWhileTheAdmissionGateIsClosed(t *testing.T) {
 	}
 	x.signal(false)
 	x.step(100*time.Millisecond, 101)
+	if len(x.a.handraises()) != 1 {
+		t.Fatal("closed gate: the withdrawal went out inside the Builder gap")
+	}
+	x.signal(false)
+	x.step(time.Second, 101)
 	hs := x.a.handraises()
 	if len(hs) != 2 || hs[1].GetFreeSlotCount() != 0 || len(hs[1].GetProfiles()) != 0 {
-		t.Fatalf("closed gate: want a withdrawal 100 ms later at the same height, got %v", hs)
+		t.Fatalf("closed gate: want a withdrawal 1.1 s later (past the Builder gap) at the same height, got %v", hs)
 	}
 	if cur, ok := x.h.Current(hrBuilderA); !ok || !cur.Withdrawn || cur.State.FreeSlots != 0 {
 		t.Fatalf("current handraise %+v", cur)
@@ -88,15 +93,15 @@ func TestStandingHandraiseWithdrawsWhileTheAdmissionGateIsClosed(t *testing.T) {
 }
 
 // A node that also serves Profiles without kind 5 keeps those and its free
-// slots: the gated Profile leaves at once (a shrink is never held) and comes
-// back as an ordinary change.
+// slots: the gated Profile leaves as soon as the Builder gap allows (a shrink
+// is not held for the minimum interval) and comes back as an ordinary change.
 func TestStandingHandraiseDropsOnlyGatedProfiles(t *testing.T) {
 	ab1, ab2, cd1 := hrProfile(hrModelAB, 1), hrProfile(hrModelAB, 2), hrProfile(hrModelCD, 1)
 	x := newAdmissionHarness(t, config.MinPriceBidKey(hrModelCD, 1))
 	x.signal(true)
 	x.warm()
 	x.signal(false)
-	x.step(100*time.Millisecond, 101)
+	x.step(1100*time.Millisecond, 101) // past the Builder gap
 	cur, _ := x.h.Current(hrBuilderA)
 	if len(x.a.handraises()) != 2 || cur.Withdrawn || cur.State.FreeSlots != 3 || !slices.Equal(cur.State.Profiles, []HandraiseProfile{ab1, ab2}) {
 		t.Fatalf("closed gate: %+v after %d handraises", cur, len(x.a.handraises()))
@@ -122,6 +127,10 @@ type gatedHandraise struct {
 	gate       *AnchorAdmission
 	gated      HandraiseProfile
 	keepOthers bool
+}
+
+func (h *gatedHandraise) RefreshCapacity(ctx context.Context, builder string) error {
+	return h.Refresh(ctx, builder)
 }
 
 func (h *gatedHandraise) Refresh(ctx context.Context, builder string) error {

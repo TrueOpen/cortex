@@ -55,6 +55,7 @@ func (d *Dispatcher) HandleRevoke(ctx context.Context, builder string, rv *nexus
 	if err := d.releaseTaskLeaseOf(ctx, rec); err != nil {
 		return err
 	}
+	d.releaseMaterialRoom(ctx, rec.TaskID, false)
 	d.forgetDeadline(ticket)
 	d.cfg.Logger.Info("dispatch ticket revoked (RBF)", "builder", builder, "ticket", ticket.String(), "state", rec.State)
 	return nil

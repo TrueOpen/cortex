@@ -526,6 +526,7 @@ type fakeDispatchHandraise struct {
 	roots      map[[32]byte]bool
 	refreshErr error
 	notified   int
+	shrinkSoon []string
 }
 
 func newFakeDispatchHandraise(log *dpLog, root [32]byte) *fakeDispatchHandraise {
@@ -555,6 +556,18 @@ func (h *fakeDispatchHandraise) Refresh(context.Context, string) error {
 	h.mu.Unlock()
 	h.log.add("handraise:refresh")
 	return err
+}
+
+// RefreshCapacity stands for Refresh in these tests (the fast path is the
+// StandingHandraiser's own business).
+func (h *fakeDispatchHandraise) RefreshCapacity(ctx context.Context, builder string) error {
+	return h.Refresh(ctx, builder)
+}
+
+func (h *fakeDispatchHandraise) ShrinkSoon(offering string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.shrinkSoon = append(h.shrinkSoon, offering)
 }
 
 func (h *fakeDispatchHandraise) Notify() {

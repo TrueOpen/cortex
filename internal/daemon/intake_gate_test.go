@@ -245,7 +245,7 @@ func TestStandingHandraiseDrainWithdrawalKeepsProfilesWithNoFreeSlot(t *testing.
 		t.Fatalf("the open handraise: %v", offered)
 	}
 	x.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
-	x.step(100*time.Millisecond, 102)
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
 	hs := x.a.handraises()
 	if len(hs) != 2 {
 		t.Fatalf("handraises to A = %d, want the open one and the withdrawal", len(hs))
@@ -288,7 +288,7 @@ func TestStandingHandraiseDrainWithdrawalIsFollowedByAShortLivedCopy(t *testing.
 	x := newHRHarness(t, nil) // 2 s blocks, min_change_interval 2 s, TTL 30 s
 	x.warm()
 	x.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
-	x.step(100*time.Millisecond, 102)
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
 	w := x.a.handraises()[1]
 	if life := w.GetExpiryHeight() - w.GetIssuedHeight(); life < 10 {
 		t.Fatalf("the withdrawal lives %d blocks, want the full TTL", life)
@@ -342,7 +342,7 @@ func TestStandingHandraiseDrainCopyWaitsForTheWithdrawal(t *testing.T) {
 	x := newHRHarness(t, nil)
 	x.warm()
 	x.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
-	x.step(100*time.Millisecond, 102)
+	x.step(1100*time.Millisecond, 102) // past the Builder gap
 	x.local.with(func(l *fakeHandraiseLocal) { l.drain = false })
 	x.step(time.Second, 102)
 	hs := x.a.handraises()
@@ -354,7 +354,7 @@ func TestStandingHandraiseDrainCopyWaitsForTheWithdrawal(t *testing.T) {
 	y.warm()
 	y.local.with(func(l *fakeHandraiseLocal) { l.drain = true })
 	y.a.setFail(errors.New("outbox full"))
-	if err := y.try(100*time.Millisecond, 102); err == nil {
+	if err := y.try(1100*time.Millisecond, 102); err == nil { // past the Builder gap
 		t.Fatal("the failed enqueue must be reported")
 	}
 	y.a.setFail(nil)

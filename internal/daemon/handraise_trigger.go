@@ -65,6 +65,22 @@ func (s handraiseState) shrinks(prev handraiseState) bool {
 	return false
 }
 
+// dominatedBy reports whether s offers nothing prev did not: the same member
+// and key binding, no more free slots, and only Profiles prev offered. Such a
+// handraise can be signed from chain facts already held (the fast shrink):
+// it can only take away.
+func (s handraiseState) dominatedBy(prev handraiseState) bool {
+	if s.Member != prev.Member || s.AuthNonce != prev.AuthNonce || s.FreeSlots > prev.FreeSlots {
+		return false
+	}
+	for _, p := range s.Profiles {
+		if !slices.Contains(prev.Profiles, p) {
+			return false
+		}
+	}
+	return true
+}
+
 // CurrentHandraise is the last standing handraise this node signed for one
 // Builder, persisted so (issued_height, handraise_nonce) never repeats or goes
 // backwards across restarts.
@@ -110,15 +126,29 @@ const (
 	handraiseDefer
 )
 
-type handraiseTiming struct{ Heartbeat, MinChange time.Duration }
+// handraiseTiming is the timing of the trigger rule. Margin is the Builder
+// gap's margin; zero means shrinkMarginFor(MinChange).
+type handraiseTiming struct{ Heartbeat, MinChange, Margin time.Duration }
 
 // decideHandraise is the CD §4.2.0 trigger rule for one Builder. want is what
 // the gates allow (nil: offer nothing). canWithdraw says that refusal rests on
 // facts rather than on a failed read. resend is set after a new binding, a
-// restart or a failed enqueue.
+// restart or a failed enqueue. last's send time is the Builder gap's start:
+// decideAndSend moves it to the binding when the binding is later
+// (gapStart).
 func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want *handraiseState, canWithdraw, resend bool, tm handraiseTiming) (handraiseAction, string) {
 	if want == nil {
 		if canWithdraw && last != nil && !last.Withdrawn && height <= last.ExpiryHeight {
+			// Like a shrink, a withdrawal inside the Builder gap would be
+			// refused and still recorded here as current; it waits for a later
+			// pass instead. Meanwhile the offers it stands for are refused at
+			// the offer by the same facts (Dispatcher prechecks: node, bond and
+			// key, workload readiness, drain, support scope, chain pause,
+			// audit-only, anchor admission, retiring Builder), so holding it
+			// never lets the node take work it is withdrawing from.
+			if now.Sub(last.sentAt()) < builderGap(tm) {
+				return handraiseDefer, "withdrawal held for the Builder gap"
+			}
 			return handraiseWithdraw, "withdraw"
 		}
 		return handraiseNone, ""
@@ -134,6 +164,14 @@ func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want 
 		// growth of a live offer and is not held for the minimum interval.
 		return handraiseSend, "reopen"
 	case resend:
+		// A resend repeats a live offer, so the Builder gap holds it like a
+		// shrink: last's send time is that of the newest handraise the Builder
+		// may have received, which after a new binding is the binding itself
+		// (the outbox replays every unacked handraise as the stream opens), and
+		// a resend arriving right behind that replay is refused.
+		if since < builderGap(tm) {
+			return handraiseDefer, "resend held for the Builder gap"
+		}
 		return handraiseSend, "resend"
 	case height+1 >= last.ExpiryHeight:
 		return handraiseSend, "expiring"
@@ -142,11 +180,30 @@ func decideHandraise(now time.Time, height uint64, last *CurrentHandraise, want 
 	case want.equal(last.State):
 		return handraiseNone, ""
 	case want.shrinks(last.State):
+		// A shrink is not held for the minimum interval, but a Builder refuses
+		// any re-sign within half of it (nexus handraise.Registry), and this
+		// node never learns of the refusal: current would record a handraise
+		// the Builder does not hold, and the Builder would go on counting the
+		// slot. Inside that gap the shrink waits for a later pass.
+		if since < builderGap(tm) {
+			return handraiseDefer, "shrink held for the Builder gap"
+		}
 		return handraiseSend, "shrink"
 	case since >= tm.MinChange:
 		return handraiseSend, "change"
 	}
 	return handraiseDefer, "change held for the minimum interval"
+}
+
+// builderGap is how long after a handraise the next one may follow: a
+// Builder refuses one re-signed within half of min_change_interval, and
+// the margin covers the transit between this node's clock and its.
+func builderGap(tm handraiseTiming) time.Duration {
+	margin := tm.Margin
+	if margin <= 0 {
+		margin = shrinkMarginFor(tm.MinChange)
+	}
+	return tm.MinChange/2 + margin
 }
 
 const blockClockWindow = 64

@@ -30,7 +30,7 @@ import (
 // authenticated peer (CD §5.1 checks 1–7, §5.2 W1–W4). Every chain fact is
 // read at one committed height, before the work lock is taken (I3); under the
 // lock the record is checked again and the answer is persisted and enqueued.
-func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nexusv1.DispatchOfferV1) error {
+func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nexusv1.DispatchOfferV1) (retErr error) {
 	enq, ok := d.cfg.Builders[builder]
 	if !ok {
 		return d.drop(ctx, builder, layout.StoredHash{}, fmt.Errorf("offer from unconfigured Builder %s", builder))
@@ -62,6 +62,8 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		return builderclient.Retryable(fmt.Errorf("read dispatch record: %w", err))
 	}
 	deadline := d.noteReceipt(ticket, t.GetAcceptDeadlineMs(), rec, err == nil)
+	ctx, timing := withOfferTiming(ctx)
+	defer func() { d.logOfferTiming(timing, builder, ticket, deadline, retErr) }()
 	if !d.cfg.Now().Add(d.cfg.AcceptSignMargin).Before(deadline) {
 		// C4, before any chain read: nothing could be signed in time.
 		if err := d.lock(ctx); err != nil {
@@ -71,10 +73,12 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		return d.drop(ctx, builder, ticket, fmt.Errorf("accept_deadline_ms %d leaves no time to answer (C4)", t.GetAcceptDeadlineMs()))
 	}
 	evalStart := d.cfg.Now()
+	evalWall := time.Now()
 	ev, dropErr, err := d.evaluateOffer(ctx, builder, t, so)
 	if err == nil && dropErr != nil {
 		ev, dropErr, err = d.evaluateAtEpochStart(ctx, builder, t, so, deadline, ev, dropErr)
 	}
+	timing.since("eval", evalWall)
 	if err != nil {
 		return err
 	}
@@ -83,9 +87,11 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 			"eval_ms", d.cfg.Now().Sub(evalStart).Milliseconds(), "warm", d.warmHeight() != 0 && ev.height == d.warmHeight(),
 			"left_ms", deadline.Sub(d.cfg.Now()).Milliseconds())
 	}
+	lockWall := time.Now()
 	if err := d.lock(ctx); err != nil {
 		return err
 	}
+	timing.since("lock_wait", lockWall)
 	defer d.unlock()
 	// The answer's local writes (W1 offer, supersede, lease, signed answer,
 	// outbox entry) are committed without a WAL sync each and made durable by
@@ -125,7 +131,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 	}
 
 	// W1: ticket and order are durable before any answer.
+	persistWall := time.Now()
 	rec, err = d.persistOffer(ctx, builder, ticket, t, so.GetOrder(), ev, deadline)
+	timing.since("persist", persistWall)
 	if errors.Is(err, layout.ErrConflict) {
 		return d.drop(ctx, builder, ticket, err)
 	}
@@ -189,10 +197,12 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		slotTaken = taken
 	}
 	// Check 5 and W3: the lease is the capacity reservation.
+	leaseWall := time.Now()
 	ok, err = d.cfg.Leases.Acquire(ctx, layout.WorkerLease{
 		TicketHash: ticket, TaskID: rec.TaskID, ModelID: rec.ModelID, ProfileVersion: rec.ProfileVersion,
 		Builder: builder, ExpiryHeight: rec.ClaimFromHeight,
 	})
+	timing.since("lease", leaseWall)
 	if err != nil {
 		if slotTaken {
 			d.cfg.AnchorAdmission.Release(ticket)
@@ -207,12 +217,17 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		// the reject, so a reject never contradicts the newest offer. Only
 		// this Builder's handraise matters here.
 		if cur, found := d.cfg.Handraise.Current(builder); found && !cur.Withdrawn && cur.State.FreeSlots > 0 {
-			if err := d.cfg.Handraise.Refresh(ctx, builder); err != nil {
+			if err := d.cfg.Handraise.RefreshCapacity(ctx, builder); err != nil {
 				return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before a capacity reject: %w", err))
 			}
 		}
 		return d.reject(ctx, enq, rec, t, ev.nonce, refuse(reasonNoCapacity, classNoFreeSlot, "no free slot"))
 	}
+	// The slot is taken from here on, whether this offer ends in an accept or
+	// not: the other Builders are told now (a fast shrink, off this lock), not
+	// after the input check and the accept, so they stop offering it. The
+	// offering Builder is told after the accept, as before.
+	d.cfg.Handraise.ShrinkSoon(builder)
 	// C4 N5: room for the order's audit material, should it be sampled, is
 	// held in the key directory from the accept. Without room the order is
 	// refused NO_CAPACITY; it is never taken and then found without room.
@@ -225,7 +240,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, ev.diffusion != "")
 		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
-		if rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires); rerr != nil {
+		d.roomMu.RLock()
+		rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires)
+		d.roomMu.RUnlock()
+		if rerr != nil {
 			// The lease goes back, and the audit slot with it.
 			if err := d.releaseLease(ctx, ticket); err != nil {
 				return err
@@ -242,10 +260,18 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		// The input is read and checked first; the answer follows the check
 		// (offerInputCheck), the lease held meanwhile. It runs on its own and
 		// keeps synced writes: the deferred writes so far are synced first.
+		syncWall := time.Now()
 		if err := d.cfg.Store.SyncWAL(base); err != nil {
 			return builderclient.Retryable(fmt.Errorf("sync dispatch writes: %w", err))
 		}
-		if started, err := d.startOfferInputCheck(base, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion); started || err != nil {
+		timing.since("sync_wal", syncWall)
+		answerWall := time.Now()
+		started, err := d.startOfferInputCheck(base, enq, rec, t, so.GetOrder(), ev.nonce, ev.diffusion)
+		if started || err != nil {
+			if started {
+				timing.since("answer", answerWall)
+				timing.setOutcome("input_check")
+			}
 			return err
 		}
 	}
@@ -298,7 +324,7 @@ func (d *Dispatcher) closeHandraiseBeforeAdmissionReject(ctx context.Context, bu
 	if !found || cur.Withdrawn || cur.State.FreeSlots == 0 || !slices.Contains(cur.State.Profiles, p) {
 		return nil
 	}
-	if err := d.cfg.Handraise.Refresh(ctx, builder); err != nil {
+	if err := d.cfg.Handraise.RefreshCapacity(ctx, builder); err != nil {
 		return builderclient.Retryable(fmt.Errorf("re-sign the standing handraise before an anchor admission reject: %w", err))
 	}
 	return nil
@@ -363,7 +389,13 @@ func (d *Dispatcher) evaluateOffer(ctx context.Context, builder string, t *taskv
 	// read is decided again at the committed height, since the held height
 	// may predate the Session or a change of key or bond.
 	d.noteSession(so.GetOrder().GetSessionId())
+	timing := offerTimingFrom(ctx)
+	coldReason := "no_warm_set"
+	if d.chain.WarmHeight() != 0 {
+		coldReason = "warm_set_lagging"
+	}
 	if h := d.warmHeight(); h != 0 {
+		warmWall := time.Now()
 		// An order above this node's own limits is refused whatever the
 		// chain says about its Session, so that reject is decided here too,
 		// from the held set alone: the Session read it skips is the one read
@@ -372,13 +404,33 @@ func (d *Dispatcher) evaluateOffer(ctx context.Context, builder string, t *taskv
 		// have acted on into a timeout.
 		if v := d.localLimits(so.GetOrder()); v != nil {
 			if ev, ok := d.refuseLocallyAt(ctx, builder, t, so, h, v); ok {
+				timing.since("warm_eval", warmWall)
+				timing.setPath("local", "")
 				return ev, nil, nil
 			}
-		} else if ev, drop, err := d.evaluateOfferAt(ctx, builder, t, so, h); err == nil && drop == nil && ev.verdict == nil {
-			return ev, nil, nil
+			coldReason = "warm_not_accept"
+		} else {
+			ev, drop, err := d.evaluateOfferAt(ctx, builder, t, so, h)
+			if err == nil && drop == nil && ev.verdict == nil {
+				timing.since("warm_eval", warmWall)
+				timing.setPath("warm", "")
+				return ev, nil, nil
+			}
+			switch {
+			case err != nil:
+				coldReason = "warm_read_failed"
+			case drop != nil:
+				coldReason = "warm_check1_failed"
+			default:
+				coldReason = "warm_not_accept"
+			}
 		}
+		timing.since("warm_eval", warmWall)
 	}
+	timing.setPath("cold", coldReason)
+	heightWall := time.Now()
 	height, err := d.chain.CommittedHeight(ctx)
+	timing.since("committed_height", heightWall)
 	if err != nil {
 		return ev, nil, builderclient.Retryable(fmt.Errorf("committed height: %w", err))
 	}
@@ -421,7 +473,10 @@ func (d *Dispatcher) evaluateOfferAt(ctx context.Context, builder string, t *tas
 	if err := d.checkHandraise(builder, height); err != nil {
 		return ev, err, nil
 	}
+	timing := offerTimingFrom(ctx)
+	prefetchWall := time.Now()
 	pre := d.prefetchOffer(ctx, builder, so.GetOrder(), height)
+	timing.since("prefetch", prefetchWall)
 	tc, builderPendingAt, err := d.ticketContext(ctx, builder, t, so.GetOrder(), height)
 	if err != nil {
 		if builderclient.IsRetryable(err) {
@@ -454,7 +509,9 @@ func (d *Dispatcher) evaluateOfferAt(ctx context.Context, builder string, t *tas
 	// issue #83: after check 1, before any accept. A pending rotation of this
 	// node's service key refuses new tickets with a signed NO_CAPACITY reject
 	// (Q3); accepted ones finish under the current (old) key.
+	keyWall := time.Now()
 	key, err := d.chain.CurrentServiceKey(ctx, chainclient.ParticipantTypeCortexNode, d.cfg.Operator, height)
+	timing.since("service_key", keyWall)
 	if err != nil {
 		return ev, nil, builderclient.Retryable(fmt.Errorf("Cortex service key: %w", err))
 	}
@@ -475,7 +532,9 @@ func (d *Dispatcher) evaluateOfferAt(ctx context.Context, builder string, t *tas
 		return ev, nil, nil
 	}
 	// Checks 2, 2a, 3, 4, 6, 7.
+	checksWall := time.Now()
 	ev.verdict, ev.anchor, ev.diffusion, err = d.prechecks(ctx, t, so, ev.oraw, session, height)
+	timing.since("prechecks", checksWall)
 	return ev, nil, err
 }
 
@@ -502,7 +561,7 @@ func (d *Dispatcher) prefetchOffer(ctx context.Context, builder string, o *taskv
 	modelHex, version := hex.EncodeToString(o.GetModelId()), strconv.FormatUint(uint64(o.GetProfileVersion()), 10)
 	for _, read := range []func(){
 		func() { _, _ = d.chain.CurrentServiceKey(ctx, chainclient.ParticipantTypeBuilder, builder, height) },
-		func() { _, _ = d.chain.BuilderVrfKeyAt(ctx, builder, height) },
+		func() { _, _ = d.chain.OrderVrfKeyAt(ctx, builder, o.GetEarliestSubmitHeight(), height) },
 		func() { _, _ = d.chain.DispatchEpochAt(ctx, o.GetEarliestSubmitHeight(), height) },
 		func() {
 			_, _ = d.chain.CurrentServiceKey(ctx, chainclient.ParticipantTypeCortexNode, d.cfg.Operator, height)
@@ -581,7 +640,7 @@ func (d *Dispatcher) ticketContext(ctx context.Context, builder string, t *taskv
 	if key.HasPendingRotation && o.GetEarliestSubmitHeight() >= key.PendingRotation.EffectiveHeight {
 		pendingAt = key.PendingRotation.EffectiveHeight
 	}
-	vrf, err := d.chain.BuilderVrfKeyAt(ctx, builder, height)
+	vrf, err := d.chain.OrderVrfKeyAt(ctx, builder, o.GetEarliestSubmitHeight(), height)
 	if errors.Is(err, chainclient.ErrNotFound) {
 		return tc, 0, fmt.Errorf("Builder %s has no VRF key on chain: %w", builder, err) // check-1 drop (I6)
 	}
@@ -647,12 +706,14 @@ func (d *Dispatcher) resumeCurrent(ctx context.Context, enq DispatchEnqueuer, ti
 // resume answers a redelivered offer from its record. The caller holds the
 // work lock.
 func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord) error {
+	offerTimingFrom(ctx).setOutcome("resume")
 	switch rec.State {
 	case layout.DispatchRejected:
 		// A crash may have come between the reject and its lease release.
 		if err := d.releaseLease(ctx, rec.TicketHash); err != nil {
 			return err
 		}
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
 		return d.sendReject(ctx, enq, rec)
 	case layout.DispatchAccepted:
 		if rec.InputCommitted {
@@ -668,10 +729,12 @@ func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layou
 }
 
 func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, t *taskv1.DispatchTicketV1, nonce uint64, v *verdict) error {
+	defer offerTimingFrom(ctx).since("answer", time.Now())
 	d.liab.unstage(rec.TicketHash) // a reservation for a refused offer goes back (D9)
 	if deadline := d.acceptDeadline(rec); !d.cfg.Now().Before(deadline) {
 		return d.drop(ctx, rec.Builder, rec.TicketHash, fmt.Errorf("%s, but the accept deadline passed; nothing is signed%s", v.detail, d.answerTiming(rec.TicketHash, deadline)))
 	}
+	offerTimingFrom(ctx).setOutcome("reject")
 	m := &taskv1.DispatchRejectV1{
 		SchemaVersion: dispatchMessageSchemaVersion, ChainId: d.cfg.ChainID,
 		TaskId: bytes.Clone(t.GetTaskId()), TaskHash: bytes.Clone(t.GetTaskHash()), DispatchTicketHash: bytes.Clone(rec.TicketHash[:]),
@@ -704,6 +767,7 @@ func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layou
 	if err := d.releaseLease(ctx, rec.TicketHash); err != nil {
 		return err
 	}
+	d.releaseMaterialRoom(ctx, rec.TaskID, false)
 	return d.sendReject(ctx, enq, stored)
 }
 
@@ -734,10 +798,12 @@ func (d *Dispatcher) sendReject(ctx context.Context, enq DispatchEnqueuer, rec l
 }
 
 func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layout.DispatchRecord, t *taskv1.DispatchTicketV1, nonce uint64) error {
+	defer offerTimingFrom(ctx).since("answer", time.Now())
 	// W4: never sign after the deadline (C4); the lease taken for it goes back.
 	if deadline := d.acceptDeadline(rec); !d.cfg.Now().Add(d.cfg.AcceptSignMargin).Before(deadline) {
 		return d.drop(ctx, rec.Builder, rec.TicketHash, errors.New("accept deadline passed before the accept was signed (C4)"+d.answerTiming(rec.TicketHash, deadline)))
 	}
+	offerTimingFrom(ctx).setOutcome("accept")
 	m := &taskv1.DispatchAcceptV1{
 		SchemaVersion: dispatchMessageSchemaVersion, ChainId: d.cfg.ChainID,
 		TaskId: bytes.Clone(t.GetTaskId()), TaskHash: bytes.Clone(t.GetTaskHash()), DispatchTicketHash: bytes.Clone(rec.TicketHash[:]),
@@ -769,6 +835,7 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 		if rerr := d.releaseLease(ctx, rec.TicketHash); rerr != nil {
 			return rerr
 		}
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
 		return fmt.Errorf("refusing to accept ticket %s: %w", rec.TicketHash, err)
 	}
 	if err != nil {

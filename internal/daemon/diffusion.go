@@ -71,6 +71,9 @@ type DiffusionWorker struct {
 	// repeats every poll.
 	mu     sync.Mutex
 	warned map[string]bool
+	// protocols keeps which protocol each recorded task runs under, as far as
+	// the chain has said. Only Step's goroutine touches it.
+	protocols map[string]taskProtocol
 	// clock measures the block interval from the heights the audit pass
 	// reads, to turn the time left to an inference deadline into wall-clock
 	// time when BlockInterval is not configured. Guarded by mu.
@@ -956,6 +959,55 @@ func (g diffusionGenerator) GenerateDiffusion(ctx context.Context, task worker.D
 		OpeningHash: generated.OpeningHash, OpeningSizeBytes: generated.OpeningSizeBytes,
 		MeasuredAudioDurationMS: measuredAudioDurationMS,
 	}, nil
+}
+
+var _ worker.DiffusionFileReader = diffusionGenerator{}
+
+// ReadDiffusionFile reads the delivered file of a task the step checker
+// already committed back from its store, without generating
+// (worker.DiffusionFileReader): GET /v1/file of the ivc service, which is not
+// queued behind a running generation, or the MM7 worker stage bundle named by
+// the task's record. The caller checks the bytes against what it released.
+//
+// One read is bounded by restoreReadTimeout, not by the service's fetch
+// bound (10 minutes by default): the task waits for it with its receipt
+// deadline running. An answer that the store has no such task (a 4xx other
+// than 408 or 429, or no MM7 record) wraps worker.ErrCommittedFileGone; every
+// other failure is taken as passing.
+func (g diffusionGenerator) ReadDiffusionFile(ctx context.Context, taskID string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, restoreReadTimeout)
+	defer cancel()
+	var (
+		file []byte
+		err  error
+	)
+	if !g.d.isMM7Loopback() {
+		if g.d.cfg.Service == nil {
+			return nil, fmt.Errorf("%w: no ivc service is configured", worker.ErrCommittedFileGone)
+		}
+		file, err = g.d.cfg.Service.File(ctx, taskID)
+	} else {
+		file, err = g.d.readMM7StageFile(ctx, taskID)
+	}
+	if err != nil && storeHasNoSuchFile(err) && !errors.Is(err, worker.ErrCommittedFileGone) {
+		err = fmt.Errorf("%w: %w", worker.ErrCommittedFileGone, err)
+	}
+	return file, err
+}
+
+// restoreReadTimeout bounds one ReadDiffusionFile.
+var restoreReadTimeout = 30 * time.Second
+
+// storeHasNoSuchFile reports a service answer that the store definitively
+// has no file for the task: a 4xx, except a timeout (408) or a throttle (429).
+// A transport error, a 5xx or a cancelled read says nothing about the store.
+func storeHasNoSuchFile(err error) bool {
+	var service *imgvid.ServiceError
+	if !errors.As(err, &service) {
+		return false
+	}
+	return service.Status >= 400 && service.Status < 500 &&
+		service.Status != http.StatusRequestTimeout && service.Status != http.StatusTooManyRequests
 }
 
 // measureStagedASRAudio is the staged ASR WAV input's duration in milliseconds, with no cap.
@@ -1967,7 +2019,8 @@ func (d *DiffusionWorker) Run(ctx context.Context) error {
 	}
 }
 
-// Step reads the audit of every recorded task once and acts on it.
+// Step looks at every recorded task once: it reads the task's audit and acts on
+// it. See stepTask for the tasks whose audit is not read.
 func (d *DiffusionWorker) Step(ctx context.Context) error {
 	if d.cfg.Chain == nil {
 		return errors.New("diffusion needs a Keeper client that reads anchor audits")
@@ -1988,6 +2041,7 @@ func (d *DiffusionWorker) Step(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	d.forgetProtocols(records)
 	var errs []error
 	for _, record := range records {
 		if err := d.stepTask(ctx, record); err != nil {
@@ -1997,8 +2051,73 @@ func (d *DiffusionWorker) Step(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// taskProtocol is what the chain said about a task's frozen parameters. An
+// unknown task is asked about again at askAt.
+type taskProtocol struct {
+	known, v1 bool
+	askAt     time.Time
+}
+
+// protocolRetry spaces the questions about a task the chain gave no answer for
+// (it is not on chain yet, or the read failed).
+const protocolRetry = time.Minute
+
+// taskRunsV1 reports whether the chain said the task's frozen parameters run
+// the V1 protocol. They never change, so either answer is kept. Without an
+// answer the task counts as not V1.
+func (d *DiffusionWorker) taskRunsV1(taskID string) bool {
+	return d.protocols[taskID].v1
+}
+
+// learnProtocol asks the chain which protocol a task runs under, unless it has
+// answered or was asked within protocolRetry.
+func (d *DiffusionWorker) learnProtocol(ctx context.Context, taskID string) {
+	reader, ok := d.cfg.Chain.(chainclient.TaskV1ProtocolReader)
+	if !ok {
+		return
+	}
+	now := d.cfg.Now()
+	if p := d.protocols[taskID]; p.known || now.Before(p.askAt) {
+		return
+	}
+	next := taskProtocol{askAt: now.Add(protocolRetry)}
+	if v1, err := reader.TaskV1ProtocolEnabled(ctx, taskID); err == nil {
+		next = taskProtocol{known: true, v1: v1}
+	}
+	if d.protocols == nil {
+		d.protocols = map[string]taskProtocol{}
+	}
+	d.protocols[taskID] = next
+}
+
+// forgetProtocols drops the tasks that no longer have a record.
+func (d *DiffusionWorker) forgetProtocols(records []diffusionTaskRecord) {
+	if len(d.protocols) == 0 {
+		return
+	}
+	held := make(map[string]bool, len(records))
+	for _, record := range records {
+		held[record.TaskID] = true
+	}
+	for taskID := range d.protocols {
+		if !held[taskID] {
+			delete(d.protocols, taskID)
+		}
+	}
+}
+
 func (d *DiffusionWorker) stepTask(ctx context.Context, record diffusionTaskRecord) error {
-	audit, err := d.cfg.Chain.AnchorAudit(ctx, record.TaskID)
+	// The chain draws anchor audits only for tasks outside the V1 protocol. A
+	// task is asked about after a read found no audit, and skips the read only
+	// once the chain has said it is V1; every other task is read on each pass,
+	// since a missed audit is a fault of this Worker.
+	var audit *taskv1.AnchorAuditState
+	err := chainclient.ErrNotFound
+	if !d.taskRunsV1(record.TaskID) {
+		if audit, err = d.cfg.Chain.AnchorAudit(ctx, record.TaskID); errors.Is(err, chainclient.ErrNotFound) {
+			d.learnProtocol(ctx, record.TaskID)
+		}
+	}
 	if errors.Is(err, chainclient.ErrNotFound) {
 		if handled, v1Err := d.stepV1AuditTask(ctx, record); handled || v1Err != nil {
 			return v1Err

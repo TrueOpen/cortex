@@ -76,6 +76,12 @@ type DispatchHandraise interface {
 	Current(builder string) (CurrentHandraise, bool)
 	HoldsRoot(ctx context.Context, builder string, digest [32]byte) (bool, error)
 	Refresh(ctx context.Context, builder string) error
+	// RefreshCapacity is Refresh before a capacity reject: a shrink is signed
+	// from the chain facts already held, without reading the chain.
+	RefreshCapacity(ctx context.Context, builder string) error
+	// ShrinkSoon asks for a fast shrink to every Builder but offering without
+	// waiting: a lease just took a slot for offering's offer.
+	ShrinkSoon(offering string)
 	Notify()
 }
 
@@ -264,6 +270,9 @@ type Dispatcher struct {
 	// record re-check (sweepRecords): the chain is asked again only once the
 	// height moved.
 	recordCheckedAt uint64
+	// reasking are the tickets whose record re-asks are scheduled
+	// (reaskRecord), guarded by mu.
+	reasking map[layout.StoredHash]bool
 	// S6: settledAt is the committed height of the last D_ticket settlement
 	// pass; recoveryDue holds the Builders whose once-per-process gap
 	// recovery is still owed (nil: not planned yet); conflictAlerted the tickets whose winner conflict was
@@ -277,6 +286,17 @@ type Dispatcher struct {
 	gcCursor        layout.StoredHash
 	// liab holds the task liability of accepted tickets the chain has not recorded yet (D9).
 	liab *acceptedLiabilities
+
+	// roomMu makes the release of a task's audit material room one step
+	// against the Reserve of an offer and the storing of a receipt
+	// (releaseMaterialRoom, StoreReceipt; those two share it); neither ReleaseTaskLease nor
+	// StoreReceipt holds the work lock. The rest is sweepMaterialRoom's,
+	// guarded by the work lock: when its last pass began, the tasks left of
+	// it, and the tasks known to have a signed receipt.
+	roomMu        sync.RWMutex
+	roomCheckedAt time.Time
+	roomQueue     []layout.StoredHash
+	roomSigned    map[layout.StoredHash]bool
 
 	// offerMu guards offerChecks (the offer-stage input reads in flight by
 	// ticket) and inlineInputs (verified inline_input payloads staged between
@@ -374,7 +394,7 @@ func NewDispatcher(ctx context.Context, cfg DispatcherConfig) (*Dispatcher, erro
 		cfg: cfg, chain: newDispatchFacts(cfg.Chain), work: make(chan struct{}, 1),
 		profiles: profiles, deadline: map[layout.StoredHash]time.Time{}, received: map[layout.StoredHash]time.Time{},
 		rebound: map[string]bool{}, wake: make(chan struct{}, 1),
-		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{},
+		conflictAlerted: map[layout.StoredHash]bool{}, offerChecks: map[layout.StoredHash]*offerInputCheck{}, reasking: map[layout.StoredHash]bool{},
 		inlineInputs: map[layout.StoredHash][]byte{},
 		inputCommits: map[layout.StoredHash]struct{}{},
 		afterFunc:    func(after time.Duration, f func()) func() bool { return time.AfterFunc(after, f).Stop },
@@ -494,6 +514,7 @@ func (d *Dispatcher) forgetDeadline(ticket layout.StoredHash) {
 // holds the work lock: a lease a redelivery left behind goes back unless the
 // ticket is accepted (I1).
 func (d *Dispatcher) drop(ctx context.Context, builder string, ticket layout.StoredHash, err error) error {
+	offerTimingFrom(ctx).setOutcome("drop")
 	d.liab.unstage(ticket) // a reservation for a dropped offer goes back (D9)
 	if !ticket.IsZero() {
 		if rerr := d.releaseIfNotAccepted(ctx, ticket); rerr != nil {
@@ -516,7 +537,13 @@ func (d *Dispatcher) releaseIfNotAccepted(ctx context.Context, ticket layout.Sto
 	if err == nil && rec.State.HoldsDuty() {
 		return nil
 	}
-	return d.releaseLease(ctx, ticket)
+	if rerr := d.releaseLease(ctx, ticket); rerr != nil {
+		return rerr
+	}
+	if err == nil {
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
+	}
+	return nil
 }
 
 // release ends rec's local responsibility: it stops the inference, returns
@@ -555,6 +582,7 @@ func (d *Dispatcher) releaseWith(ctx context.Context, rec layout.DispatchRecord,
 	}); err != nil {
 		return builderclient.Retryable(fmt.Errorf("record %s: %w", state, err))
 	}
+	d.releaseMaterialRoom(ctx, rec.TaskID, false)
 	d.forgetDeadline(rec.TicketHash)
 	d.cfg.Logger.Info("dispatch ticket released", "builder", rec.Builder, "ticket", rec.TicketHash.String(), "state", state, "why", why)
 	return nil
@@ -655,11 +683,30 @@ func (d *Dispatcher) ReleaseTaskLease(ctx context.Context, taskID layout.StoredH
 		// no anchor commitment, so its audit slot goes back. A task that did
 		// sign one keeps the slot until the sidecar lists it as seen.
 		d.cfg.AnchorAdmission.ReleaseTask(taskID)
+		d.releaseMaterialRoom(ctx, taskID, true)
 	}
 	if released {
 		d.cfg.Handraise.Notify()
 	}
 	return nil
+}
+
+// MarkLeaseFinishing marks the lease of ticket (on its ticket key, or on
+// taskID's key when the record has moved it) finishing: the order's output
+// reached the dispatch Builder and the rest of its work runs from a delivery
+// the runner holds, without the model, so its slot is offered again. marked
+// is false when the finishing bound is full or off, or the ticket holds no
+// lease; the lease then keeps its slot. The handraise is re-evaluated on a
+// change. It takes no Dispatcher lock (TaskRunnerConfig.MarkDispatchLeaseFinishing).
+func (d *Dispatcher) MarkLeaseFinishing(ctx context.Context, taskID, ticket layout.StoredHash) (bool, error) {
+	marked, err := d.cfg.Leases.MarkFinishing(ctx, ticket, taskID)
+	if err != nil {
+		return false, err
+	}
+	if marked {
+		d.cfg.Handraise.Notify()
+	}
+	return marked, nil
 }
 
 // ReleaseFailedInferLease returns the lease of ticket once the inference it
