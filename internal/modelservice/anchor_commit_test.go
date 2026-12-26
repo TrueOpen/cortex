@@ -1,10 +1,12 @@
 package modelservice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -77,6 +79,16 @@ func (a *anchorSidecar) front(t *testing.T, engine *httptest.Server) *httptest.S
 			}
 			_, _ = w.Write([]byte(body))
 		default:
+			// The stub engines answer without reading the request. The proxy must
+			// then not still be copying the inbound body, which this server closes
+			// once the response starts: the failed copy would drop the engine's
+			// connection and cut the stream short. So the body is read first.
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 			proxy.ServeHTTP(w, r)
 		}
 	}))
