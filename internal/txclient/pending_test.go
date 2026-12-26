@@ -312,8 +312,9 @@ func newUnanswered(lost int) (*unansweredNode, *seqSigner, *Broadcaster) {
 }
 
 func TestUnansweredBroadcastIsNotSignedAgain(t *testing.T) {
-	for _, code := range []uint32{CodeTxInMempoolCache, CodeWrongSequence} {
-		// The next node has the transaction in its mempool, then in a block.
+	for _, code := range []uint32{CodeTxInMempoolCache, CodeWrongSequence, CodeMempoolFull} {
+		// The next node has the transaction in its mempool, or takes nothing yet; then the
+		// transaction is in a block.
 		node, signer, b := newUnanswered(1)
 		node.onBroadcast = func(n int, tx []byte) BroadcastResult {
 			if n == 3 || code == CodeTxInMempoolCache {

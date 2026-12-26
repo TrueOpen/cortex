@@ -30,6 +30,8 @@ import (
 //     same hash, so it cannot be included twice; a node that dropped it takes it back) and the
 //     Submit waits for that hash for another poll window.
 //
+// Within one wait the same bytes are sent again every few blocks (rebroadcast.go).
+//
 // The memory is per process: after a restart the message is signed again, as it always was.
 
 // maxPendingTxs bounds the remembered transactions of one Broadcaster; past it the oldest goes.
@@ -87,7 +89,11 @@ func outcomeUnknown(err error) bool {
 // awaitPending waits for the remembered transaction of digest and forgets it once its end is
 // known.
 func (b *Broadcaster) awaitPending(ctx context.Context, req Request, digest codec.Hash, obs Observation) (Observation, error) {
-	out, err := b.waitForInclusionAndConfirmation(ctx, req, obs)
+	var again *rebroadcaster
+	if p, ok := b.pendingFor(digest); ok {
+		again = &rebroadcaster{b: b, req: req, p: p}
+	}
+	out, err := b.waitForInclusionAndConfirmation(ctx, req, obs, again)
 	if err == nil || !outcomeUnknown(err) {
 		b.forgetPending(digest)
 	}
@@ -150,9 +156,9 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		"kind", string(req.Kind), "task_id", req.TaskID, "tx_hash", hash, "sequence", p.obs.AccountSequence)
 	if result, err := b.cfg.RPC.BroadcastTx(ctx, p.signed); err == nil {
 		switch result.Code {
-		case CodeOK, CodeTxInMempoolCache, CodeWrongSequence:
-			// Taken (again), still held, or refused for a sequence the node's mempool already
-			// counts: in each case the first transaction may still land. A sequence truly used
+		case CodeOK, CodeTxInMempoolCache, CodeWrongSequence, CodeMempoolFull:
+			// Taken (again), still held, refused for a sequence the node's mempool already
+			// counts, or not taken right now: in each case the first transaction may still land. A sequence truly used
 			// up shows in the account read of the next Submit.
 		default:
 			// The node refuses these bytes for good (fee, timeout height, size).
@@ -160,5 +166,8 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		}
 	}
 	out, err := b.awaitPending(ctx, req, digest, p.obs)
+	if errors.Is(err, errTxDead) {
+		return Observation{}, false, nil
+	}
 	return out, true, err
 }

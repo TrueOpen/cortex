@@ -1397,6 +1397,9 @@ func (t PeerTLSConfig) Enabled() bool {
 // made every wait of a Verifier seat run out on a commit that was already in a block.
 const DefaultTxPollAttempts = 300
 
+// MaxTxRebroadcastBlocks bounds tx.rebroadcast_blocks.
+const MaxTxRebroadcastBlocks = 100
+
 type TxConfig struct {
 	Enabled      bool   `yaml:"enabled"`
 	MaxFeeAmount uint64 `yaml:"max_fee_amount"`
@@ -1409,6 +1412,9 @@ type TxConfig struct {
 	// cover how far the configured node can run behind the chain head: the node shows an
 	// included transaction only once it has executed its block.
 	PollAttempts int    `yaml:"poll_attempts"`
+	// RebroadcastBlocks is how many blocks a broadcast transaction that is in no block yet is
+	// waited for before the same signed bytes are sent again. Left out or 0, it is 5.
+	RebroadcastBlocks uint64 `yaml:"rebroadcast_blocks"`
 	GasLimit     uint64 `yaml:"gas_limit"`
 	// GasPrice is fee_denom per unit of gas, a plain decimal (e.g. "0.005"): the least price a
 	// transaction pays. Every transaction pays its gas limit (its simulated gas with margin) ×
@@ -2562,6 +2568,9 @@ func (c *Config) Validate() error {
 			}
 			if c.Tx.PollAttempts <= 0 {
 				problems = append(problems, "tx.poll_attempts must be above 0 (leave it out for the default)")
+			}
+			if c.Tx.RebroadcastBlocks > MaxTxRebroadcastBlocks {
+				problems = append(problems, fmt.Sprintf("tx.rebroadcast_blocks must be at most %d: past that a lost transaction can miss its window", MaxTxRebroadcastBlocks))
 			}
 		}
 		// Narrowed from "the whole feature is frozen" to "the deadline-risk

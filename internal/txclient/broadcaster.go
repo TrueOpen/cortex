@@ -235,6 +235,10 @@ type BroadcasterConfig struct {
 	// RenewBlocks is how far past the current height a transaction whose
 	// validity bound passed is signed again; 0 means DefaultRenewBlocks.
 	RenewBlocks uint64
+	// RebroadcastBlocks is how many blocks a broadcast transaction that is in no block yet is
+	// waited for before the same bytes are sent again; 0 means DefaultRebroadcastBlocks. It needs
+	// Heights.
+	RebroadcastBlocks uint64
 }
 
 type Broadcaster struct {
@@ -435,19 +439,20 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 			MaterialDigest:  req.MaterialDigest,
 		}
 		if unanswered {
-			// The chain may already have this transaction. Unless the node answered for these
-			// bytes as it would for any, keep them: signing the message again could put it on
-			// the chain twice.
+			// The chain may already have this transaction. Unless the node judged these very
+			// bytes and refused them, keep them: signing the message again could put it on the
+			// chain twice.
 			obs.TxHash = cosmosTxHash(signed)
-			if err != nil || result.Code == CodeWrongSequence || result.Code == CodeTxInMempoolCache {
+			if err != nil || result.Code == CodeWrongSequence || result.Code == CodeTxInMempoolCache || result.Code == CodeMempoolFull {
 				b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
 			}
 			if err == nil && result.Code == CodeTxInMempoolCache {
 				result = BroadcastResult{Code: CodeOK, TxHash: obs.TxHash}
 			}
-			if err == nil && result.Code == CodeWrongSequence {
+			if err == nil && (result.Code == CodeWrongSequence || result.Code == CodeMempoolFull) {
 				// This transaction, by now in a block or in the node's mempool, or another one
-				// took the sequence. Give the index of the block time to appear, then find out.
+				// took the sequence; or the node takes nothing right now, which says nothing about
+				// this one. Give the index of the block time to appear, then find out.
 				if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 					return obs, err
 				}
@@ -470,7 +475,23 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				return obs, err
 			}
 			b.rememberPending(payloadDigest, pendingTx{signed: signed, obs: obs, address: address})
-			return b.awaitPending(ctx, req, payloadDigest, obs)
+			out, err := b.awaitPending(ctx, req, payloadDigest, obs)
+			if errors.Is(err, errTxDead) {
+				lastRejected = obs
+				lastRejected.RejectReason = err.Error()
+				sequence = 0
+				continue
+			}
+			return out, err
+		case result.Code == CodeMempoolFull:
+			// The node takes nothing right now (its mempool is full, or it has just started and
+			// has not run a block yet). The sequence is unused.
+			lastRejected = obs
+			sequence = 0
+			if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
+				return obs, err
+			}
+			continue
 		case retryableBroadcastCode(result.Code):
 			lastRejected = obs
 			sequence = 0
@@ -658,7 +679,7 @@ func (b *Broadcaster) broadcastSigned(ctx context.Context, signed []byte) (Broad
 	return BroadcastResult{}, true, lastErr
 }
 
-func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req Request, obs Observation) (Observation, error) {
+func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req Request, obs Observation, again *rebroadcaster) (Observation, error) {
 	var included InclusionResult
 	for attempt := 0; attempt < b.cfg.PollAttempts; attempt++ {
 		result, err := b.cfg.RPC.Tx(ctx, obs.TxHash)
@@ -668,6 +689,11 @@ func (b *Broadcaster) waitForInclusionAndConfirmation(ctx context.Context, req R
 		}
 		if !errors.Is(err, ErrTxNotFound) && !retryableDependencyError(err) {
 			return obs, err
+		}
+		if errors.Is(err, ErrTxNotFound) {
+			if err := again.tick(ctx); err != nil {
+				return obs, err
+			}
 		}
 		if err := waitPoll(ctx, b.cfg.PollInterval); err != nil {
 			return obs, err
