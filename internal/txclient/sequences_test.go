@@ -20,6 +20,7 @@ type mempoolNode struct {
 	pool      []poolTx
 	visible   map[string]InclusionResult
 	never     map[string]bool // task IDs the node refuses for another reason than the sequence
+	silent    bool            // broadcasts reach the mempool and are not answered
 	refused   int
 	onRefused func()              // runs with every refusal for the sequence, under mu
 	signed    map[uint64][]string // task IDs signed per sequence
@@ -83,6 +84,9 @@ func (n *mempoolNode) BroadcastTx(_ context.Context, tx []byte) (BroadcastResult
 			Log: fmt.Sprintf("account sequence mismatch, expected %d, got %d: incorrect account sequence", want, p.seq)}, nil
 	}
 	n.pool = append(n.pool, p)
+	if n.silent {
+		return BroadcastResult{}, fmt.Errorf("%w: no answer", ErrRetryableCosmos)
+	}
 	return BroadcastResult{Code: CodeOK, TxHash: p.hash}, nil
 }
 
@@ -104,7 +108,19 @@ func (n *mempoolNode) block(include bool) {
 		return
 	}
 	for _, p := range n.pool {
-		n.visible[p.hash] = InclusionResult{TxHash: p.hash, Height: n.height}
+		// The checks before a transaction's messages run, as the chain does them when it executes
+		// the block: a transaction they refuse is in the block and does not use its sequence.
+		r := InclusionResult{TxHash: p.hash, Height: n.height}
+		switch {
+		case p.timeout != 0 && n.height > p.timeout:
+			r.Code, r.Log = CodeTxTimeoutHeight, "tx timeout height"
+		case p.seq != n.committed:
+			r.Code, r.Log = CodeWrongSequence, "account sequence mismatch"
+		}
+		n.visible[p.hash] = r
+		if r.Code != 0 {
+			continue
+		}
 		n.landed = append(n.landed, p.task)
 		n.committed++
 	}
@@ -333,7 +349,7 @@ func TestATransactionBehindAnOpenOneKeepsItsBytes(t *testing.T) {
 // takes the next one.
 func TestAWaitingTransactionKeepsItsSequence(t *testing.T) {
 	node, shared := newMempoolNode(5), NewAccountSequences()
-	release := shared.of("cortex1operator").hold(5) // sent earlier, lost by the node since
+	release := shared.of("cortex1operator").hold(5, 0) // sent earlier, lost by the node since
 	defer release()
 	node.onRefused = func() {
 		if node.refused != 10 {
@@ -378,22 +394,255 @@ func TestANodeBehindTheLastInclusionDoesNotGetItsSequenceSignedAgain(t *testing.
 
 func TestAccountSequenceNext(t *testing.T) {
 	a := NewAccountSequences().of("x")
-	r5, r6 := a.hold(5), a.hold(6)
+	r5, r6 := a.hold(5, 40), a.hold(6, 40)
 	for _, tc := range []struct {
 		committed, expected, want uint64
 		ok                        bool
 	}{{5, 0, 7, true}, {5, 5, 5, false}, {8, 6, 8, true}, {6, 0, 7, true}, {5, 9, 9, true}, {5, 0, 9, true}} {
-		if got, ok := a.next(tc.committed, tc.expected); got != tc.want || ok != tc.ok {
+		if got, ok := a.next(tc.committed, tc.expected, 10); got != tc.want || ok != tc.ok {
 			t.Errorf("next(%d, %d) = %d, %v; want %d, %v", tc.committed, tc.expected, got, ok, tc.want, tc.ok)
 		}
 	}
 	r5()
 	r5() // a second release of the same hold does nothing
-	if got, _ := a.next(5, 0); got != 5 {
+	if got, _ := a.next(5, 0, 39); got != 7 || a.open[5] != 40 {
+		t.Errorf("sequence %d, open %v; want 5 kept until its timeout", got, a.open)
+	}
+	if got, _ := a.next(5, 0, 40); got != 5 {
 		t.Errorf("a freed sequence is not used again: %d", got)
 	}
 	r6()
 	if len(a.waiting) != 0 {
 		t.Errorf("sequences still held: %v", a.waiting)
 	}
+}
+
+// A transaction is in a block after its timeout height, the ones behind it in the same block:
+// all are refused before their messages run, and the chain uses none of their sequences. Those
+// whose window is open are signed again and land, and so does a message sent afterwards.
+func TestTransactionsInABlockWithoutEffectAreSignedAgain(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	outs := node.sendInOrder(t, shared, []uint64{101, 10_000, 10_000}, "late", "next", "last")
+	node.block(false)
+	node.block(true) // 102: the first is past its timeout, the others are out of sequence
+	node.with(func() {
+		if node.committed != 5 || len(node.landed) != 0 {
+			t.Fatalf("landed %v at sequence %d, want none", node.landed, node.committed)
+		}
+	})
+	var passed *DeadlinePassedError
+	if r := <-outs[0]; !errors.As(r.err, &passed) {
+		t.Errorf("the first Submit = %+v, %v; want its window closed", r.obs, r.err)
+	}
+	defer node.run()()
+	for _, out := range append(outs[1:], node.send(t, shared, manyPolls, "after", 0)) {
+		if r := <-out; r.err != nil || !r.obs.Accepted {
+			t.Errorf("Submit = %+v, %v; want it accepted", r.obs, r.err)
+		}
+	}
+	node.with(func() {
+		slices.Sort(node.landed)
+		if !slices.Equal(node.landed, []string{"after", "last", "next"}) || node.committed != 8 {
+			t.Errorf("landed %v at sequence %d, want each once and 8", node.landed, node.committed)
+		}
+	})
+}
+
+// A sequence taken for used although the chain did not use it: once the node has executed that
+// block its answer counts again. A node behind that block does not lower it.
+func TestTheChainsAnswerLowersTheFloor(t *testing.T) {
+	a := NewAccountSequences().of("x")
+	release := a.hold(5, 0)
+	a.settle(5, 100)
+	release()
+	a.lower(5, 99)
+	if got, _ := a.next(5, 0, 99); got != 6 {
+		t.Errorf("next = %d on a node behind the block, want 6", got)
+	}
+	a.lower(5, 100)
+	if got, _ := a.next(5, 0, 100); got != 5 {
+		t.Errorf("next = %d on a node with the block, want 5", got)
+	}
+}
+
+// A message without a deadline gets a timeout height with shared sequences, and only then. When
+// the node lost its transaction and its Submit is over, the one behind it is signed again as
+// soon as that height has passed.
+func TestAnUndatedTransactionDoesNotBlockTheNextForEver(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	if r := <-node.send(t, nil, 2, "plain", 0); r.obs.DeadlineHeight != 0 {
+		t.Errorf("timeout height %d without shared sequences, want none", r.obs.DeadlineHeight)
+	}
+	node.with(func() { node.pool, node.signed = nil, map[uint64][]string{} })
+	r := <-node.send(t, shared, 2, "undated", 0)
+	if !errors.Is(r.err, ErrInclusionTimeout) || r.obs.DeadlineHeight != 100+undatedTimeoutBlocks {
+		t.Fatalf("Submit = %+v, %v; want an inclusion timeout and a timeout height", r.obs, r.err)
+	}
+	out := node.sendInOrder(t, shared, []uint64{10_000}, "next")[0]
+	node.with(func() { node.pool, node.height = nil, 100+undatedTimeoutBlocks })
+	defer node.run()()
+	included(t, out, 5)
+}
+
+// The node lost a transaction and then refuses its bytes, not for the sequence. The message is
+// signed again at the same sequence, and the one behind it keeps its bytes until then. When that is
+// refused too, the sequence goes to the one behind.
+func TestARefusedTransactionIsSignedAgainAtItsSequence(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	outs := node.sendInOrder(t, shared, []uint64{10_000, 10_000}, "first", "next")
+	node.with(func() { node.pool, node.never["first"] = nil, true })
+	defer node.run()()
+	node.until(t, "the first signed again", func() bool {
+		return len(node.signed[5]) >= 2
+	})
+	node.with(func() {
+		if by := node.signed[6]; !slices.Equal(by, []string{"next"}) {
+			t.Errorf("sequence 6 signed for %v, want once for the second", by)
+		}
+		if by := node.signed[5]; !slices.Equal(by[:2], []string{"first", "first"}) {
+			t.Errorf("sequence 5 signed for %v, want twice for the first", by)
+		}
+	})
+	if r := <-outs[0]; r.err != nil || !r.obs.Rejected {
+		t.Errorf("the first Submit = %+v, %v; want the refusal", r.obs, r.err)
+	}
+	if r := <-outs[1]; r.err != nil || !r.obs.Accepted {
+		t.Errorf("the second Submit = %+v, %v; want it accepted", r.obs, r.err)
+	}
+}
+
+// Submits that end without an answer from the node, and ones that are cancelled while they take
+// up an earlier transaction, leave it in the account's books: it may still land.
+func TestAnEndlessSubmitLeavesItsSequenceOpen(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	account := shared.of("cortex1operator")
+	openAt := func(what string) {
+		t.Helper()
+		account.mu.Lock()
+		defer account.mu.Unlock()
+		if timeout, open := account.open[5]; !open || timeout != 10_000 || len(account.waiting) != 0 {
+			t.Errorf("%s: open %v, waiting %v; want 5 open until 10000", what, account.open, account.waiting)
+		}
+	}
+	req := pendingCommitRequest(t)
+	req.TaskID, req.DeadlineHeight = "task", 10_000
+	b := node.broadcaster(manyPolls, shared)
+	node.with(func() { node.silent = true })
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		node.until(t, "the transaction in the mempool", func() bool { return len(node.pool) == 1 })
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := b.Submit(ctx, req); err == nil {
+		t.Fatal("Submit ended without an error")
+	}
+	openAt("no answer")
+
+	node.with(func() { node.silent = false })
+	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := b.Submit(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Submit = %v, want it cancelled", err)
+	}
+	openAt("cancelled")
+	node.with(func() {
+		if by := node.signed[5]; len(by) != 1 {
+			t.Errorf("signed %v, want one signature", by)
+		}
+	})
+}
+
+// At most maxInFlight transactions of one account are in flight; the next ones follow as they land.
+func TestTransactionsInFlightAreBounded(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	var outs []chan sent
+	for i := range maxInFlight + 4 {
+		outs = append(outs, node.send(t, shared, manyPolls, fmt.Sprintf("task-%d", i), 0))
+	}
+	node.until(t, "the mempool at the bound", func() bool { return len(node.pool) == maxInFlight })
+	time.Sleep(20 * time.Millisecond)
+	node.with(func() {
+		if len(node.pool) != maxInFlight || node.refused != 0 {
+			t.Errorf("%d in the mempool, %d refused; want %d and none", len(node.pool), node.refused, maxInFlight)
+		}
+	})
+	defer node.run()()
+	for _, out := range outs {
+		if r := <-out; r.err != nil || !r.obs.Accepted {
+			t.Errorf("Submit = %+v, %v; want it accepted", r.obs, r.err)
+		}
+	}
+}
+
+// A message that finds no free sequence waits until its window closes, and that is counted.
+func TestAMessageWaitsForASequenceUntilItsWindowCloses(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	defer shared.of("cortex1operator").hold(5, 0)()
+	defer node.run()()
+	var passed *DeadlinePassedError
+	if r := <-node.send(t, shared, manyPolls, "dated", 160); !errors.As(r.err, &passed) || passed.Height < 160 {
+		t.Errorf("Submit = %+v, %v; want its window closed", r.obs, r.err)
+	}
+	if r := <-node.send(t, shared, 5, "undated", 0); r.err != nil || !r.obs.Rejected {
+		t.Errorf("Submit = %+v, %v; want it given up", r.obs, r.err)
+	}
+	if n := shared.GaveUp(); n != 2 || len(node.landed) != 0 {
+		t.Errorf("%d given up, landed %v; want 2 and none", n, node.landed)
+	}
+}
+
+// The daily model support confirmation, which names no deadline, goes out among the commits and
+// reveals of several seats, each path with its own Broadcaster, on a node that loses its mempool
+// again and again: every message is in the chain once.
+func TestRenewalAmongVerifierTransactions(t *testing.T) {
+	node, shared := newMempoolNode(5), NewAccountSequences()
+	req := func(task string, kind Kind, deadline uint64) Request {
+		return Request{TaskID: task, Kind: kind, Payload: validPayload(t, kind), FeeCap: Coin{Amount: 1, Denom: "utrueopen"}, DeadlineHeight: deadline}
+	}
+	var reqs []Request
+	for i := range 4 {
+		reqs = append(reqs, req(fmt.Sprintf("commit-%d", i), MsgSubmitVerifyCommit, 10_000),
+			req(fmt.Sprintf("renewal-%d", i), MsgBatchConfirmModelSupport, 0),
+			req(fmt.Sprintf("reveal-%d", i), MsgSubmitVerifyResult, 10_000))
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			if i < 30 && i%3 != 0 {
+				node.with(func() { node.pool = nil })
+			}
+			node.block(i >= 30 || i%3 == 0)
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	out := make(chan sent)
+	for _, r := range reqs {
+		go func() {
+			obs, err := node.broadcaster(manyPolls, shared).Submit(context.Background(), r)
+			out <- sent{obs, err}
+		}()
+	}
+	for range reqs {
+		select {
+		case r := <-out:
+			if r.err != nil || !r.obs.Accepted {
+				t.Errorf("Submit = %+v, %v; want it accepted", r.obs, r.err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("Submit does not end")
+		}
+	}
+	node.with(func() {
+		slices.Sort(node.landed)
+		if len(node.landed) != len(reqs) || len(slices.Compact(slices.Clone(node.landed))) != len(reqs) {
+			t.Errorf("landed %v, want each of the %d once", node.landed, len(reqs))
+		}
+	})
 }

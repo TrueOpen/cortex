@@ -113,6 +113,8 @@ type Runtime struct {
 	// this node's chain (the reference Verifier's operator key, V1 package C);
 	// nil when this node cannot broadcast.
 	operatorBroadcaster func(txclient.Signer, string) txclient.Client
+	// TxSequences is nil unless tx.shared_sequences is set.
+	TxSequences *txclient.AccountSequences
 	// v1Readiness is the V1 Verifier's judgeability check (round 2, N3).
 	v1Readiness      v1ReadinessHolder
 	txProbe          ReadinessProbe
@@ -455,6 +457,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	if chainStatus == nil {
 		chainStatus, _ = keeperEvents.(ChainStatusReader)
 	}
+	var sequences *txclient.AccountSequences
 	var workloadTxFactory func(string) txclient.Client
 	var operatorBroadcaster func(txclient.Signer, string) txclient.Client
 	if txClient == nil && cfg.UsesRealDependencies() && cfg.Tx.Enabled {
@@ -468,7 +471,6 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			cosmosRPC := txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport})
 			// One per node: every transaction of an account takes its sequence here, whichever
 			// path sends it and however often the workload is activated. nil: not shared.
-			var sequences *txclient.AccountSequences
 			if cfg.Tx.SharedSequences {
 				sequences = txclient.NewAccountSequences()
 			}
@@ -736,6 +738,7 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 		trustInjectedSignerForTests: opts.TrustInjectedSignerForTests,
 		workloadTxFactory:           workloadTxFactory,
 		operatorBroadcaster:         operatorBroadcaster,
+		TxSequences:                 sequences,
 		txProbe:                     firstReadinessProbe(opts.TxReadinessProbe, cosmosTxCapableProbe(signingClient, readinessProbeFrom(deps.Tx))),
 		diffusionProbe:              opts.DiffusionProbe,
 		closers:                     runtimeClosers(constructed...),

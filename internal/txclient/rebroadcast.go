@@ -3,6 +3,7 @@ package txclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 )
@@ -27,6 +28,11 @@ const CodeMempoolFull uint32 = 20
 // signed again.
 var errTxDead = errors.New("the broadcast transaction can no longer be included")
 
+// errTxRefused is an errTxDead whose bytes the node keeps refusing for another reason than the
+// sequence. Another node may still hold them, so the message is signed again at the same sequence:
+// the chain takes one of the two.
+var errTxRefused = fmt.Errorf("%w: the node keeps refusing it", errTxDead)
+
 // rebroadcaster repeats one pending transaction while its inclusion is waited for.
 type rebroadcaster struct {
 	b    *Broadcaster
@@ -35,6 +41,7 @@ type rebroadcaster struct {
 	last uint64 // height of the last round, 0 before the first read
 	dead bool   // the last round found the transaction could no longer be included
 	gap  bool   // the last round found a sequence before this one that nothing will use
+	bad  bool   // the node refused the bytes in the last round, not for the sequence
 }
 
 // tick runs after a lookup that did not find the transaction. It returns errTxDead when the
@@ -70,7 +77,7 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 		why = "the chain is at or past its timeout height"
 	} else if account, err := r.b.cfg.RPC.Account(ctx, r.p.address); err != nil {
 		return nil
-	} else if account.Sequence > r.p.obs.AccountSequence {
+	} else if r.b.cfg.Sequences.of(r.p.address).lower(account.Sequence, height); account.Sequence > r.p.obs.AccountSequence {
 		why = "its account sequence was used by another transaction"
 	}
 	if why != "" {
@@ -83,8 +90,8 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 		return errTxDead
 	}
 	r.dead = false
-	gap := r.gap
-	r.gap = false
+	gap, bad := r.gap, r.bad
+	r.gap, r.bad = false, false
 
 	result, err := r.b.cfg.RPC.BroadcastTx(ctx, r.p.signed)
 	if err != nil {
@@ -102,6 +109,12 @@ func (r *rebroadcaster) tick(ctx context.Context) error {
 		// Not an end by itself: the first broadcast may be in another node's mempool.
 		slog.Info("the node refuses the broadcast transaction's bytes now; still waiting for it",
 			"kind", string(r.req.Kind), "task_id", r.req.TaskID, "tx_hash", r.p.obs.TxHash, "code", result.Code, "log", strings.TrimSpace(result.Log))
+		if r.b.cfg.Sequences != nil {
+			if bad {
+				return errTxRefused
+			}
+			r.bad = true
+		}
 	}
 	return nil
 }

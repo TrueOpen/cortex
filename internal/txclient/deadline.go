@@ -103,7 +103,7 @@ func windowClose(req Request) uint64 {
 // height is already dead.
 func (b *Broadcaster) timeoutFor(ctx context.Context, req Request, bound, seen uint64) (uint64, error) {
 	if req.DeadlineHeight == 0 {
-		return 0, nil
+		return b.undatedTimeout(ctx, bound, seen), nil
 	}
 	if bound == 0 {
 		bound = req.DeadlineHeight
@@ -128,4 +128,26 @@ func (b *Broadcaster) timeoutFor(ctx context.Context, req Request, bound, seen u
 		renew = DefaultRenewBlocks
 	}
 	return min(height+renew, window), nil
+}
+
+// undatedTimeout is the timeout_height of a request without a deadline: none, or, when the
+// account's sequences are shared, undatedTimeoutBlocks ahead and renewed for as long as the
+// message is sent.
+func (b *Broadcaster) undatedTimeout(ctx context.Context, bound, seen uint64) uint64 {
+	if b.cfg.Sequences == nil || b.cfg.Heights == nil {
+		return 0
+	}
+	height := seen
+	if h, err := b.cfg.Heights.CommittedHeight(ctx); err == nil {
+		height = max(height, h)
+	}
+	if height == 0 || height < bound {
+		return bound
+	}
+	return height + undatedTimeoutBlocks
+}
+
+// windowOpen reports whether the protocol still takes the request's message at height.
+func windowOpen(req Request, height uint64) bool {
+	return req.DeadlineHeight == 0 || height < windowClose(req)
 }

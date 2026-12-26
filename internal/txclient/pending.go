@@ -95,7 +95,16 @@ func (b *Broadcaster) awaitPending(ctx context.Context, req Request, digest code
 	}
 	out, err := b.waitForInclusionAndConfirmation(ctx, req, obs, again)
 	if again != nil {
-		b.cfg.Sequences.of(again.p.address).ended(out, err != nil && outcomeUnknown(err))
+		account := b.cfg.Sequences.of(again.p.address)
+		var passed *DeadlinePassedError
+		switch {
+		case errors.Is(err, errTxRefused):
+			// Another node may still hold it.
+		case errors.Is(err, errTxDead), errors.As(err, &passed):
+			account.settle(out.AccountSequence, 0)
+		case out.IncludedHeight != 0:
+			account.settle(out.AccountSequence, out.IncludedHeight)
+		}
 	}
 	if err == nil || !outcomeUnknown(err) {
 		b.forgetPending(digest)
@@ -112,7 +121,16 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		b.forgetPending(digest)
 		return Observation{}, false, nil
 	}
-	defer b.cfg.Sequences.of(p.address).hold(p.obs.AccountSequence)()
+	account := b.cfg.Sequences.of(p.address)
+	defer account.hold(p.obs.AccountSequence, p.obs.DeadlineHeight)()
+	// await is awaitPending, with done false when the message is to be signed again.
+	await := func() (Observation, bool, error) {
+		out, err := b.awaitPending(ctx, req, digest, p.obs)
+		if errors.Is(err, errTxDead) {
+			return Observation{}, false, nil
+		}
+		return out, true, err
+	}
 	hash := p.obs.TxHash
 	visible := func() (bool, error) {
 		_, err := b.cfg.RPC.Tx(ctx, hash)
@@ -131,12 +149,12 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		if found, err := visible(); err != nil {
 			return p.obs, true, err
 		} else if found {
-			out, err := b.awaitPending(ctx, req, digest, p.obs)
-			return out, true, err
+			return await()
 		}
 		slog.Warn("earlier transaction of this message can no longer be included; signing the message again",
 			"kind", string(req.Kind), "task_id", req.TaskID, "tx_hash", hash, "sequence", p.obs.AccountSequence, "why", why)
 		b.forgetPending(digest)
+		account.settle(p.obs.AccountSequence, 0)
 		return Observation{}, false, nil
 	}
 
@@ -145,15 +163,14 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 		return p.obs, true, err
 	}
 	if found {
-		out, err := b.awaitPending(ctx, req, digest, p.obs)
-		return out, true, err
+		return await()
 	}
 	if p.obs.DeadlineHeight != 0 && b.cfg.Heights != nil {
 		if h, err := b.cfg.Heights.CommittedHeight(ctx); err == nil && h >= p.obs.DeadlineHeight {
 			return drop("the chain is at or past its timeout height")
 		}
 	}
-	if account, err := b.cfg.RPC.Account(ctx, p.address); err == nil && account.Sequence > p.obs.AccountSequence {
+	if state, err := b.cfg.RPC.Account(ctx, p.address); err == nil && state.Sequence > p.obs.AccountSequence {
 		return drop("its account sequence was used by another transaction")
 	}
 	slog.Info("earlier transaction of this message is not visible on the node yet; broadcasting the same bytes again and waiting for it instead of signing a new one",
@@ -169,9 +186,5 @@ func (b *Broadcaster) resumePending(ctx context.Context, req Request, digest cod
 			return drop("the node refuses it now: " + strings.TrimSpace(result.Log))
 		}
 	}
-	out, err := b.awaitPending(ctx, req, digest, p.obs)
-	if errors.Is(err, errTxDead) {
-		return Observation{}, false, nil
-	}
-	return out, true, err
+	return await()
 }
