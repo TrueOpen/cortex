@@ -240,9 +240,9 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, ev.diffusion != "")
 		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
-		d.roomMu.Lock()
+		d.roomMu.RLock()
 		rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires)
-		d.roomMu.Unlock()
+		d.roomMu.RUnlock()
 		if rerr != nil {
 			// The lease goes back, and the audit slot with it.
 			if err := d.releaseLease(ctx, ticket); err != nil {

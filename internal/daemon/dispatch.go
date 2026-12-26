@@ -288,11 +288,15 @@ type Dispatcher struct {
 	liab *acceptedLiabilities
 
 	// roomMu makes the release of a task's audit material room one step
-	// against the Reserve of an offer (releaseMaterialRoom); ReleaseTaskLease
-	// runs without the work lock. roomCheckedAt is the last sweepMaterialRoom
-	// pass, guarded by the work lock.
-	roomMu        sync.Mutex
+	// against the Reserve of an offer and the storing of a receipt
+	// (releaseMaterialRoom, StoreReceipt; those two share it); neither ReleaseTaskLease nor
+	// StoreReceipt holds the work lock. The rest is sweepMaterialRoom's,
+	// guarded by the work lock: when its last pass began, the tasks left of
+	// it, and the tasks known to have a signed receipt.
+	roomMu        sync.RWMutex
 	roomCheckedAt time.Time
+	roomQueue     []layout.StoredHash
+	roomSigned    map[layout.StoredHash]bool
 
 	// offerMu guards offerChecks (the offer-stage input reads in flight by
 	// ticket) and inlineInputs (verified inline_input payloads staged between

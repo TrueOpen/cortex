@@ -13,6 +13,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/auditmat"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/chainclient"
+	"github.com/TrueOpen/cortex/internal/codec"
 	"github.com/TrueOpen/cortex/internal/dispatchwire"
 	"github.com/TrueOpen/cortex/internal/store/layout"
 	nexusv1 "github.com/TrueOpen/cortex/proto/nexus/v1"
@@ -38,7 +39,7 @@ func (r *hookedRoom) Reserve(taskID layout.StoredHash, n int64, expires uint64) 
 
 func openRoomKeys(t *testing.T, dir string, maxBytes int64) *auditmat.KeyStore {
 	t.Helper()
-	keys, err := auditmat.OpenKeyStoreWithLimits(dir, true, auditmat.Limits{MaxBytes: maxBytes, MaxTasks: 1000})
+	keys, err := auditmat.OpenKeyStoreWithLimits(dir, true, auditmat.Limits{MaxBytes: maxBytes, MaxTasks: 4000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,4 +480,233 @@ func TestAReleaseNeverTakesTheRoomOfAnOfferBeingTaken(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// When an offer reserves its room, its record and its lease are stored, so a
+// release that runs from then on, on behalf of an older round of the same
+// task or of the sweep, sees the new ticket and leaves the room to it.
+func TestRoomIsReservedAfterTheTicketAndItsLeaseAreStored(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 1, nil)
+	keys, room := attachRoom(t, x, 1<<30)
+	if err := x.handle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := x.record(t)
+	x.nextOffer(2)
+	seen := false
+	room.reserved = func() {
+		seen = true
+		recs, err := layout.DispatchRecordsForTask(ctx, x.st, old.TaskID)
+		if err != nil || len(recs) != 2 {
+			t.Fatalf("%d records of the task at the reservation, %v: want the old round and the new", len(recs), err)
+		}
+		prev, err := layout.GetDispatchRecord(ctx, x.st, old.TicketHash)
+		if err != nil || prev.State != layout.DispatchSuperseded {
+			t.Fatalf("the old round is %s, %v: want superseded, holding nothing", prev.State, err)
+		}
+		if rec := x.record(t); rec.State != layout.DispatchOffered {
+			t.Fatalf("the new round is %s at the reservation", rec.State)
+		}
+		if held, err := layout.HasWorkerLease(ctx, x.st, layout.StoredHash(x.fx.ticketHash())); err != nil || !held {
+			t.Fatalf("the new round's lease is not stored at the reservation: %v", err)
+		}
+		// The state a release would find now, decided as it decides.
+		for _, rec := range recs {
+			needs, err := x.d.mayNeedMaterial(ctx, rec, true)
+			if err != nil || needs != (rec.TicketHash != old.TicketHash) {
+				t.Fatalf("round in state %s needs room: %v, %v", rec.State, needs, err)
+			}
+		}
+	}
+	if err := x.handle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !seen {
+		t.Fatal("the new round reserved nothing")
+	}
+	wantRoom(t, keys, 1, "the new round accepted")
+}
+
+// What every dispatch state means for the room, without and with a signed
+// receipt.
+func TestWhichDispatchStatesKeepTheirRoom(t *testing.T) {
+	ctx := context.Background()
+	x := newDispatchHarness(t, 1, nil)
+	if err := x.handle(ctx); err != nil { // holds its lease; no infer record has failed
+		t.Fatal(err)
+	}
+	rec := x.record(t)
+	for state, want := range map[layout.DispatchState]bool{
+		layout.DispatchOffered: true, layout.DispatchAccepted: true, layout.DispatchPendingClaim: true, layout.DispatchRecorded: true,
+		layout.DispatchRejected: false, layout.DispatchAcceptUnsent: false, layout.DispatchRevoked: false, layout.DispatchSuperseded: false,
+		layout.DispatchConflict: false, layout.DispatchClaimable: false, layout.DispatchClaimPending: false, layout.DispatchClaimPaid: false,
+		layout.DispatchClaimDismissed: false, layout.DispatchNotClaimable: false,
+		"a state of a later build": true,
+	} {
+		rec.State, rec.Receipt = state, nil
+		if got, err := x.d.mayNeedMaterial(ctx, rec, false); err != nil || got != want {
+			t.Errorf("%s: %v, %v, want %v", state, got, err, want)
+		}
+		if got, err := x.d.mayNeedMaterial(ctx, rec, true); err != nil || got != (want && state != layout.DispatchRecorded) {
+			t.Errorf("%s when the task ended without a receipt: %v, %v", state, got, err)
+		}
+		rec.Receipt = []byte("{}")
+		if got, err := x.d.mayNeedMaterial(ctx, rec, true); err != nil || !got {
+			t.Errorf("%s with a signed receipt: %v, %v, want kept", state, got, err)
+		}
+	}
+	other := rec
+	other.State, other.Receipt, other.TicketHash = layout.DispatchOffered, nil, layout.StoredHash{0xcc}
+	if got, err := x.d.mayNeedMaterial(ctx, other, false); err != nil || got {
+		t.Errorf("an offer without its lease: %v, %v", got, err)
+	}
+}
+
+// No signed receipt leaves this node without room for its material. A failed
+// inference gave its room back and signs after all: the room is reserved
+// again before the receipt is stored. With the directory full nothing is
+// stored, so nothing is sent, and the retry succeeds once there is room.
+func TestAReceiptIsStoredOnlyWithRoomForItsMaterial(t *testing.T) {
+	ctx := context.Background()
+	x, _, _, _ := leasedInfer(t, 1, TaskRunnerConfig{})
+	rec := x.record(t)
+	one := auditMaterialReservation(rec.InputSizeBytes, 128, false)
+	keys, room := attachRoom(t, x, 2*one)
+	if err := room.Reserve(rec.TaskID, one, 9000); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.d.ReleaseTaskLease(ctx, rec.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	wantRoom(t, keys, 0, "ended without a receipt")
+
+	other := layout.StoredHash{0xdd}
+	if err := room.Reserve(other, 2*one, 9000); err != nil {
+		t.Fatal(err)
+	}
+	gate := dispatchGate{st: x.st, storeReceipt: x.d.StoreReceipt}
+	receipt := builderclient.SignedInferReceipt{DispatchTicketHash: codec.Hash(rec.TicketHash).String(), GeneratedTokenCount: 3}
+	if err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), receipt); !errors.Is(err, auditmat.ErrCapacity) {
+		t.Fatalf("err = %v, want no capacity", err)
+	}
+	if got := x.record(t); len(got.Receipt) != 0 {
+		t.Fatal("a receipt without room for its material was stored")
+	}
+	if _, err := room.Release(other); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // every later attempt stores the same receipt again
+		if err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), receipt); err != nil {
+			t.Fatal(err)
+		}
+		if got := x.record(t); len(got.Receipt) == 0 || !room.Holds(rec.TaskID) {
+			t.Fatal("the stored receipt has no room")
+		}
+	}
+	x.d.releaseMaterialRoom(ctx, rec.TaskID, true)
+	wantRoom(t, keys, 1, "after the receipt")
+
+	// Sampled: the material takes the reservation, and a repeated attempt
+	// does not reserve a second time.
+	k, err := auditmaterial.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keys.PreparePhase("c", [32]byte(rec.TaskID), "upload", k, make([]byte, one/2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), receipt); err != nil {
+		t.Fatal(err)
+	}
+	wantRoom(t, keys, 0, "the material is written")
+}
+
+// The failure's release and the signature cross: whichever is first, a stored
+// receipt ends up with room.
+func TestAReleaseCrossingTheReceiptLeavesItRoom(t *testing.T) {
+	ctx := context.Background()
+	for i := range 20 {
+		x, _, _, _ := leasedInfer(t, 1, TaskRunnerConfig{})
+		rec := x.record(t)
+		_, room := attachRoom(t, x, 1<<30)
+		if err := room.Reserve(rec.TaskID, 1<<20, 9000); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); x.d.releaseMaterialRoom(ctx, rec.TaskID, true) }()
+		gate := dispatchGate{st: x.st, storeReceipt: x.d.StoreReceipt}
+		err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), builderclient.SignedInferReceipt{DispatchTicketHash: codec.Hash(rec.TicketHash).String()})
+		<-done
+		if err != nil || !room.Holds(rec.TaskID) {
+			t.Fatalf("run %d: room held %v, err %v", i, room.Holds(rec.TaskID), err)
+		}
+	}
+}
+
+// Hundreds of reservations, most of finished orders waiting for their draw:
+// a pass is spread over sweeps, and later passes skip the finished ones.
+func TestSweepOfManyReservationsIsSpreadOut(t *testing.T) {
+	const total, abandoned = 300, 50
+	ctx := context.Background()
+	x := newDispatchHarness(t, 1, nil)
+	keys, room := attachRoom(t, x, 1<<40)
+	base := x.fx.offer()
+	traw, err := dispatchwire.Raw(base.GetTicket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oraw, err := dispatchwire.Raw(x.fx.order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, _ := json.Marshal(builderclient.SignedInferReceipt{GeneratedTokenCount: 3})
+	for i := range total {
+		id := layout.StoredHash{0xa0, byte(i >> 8), byte(i)}
+		rec := layout.DispatchRecord{TicketHash: id, TaskID: id, TaskHash: id, Builder: hrBuilderA, Ticket: traw, SignedOrder: oraw}
+		if _, _, err := layout.PutDispatchOffer(ctx, x.st, rec); err != nil {
+			t.Fatal(err)
+		}
+		if i >= abandoned {
+			for _, step := range []func(*layout.DispatchRecord){
+				func(r *layout.DispatchRecord) {
+					r.State, r.Accept, r.AcceptDigest = layout.DispatchAccepted, []byte{1}, id
+				},
+				func(r *layout.DispatchRecord) {
+					r.State, r.WinnerTicketHash, r.RecordedHeight, r.InferDeadlineHeight = layout.DispatchRecorded, r.TicketHash, 120, 300
+				},
+				func(r *layout.DispatchRecord) { r.Receipt = receipt },
+			} {
+				if _, err := layout.UpdateDispatch(ctx, x.st, id, func(r *layout.DispatchRecord) error { step(r); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := room.Reserve(id, 1<<20, 9000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass := func() (sweeps int, longest, all time.Duration) {
+		for {
+			start := time.Now()
+			x.d.sweepMaterialRoom(ctx, x.now)
+			took := time.Since(start)
+			sweeps, longest, all = sweeps+1, max(longest, took), all+took
+			if len(x.d.roomQueue) == 0 {
+				return sweeps, longest, all
+			}
+		}
+	}
+	sweeps, longest, all := pass()
+	t.Logf("first pass over %d reservations: %d sweeps, longest %v, all %v", total, sweeps, longest, all)
+	wantRoom(t, keys, total-abandoned, "after the first pass")
+	if want := (total + materialRoomCheckBatch - 1) / materialRoomCheckBatch; sweeps != want {
+		t.Fatalf("%d sweeps, want %d", sweeps, want)
+	}
+	x.now = x.now.Add(materialRoomCheckEvery)
+	sweeps, longest, _ = pass()
+	t.Logf("next pass: %d sweeps, longest %v", sweeps, longest)
+	if sweeps != 1 {
+		t.Fatalf("the next pass took %d sweeps: orders with a signed receipt are looked at again", sweeps)
+	}
 }

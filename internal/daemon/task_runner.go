@@ -142,6 +142,11 @@ type TaskRunnerConfig struct {
 	// ReleaseDispatchLease alone, which misses a lease not yet moved to the
 	// task.
 	ReleaseFailedInferLease func(ctx context.Context, taskID, ticket layout.StoredHash) error
+	// StoreDispatchReceipt runs the write of a signed receipt onto its
+	// dispatch record with room held for the task's audit material (cortexd:
+	// Dispatcher.StoreReceipt through the link). It is never called under the
+	// runner lock. Nil: the write alone.
+	StoreDispatchReceipt func(ctx context.Context, ticket layout.StoredHash, store func() error) error
 	// HeldDeliveries and MarkDispatchLeaseFinishing, both set, release a
 	// diffusion order's dispatch lease and model slot once its output has
 	// reached the dispatch Builder; the receipt path then finishes from the

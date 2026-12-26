@@ -8,9 +8,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/TrueOpen/cortex/internal/auditmat"
 	"github.com/TrueOpen/cortex/internal/builderclient"
 	"github.com/TrueOpen/cortex/internal/store/layout"
+	taskv1 "github.com/TrueOpen/cortex/proto/task/v1"
+	"github.com/TrueOpen/wire/dispatch"
 )
 
 // MaterialRoom holds room in the V1 audit material key directory for the
@@ -27,6 +31,9 @@ type MaterialRoom interface {
 	Release(taskID layout.StoredHash) (bool, error)
 	// Reserved lists the tasks that hold a reservation.
 	Reserved() []layout.StoredHash
+	// Holds reports whether a task holds a reservation. It is true as well
+	// while there is no key directory to hold room in.
+	Holds(taskID layout.StoredHash) bool
 }
 
 // Bounds of the room held for one order's material.
@@ -143,9 +150,21 @@ func (r *AuditMaterialRoom) Reserved() []layout.StoredHash {
 	return out
 }
 
-// materialRoomCheckEvery spaces the sweep's pass over the reservations held
-// (sweepMaterialRoom).
-const materialRoomCheckEvery = time.Minute
+// Holds implements MaterialRoom.
+func (r *AuditMaterialRoom) Holds(taskID layout.StoredHash) bool {
+	if r == nil {
+		return true
+	}
+	keys := r.keys.Load()
+	return keys == nil || keys.HasReservation([32]byte(taskID))
+}
+
+// materialRoomCheckEvery spaces the passes over the reservations held, and
+// materialRoomCheckBatch bounds the tasks one sweep looks at (sweepMaterialRoom).
+const (
+	materialRoomCheckEvery = time.Minute
+	materialRoomCheckBatch = 32
+)
 
 // releaseMaterialRoom gives back the room held for taskID's audit material
 // once no ticket of the task can come to need it. It is called wherever a
@@ -155,85 +174,173 @@ const materialRoomCheckEvery = time.Minute
 // without a signed receipt. A failure is logged, never returned: giving room
 // back must not hold up an answer, and sweepMaterialRoom tries again. Until
 // then the reservation is bounded by its expiry height as before.
-func (d *Dispatcher) releaseMaterialRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) {
+//
+// signed reports that the room stays because the task has a signed receipt,
+// which no later change of its records undoes.
+func (d *Dispatcher) releaseMaterialRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) (signed bool) {
 	if !d.cfg.AuditMaterial || d.cfg.MaterialRoom == nil || taskID.IsZero() {
-		return
+		return false
 	}
-	released, err := d.releaseUnneededRoom(ctx, taskID, endedHere)
+	released, signed, err := d.releaseUnneededRoom(ctx, taskID, endedHere)
 	if err != nil {
 		d.cfg.Logger.Warn("audit material room not given back; the sweep tries again", "task", taskID.String(), "err", err)
-		return
+		return false
 	}
 	if released {
 		// The room may have been what stopped this node taking orders.
 		d.cfg.Handraise.Notify()
 	}
+	return signed
 }
 
-func (d *Dispatcher) releaseUnneededRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) (bool, error) {
-	// Decided and released in one step against HandleOffer's Reserve, which
-	// takes the ticket's lease first: a reservation just made is either not
-	// there yet or its lease is seen here.
+func (d *Dispatcher) releaseUnneededRoom(ctx context.Context, taskID layout.StoredHash, endedHere bool) (released, signed bool, err error) {
+	// Decided and released in one step against HandleOffer's Reserve and the
+	// signing of a receipt (StoreReceipt). An offer's record and its task
+	// index entry are stored first, then its lease is taken, then the room is
+	// reserved, so a reservation made for a new ticket is always seen here
+	// together with that ticket.
 	d.roomMu.Lock()
 	defer d.roomMu.Unlock()
 	recs, err := layout.DispatchRecordsForTask(ctx, d.cfg.Store, taskID)
 	if err != nil {
-		return false, fmt.Errorf("records for task: %w", err)
+		return false, false, fmt.Errorf("records for task: %w", err)
 	}
 	if len(recs) == 0 {
-		return false, nil // nothing known about the task: its expiry decides
+		return false, false, nil // nothing known about the task: its expiry decides
+	}
+	for _, rec := range recs {
+		if len(rec.Receipt) > 0 {
+			return false, true, nil
+		}
 	}
 	for _, rec := range recs {
 		if needs, err := d.mayNeedMaterial(ctx, rec, endedHere); err != nil || needs {
-			return false, err
+			return false, false, err
 		}
 	}
-	return d.cfg.MaterialRoom.Release(taskID)
+	released, err = d.cfg.MaterialRoom.Release(taskID)
+	return released, false, err
 }
 
 // mayNeedMaterial reports whether rec's ticket can still lead to a sampled
 // receipt of this node. A signed receipt always can, whatever became of the
 // ticket since: its draw may come until the reservation's expiry height.
+// Without one, only a ticket that may still sign can, and a receipt is stored
+// for a recorded ticket only.
 func (d *Dispatcher) mayNeedMaterial(ctx context.Context, rec layout.DispatchRecord, endedHere bool) (bool, error) {
 	if len(rec.Receipt) > 0 {
 		return true, nil
 	}
-	switch {
-	case rec.State == layout.DispatchOffered:
+	switch rec.State {
+	case layout.DispatchOffered:
 		// Being answered while it holds its lease; without one it was dropped.
 		return layout.HasWorkerLease(ctx, d.cfg.Store, rec.TicketHash)
-	case rec.State == layout.DispatchRecorded && endedHere:
-		return false, nil
-	case rec.State.HoldsDuty():
+	case layout.DispatchAccepted, layout.DispatchPendingClaim:
+		// Accepted, whether or not the accept was sent or the chain has the
+		// record, or paused by a notice the chain may contradict.
 		failed, err := d.inferFailedHere(ctx, rec)
 		return !failed, err
+	case layout.DispatchRecorded:
+		// The chain records one ticket per order, so this is the ticket the
+		// task ended for.
+		if endedHere {
+			return false, nil
+		}
+		failed, err := d.inferFailedHere(ctx, rec)
+		return !failed, err
+	case layout.DispatchRejected, layout.DispatchAcceptUnsent, layout.DispatchRevoked, layout.DispatchSuperseded, layout.DispatchConflict,
+		layout.DispatchClaimable, layout.DispatchClaimPending, layout.DispatchClaimPaid, layout.DispatchClaimDismissed, layout.DispatchNotClaimable:
+		// Its responsibility is over and it never signs.
+		return false, nil
 	}
-	return false, nil
+	return true, nil // a state this function does not know keeps its room
 }
 
-// sweepMaterialRoom releases reservations no ticket needs any more, on the
-// first sweep that finds the key directory open and every
-// materialRoomCheckEvery after. It covers what the release at each exit cannot:
-// a stop between a ticket's end and its release, a release that failed, and
-// reservations an earlier build left behind (they are kept across restarts).
-// The caller holds the work lock.
+// StoreReceipt runs store, which puts the signed receipt on ticket's record,
+// with room held for the task's material. A receipt leaves this node only
+// after it is stored, and a stored receipt keeps the room, so no order that
+// can be sampled is without room. The room is normally there since the accept.
+// It is not when the reservation went back and the inference signed after all
+// (an operator requeued a failed inference, or the failure and the signature
+// crossed), when it expired, or when the order was accepted before the plane
+// was on. Then it is reserved again here; without room the receipt is not
+// stored, so nothing of it is sent, and the attempt is retried like any other
+// failure of the receipt step until the infer deadline.
+func (d *Dispatcher) StoreReceipt(ctx context.Context, ticket layout.StoredHash, store func() error) error {
+	if !d.cfg.AuditMaterial || d.cfg.MaterialRoom == nil {
+		return store()
+	}
+	d.roomMu.RLock()
+	defer d.roomMu.RUnlock()
+	rec, err := layout.GetDispatchRecord(ctx, d.cfg.Store, ticket)
+	if err != nil {
+		return fmt.Errorf("dispatch record %s: %w", ticket, err)
+	}
+	// A receipt already stored is repeated on every attempt; its room may
+	// have become material since.
+	if len(rec.Receipt) == 0 && !d.cfg.MaterialRoom.Holds(rec.TaskID) {
+		if err := d.reserveForReceipt(rec); err != nil {
+			return fmt.Errorf("no room for the audit material of task %s; its receipt is not signed off: %w", rec.TaskID, err)
+		}
+		d.cfg.Logger.Info("audit material room reserved again before the receipt", "task", rec.TaskID.String(), "ticket", ticket.String())
+	}
+	return store()
+}
+
+func (d *Dispatcher) reserveForReceipt(rec layout.DispatchRecord) error {
+	so := &taskv1.SignedOrderV2{}
+	if err := proto.Unmarshal(rec.SignedOrder, so); err != nil {
+		return fmt.Errorf("stored order: %w", err)
+	}
+	order := so.GetOrder()
+	// The envelope cap for a file and for a text order without max_tokens; a
+	// text order is narrowed to its receipt's token count when its task ends.
+	tokens := order.GetGenerationParams().GetMaxOutputTokens()
+	bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, tokens == 0 || !dispatch.InlineInputTaskType(uint32(order.GetTaskType())))
+	// The receipt lands by the infer deadline and is drawn within the grace.
+	expires := max(order.GetOrderExpireHeight(), rec.InferDeadlineHeight) + d.cfg.MaterialReservationGraceBlocks
+	return d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires)
+}
+
+// sweepMaterialRoom releases reservations no ticket needs any more. A pass
+// starts on the first sweep that finds the key directory open and every
+// materialRoomCheckEvery after, and looks at materialRoomCheckBatch tasks a
+// sweep, so the work lock is never held for long. A task found with a signed
+// receipt keeps its room until it is sampled or expires and is not looked at
+// again. The passes cover what the release at each exit cannot: a stop between
+// a ticket's end and its release, a release that failed, and reservations an
+// earlier build left behind (they are kept across restarts). The caller holds
+// the work lock.
 func (d *Dispatcher) sweepMaterialRoom(ctx context.Context, now time.Time) {
 	if !d.cfg.AuditMaterial || d.cfg.MaterialRoom == nil {
 		return
 	}
-	if !d.roomCheckedAt.IsZero() && now.Sub(d.roomCheckedAt) < materialRoomCheckEvery {
-		return
+	if len(d.roomQueue) == 0 && (d.roomCheckedAt.IsZero() || now.Sub(d.roomCheckedAt) >= materialRoomCheckEvery) {
+		held := d.cfg.MaterialRoom.Reserved()
+		if len(held) == 0 {
+			d.roomSigned = nil
+			return // none, or the key directory is not open yet
+		}
+		d.roomCheckedAt = now
+		signed := map[layout.StoredHash]bool{}
+		for _, taskID := range held {
+			if d.roomSigned[taskID] {
+				signed[taskID] = true
+				continue
+			}
+			d.roomQueue = append(d.roomQueue, taskID)
+		}
+		d.roomSigned = signed
 	}
-	held := d.cfg.MaterialRoom.Reserved()
-	if len(held) == 0 {
-		return // none, or the key directory is not open yet
-	}
-	d.roomCheckedAt = now
-	for _, taskID := range held {
+	for range min(len(d.roomQueue), materialRoomCheckBatch) {
 		if ctx.Err() != nil {
 			return
 		}
-		d.releaseMaterialRoom(ctx, taskID, false)
+		taskID := d.roomQueue[0]
+		d.roomQueue = d.roomQueue[1:]
+		if d.releaseMaterialRoom(ctx, taskID, false) {
+			d.roomSigned[taskID] = true
+		}
 	}
 }
 

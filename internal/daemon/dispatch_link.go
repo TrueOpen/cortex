@@ -64,6 +64,15 @@ func (l *DispatchLink) ReleaseFailedInferLease(ctx context.Context, taskID, tick
 	return p.dispatcher.ReleaseFailedInferLease(ctx, taskID, ticket)
 }
 
+// StoreReceipt is TaskRunnerConfig.StoreDispatchReceipt.
+func (l *DispatchLink) StoreReceipt(ctx context.Context, ticket layout.StoredHash, store func() error) error {
+	p, err := l.bound()
+	if err != nil {
+		return err
+	}
+	return p.dispatcher.StoreReceipt(ctx, ticket, store)
+}
+
 var (
 	_ DispatchRecordObserver = (*DispatchLink)(nil)
 	_ DispatchEventObserver  = (*DispatchLink)(nil)

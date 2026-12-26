@@ -744,6 +744,14 @@ func (s *KeyStore) Unreserve(taskID [32]byte) (bool, error) {
 	return true, nil
 }
 
+// HasReservation reports whether a task holds a reservation.
+func (s *KeyStore) HasReservation(taskID [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.reservations[taskID]
+	return ok
+}
+
 // Reserved lists the tasks that hold a reservation.
 func (s *KeyStore) Reserved() [][32]byte {
 	s.mu.Lock()

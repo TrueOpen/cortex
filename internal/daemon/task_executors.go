@@ -256,7 +256,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	// Phase 1: every pre-record fact comes from the accepted ticket and its
 	// signed order (S4 Q12); the record is checked against the chain once, by
 	// the Dispatcher. Delivery waits on the ticket's record (S5).
-	wcfg.TaskFacts, wcfg.SnapshotReader, wcfg.Dispatch = dispatched, dispatched, dispatchGate{st: e.cfg.Store}
+	wcfg.TaskFacts, wcfg.SnapshotReader, wcfg.Dispatch = dispatched, dispatched, dispatchGate{st: e.cfg.Store, storeReceipt: e.cfg.StoreDispatchReceipt}
 	// The generation parameters come from the same signed order; an injected
 	// reader only replaces it in tests.
 	wcfg.GenerationReader = dispatched
