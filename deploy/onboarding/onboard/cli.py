@@ -91,7 +91,7 @@ def start(cfg: dict, foreground: bool) -> int:
     if "active" in mgr.status().values():
         say("已经在运行。", "Already running.")
         return 0
-    rows = doctor.examine(target_of(cfg)) + doctor.check_registration(cfg["net"], cfg["operator"], cfg["rows"])
+    rows = doctor.examine(target_of(cfg)) + doctor.check_registration(cfg["net"], cfg["operator"], doctor.service_address(cfg["root"]), cfg["rows"])
     if not doctor.show(rows):
         raise Refused("有不合格项，没有启动。", "A check failed; nothing was started.")
     if foreground:
@@ -128,6 +128,9 @@ def run(a: argparse.Namespace) -> int:
             target.net, target.models = target.net or known.net, target.models or known.models
             target.public_host, target.public_port, target.accept_ask_first = known.public_host, known.public_port, True
         rows = doctor.examine(target)
+        if target.installed:
+            cfg = services.load(a.root)
+            rows += doctor.check_registration(cfg["net"], cfg["operator"], doctor.service_address(a.root), cfg["rows"])
         if a.json:
             print(json.dumps(doctor.as_json(rows), ensure_ascii=False, indent=1))
             return 1 if any(r.level == doctor.FAIL for r in rows) else 0

@@ -16,7 +16,7 @@ sudo ./node.sh start | status | pause | resume | stop | rollback
 
 It does not start the node, never asks for the operator's private key, and never sends a transaction.
 
-`start` checks the machine again and reads the bond, the model support and the environment class from the chain. It refuses to start if one is missing. `stop` asks you to `pause` first, because stopping with open orders can cost part of the bond.
+`start` checks the machine again and reads the service address's account, the bond, the model support and the environment class from the chain. It refuses to start if one is missing. `stop` asks you to `pause` first, because stopping with open orders can cost part of the bond.
 
 ## What you must supply
 

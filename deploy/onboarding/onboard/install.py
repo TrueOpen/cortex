@@ -258,10 +258,16 @@ def next_steps(cfg: Dict[str, Any]) -> None:
     say("5. 声明硬件环境类，签名和广播方法同第 3 步。漏了这步节点会一直没有订单，而且不报错：", "5. Declare the environment class, signed and sent as in step 3. Without it the node never gets an order and does not say why:")
     for r in cfg["rows"]:
         print(f"   {folder}/env-class-{r['model']}.json")
-    say(f"6. 确认 {cfg['public_host']}:{cfg['public_port']} 从外网能连到本机端口 {cfg['ports']['keys']}。",
-        f"6. Make sure {cfg['public_host']}:{cfg['public_port']} reaches this machine's port {cfg['ports']['keys']} from outside.")
-    say(f"7. 启动：./node.sh start --root {root}。它会先体检并核对链上注册，不合格就不启动。",
-        f"7. Start: ./node.sh start --root {root}. It checks the machine and the registration first and does not start if either fails.")
+    service = reg["service_address"]
+    say(f"6. 给服务地址 {service} 转一小笔 USDC，例如 1 USDC（不是操作者地址）。地址没收过币就没有链上账户，节点发不出任何交易：",
+        f"6. Send a small amount of USDC, for example 1 USDC, to the service address {service} (not the operator address). An address that never received coins has no account on chain, and the node could not send any transaction:")
+    print(f"\n   noded tx bank send <operator-key> {service} 1000000{net.get('fee_denom', 'uusdc')} --chain-id {net['chain_id']} --node {net['rpc_endpoint']}\n")
+    say(f"到账后 {net['rest_endpoint'].rstrip('/')}/cosmos/auth/v1beta1/accounts/{service} 返回 200；返回 404 就是还没到账。以后换服务密钥时，也要先给新地址转币，再提交换钥交易。",
+        f"Once it has arrived, {net['rest_endpoint'].rstrip('/')}/cosmos/auth/v1beta1/accounts/{service} answers 200; 404 means it has not. When you replace the service key later, fund the new address the same way before you send the rotation.")
+    say(f"7. 确认 {cfg['public_host']}:{cfg['public_port']} 从外网能连到本机端口 {cfg['ports']['keys']}。",
+        f"7. Make sure {cfg['public_host']}:{cfg['public_port']} reaches this machine's port {cfg['ports']['keys']} from outside.")
+    say(f"8. 启动：./node.sh start --root {root}。它会先体检并核对链上注册，不合格就不启动。",
+        f"8. Start: ./node.sh start --root {root}. It checks the machine and the registration first and does not start if either fails.")
     say("注意：抽查的订单没按时交核验材料，第一次就罚保证金的 50%。不要在有订单时断电或强制关机；停机前先运行 ./node.sh pause，等订单做完再 stop。",
         "Note: a sampled order whose audit material is late costs 50% of the bond the first time. Do not cut the power while orders are open; run ./node.sh pause first, let them finish, then stop.", "!")
 

@@ -74,6 +74,8 @@ for f in "$root"/keys/password "$root"/secrets/loopback "$root"/secrets/api_key 
 done
 ok "no secret in the output" test "$leak" = 0
 ok "next steps are printed" has "$work/5" "noded tx hub stake-service $op"
+service=$(python3 -c "import json; print(json.load(open('$root/keys/registration.json'))['service_address'])")
+ok "and fund the service address" has "$work/5" "noded tx bank send <operator-key> $service "
 
 key=$(sha256sum "$root/keys/service.json")
 "$here/install.sh" "${args[@]}" > "$work/6" 2>&1; rc=$?
@@ -90,7 +92,8 @@ ok "and stops because the operator is not registered" has "$work/cortexd" "resol
 
 echo "== start"
 "$here/node.sh" start --root "$root" > "$work/7" 2>&1; rc=$?
-ok "start refuses an operator that is not set up for this node" sh -c "[ $rc = 2 ] && grep -qE '\\[(bond|model-support|env-class)\\]' '$work/7'"
+ok "start refuses an operator that is not set up for this node" sh -c "[ $rc = 2 ] && grep -q '不合格/fail  \\[bond\\]' '$work/7'"
+ok "and a service address without an account" grep -q '不合格/fail  \[service-account\]' "$work/7"
 if [ -d /run/systemd/system ]; then
 	systemd-analyze verify /etc/systemd/system/trueopen-trueopen-e2e-*.service > "$work/verify" 2>&1
 	ok "systemd accepts the units" sh -c "! grep -E 'trueopen-e2e.*(Unknown|Failed|Invalid|ignoring)' '$work/verify'"

@@ -99,6 +99,10 @@ class Chain:
             out.append({"address": address, "uri": uri})
         return out
 
+    def has_account(self, address: str) -> bool:
+        """False only when the chain answers that there is none; a failed query raises."""
+        return self.json(f"{self.rest}/cosmos/auth/v1beta1/accounts/{address}") is not None
+
     def bond(self, operator: str) -> Optional[Dict[str, Any]]:
         body = self.json(f"{self.rest}/TrueOpen/hub/v1/service_bond/{operator}")
         return (body or {}).get("bond")

@@ -5,6 +5,7 @@ otherwise show up as a refused order or a slashed bond.
 """
 from __future__ import annotations
 
+import json
 import os
 import platform
 import stat
@@ -293,13 +294,23 @@ def check_ready(health_url: str) -> Row:
                "" if ok else "chain_sync 未就绪就再等几分钟；其他项看日志。", "" if ok else "If chain_sync is not ready, wait a few minutes; for the rest see the log.")
 
 
-def check_registration(net: Dict[str, Any], operator: str, rows: List[Dict[str, Any]]) -> List[Row]:
-    """What the chain knows about this operator. A failure here means it gets no orders."""
+def service_address(root: str) -> str:
+    with open(os.path.join(root, "keys", "registration.json"), encoding="utf-8") as fh:
+        return json.load(fh)["service_address"]
+
+
+def check_registration(net: Dict[str, Any], operator: str, service: str, rows: List[Dict[str, Any]]) -> List[Row]:
+    """What the chain knows about this node. A failure here means it gets no orders or cannot answer them."""
     out, chain = [], Chain(net)
     try:
+        # An address has no account until it receives coins, and without one nothing it signs is accepted.
+        ok = chain.has_account(service)
+        out.append(Row(PASS if ok else FAIL, "service-account", f"服务地址 {service} {'在链上有账户' if ok else '在链上还没有账户，节点发不出任何交易'}",
+                       f"Service address {service} {'has an account on chain' if ok else 'has no account on chain yet, so the node cannot send any transaction'}",
+                       "" if ok else "给这个地址转一小笔 USDC，例如 1 USDC，到账后重试。", "" if ok else "Send it a small amount of USDC, for example 1 USDC, and try again once it has arrived."))
         bond = chain.bond(operator)
         if not bond or int(bond.get("active_bond", 0)) == 0:
-            return [Row(FAIL, "bond", "链上没有这个节点的保证金，还没注册。", "The chain has no bond for this node; it is not registered.",
+            return out + [Row(FAIL, "bond", "链上没有这个节点的保证金，还没注册。", "The chain has no bond for this node; it is not registered.",
                         "按 ./node.sh next-steps 操作。", "Follow ./node.sh next-steps.")]
         paused = bond.get("dispatch_paused")
         out.append(Row(FAIL if paused else PASS, "bond", f"保证金 {int(bond['active_bond']) / 1e6:,.2f} USDC" + ("，但派单已暂停" if paused else ""),

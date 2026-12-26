@@ -27,6 +27,7 @@ PRO = {"index": 0, "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "vram
 VIDEO = "wan2.2-i2v-480p-video"
 IMAGE = "illustrious-xl-2.0-image"
 OPERATOR = "trueopen1" + "q" * 38
+SERVICE = "trueopen1" + "p" * 38
 
 
 def levels(rows, name):
@@ -36,6 +37,7 @@ def levels(rows, name):
 class FakeChain(http.server.BaseHTTPRequestHandler):
     """Answers like a chain node; the class attributes are the scenario."""
     height, age, clock, bond, support, env = 1000, 1.0, 0.0, None, None, {}
+    account = 404
     files = {}
 
     def log_message(self, *_):
@@ -69,7 +71,7 @@ class FakeChain(http.server.BaseHTTPRequestHandler):
         elif "/operator_env_class/" in path:
             answer = self.env
         body = json.dumps(answer or {}).encode()
-        self.send_response(404 if answer is None else 200)
+        self.send_response(self.account if "/accounts/" in path else 404 if answer is None else 200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -167,13 +169,20 @@ class DoctorTest(Case):
 
     def test_registration(self):
         row = {"model": VIDEO, "chain_model_id": "a" * 64, "env_class_id": "b" * 64}
-        self.assertEqual(levels(doctor.check_registration(self.net, OPERATOR, [row]), "bond"), ["fail"])
+        self.assertEqual(levels(doctor.check_registration(self.net, OPERATOR, SERVICE, [row]), "bond"), ["fail"])
+        self.assertEqual(levels(doctor.check_registration(self.net, OPERATOR, SERVICE, [row]), "service-account"), ["fail"])
+        self.handler.account = 200
         self.handler.bond = {"active_bond": "5000000000", "dispatch_paused": False}
         self.handler.support = {"declared_support": True, "support_active": True}
         self.handler.env = {"declared": True, "allowed_for_model": True, "state": {"env_class_id": "b" * 64}}
-        self.assertEqual({r.level for r in doctor.check_registration(self.net, OPERATOR, [row])}, {"pass"})
+        self.assertEqual({r.level for r in doctor.check_registration(self.net, OPERATOR, SERVICE, [row])}, {"pass"})
         self.handler.env = {"declared": True, "allowed_for_model": True, "state": {"env_class_id": "c" * 64}}
-        self.assertEqual(levels(doctor.check_registration(self.net, OPERATOR, [row]), "env-class"), ["fail"])
+        self.assertEqual(levels(doctor.check_registration(self.net, OPERATOR, SERVICE, [row]), "env-class"), ["fail"])
+
+    def test_a_failed_account_query_is_not_a_missing_account(self):
+        self.handler.account = 503
+        rows = doctor.check_registration(self.net, OPERATOR, SERVICE, [])
+        self.assertEqual((levels(rows, "service-account"), levels(rows, "registration")), ([], ["fail"]))
 
 
 class FetchTest(Case):
