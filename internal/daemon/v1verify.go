@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -448,15 +449,41 @@ func (f V1VerifyFetcher) checkDownloadHost(raw string) error {
 
 // V1VerifyTx submits this node's own V1 transactions: commit, reveal and
 // report under the current service address (never relayed by a Task
-// Builder), the reference verdict under the reference operator key. The
-// Broadcaster gives the transactions of one account their sequences
-// (txclient.AccountSequences).
+// Builder), the reference verdict under the reference operator key.
 type V1VerifyTx struct {
 	Runtime *Runtime
 	// Reference / ReferenceAddress sign MsgSubmitReferenceVerdict; nil when
 	// this node is not a reference Verifier.
 	Reference        txclient.Client
 	ReferenceAddress string
+	// WorkloadSerial / ReferenceSerial serialise the transactions of each
+	// signer: Submit waits for inclusion, so one at a time keeps the
+	// account sequence in order (round 1, 问题 11). nil: no serialisation.
+	WorkloadSerial, ReferenceSerial *sync.Mutex
+}
+
+// referenceSerial is the lock of the reference verdicts' signer: the
+// workload's own when the reference operator signs as the current service
+// address too (one account, one sequence: two locks let a verdict and a seat
+// transaction race for the same sequence, I5 item 2), ReferenceSerial
+// otherwise.
+func (t V1VerifyTx) referenceSerial() *sync.Mutex {
+	if t.Runtime != nil {
+		if _, addr := t.Runtime.WorkloadSubmitter(); addr != "" && addr == t.ReferenceAddress && t.WorkloadSerial != nil {
+			return t.WorkloadSerial
+		}
+	}
+	return t.ReferenceSerial
+}
+
+// serial locks one signer's transactions. With tx.shared_sequences the Broadcaster gives them
+// different sequences, so none waits for the inclusion of another one.
+func (t V1VerifyTx) serial(m *sync.Mutex) func() {
+	if m == nil || t.Runtime != nil && t.Runtime.cfg.Tx.SharedSequences {
+		return func() {}
+	}
+	m.Lock()
+	return m.Unlock
 }
 
 // feeCap is the per-transaction fee ceiling (tx.max_fee_amount): the
@@ -493,9 +520,11 @@ func (t V1VerifyTx) SubmitCommit(ctx context.Context, c nodewire.VerifyCommitV1,
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(c.TaskID), Kind: txclient.MsgSubmitVerifyCommit, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_COMMIT_SELF_SUBMIT_V1", c.CommitHash),
 		V1Panel: true})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -549,8 +578,10 @@ func (t V1VerifyTx) SubmitResult(ctx context.Context, r nodewire.ResultReceiptV3
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(r.TaskID), Kind: txclient.MsgSubmitVerifyResult, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_PANEL_REVEAL_SELF_SUBMIT_V1", r.VerifierValueRoot)})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -573,8 +604,10 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := t.serial(t.WorkloadSerial)
 	obs, err := tx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(taskID[:]), Kind: txclient.MsgReportDataUnavailable, Payload: payload,
 		DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_MATERIAL_REPORT_V1", append(taskID[:], byte(reason)))})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
@@ -592,14 +625,19 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
+	unlock := t.serial(t.referenceSerial())
 	if open != nil {
-		// I5 item 2: the last check, right before signing.
+		// I5 item 2: the last check, under the signer's lock, right before
+		// signing (the verdict may have waited for this node's other
+		// transactions).
 		if ok, err := open(ctx); err != nil || !ok {
+			unlock()
 			return v1verify.TxOutcome{Skipped: true}, err
 		}
 	}
 	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
 		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
+	unlock()
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}

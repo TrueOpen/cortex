@@ -94,6 +94,9 @@ func (b *Broadcaster) awaitPending(ctx context.Context, req Request, digest code
 		again = &rebroadcaster{b: b, req: req, p: p}
 	}
 	out, err := b.waitForInclusionAndConfirmation(ctx, req, obs, again)
+	if again != nil {
+		b.cfg.Sequences.of(again.p.address).ended(out, err != nil && outcomeUnknown(err))
+	}
 	if err == nil || !outcomeUnknown(err) {
 		b.forgetPending(digest)
 	}

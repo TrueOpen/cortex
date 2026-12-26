@@ -239,8 +239,8 @@ type BroadcasterConfig struct {
 	// waited for before the same bytes are sent again; 0 means DefaultRebroadcastBlocks. It needs
 	// Heights.
 	RebroadcastBlocks uint64
-	// Sequences is shared by the Broadcasters that may sign as the same account; nil: this
-	// Broadcaster's own.
+	// Sequences is shared by the Broadcasters that may sign as the same account; nil: every
+	// transaction takes the sequence the node answers.
 	Sequences *AccountSequences
 }
 
@@ -261,9 +261,6 @@ func NewBroadcaster(cfg BroadcasterConfig) *Broadcaster {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 100 * time.Millisecond
-	}
-	if cfg.Sequences == nil {
-		cfg.Sequences = NewAccountSequences()
 	}
 	return &Broadcaster{cfg: cfg}
 }

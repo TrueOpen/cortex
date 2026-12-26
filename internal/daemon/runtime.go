@@ -467,8 +467,11 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 			// gas price, which every transaction's fee is its gas × (I3 item 2).
 			cosmosRPC := txclient.NewCosmosHTTPClient(txclient.CosmosHTTPConfig{Endpoint: cfg.Node.RESTEndpoint, Transport: nodeTransport})
 			// One per node: every transaction of an account takes its sequence here, whichever
-			// path sends it and however often the workload is activated.
-			sequences := txclient.NewAccountSequences()
+			// path sends it and however often the workload is activated. nil: not shared.
+			var sequences *txclient.AccountSequences
+			if cfg.Tx.SharedSequences {
+				sequences = txclient.NewAccountSequences()
+			}
 			newBroadcaster := func(txSigner txclient.Signer, gasPayer string) txclient.Client {
 				// Every submission of this node carries a fee cap: a caller
 				// that sets none gets tx.max_fee_amount (round 1, 问题 14).
