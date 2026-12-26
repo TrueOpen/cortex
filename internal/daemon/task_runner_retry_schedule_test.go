@@ -27,35 +27,37 @@ func TestARetryIsScheduledFromWhenTheAttemptFinished(t *testing.T) {
 
 	const runtime = 120 * time.Millisecond
 	const retryDelay = 40 * time.Millisecond
+	var attemptEnded time.Time // RunOnce waits for the executor, so reading it after is safe
 	runner := NewTaskRunner(TaskRunnerConfig{
 		Store:      db,
 		RetryDelay: retryDelay,
 		InferExecutor: inferExecutorFunc(func(_ context.Context, _ codec.Hash, task store.InferTask) (store.InferTask, bool, error) {
 			time.Sleep(runtime)
+			attemptEnded = time.Now()
 			return task, false, errors.New("transient model outage")
 		}),
 	})
 
-	before := time.Now().UTC()
 	if err := runner.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce returned error: %v", err)
 	}
+	passEnded := time.Now()
 	record, err := layout.GetInferRecord(ctx, db, layout.StoredHash(hash))
 	if err != nil {
 		t.Fatalf("GetInferRecord returned error: %v", err)
 	}
-	retryAt := time.UnixMilli(record.RetryAtUnixMilli).UTC()
 
-	// Measured against the moment the tick STARTED plus the attempt's own
-	// duration: the old arithmetic put the retry at before+40ms, which is 80ms
-	// in the past by the time the attempt returned.
-	earliest := before.Add(runtime)
-	if retryAt.Before(earliest) {
-		t.Fatalf("retry_at %s is before the attempt even finished (%s); the delay was measured from the top of the tick",
-			retryAt, earliest)
+	// Bounded by the attempt's own end, not by the clock at this point: how long
+	// the store took to record the failure is not part of the claim. The old
+	// arithmetic gave tick start + 40ms, about 120ms short of the lower bound.
+	// Everything is in the record's whole milliseconds.
+	earliest, latest := attemptEnded.Add(retryDelay).UnixMilli(), passEnded.Add(retryDelay).UnixMilli()
+	if record.RetryAtUnixMilli < earliest {
+		t.Fatalf("retry_at %d is %d ms short of a whole retry_delay after the attempt finished; the delay was not measured from its end",
+			record.RetryAtUnixMilli, earliest-record.RetryAtUnixMilli)
 	}
-	if !retryAt.After(time.Now().UTC()) {
-		t.Fatalf("retry_at %s is already due; a failed attempt must wait", retryAt)
+	if record.RetryAtUnixMilli > latest {
+		t.Fatalf("retry_at %d is %d ms later than one retry_delay after the pass ended", record.RetryAtUnixMilli, record.RetryAtUnixMilli-latest)
 	}
 }
 
