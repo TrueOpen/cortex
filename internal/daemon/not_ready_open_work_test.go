@@ -9,10 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TrueOpen/wire/nodewire"
-
 	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/modelservice"
+	"github.com/TrueOpen/cortex/internal/nodewire"
 	"github.com/TrueOpen/cortex/internal/txclient"
 )
 
