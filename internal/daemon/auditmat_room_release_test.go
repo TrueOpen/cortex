@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -709,4 +710,84 @@ func TestSweepOfManyReservationsIsSpreadOut(t *testing.T) {
 	if sweeps != 1 {
 		t.Fatalf("the next pass took %d sweeps: orders with a signed receipt are looked at again", sweeps)
 	}
+}
+
+// A receipt is stored as before while there is nothing to hold room in: the
+// link without its plane, and, after a restart, the plane before its key
+// directory is open. The order's room is untouched by either.
+func TestAReceiptIsStoredBeforeThePlaneIsReady(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		plane, keys bool
+	}{{"link not bound", false, true}, {"key directory not open", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, _, _, _ := leasedInfer(t, 1, TaskRunnerConfig{})
+			rec := x.record(t)
+			keys, room := attachRoom(t, x, 1<<30)
+			if err := room.Reserve(rec.TaskID, 1<<20, 9000); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.keys {
+				room.Bind(nil)
+			}
+			link := NewDispatchLink()
+			if tc.plane {
+				link.Bind(&DispatchPlane{dispatcher: x.d})
+			}
+			gate := dispatchGate{st: x.st, storeReceipt: link.StoreReceipt}
+			receipt := builderclient.SignedInferReceipt{DispatchTicketHash: codec.Hash(rec.TicketHash).String(), GeneratedTokenCount: 3}
+			if err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), receipt); err != nil {
+				t.Fatal(err)
+			}
+			if len(x.record(t).Receipt) == 0 {
+				t.Fatal("the receipt was not stored")
+			}
+			room.Bind(keys)
+			link.Bind(&DispatchPlane{dispatcher: x.d})
+			x.d.releaseMaterialRoom(ctx, rec.TaskID, true)
+			wantRoom(t, keys, 1, "the signed receipt's room")
+		})
+	}
+}
+
+// TestReceiptStoreTimings logs what the room check adds to storing a receipt:
+// the write alone against the write through StoreReceipt, alternating.
+func TestReceiptStoreTimings(t *testing.T) {
+	const runs = 400
+	ctx := context.Background()
+	x, _, _, _ := leasedInfer(t, 1, TaskRunnerConfig{})
+	rec := x.record(t)
+	_, room := attachRoom(t, x, 1<<30)
+	if err := room.Reserve(rec.TaskID, 1<<20, 9000); err != nil {
+		t.Fatal(err)
+	}
+	nothing := func() error { return nil }
+	var check []time.Duration
+	for range runs {
+		start := time.Now()
+		if err := x.d.StoreReceipt(ctx, rec.TicketHash, nothing); err != nil {
+			t.Fatal(err)
+		}
+		check = append(check, time.Since(start))
+	}
+	receipt := builderclient.SignedInferReceipt{DispatchTicketHash: codec.Hash(rec.TicketHash).String(), GeneratedTokenCount: 3}
+	took := [2][]time.Duration{}
+	for i := range 2 * runs {
+		gate := dispatchGate{st: x.st}
+		if i%2 == 1 {
+			gate.storeReceipt = x.d.StoreReceipt
+		}
+		start := time.Now()
+		if err := gate.ReceiptSigned(ctx, codec.Hash(rec.TicketHash), receipt); err != nil {
+			t.Fatal(err)
+		}
+		took[i%2] = append(took[i%2], time.Since(start))
+	}
+	at := func(d []time.Duration, q float64) time.Duration {
+		slices.Sort(d)
+		return d[int(q*float64(len(d)-1))]
+	}
+	t.Logf("room check alone p50 %v p99 %v; write alone p50 %v p99 %v; write with the check p50 %v p99 %v",
+		at(check, .5), at(check, .99), at(took[0], .5), at(took[0], .99), at(took[1], .5), at(took[1], .99))
 }
