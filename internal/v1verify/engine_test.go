@@ -93,6 +93,14 @@ type fakeChain struct {
 	height uint64
 	view   *taskv1.V1AuditMaterialViewV1
 	facts  Facts
+	// builders are the task's selected Task Builders (none: holder only).
+	builders []string
+}
+
+func (c *fakeChain) SelectedTaskBuilders(context.Context, [32]byte) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.builders, nil
 }
 
 func (c *fakeChain) Height(context.Context) (uint64, error) {
@@ -533,10 +541,11 @@ func (h fetchHook) Fetch(ctx context.Context, holder string, id [32]byte) (Downl
 	return d, err
 }
 
-// Round 1 问题 9: a transport failure is retried and reported only once the
-// seat's deadline is within the report margin, once per material; the seat
-// still commits if the material comes back.
-func TestTransportFailureReportedOnlyNearTheDeadline(t *testing.T) {
+// A transport failure is retried, reported once a quarter of the seat's window
+// passed without the material (not on the first tries, and not only at the
+// deadline: a report that comes too late is a miss charged to the seat), once
+// per material; the seat still commits if the material comes back.
+func TestTransportFailureReportedAfterAQuarterOfTheWindow(t *testing.T) {
 	f := newFixture(t)
 	f.fetch.fail = errors.New("connection refused")
 	f.track()
@@ -546,14 +555,15 @@ func TestTransportFailureReportedOnlyNearTheDeadline(t *testing.T) {
 	if r := f.record(); r.FetchFailures != 1 || len(f.tx.reports) != 0 {
 		t.Fatalf("same-height retries: %+v reports=%v", r, f.tx.reports)
 	}
-	for h := uint64(111); h <= 185; h += 5 {
+	// First failure at 110, deadline 200: a quarter is 22 blocks.
+	for h := uint64(111); h <= 131; h += 5 {
 		f.chain.set(func(c *fakeChain) { c.height = h })
 		f.step()
 	}
 	if len(f.tx.reports) != 0 {
-		t.Fatalf("a transport failure reported before the margin: %v", f.tx.reports)
+		t.Fatalf("a transport failure reported too early: %v", f.tx.reports)
 	}
-	f.chain.set(func(c *fakeChain) { c.height = 190 })
+	f.chain.set(func(c *fakeChain) { c.height = 132 })
 	f.step()
 	if len(f.tx.reports) != 1 || f.tx.reports[0] != ReasonBuilderUnavailable {
 		t.Fatalf("report %v", f.tx.reports)

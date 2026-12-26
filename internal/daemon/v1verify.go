@@ -75,6 +75,20 @@ func (c V1VerifyChain) BlockTime(ctx context.Context, height uint64) (time.Time,
 	return bt.BlockTime(ctx, height)
 }
 
+// SelectedTaskBuilders implements v1verify.TaskBuilderLister when the Keeper
+// client reads a task's Task Builders.
+func (c V1VerifyChain) SelectedTaskBuilders(ctx context.Context, taskID [32]byte) ([]string, error) {
+	keeper, ok := c.Keeper.(taskBuildersKeeper)
+	if !ok {
+		return nil, errors.New("the Keeper client does not read a task's Task Builders")
+	}
+	return keeper.SelectedTaskBuilders(ctx, hex.EncodeToString(taskID[:]))
+}
+
+type taskBuildersKeeper interface {
+	SelectedTaskBuilders(ctx context.Context, taskID string) ([]string, error)
+}
+
 func (c V1VerifyChain) View(ctx context.Context, taskID [32]byte) (*taskv1.V1AuditMaterialViewV1, error) {
 	view, err := c.Keeper.V1AuditMaterial(ctx, taskID[:])
 	if errors.Is(err, chainclient.ErrNotFound) {
@@ -318,6 +332,9 @@ func (f V1VerifyFetcher) Fetch(ctx context.Context, holder string, taskID [32]by
 var (
 	V1DownloadDrainIdle = time.Second
 	V1DownloadDrainMax  = 10 * time.Second
+	// V1DownloadStall ends a download that brought no byte for this long, so
+	// that a Task Builder that hangs does not keep the seat from reporting.
+	V1DownloadStall = 60 * time.Second
 )
 
 // readEnvelope downloads the presigned object. The holder takes its TCP
@@ -327,7 +344,8 @@ var (
 // attempt ends the read drains -- it keeps going while bytes still arrive --
 // and is cut only after V1DownloadDrainIdle without one (the holder
 // stopped sending: no proof of full delivery exists) or V1DownloadDrainMax.
-// A node shutdown (ctx's parent) is handled by the caller, which reports
+// Before that it is cut only after V1DownloadStall without a byte (no proof of
+// full delivery exists then either). A node shutdown (ctx's parent) is handled by the caller, which reports
 // nothing then.
 func (f V1VerifyFetcher) readEnvelope(ctx context.Context, client *http.Client, url, dc string, limit uint64) ([]byte, error) {
 	reqCtx, cancelReq := context.WithCancel(context.WithoutCancel(ctx))
@@ -377,10 +395,25 @@ func (f V1VerifyFetcher) readEnvelope(ctx context.Context, client *http.Client, 
 		}
 		done <- result{body: buf.Bytes()}
 	}()
-	select {
-	case r := <-done:
-		return r.body, r.err
-	case <-ctx.Done():
+	stall := time.NewTicker(V1DownloadStall)
+	defer stall.Stop()
+	for last := int64(-1); ctx.Err() == nil; {
+		select {
+		case r := <-done:
+			return r.body, r.err
+		case <-ctx.Done():
+		case <-stall.C:
+			now := progress.Load()
+			if now == last {
+				cancelReq()
+				r := <-done
+				if r.err == nil {
+					return r.body, nil
+				}
+				return nil, fmt.Errorf("download from %s brought no byte for %s (%d bytes read)", dc, V1DownloadStall, now)
+			}
+			last = now
+		}
 	}
 	// The attempt ended: drain while bytes still arrive.
 	deadline := time.NewTimer(V1DownloadDrainMax)

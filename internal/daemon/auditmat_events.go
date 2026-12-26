@@ -79,6 +79,8 @@ type auditWatch struct {
 type watchedTask struct {
 	builder string
 	idle    bool
+	// wakeAt ends an idle task's rest without a chain event; zero never does.
+	wakeAt time.Time
 }
 
 // add puts a task in the set (or wakes it); false when the set is full.
@@ -106,13 +108,23 @@ func (w *auditWatch) has(id [32]byte) bool {
 	return ok
 }
 
+// rest lets an idle task be advanced again at a given time (zero: only on an
+// event or a reconcile).
+func (w *auditWatch) rest(id [32]byte, until time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if t, ok := w.tasks[id]; ok {
+		t.wakeAt = until
+	}
+}
+
 // active lists the tasks to advance on this poll.
 func (w *auditWatch) active() []auditmat.TaskRef {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]auditmat.TaskRef, 0, len(w.tasks))
 	for id, t := range w.tasks {
-		if !t.idle {
+		if !t.idle || (!t.wakeAt.IsZero() && !time.Now().Before(t.wakeAt)) {
 			out = append(out, auditmat.TaskRef{TaskID: id, Builder: t.builder})
 		}
 	}
@@ -261,6 +273,7 @@ func (p *AuditMaterialPlane) drive(ctx context.Context) {
 		}
 		status := p.advance(ctx, task)
 		p.watch.settle(task.TaskID, status)
+		p.watch.rest(task.TaskID, p.svc.NextWork(task.TaskID))
 		if status == auditmat.StatusDone {
 			p.svc.Forget(task.TaskID)
 			if p.cfg.Diffusion != nil {
