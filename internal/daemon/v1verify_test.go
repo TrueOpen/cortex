@@ -328,3 +328,80 @@ func TestReferenceOperatorKeyFiles(t *testing.T) {
 		t.Fatal("a symbolic link accepted")
 	}
 }
+
+func TestSubmitReferenceVerdictServiceKeyAndOperatorKeyModes(t *testing.T) {
+	rt := &Runtime{cfg: config.Config{Tx: config.TxConfig{MaxFeeAmount: 1500, FeeDenom: "uusdc"}}}
+	opAddr, err := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x18}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcAddr1, err := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x28}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcAddr2, err := nodewire.CanonicalOperatorAddressString("trueopen", bytes.Repeat([]byte{0x38}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opAddr == svcAddr1 {
+		t.Fatal("expected distinct operator and service addresses")
+	}
+
+	verdict := &taskv1.MsgSubmitReferenceVerdict{
+		TaskId:              bytes.Repeat([]byte{0xaa}, 32),
+		BillingCheckVerdict: taskv1.BillingCheckVerdictV1_BILLING_CHECK_VERDICT_V1_PASSED,
+		MetricSummary:       &taskv1.MetricSummaryV1{},
+	}
+
+	// 1. Non-reference node (neither Reference client nor ReferenceUseServiceKey) rejects verdict submission.
+	work := &captureTx{}
+	rt.WorkloadTx, rt.ServiceAddress = work, svcAddr1
+	nonRefTx := V1VerifyTx{Runtime: rt, WorkloadSerial: &sync.Mutex{}, ReferenceSerial: &sync.Mutex{}}
+	if _, err := nonRefTx.SubmitReferenceVerdict(context.Background(), verdict, 120, nil); err == nil {
+		t.Fatal("non-reference node must refuse SubmitReferenceVerdict")
+	}
+
+	// 2. Service-key mode signs and submits via WorkloadTx using the active hot service address,
+	// shares WorkloadSerial, and tracks live service-key rotations.
+	svcModeTx := V1VerifyTx{Runtime: rt, ReferenceUseServiceKey: true, WorkloadSerial: &sync.Mutex{}, ReferenceSerial: &sync.Mutex{}}
+	if svcModeTx.referenceSerial() != svcModeTx.WorkloadSerial {
+		t.Fatal("service-key reference verdicts must share WorkloadSerial")
+	}
+	out, err := svcModeTx.SubmitReferenceVerdict(context.Background(), verdict, 120, nil)
+	if err != nil || !out.Accepted || len(work.reqs) != 1 {
+		t.Fatalf("service-key reference verdict failed: %v %+v", err, out)
+	}
+	if !strings.Contains(string(work.reqs[0].Payload), svcAddr1) || strings.Contains(string(work.reqs[0].Payload), opAddr) {
+		t.Fatalf("payload must carry hot service address %s, got %s", svcAddr1, string(work.reqs[0].Payload))
+	}
+	if work.reqs[0].FeeCap.Amount != 1500 || work.reqs[0].DeadlineHeight != 120 {
+		t.Fatalf("unexpected request metadata: %+v", work.reqs[0])
+	}
+
+	// Rotate active service address on Runtime -> next verdict uses rotated service address automatically.
+	rt.ServiceAddress = svcAddr2
+	out, err = svcModeTx.SubmitReferenceVerdict(context.Background(), verdict, 125, nil)
+	if err != nil || !out.Accepted || len(work.reqs) != 2 {
+		t.Fatalf("rotated service-key reference verdict failed: %v %+v", err, out)
+	}
+	if !strings.Contains(string(work.reqs[1].Payload), svcAddr2) {
+		t.Fatalf("rotated payload must carry new service address %s, got %s", svcAddr2, string(work.reqs[1].Payload))
+	}
+
+	// 3. Backward-compatible operator-key mode continues to submit via Reference client with opAddr.
+	opCapture := &captureTx{}
+	opModeTx := V1VerifyTx{
+		Runtime:         rt,
+		Reference:       opCapture,
+		ReferenceAddress: opAddr,
+		WorkloadSerial:  &sync.Mutex{},
+		ReferenceSerial: &sync.Mutex{},
+	}
+	out, err = opModeTx.SubmitReferenceVerdict(context.Background(), verdict, 130, nil)
+	if err != nil || !out.Accepted || len(opCapture.reqs) != 1 {
+		t.Fatalf("operator-key reference verdict failed: %v %+v", err, out)
+	}
+	if !strings.Contains(string(opCapture.reqs[0].Payload), opAddr) {
+		t.Fatalf("operator-key payload must carry operator address %s, got %s", opAddr, string(opCapture.reqs[0].Payload))
+	}
+}

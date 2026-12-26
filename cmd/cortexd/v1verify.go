@@ -63,17 +63,21 @@ func newV1Verify(cfg config.Config, rt *daemon.Runtime) (*v1VerifyPath, error) {
 	fetcher.DownloadHosts, fetcher.AllowPrivateHosts = v.DownloadHosts, v.AllowPrivateDownloadHosts
 	tx := daemon.V1VerifyTx{Runtime: rt, WorkloadSerial: &sync.Mutex{}, ReferenceSerial: &sync.Mutex{}}
 	if v.Reference {
-		// The only operator key cortexd loads: on a reference node only, from
-		// its own files (0600), never logged (LEAD_DECISIONS 第 7 条).
-		refSigner, keyRef, err := daemon.LoadReferenceOperatorKey(v.ReferenceOperatorKeyFile, v.ReferenceOperatorPasswordFile, operator)
-		if err != nil {
-			return nil, fmt.Errorf("v1_verify reference operator key: %w", err)
+		if v.UseServiceKeyForReferenceVerdict() {
+			tx.ReferenceUseServiceKey = true
+		} else {
+			// The only operator key cortexd loads: on a reference node only, from
+			// its own files (0600), never logged (LEAD_DECISIONS 第 7 条).
+			refSigner, keyRef, err := daemon.LoadReferenceOperatorKey(v.ReferenceOperatorKeyFile, v.ReferenceOperatorPasswordFile, operator)
+			if err != nil {
+				return nil, fmt.Errorf("v1_verify reference operator key: %w", err)
+			}
+			refTx, err := rt.OperatorTxClient(refSigner, keyRef, operator)
+			if err != nil {
+				return nil, fmt.Errorf("v1_verify reference verdicts: %w", err)
+			}
+			tx.Reference, tx.ReferenceAddress = refTx, operator
 		}
-		refTx, err := rt.OperatorTxClient(refSigner, keyRef, operator)
-		if err != nil {
-			return nil, fmt.Errorf("v1_verify reference verdicts: %w", err)
-		}
-		tx.Reference, tx.ReferenceAddress = refTx, operator
 	}
 	billing, err := newV1TextBilling(v, rt)
 	if err != nil {

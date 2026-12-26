@@ -243,6 +243,8 @@ type Broadcaster struct {
 	pendingMu  sync.Mutex
 	pending    map[codec.Hash]pendingTx
 	pendingSeq uint64
+
+	missingAccount missingAccountAlert
 }
 
 func NewBroadcaster(cfg BroadcasterConfig) *Broadcaster {
@@ -364,6 +366,7 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 					}
 					continue
 				}
+				b.reportMissingAccount(req, err)
 				return Observation{}, err
 			}
 			sequence = account.Sequence

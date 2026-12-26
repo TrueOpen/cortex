@@ -40,15 +40,16 @@ type V1VerifyConfig struct {
 	ReconcileIntervalMS int `yaml:"reconcile_interval_ms"`
 	// Reference makes this node act for the reference group of the models and
 	// environment classes the chain registered it for: it submits
-	// MsgSubmitReferenceVerdict, which the chain takes only from the reference
-	// Verifier's operator address. ReferenceOperatorKeyFile is that key (a
-	// keystore v3 file) and ReferenceOperatorPasswordFile its password, both
-	// separate from the signer block, loaded only on a reference node, and
-	// refused unless they are regular files readable by their owner only
-	// (0600 or stricter). It is the only operator key cortexd ever loads.
+	// MsgSubmitReferenceVerdict. When ReferenceOperatorKeyFile and
+	// ReferenceOperatorPasswordFile are configured (0600 regular files) and
+	// ReferenceVerdictUseServiceKey is false, verdicts are signed with that
+	// operator key for backward compatibility. When the operator key files are
+	// omitted or ReferenceVerdictUseServiceKey is true, verdicts are signed
+	// directly with this node's active hot Cortex service key.
 	Reference                     bool   `yaml:"reference"`
 	ReferenceOperatorKeyFile      string `yaml:"reference_operator_key_file"`
 	ReferenceOperatorPasswordFile string `yaml:"reference_operator_password_file"`
+	ReferenceVerdictUseServiceKey bool   `yaml:"reference_verdict_use_service_key"`
 	// MaxBundleBytes bounds a downloaded envelope; the default is the
 	// protocol's limit (auditmaterial.MaxEnvelopeBytes, 1 GiB). A smaller value
 	// makes a larger material this node's own fault (never reported).
@@ -152,7 +153,7 @@ func (v V1VerifyConfig) ValidateWithGas(txEnabled bool, gasLimit uint64) error {
 
 func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	if !v.Enabled {
-		if v.Reference || v.referenceKeyConfigured() {
+		if v.Reference || v.referenceKeyConfigured() || v.ReferenceVerdictUseServiceKey {
 			return fmt.Errorf("v1_verify.reference needs v1_verify.enabled")
 		}
 		return nil
@@ -164,14 +165,16 @@ func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 	if d.ReportMarginBlocks < 3 {
 		return fmt.Errorf("v1_verify.report_margin_blocks must leave at least 3 blocks for the report to land")
 	}
-	if v.Reference && (strings.TrimSpace(v.ReferenceOperatorKeyFile) == "" || strings.TrimSpace(v.ReferenceOperatorPasswordFile) == "") {
-		return fmt.Errorf("v1_verify.reference needs reference_operator_key_file and reference_operator_password_file: the chain takes a reference verdict only from the operator address")
+	if !v.Reference && (v.referenceKeyConfigured() || v.ReferenceVerdictUseServiceKey) {
+		return fmt.Errorf("v1_verify.reference_operator_key_file, _password_file and reference_verdict_use_service_key are read only with v1_verify.reference")
 	}
-	if !v.Reference && v.referenceKeyConfigured() {
-		return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file are read only with v1_verify.reference")
-	}
-	if v.Reference && (!filepath.IsAbs(v.ReferenceOperatorKeyFile) || !filepath.IsAbs(v.ReferenceOperatorPasswordFile)) {
-		return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file must be absolute paths")
+	if v.Reference && !v.ReferenceVerdictUseServiceKey && v.referenceKeyConfigured() {
+		if strings.TrimSpace(v.ReferenceOperatorKeyFile) == "" || strings.TrimSpace(v.ReferenceOperatorPasswordFile) == "" {
+			return fmt.Errorf("v1_verify.reference needs both reference_operator_key_file and reference_operator_password_file when configuring an operator key")
+		}
+		if !filepath.IsAbs(v.ReferenceOperatorKeyFile) || !filepath.IsAbs(v.ReferenceOperatorPasswordFile) {
+			return fmt.Errorf("v1_verify.reference_operator_key_file and _password_file must be absolute paths")
+		}
 	}
 	for name, pathVal := range map[string]string{
 		"local_lora_dir":          v.LocalLoraDir,
@@ -187,4 +190,10 @@ func (v V1VerifyConfig) validate(txEnabled bool, _ uint64) error {
 
 func (v V1VerifyConfig) referenceKeyConfigured() bool {
 	return strings.TrimSpace(v.ReferenceOperatorKeyFile) != "" || strings.TrimSpace(v.ReferenceOperatorPasswordFile) != ""
+}
+
+// UseServiceKeyForReferenceVerdict reports whether reference verdicts should be
+// signed with the hot Cortex service key rather than a local operator keystore.
+func (v V1VerifyConfig) UseServiceKeyForReferenceVerdict() bool {
+	return v.Reference && (v.ReferenceVerdictUseServiceKey || !v.referenceKeyConfigured())
 }

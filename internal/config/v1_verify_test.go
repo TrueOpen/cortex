@@ -12,8 +12,29 @@ func TestV1VerifyValidate(t *testing.T) {
 	if err := (V1VerifyConfig{Enabled: true}).Validate(false); err == nil {
 		t.Fatal("a V1 Verifier submits its own transactions: tx.enabled is required")
 	}
-	if err := (V1VerifyConfig{Enabled: true, Reference: true}).Validate(true); err == nil {
-		t.Fatal("reference needs the operator key ref")
+	if err := (V1VerifyConfig{Enabled: true, Reference: true}).Validate(true); err != nil {
+		t.Fatalf("reference without mounted operator key files must validate (uses hot service key): %v", err)
+	}
+	if !(V1VerifyConfig{Enabled: true, Reference: true}).UseServiceKeyForReferenceVerdict() {
+		t.Fatal("omitting operator key files must select hot service-key signing")
+	}
+	if (V1VerifyConfig{Enabled: true, Reference: true, ReferenceOperatorKeyFile: "/k/op.json", ReferenceOperatorPasswordFile: "/k/pass"}).UseServiceKeyForReferenceVerdict() {
+		t.Fatal("configured operator key files with default switch must keep backward-compatible operator-key signing")
+	}
+	if !(V1VerifyConfig{
+		Enabled:                       true,
+		Reference:                     true,
+		ReferenceOperatorKeyFile:      "/k/op.json",
+		ReferenceOperatorPasswordFile: "/k/pass",
+		ReferenceVerdictUseServiceKey: true,
+	}).UseServiceKeyForReferenceVerdict() {
+		t.Fatal("explicit reference_verdict_use_service_key must override operator key files")
+	}
+	if err := (V1VerifyConfig{ReferenceVerdictUseServiceKey: true}).Validate(true); err == nil {
+		t.Fatal("reference_verdict_use_service_key without enabled must be refused")
+	}
+	if err := (V1VerifyConfig{Enabled: true, ReferenceVerdictUseServiceKey: true}).Validate(true); err == nil {
+		t.Fatal("reference_verdict_use_service_key without reference must be refused")
 	}
 	if err := (V1VerifyConfig{Enabled: true, ReferenceOperatorKeyFile: "/k/op.json"}).Validate(true); err == nil {
 		t.Fatal("an operator key without reference must be refused")

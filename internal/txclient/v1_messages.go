@@ -29,7 +29,7 @@ const (
 
 // V1ServiceMsgKinds are the Msgs a V1 Verifier submits under its service
 // address besides PhaseOneMsgKinds.
-var V1ServiceMsgKinds = []Kind{MsgWithdrawModelSupport}
+var V1ServiceMsgKinds = []Kind{MsgWithdrawModelSupport, MsgSubmitReferenceVerdict}
 
 // V1OperatorMsgKinds are the operator Msgs a remote signer must register
 // besides PhaseOneMsgKinds for a V1 Verifier.

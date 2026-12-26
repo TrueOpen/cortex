@@ -452,10 +452,12 @@ func (f V1VerifyFetcher) checkDownloadHost(raw string) error {
 // Builder), the reference verdict under the reference operator key.
 type V1VerifyTx struct {
 	Runtime *Runtime
-	// Reference / ReferenceAddress sign MsgSubmitReferenceVerdict; nil when
-	// this node is not a reference Verifier.
-	Reference        txclient.Client
-	ReferenceAddress string
+	// Reference / ReferenceAddress sign MsgSubmitReferenceVerdict when an
+	// operator keystore is configured; when ReferenceUseServiceKey is true,
+	// verdicts are signed with the active Cortex service key instead.
+	Reference              txclient.Client
+	ReferenceAddress       string
+	ReferenceUseServiceKey bool
 	// WorkloadSerial / ReferenceSerial serialise the transactions of each
 	// signer: Submit waits for inclusion, so one at a time keeps the
 	// account sequence in order (round 1, 问题 11). nil: no serialisation.
@@ -468,6 +470,9 @@ type V1VerifyTx struct {
 // transaction race for the same sequence, I5 item 2), ReferenceSerial
 // otherwise.
 func (t V1VerifyTx) referenceSerial() *sync.Mutex {
+	if t.ReferenceUseServiceKey && (t.Reference == nil || t.ReferenceAddress == "") {
+		return t.WorkloadSerial
+	}
 	if t.Runtime != nil {
 		if _, addr := t.Runtime.WorkloadSubmitter(); addr != "" && addr == t.ReferenceAddress && t.WorkloadSerial != nil {
 			return t.WorkloadSerial
@@ -614,16 +619,26 @@ func (t V1VerifyTx) SubmitReport(ctx context.Context, taskID [32]byte, reason ui
 
 // SubmitReferenceVerdict implements v1verify.Tx.
 func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgSubmitReferenceVerdict, deadline uint64, open v1verify.ReferenceStillOpen) (v1verify.TxOutcome, error) {
-	if t.Reference == nil || t.ReferenceAddress == "" {
-		return v1verify.TxOutcome{}, fmt.Errorf("this node has no reference operator key: it cannot submit a reference verdict")
+	refTx, refAddr := t.Reference, t.ReferenceAddress
+	serial := t.referenceSerial()
+	if refTx == nil || refAddr == "" {
+		if !t.ReferenceUseServiceKey {
+			return v1verify.TxOutcome{}, fmt.Errorf("this node has no reference operator key: it cannot submit a reference verdict")
+		}
+		var err error
+		refTx, refAddr, err = t.workload()
+		if err != nil {
+			return v1verify.TxOutcome{}, err
+		}
+		serial = t.WorkloadSerial
 	}
 	m := proto.Clone(msg).(*taskv1.MsgSubmitReferenceVerdict)
-	m.ReferenceOperator = t.ReferenceAddress
+	m.ReferenceOperator = refAddr
 	payload, err := txclient.MarshalDispatchMessage(txclient.MsgSubmitReferenceVerdict, m)
 	if err != nil {
 		return v1verify.TxOutcome{}, err
 	}
-	unlock := lockSerial(t.referenceSerial())
+	unlock := lockSerial(serial)
 	if open != nil {
 		// I5 item 2: the last check, under the signer's lock, right before
 		// signing (the verdict may have waited for this node's other
@@ -633,7 +648,7 @@ func (t V1VerifyTx) SubmitReferenceVerdict(ctx context.Context, msg *taskv1.MsgS
 			return v1verify.TxOutcome{Skipped: true}, err
 		}
 	}
-	obs, err := t.Reference.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
+	obs, err := refTx.Submit(ctx, txclient.Request{TaskID: hex.EncodeToString(m.GetTaskId()), Kind: txclient.MsgSubmitReferenceVerdict,
 		Payload: payload, DeadlineHeight: deadline, FeeCap: t.feeCap(), MaterialDigest: codec.HashWithDomain("TRUEOPEN_V1_REFERENCE_VERDICT_V1", payload)})
 	unlock()
 	if err != nil {
