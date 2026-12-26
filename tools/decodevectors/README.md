@@ -3,7 +3,7 @@
 Generates a model profile's `DECODE_VECTORS` artifact: the conformance cases
 (`[{token_ids, expected_bytes_hex}, ...]`) a node must reproduce with its own
 engine before it may commit outputs (Worker) or decode comparisons (Verifier)
-under that profile. Cortex enforces them in
+under that profile. The GPU node (formerly cortex) enforces them in
 `internal/modelservice.ensureDecodeVectorsPass`, fed by
 `internal/modelmanifest.(*Fetcher).DecodeVectors`.
 
