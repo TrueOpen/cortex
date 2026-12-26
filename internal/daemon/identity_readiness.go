@@ -75,7 +75,7 @@ func checkKeeperCoreServiceKey(ctx context.Context, identity config.LocalIdentit
 	// it would never be allowed to start under the stricter test. See
 	// chainclient.CandidateEligible.
 	if slices.Contains(endedBondStatuses, bond.Status) {
-		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service bond status is %q: %w", bond.Status, errIdentityEnded)
+		return chainclient.ServiceKeySnapshot{}, fmt.Errorf("Keeper service bond status %q does not admit work: %w", bond.Status, errIdentityEnded)
 	}
 	if !bond.CandidateEligible() {
 		return chainclient.ServiceKeySnapshot{}, fmt.Errorf(

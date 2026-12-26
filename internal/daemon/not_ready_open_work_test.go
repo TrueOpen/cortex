@@ -97,7 +97,7 @@ func (f submitFunc) Submit(ctx context.Context, req txclient.Request) (txclient.
 // A drawn seat is finished whatever happens to the node's readiness, and new work waits for it;
 // only the end of the identity, or another key bound on the chain, stops the signing.
 func TestANodeThatIsNotReadyFinishesItsSeats(t *testing.T) {
-	keeper := &changingKeeper{}
+	keeper := &changingKeeper{confirmationKeeperReader: confirmationKeeperReader{staticKeeperIdentityReader: readyKeeperIdentityReader()}}
 	keeper.set(func(*staticKeeperIdentityReader) {})
 	rt := buildReadinessRuntime(t, realConfig(), modelservice.NewFakeService(), keeper, nil)
 	rt.DeactivateWorkload()
@@ -241,7 +241,7 @@ func TestANodeThatIsNotReadyFinishesItsSeats(t *testing.T) {
 // A node that restarts while its support is expired has open seats to finish too, and it needs its
 // service address to renew the support.
 func TestANodeStartsItsWorkloadWithExpiredSupport(t *testing.T) {
-	keeper := &changingKeeper{}
+	keeper := &changingKeeper{confirmationKeeperReader: confirmationKeeperReader{staticKeeperIdentityReader: readyKeeperIdentityReader()}}
 	keeper.set(func(s *staticKeeperIdentityReader) { s.support.DeclaredSupport, s.support.SupportActive = false, false })
 	rt := buildReadinessRuntime(t, realConfig(), modelservice.NewFakeService(), keeper, nil)
 	r := rt.CheckWorkloadReadiness(context.Background())
