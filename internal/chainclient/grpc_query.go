@@ -9,10 +9,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -62,6 +64,12 @@ const grpcMaxRecvMsgSize = 16 << 20
 
 const grpcFallbackLogInterval = 30 * time.Second
 
+const (
+	grpcStartWait  = 2 * time.Second  // for the connections at start, and for a probe's answer
+	grpcAnswerWait = 3 * time.Second  // for a read's answer, with several nodes; then it goes to CometBFT RPC
+	grpcProbeEvery = 10 * time.Second // of a node that did not answer
+)
+
 // rawFrame carries an already-encoded protobuf message through gRPC, so the
 // gRPC path issues the exact request bytes the ABCI path sends and hands back
 // the exact response bytes, decoded by the same code.
@@ -97,6 +105,13 @@ type keeperGRPC struct {
 	// endpoint. hold, set when there are several nodes, says which is in use.
 	conns []*grpc.ClientConn
 	hold  HoldNode
+	// With several nodes a read never waits for a connection: it uses one that
+	// is up, and otherwise goes to CometBFT RPC at once. silent marks a node
+	// whose connection is up but did not answer in time; it is not used until
+	// a probe is answered. closed ends the probes.
+	silent    []atomic.Bool
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	logMu      sync.Mutex
 	lastLogged time.Time
@@ -117,7 +132,8 @@ type HoldNode func() (node int, left context.Context, done func())
 // EnableGRPCNodes is EnableGRPC for several chain nodes of which one is in use
 // at a time, so that gRPC reads come from the same node as everything else. A
 // read out when its node is left, and one while the node in use has no gRPC
-// endpoint, goes to CometBFT RPC, which follows the node in use as well.
+// endpoint, cannot be reached on it or does not answer there, goes to CometBFT
+// RPC, which follows the node in use as well.
 func (c *KeeperABCIClient) EnableGRPCNodes(nodes []GRPCNode, hold HoldNode) (*KeeperABCIClient, error) {
 	conns := make([]*grpc.ClientConn, len(nodes))
 	for i, n := range nodes {
@@ -135,8 +151,75 @@ func (c *KeeperABCIClient) EnableGRPCNodes(nodes []GRPCNode, hold HoldNode) (*Ke
 		}
 	}
 	_ = c.Close()
-	c.grpcReads = &keeperGRPC{endpoint: nodes[0].Endpoint, conns: conns, hold: hold}
+	c.grpcReads = newKeeperGRPCNodes(nodes[0].Endpoint, conns, hold)
 	return c, nil
+}
+
+func newKeeperGRPCNodes(endpoint string, conns []*grpc.ClientConn, hold HoldNode) *keeperGRPC {
+	g := &keeperGRPC{endpoint: endpoint, conns: conns, hold: hold, silent: make([]atomic.Bool, len(conns)), closed: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), grpcStartWait)
+	defer cancel()
+	for _, conn := range conns {
+		if conn != nil {
+			conn.Connect()
+		}
+	}
+	for i, conn := range conns {
+		if conn == nil {
+			continue
+		}
+		state := conn.GetState()
+		for state != connectivity.Ready && conn.WaitForStateChange(ctx, state) {
+			state = conn.GetState()
+		}
+		if state != connectivity.Ready {
+			slog.Warn("chain node's gRPC endpoint cannot be reached; its state reads go to CometBFT RPC until it can", "alert", "chain_node_grpc_unusable", "node", i, "grpc_endpoint", conn.Target())
+		}
+	}
+	return g
+}
+
+// connOf returns the connection of node i when it is up and answering.
+func (g *keeperGRPC) connOf(i int) (*grpc.ClientConn, error) {
+	conn := g.conns[i]
+	if conn == nil {
+		return nil, fmt.Errorf("%w: chain node %d has no gRPC endpoint", errGRPCNoAnswer, i)
+	}
+	if state := conn.GetState(); state != connectivity.Ready {
+		conn.Connect()
+		return nil, fmt.Errorf("%w: the gRPC connection to chain node %d is not up (%s)", errGRPCNoAnswer, i, state)
+	}
+	if g.silent[i].Load() {
+		return nil, fmt.Errorf("%w: chain node %d did not answer gRPC in time earlier", errGRPCNoAnswer, i)
+	}
+	return conn, nil
+}
+
+// notAnswering stops the use of node i's connection until a probe is answered.
+func (g *keeperGRPC) notAnswering(i int) {
+	if g.silent[i].Swap(true) {
+		return
+	}
+	slog.Warn("chain node does not answer gRPC in time; its state reads go to CometBFT RPC until it does", "alert", "chain_node_grpc_unusable", "node", i, "grpc_endpoint", g.conns[i].Target())
+	go func() {
+		t := time.NewTicker(grpcProbeEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-g.closed:
+				return
+			case <-t.C:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), grpcStartWait)
+			err := g.conns[i].Invoke(ctx, grpcNodeStatusMethod, &rawFrame{}, &rawFrame{}, grpc.ForceCodec(rawCodec{}))
+			cancel()
+			if code := status.Code(err); code == codes.OK || code == codes.Unimplemented {
+				g.silent[i].Store(false)
+				slog.Info("chain node answers gRPC again", "node", i, "grpc_endpoint", g.conns[i].Target())
+				return
+			}
+		}
+	}()
 }
 
 // EnableGRPC sends Keeper state reads (every /abci_query, and the committed
@@ -187,6 +270,9 @@ func (c *KeeperABCIClient) Close() error {
 	if c == nil || c.grpcReads == nil {
 		return nil
 	}
+	if c.grpcReads.closed != nil {
+		c.grpcReads.closeOnce.Do(func() { close(c.grpcReads.closed) })
+	}
 	var errs []error
 	for _, conn := range c.grpcReads.conns {
 		if conn != nil {
@@ -204,15 +290,21 @@ var errGRPCNoAnswer = errors.New("node gRPC read got no answer")
 // height the node reports having served. An error wrapping errGRPCNoAnswer
 // asks for the CometBFT RPC fallback; any other error is the final answer.
 func (g *keeperGRPC) invoke(ctx context.Context, serviceMethod string, height uint64, requestBytes []byte) ([]byte, uint64, error) {
-	callCtx, cancel := context.WithTimeout(ctx, keeperQueryTimeout)
+	limit := keeperQueryTimeout
+	if g.hold != nil {
+		limit = grpcAnswerWait
+	}
+	callCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	conn := g.conns[0]
+	conn, node := g.conns[0], 0
 	if g.hold != nil {
 		i, left, done := g.hold()
 		defer done()
-		if conn = g.conns[i]; conn == nil {
-			return nil, 0, fmt.Errorf("%w: chain node %d has no gRPC endpoint", errGRPCNoAnswer, i)
+		var err error
+		if conn, err = g.connOf(i); err != nil {
+			return nil, 0, err
 		}
+		node = i
 		defer context.AfterFunc(left, cancel)()
 	}
 	// A pinned read must not inherit some other height header from ctx.
@@ -227,6 +319,9 @@ func (g *keeperGRPC) invoke(ctx context.Context, serviceMethod string, height ui
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// The caller gave up; the RPC path would not get further.
 			return nil, 0, keeperRequestError("gRPC "+serviceMethod, ctxErr)
+		}
+		if g.hold != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			g.notAnswering(node)
 		}
 		return nil, 0, grpcQueryError(serviceMethod, err)
 	}

@@ -514,10 +514,10 @@ func TestGRPCStateReadsFollowTheNodeInUse(t *testing.T) {
 		conns = append(conns, conn)
 	}
 	inUse, left, held := 0, context.Background(), 0
-	client.grpcReads = &keeperGRPC{endpoint: "test", conns: append(conns, nil), hold: func() (int, context.Context, func()) {
+	client.grpcReads = newKeeperGRPCNodes("test", append(conns, nil), func() (int, context.Context, func()) {
 		held++
 		return inUse, left, func() { held-- }
-	}}
+	})
 	t.Cleanup(func() { _ = client.Close() })
 	read := func(want uint64) {
 		t.Helper()
@@ -537,5 +537,41 @@ func TestGRPCStateReadsFollowTheNodeInUse(t *testing.T) {
 	read(900)
 	if held != 0 {
 		t.Fatalf("%d reads still hold their node", held)
+	}
+}
+
+// A node whose gRPC port drops packets, or whose connection is up but stays
+// silent, does not slow reads down: they go to CometBFT RPC.
+func TestGRPCStateReadsDoNotWaitForANodeThatDoesNotAnswer(t *testing.T) {
+	rpc := startFakeCometRPC(t, nil, 900)
+	dropped, err := grpc.NewClient("passthrough:///dropped", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake := make(chan struct{})
+	silent, err := grpc.NewClient("passthrough:///bufnet", startFakeSDKGRPC(t, &fakeSDKGRPC{committed: 100, answer: func(string, uint64, []byte) ([]byte, error) { <-wake; return nil, nil }})...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inUse := 0
+	client := NewKeeperABCIClient(rpc.server.URL)
+	client.grpcReads = newKeeperGRPCNodes("test", []*grpc.ClientConn{dropped, silent}, func() (int, context.Context, func()) { return inUse, context.Background(), func() {} })
+	t.Cleanup(func() { close(wake); _ = client.Close() })
+	read := func(limit time.Duration) {
+		t.Helper()
+		start := time.Now()
+		got, err := client.readCommittedHeight(context.Background())
+		if err != nil || got != 900 || time.Since(start) > limit {
+			t.Fatalf("node %d: height %d, %v after %s", inUse, got, err, time.Since(start))
+		}
+	}
+	for range 5 {
+		read(500 * time.Millisecond)
+	}
+	inUse = 1
+	read(grpcAnswerWait + time.Second) // the one read that finds out
+	for range 5 {
+		read(500 * time.Millisecond)
 	}
 }
