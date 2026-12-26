@@ -148,10 +148,10 @@ func TestANodeThatIsNotReadyFinishesItsSeats(t *testing.T) {
 			ExpiryHeight: 9, ServiceSignature: bytes.Repeat([]byte{4}, 64)}, 50); err != nil {
 			return err
 		}
-		_, err := tx.SubmitResult(ctx, nodewire.ResultReceiptV3{SchemaVersion: nodewire.ResultReceiptSchemaVersionV3, ChainID: "c", TaskID: h32(2), VerifyRound: 1, VerifierOperatorAddress: op,
+		_, err := tx.SubmitResult(ctx, nodewire.ResultReceiptV3{SchemaVersion: nodewire.ResultReceiptSchemaVersionV1Panel, ChainID: "c", TaskID: h32(2), VerifyRound: 1, VerifierOperatorAddress: op,
 			ServiceAuthorizationNonce: 3, GenerationParamsDigest: h32(5), MetricRoot: h32(6), MetricSummary: nodewire.MetricSummaryV1{FiniteCount: 1}, AggregateProofHash: h32(7),
 			VerifierEvidenceBundleHash: h32(8), VerifierEvidenceManifestSizeBytes: 10, Salt: h32(9), ExpiryHeight: 60, VerifierValueRoot: h32(10), MetricLeafCount: 1,
-			VerifierEvidenceKeyCommitment: make([]byte, 32), ServiceSignature: bytes.Repeat([]byte{4}, 64)}, 60)
+			VerifierEvidenceKeyCommitment: make([]byte, 32), BillingCheckVerdict: 1, VerifiedBillingUnits: 420, ServiceSignature: bytes.Repeat([]byte{4}, 64)}, 60)
 		return err
 	}
 	seatFinished := func(why string) {
