@@ -220,7 +220,7 @@ func TestANodeThatIsNotReadyFinishesItsSeats(t *testing.T) {
 	}
 
 	for name, end := range map[string]func(*staticKeeperIdentityReader){
-		"revoked":    func(s *staticKeeperIdentityReader) { s.key.RevokedHeight = 100 },
+		"revoked":    func(s *staticKeeperIdentityReader) { s.key.Status, s.key.RevokedHeight = "REVOKED", 100 },
 		"key status": func(s *staticKeeperIdentityReader) { s.node.Status = "REVOKED" },
 		"exited":     func(s *staticKeeperIdentityReader) { s.bond.Status = "EXITED" },
 		"tombstoned": func(s *staticKeeperIdentityReader) { s.bond.Status = "TOMBSTONED" },
