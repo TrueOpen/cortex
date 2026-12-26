@@ -30,7 +30,7 @@ func TestNodeBackupProblems(t *testing.T) {
 	if got := strings.Join(c.realModeTransportProblems(""), "; "); !strings.Contains(got, "node.backups[0].rpc_endpoint") {
 		t.Errorf("plaintext backup in real mode: %q", got)
 	}
-	if got := c.Node.EffectiveSwitchLagBlocks(); got != 15 {
+	if got := c.Node.EffectiveSwitchLagBlocks(); got != 8 {
 		t.Errorf("default switch lag %d", got)
 	}
 }
