@@ -392,9 +392,15 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 				useRequestedSequence = false
 			} else {
 				var free bool
-				if sequence, free = account.next(state.Sequence, expected); !free && sequenceWaits < maxSequenceWaits {
-					// The transaction that has this sequence is sent again by its own Submit.
-					sequenceWaits++
+				sequence, free = account.next(state.Sequence, expected)
+				expected = 0
+				if !free {
+					// The node lost the transaction that has this sequence. Its own Submit sends it
+					// again; after a poll the next free sequence is tried, which the node takes
+					// once it has the other one back.
+					if sequenceWaits++; sequenceWaits > maxSequenceWaits {
+						break
+					}
 					attempt--
 					sequence = 0
 					turn.give()
@@ -403,7 +409,6 @@ func (b *Broadcaster) Submit(ctx context.Context, req Request) (Observation, err
 					}
 					continue
 				}
-				expected = 0
 			}
 		}
 		price := b.gasPrice(ctx, fee.Denom)
