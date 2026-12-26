@@ -236,3 +236,79 @@ signer:
 		t.Fatalf("node.tls after flag override = %+v", cfg.Node.TLS)
 	}
 }
+
+// node.grpc_endpoint is optional; when set it must name its scheme, carry the
+// node.tls trust when that is set, and be TLS in real mode unless it is on
+// loopback.
+func TestNodeGRPCEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"", "grpcs://node.example:9443", "https://node.example:9443", "grpc://127.0.0.1:9090"} {
+		cfg := hardenedRealConfig()
+		cfg.Node.GRPCEndpoint = endpoint
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("node.grpc_endpoint %q rejected: %v", endpoint, err)
+		}
+	}
+	cfg := hardenedRealConfig()
+	cfg.Node.GRPCEndpoint = "grpcs://node.example:9443"
+	cfg.Node.TLS = NodeTLSConfig{PubkeyHash: strings.Repeat("ab", 32)}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("grpcs endpoint with node.tls rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"no scheme", func(c *Config) { c.Node.GRPCEndpoint = "node.example:9443" }, "node.grpc_endpoint: gRPC endpoint"},
+		{"no port", func(c *Config) { c.Node.GRPCEndpoint = "grpcs://node.example" }, "must be scheme://host:port"},
+		{"remote plaintext in real mode", func(c *Config) { c.Node.GRPCEndpoint = "grpc://node.example:9090" }, "node.grpc_endpoint \"grpc://node.example:9090\" must use grpcs:// in real mode"},
+		{"plaintext with node.tls", func(c *Config) {
+			c.Node.RPCEndpoint = "https://127.0.0.1:26657"
+			c.Node.GRPCEndpoint = "grpc://127.0.0.1:9090"
+			c.Node.TLS = NodeTLSConfig{PubkeyHash: strings.Repeat("ab", 32)}
+		}, "node.tls is set but node.grpc_endpoint"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := hardenedRealConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeGRPCEndpointYAMLEnvironmentAndFlag(t *testing.T) {
+	path := writeConfig(t, `
+chain_id: trueopen-devnet-1
+admin:
+  uds_path: /tmp/cortexd.sock
+node:
+  rpc_endpoint: https://62.84.178.46:26667
+  grpc_endpoint: grpcs://62.84.178.46:9443
+artifacts:
+  root: /tmp/cortex/evidence
+store:
+  path: /tmp/cortex/store.kv
+signer:
+  uri: file:///tmp/cortex/signer.key
+`)
+	cfg, err := LoadFileWithOverrides(path, nil)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if cfg.Node.GRPCEndpoint != "grpcs://62.84.178.46:9443" {
+		t.Fatalf("node.grpc_endpoint from YAML = %q", cfg.Node.GRPCEndpoint)
+	}
+	t.Setenv("CORTEX_NODE_GRPC", "grpcs://157.173.118.182:9443")
+	if cfg, err = LoadFileWithOverrides(path, nil); err != nil || cfg.Node.GRPCEndpoint != "grpcs://157.173.118.182:9443" {
+		t.Fatalf("CORTEX_NODE_GRPC: %q, %v", cfg.Node.GRPCEndpoint, err)
+	}
+	// An empty flag value turns the gRPC path off again.
+	if cfg, err = LoadFileWithOverrides(path, map[string]string{"node_grpc": ""}); err != nil || cfg.Node.GRPCEndpoint != "" {
+		t.Fatalf("--node-grpc override: %q, %v", cfg.Node.GRPCEndpoint, err)
+	}
+}

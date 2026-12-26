@@ -185,6 +185,7 @@ the corresponding flag always has higher precedence.
 | `CORTEX_MODEL_MAX_CONCURRENCY` | `--model-max-concurrency` | `model_management.max_concurrency` |
 | `CORTEX_NODE_RPC` | `--node-rpc` | `node.rpc_endpoint` |
 | `CORTEX_NODE_REST` | `--node-rest` | `node.rest_endpoint` |
+| `CORTEX_NODE_GRPC` | `--node-grpc` | `node.grpc_endpoint` (optional; Keeper state reads over the node's gRPC server) |
 | `CORTEX_NODE_TLS_CA_FILE` | `--node-tls-ca-file` | `node.tls.ca_file` |
 | `CORTEX_NODE_TLS_PUBKEY_HASH` | `--node-tls-pubkey-hash` | `node.tls.pubkey_hash` |
 | `CORTEX_KEEPER_API` | `--keeper-api` | deprecated compatibility setting; Keeper reads use `node.rpc_endpoint` |
@@ -896,6 +897,43 @@ node:
 
 `cortexctl` commands that read the chain directly (`--rpc`) do not read
 `node.tls`; point them at a node the system roots trust, or set `SSL_CERT_FILE`.
+
+### Keeper state reads over gRPC (optional)
+
+By default every Keeper state read goes through CometBFT `/abci_query`, and the
+committed height through `/abci_info`. On the node both reach the application
+through CometBFT's local ABCI client, whose single mutex also serializes
+`FinalizeBlock` and `Commit`: on a validator, every read holds up block
+execution while it runs and waits behind it while a block executes.
+
+Setting `node.grpc_endpoint` sends those reads to the node's Cosmos SDK gRPC
+server instead, which reads the committed state without that lock:
+
+```yaml
+node:
+  rpc_endpoint: https://node.example:26667
+  rest_endpoint: https://node.example:1443
+  grpc_endpoint: grpcs://node.example:9443
+  tls:
+    pubkey_hash: "<64 lowercase hex>"
+```
+
+- Same answers: both paths dispatch to the same query router and build the
+  query context the same way. A read pinned to a height sends it in the
+  `x-cosmos-block-height` header; the height the node reports serving is
+  checked exactly as on the ABCI path.
+- `grpcs://` (or `https://`) is TLS with the same `node.tls` trust as the other
+  node endpoints; `grpc://` is plaintext and, in real mode, only accepted on
+  loopback. With `node.tls` set the endpoint must be TLS.
+- Fallback: an answer from the application (found, not found, not yet, invalid
+  request, unknown query) is final. A read that gets no answer -- endpoint
+  unreachable, timeout, internal error, or the SDK's transient invalid-height
+  refusal while a block commits -- is repeated once over `node.rpc_endpoint`,
+  and logged (`keeper gRPC read fell back to CometBFT RPC`, at most every 30 s).
+- Block, block-result and status reads stay on `node.rpc_endpoint`; they read
+  CometBFT's block store, not the application.
+- Environment: `CORTEX_NODE_GRPC`; flag: `--node-grpc`. Empty keeps the old
+  behaviour.
 
 Start troubleshooting with:
 

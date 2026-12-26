@@ -148,7 +148,11 @@ func BuildDependencies(cfg config.Config, opts DependencyOptions) (Dependencies,
 		if err != nil {
 			return Dependencies{}, err
 		}
-		deps.Keeper = tuneKeeperClient(chainclient.NewKeeperABCIClientWithTransport(cfg.Node.RPCEndpoint, nodeTransport))
+		nodeKeeper, err := newNodeKeeperClient(cfg, nodeTransport)
+		if err != nil {
+			return Dependencies{}, err
+		}
+		deps.Keeper = tuneKeeperClient(nodeKeeper)
 	}
 	deps.Tx = opts.TxClient
 	modelReady := opts.ModelClient != nil || opts.ModelTransport != nil || isLocalModelTransport(cfg) || isFakeModelTransport(cfg)

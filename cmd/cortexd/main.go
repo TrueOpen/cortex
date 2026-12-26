@@ -102,6 +102,7 @@ type daemonFlags struct {
 	modelMaxConcurrency                 string
 	modelIdleConnTimeoutMS              string
 	nodeRPC                      string
+	nodeGRPC                     string
 	nodeREST                     string
 	keeperAPI                    string
 	keeperPollInterval           string
@@ -174,7 +175,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 				"model-endpoint": "model_endpoint", "model-transport": "model_transport",
 				"model-max-concurrency":         "model_max_concurrency",
 				"model-idle-conn-timeout-ms":    "model_idle_conn_timeout_ms",
-				"node-rpc":              "node_rpc", "node-rest": "node_rest", "keeper-api": "keeper_api",
+				"node-rpc":              "node_rpc", "node-rest": "node_rest", "node-grpc": "node_grpc", "keeper-api": "keeper_api",
 				"keeper-poll-interval-ms": "keeper_poll_interval_ms", "keeper-max-lag-blocks": "keeper_max_lag_blocks",
 				"keeper-read-behind-blocks":        "keeper_read_behind_blocks",
 				"keeper-fast-join-lookback-blocks": "keeper_fast_join_lookback_blocks", "task-retry-delay-ms": "task_retry_delay_ms",
@@ -243,6 +244,7 @@ func newRootCommand(ctx context.Context, stdout io.Writer) *cobra.Command {
 	flags.StringVar(&values.modelMaxConcurrency, "model-max-concurrency", "", "concurrent inference requests the model service can hold (required for transport local)")
 	flags.StringVar(&values.modelIdleConnTimeoutMS, "model-idle-conn-timeout-ms", "", "pooled HTTP idle keep-alive timeout to the local model engine in milliseconds (0 uses default 4000ms)")
 	flags.StringVar(&values.nodeRPC, "node-rpc", "", "CometBFT RPC endpoint")
+	flags.StringVar(&values.nodeGRPC, "node-grpc", "", "Cosmos SDK gRPC endpoint (grpcs://host:port) for Keeper state reads; empty keeps them on --node-rpc")
 	flags.StringVar(&values.nodeREST, "node-rest", "", "Cosmos REST endpoint")
 	flags.StringVar(&values.keeperAPI, "keeper-api", "", "deprecated Keeper REST endpoint (ignored for reads)")
 	flags.StringVar(&values.keeperPollInterval, "keeper-poll-interval-ms", "", "Keeper polling interval in milliseconds")

@@ -363,3 +363,25 @@ func TestReadersNeverSeeTheChainGoBack(t *testing.T) {
 		t.Fatalf("%d changes, want 6", n)
 	}
 }
+
+func TestHoldFollowsTheNodeInUse(t *testing.T) {
+	h := setup(t, 100, 100)
+	h.polls(1)
+	i, left, done := h.Hold()
+	if i != 0 {
+		t.Fatalf("held node %d at the start", i)
+	}
+	h.b.height.Store(200)
+	h.a.height.Store(120)
+	go func() { time.Sleep(200 * time.Millisecond); done() }()
+	start := time.Now()
+	h.polls(3)
+	if left.Err() == nil || time.Since(start) < 200*time.Millisecond {
+		t.Fatalf("the node was left without waiting for the read, or the read was not told: %v", left.Err())
+	}
+	i, left, done = h.Hold()
+	defer done()
+	if i != 1 || left.Err() != nil {
+		t.Fatalf("held node %d after the change, left %v\n%s", i, left.Err(), h.log.String())
+	}
+}

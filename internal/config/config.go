@@ -24,6 +24,7 @@ import (
 	"github.com/TrueOpen/cortex/internal/denom"
 	"github.com/TrueOpen/cortex/internal/identity"
 	"github.com/TrueOpen/cortex/internal/imgvid"
+	"github.com/TrueOpen/cortex/internal/tlstrust"
 )
 
 // The three deployment modes sit on two independent axes, which is why there
@@ -1325,11 +1326,18 @@ func (m ModelManagementConfig) IdleConnTimeout() time.Duration {
 type NodeConfig struct {
 	RPCEndpoint  string `yaml:"rpc_endpoint"`
 	RESTEndpoint string `yaml:"rest_endpoint"`
+	// GRPCEndpoint, when set, is the node's Cosmos SDK gRPC server
+	// (grpcs://host:port, or grpc://host:port on loopback). Keeper state
+	// reads then go there instead of CometBFT /abci_query and /abci_info,
+	// which share the ABCI lock with block execution on the node; a read that
+	// gets no gRPC answer falls back to rpc_endpoint. Block and event reads
+	// stay on rpc_endpoint. Empty keeps every read on rpc_endpoint.
+	GRPCEndpoint string `yaml:"grpc_endpoint"`
 	// TLS names the chain node's certificate for a node that serves a
 	// self-signed one: either the certificate / CA file or the public key
-	// fingerprint. It applies to every connection to rpc_endpoint and
-	// rest_endpoint, which must then both be https://. Left empty, those
-	// connections verify against the system root CAs.
+	// fingerprint. It applies to every connection to rpc_endpoint,
+	// rest_endpoint and grpc_endpoint, which must then all use TLS. Left
+	// empty, those connections verify against the system root CAs.
 	TLS NodeTLSConfig `yaml:"tls"`
 	// Backups are other nodes of the same chain, in order of preference. With
 	// any set, the node above is left when it stops answering or falls more
@@ -1344,6 +1352,7 @@ type NodeConfig struct {
 type NodeBackupConfig struct {
 	RPCEndpoint  string        `yaml:"rpc_endpoint"`
 	RESTEndpoint string        `yaml:"rest_endpoint"`
+	GRPCEndpoint string        `yaml:"grpc_endpoint"` // as node.grpc_endpoint; used only when that is set
 	TLS          NodeTLSConfig `yaml:"tls"`
 }
 
@@ -1934,6 +1943,7 @@ var deploymentEnvironment = map[string]string{
 	"CORTEX_MODEL_IDLE_CONN_TIMEOUT_MS":              "model_idle_conn_timeout_ms",
 	"CORTEX_NODE_RPC":                           "node_rpc",
 	"CORTEX_NODE_REST":                          "node_rest",
+	"CORTEX_NODE_GRPC":                          "node_grpc",
 	"CORTEX_KEEPER_API":                         "keeper_api",
 	"CORTEX_KEEPER_POLL_INTERVAL_MS":            "keeper_poll_interval_ms",
 	"CORTEX_KEEPER_MAX_LAG_BLOCKS":              "keeper_max_lag_blocks",
@@ -2023,6 +2033,8 @@ func setDeploymentValue(cfg *Config, key, value string) error {
 		cfg.Node.RPCEndpoint = value
 	case "node_rest":
 		cfg.Node.RESTEndpoint = value
+	case "node_grpc":
+		cfg.Node.GRPCEndpoint = value
 	case "keeper_api":
 		cfg.Keeper.APIURL = value
 	case "keeper_poll_interval_ms":
@@ -2441,6 +2453,7 @@ func (c *Config) Validate() error {
 		problems = append(problems, fmt.Sprintf("model_management.anchor_seed_rule must be empty or %q", AnchorSeedRuleV2))
 	}
 	problems = append(problems, c.nodeTLSProblems()...)
+	problems = append(problems, c.nodeGRPCProblems()...)
 	if modelTransport == "local" && c.ModelManagement.MaxConcurrency == 0 {
 		problems = append(problems, "model_management.max_concurrency must be greater than zero for transport local")
 	}
@@ -2760,6 +2773,27 @@ func (c *Config) nodeTLSProblems() []string {
 	return problems
 }
 
+// nodeGRPCProblems checks the shape of node.grpc_endpoint in every mode.
+func (c *Config) nodeGRPCProblems() []string {
+	return grpcEndpointProblems("node", c.Node.GRPCEndpoint, c.Node.TLS)
+}
+
+// grpcEndpointProblems checks field's grpc_endpoint and that its tls is used.
+func grpcEndpointProblems(field, value string, tls NodeTLSConfig) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	useTLS, _, err := tlstrust.GRPCEndpoint(value)
+	if err != nil {
+		return []string{field + ".grpc_endpoint: " + err.Error()}
+	}
+	if tls.Enabled() && !useTLS {
+		return []string{fmt.Sprintf("%s.tls is set but %s.grpc_endpoint %q is plaintext: use grpcs://", field, field, value)}
+	}
+	return nil
+}
+
 // nodeBackupProblems checks node.backups in every mode.
 func (c *Config) nodeBackupProblems() []string {
 	var problems []string
@@ -2778,6 +2812,10 @@ func (c *Config) nodeBackupProblems() []string {
 			} else if b.TLS.Enabled() && !strings.HasPrefix(strings.ToLower(value), "https://") {
 				problems = append(problems, fmt.Sprintf("%s.tls is set but %s%s %q is not https://", field, field, e.name, value))
 			}
+		}
+		problems = append(problems, grpcEndpointProblems(field, b.GRPCEndpoint, b.TLS)...)
+		if strings.TrimSpace(b.GRPCEndpoint) != "" && strings.TrimSpace(c.Node.GRPCEndpoint) == "" {
+			problems = append(problems, field+".grpc_endpoint is set but node.grpc_endpoint is not")
 		}
 		rpc := strings.TrimRight(strings.TrimSpace(b.RPCEndpoint), "/")
 		if other, ok := seen[rpc]; ok && rpc != "" {
@@ -2809,6 +2847,16 @@ func (c *Config) realModeTransportProblems(modelTransport string) []string {
 	for _, endpoint := range endpoints {
 		if err := requireHTTPSUnlessLoopback(endpoint.field, endpoint.value); err != nil {
 			problems = append(problems, err.Error())
+		}
+	}
+	grpcEndpoints := []struct{ field, value string }{{"node.grpc_endpoint", c.Node.GRPCEndpoint}}
+	for i, b := range c.Node.Backups {
+		grpcEndpoints = append(grpcEndpoints, struct{ field, value string }{fmt.Sprintf("node.backups[%d].grpc_endpoint", i), b.GRPCEndpoint})
+	}
+	for _, e := range grpcEndpoints {
+		value := strings.TrimSpace(e.value)
+		if useTLS, _, err := tlstrust.GRPCEndpoint(value); value != "" && err == nil && !useTLS && !isLoopbackEndpoint(value) {
+			problems = append(problems, fmt.Sprintf("%s %q must use grpcs:// in real mode unless it is a loopback address", e.field, value))
 		}
 	}
 	if modelTransport == "grpc" && !c.ModelManagement.TLS.Enabled() && !isLoopbackEndpoint(c.ModelManagement.Endpoint) {

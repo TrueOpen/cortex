@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -105,4 +106,25 @@ func HTTPTransport(label, caFile, pubkeyHash string) (http.RoundTripper, error) 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
 	return transport, nil
+}
+
+// GRPCEndpoint reports whether a gRPC endpoint URL is dialled over TLS:
+// grpcs:// and https:// are, grpc:// and http:// are not. Any other form is an
+// error, so a missing scheme never silently means plaintext.
+func GRPCEndpoint(endpoint string) (useTLS bool, hostPort string, err error) {
+	value := strings.TrimSpace(endpoint)
+	lower := strings.ToLower(value)
+	for _, scheme := range []struct {
+		prefix string
+		tls    bool
+	}{{"grpcs://", true}, {"https://", true}, {"grpc://", false}, {"http://", false}} {
+		if strings.HasPrefix(lower, scheme.prefix) {
+			hostPort = strings.TrimRight(value[len(scheme.prefix):], "/")
+			if _, port, splitErr := net.SplitHostPort(hostPort); splitErr != nil || port == "" || strings.Contains(hostPort, "/") {
+				return false, "", fmt.Errorf("gRPC endpoint %q must be scheme://host:port", endpoint)
+			}
+			return scheme.tls, hostPort, nil
+		}
+	}
+	return false, "", fmt.Errorf("gRPC endpoint %q must start with grpcs://, https://, grpc:// or http://", endpoint)
 }

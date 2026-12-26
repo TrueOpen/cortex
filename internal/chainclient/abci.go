@@ -35,6 +35,10 @@ type KeeperABCIClient struct {
 	readCache keeperReadCache
 	// Off unless EnableParallelReads is called.
 	parallelReads bool
+
+	// State reads over the node's gRPC endpoint; nil unless EnableGRPC is
+	// called with an endpoint. See grpc_query.go.
+	grpcReads *keeperGRPC
 }
 
 // KeeperHTTPClient is retained as a source-compatible name for callers that
@@ -125,8 +129,21 @@ func (c *KeeperABCIClient) queryServed(ctx context.Context, serviceMethod string
 }
 
 // queryBytes is queryServed on encoded bytes: for a module whose generated
-// types Cortex does not carry (the bank balance).
+// types Cortex does not carry (the bank balance). It goes to the node's gRPC
+// endpoint when one is enabled, and over CometBFT /abci_query otherwise or
+// when the gRPC call gets no answer.
 func (c *KeeperABCIClient) queryBytes(ctx context.Context, serviceMethod string, height uint64, requestBytes []byte) ([]byte, uint64, error) {
+	if g := c.grpcReads; g != nil {
+		payload, served, ok, err := c.queryBytesGRPC(ctx, g, serviceMethod, height, requestBytes)
+		if ok {
+			return payload, served, err
+		}
+	}
+	return c.queryBytesABCI(ctx, serviceMethod, height, requestBytes)
+}
+
+// queryBytesABCI is queryBytes over CometBFT /abci_query.
+func (c *KeeperABCIClient) queryBytesABCI(ctx context.Context, serviceMethod string, height uint64, requestBytes []byte) ([]byte, uint64, error) {
 	values := url.Values{
 		"path":  []string{strconv.Quote(serviceMethod)},
 		"data":  []string{"0x" + hex.EncodeToString(requestBytes)},

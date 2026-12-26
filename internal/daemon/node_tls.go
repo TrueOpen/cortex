@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/TrueOpen/cortex/internal/chainclient"
 	"github.com/TrueOpen/cortex/internal/config"
 	"github.com/TrueOpen/cortex/internal/nodeswitch"
 	"github.com/TrueOpen/cortex/internal/tlstrust"
@@ -42,4 +43,33 @@ func nodeHTTPTransport(cfg config.Config) (http.RoundTripper, error) {
 	}
 	s.Start(context.Background())
 	return s, nil
+}
+
+// newNodeKeeperClient is the Keeper client for node.rpc_endpoint over
+// transport, with its state reads sent to node.grpc_endpoint when that is set.
+// The gRPC connection trusts the same node.tls as transport. With node.backups
+// set these reads go to the node in use, like everything else.
+func newNodeKeeperClient(cfg config.Config, transport http.RoundTripper) (*chainclient.KeeperABCIClient, error) {
+	client := chainclient.NewKeeperABCIClientWithTransport(cfg.Node.RPCEndpoint, transport)
+	if cfg.Node.GRPCEndpoint == "" {
+		return client, nil
+	}
+	tlsConfig, err := tlstrust.ClientConfig("node tls", cfg.Node.TLS.CAFile, cfg.Node.TLS.PubkeyHash)
+	if err != nil {
+		return nil, err
+	}
+	nodes, ok := transport.(*nodeswitch.Switch)
+	if !ok {
+		return client.EnableGRPC(cfg.Node.GRPCEndpoint, tlsConfig)
+	}
+	// The same order as nodeHTTPTransport's.
+	endpoints := []chainclient.GRPCNode{{Endpoint: cfg.Node.GRPCEndpoint, TLS: tlsConfig}}
+	for i, b := range cfg.Node.Backups {
+		tlsConfig, err := tlstrust.ClientConfig(fmt.Sprintf("node backup %d tls", i), b.TLS.CAFile, b.TLS.PubkeyHash)
+		if err != nil {
+			return nil, err
+		}
+		endpoints = append(endpoints, chainclient.GRPCNode{Endpoint: b.GRPCEndpoint, TLS: tlsConfig})
+	}
+	return client.EnableGRPCNodes(endpoints, nodes.Hold)
 }

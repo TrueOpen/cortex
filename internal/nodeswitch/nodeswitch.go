@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,16 +174,29 @@ func under(base, u *url.URL) (string, bool) {
 	return rest, ok && (rest == "" || strings.HasPrefix(rest, "/"))
 }
 
+func (s *Switch) take() (*node, context.Context) {
+	s.gate.RLock()
+	defer s.gate.RUnlock()
+	n := s.nodes[s.current]
+	n.inflight.Add(1)
+	return n, n.left
+}
+
+// Hold is for a read that does not go through RoundTrip because it has its own
+// connection to each node. It returns the index of the node in use, which the
+// read must go to, and a context that ends when that node is left, which must
+// end the read. done is called once the read is over.
+func (s *Switch) Hold() (index int, left context.Context, done func()) {
+	n, left := s.take()
+	return slices.Index(s.nodes, n), left, func() { n.inflight.Add(-1) }
+}
+
 // RoundTrip sends a request addressed to the first node to the node in use and
 // reads the whole answer, so that an answer is never half from a node that was
 // left. A read still out when its node is left fails with ErrNodeChanged; a
 // submission is waited for, since it may have been taken.
 func (s *Switch) RoundTrip(req *http.Request) (*http.Response, error) {
-	s.gate.RLock()
-	n := s.nodes[s.current]
-	left := n.left
-	n.inflight.Add(1)
-	s.gate.RUnlock()
+	n, left := s.take()
 	defer n.inflight.Add(-1)
 
 	out, err := s.rewrite(req, n)

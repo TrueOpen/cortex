@@ -384,7 +384,12 @@ func BuildRuntimeWithOptions(ctx context.Context, cfg config.Config, opts Runtim
 	nodeSwitch, _ := nodeTransport.(*nodeswitch.Switch)
 	keeperClient := opts.Keeper
 	if keeperClient == nil && cfg.UsesRealDependencies() {
-		keeperClient = tuneKeeperClient(chainclient.NewKeeperABCIClientWithTransport(cfg.Node.RPCEndpoint, nodeTransport))
+		nodeKeeper, err := newNodeKeeperClient(cfg, nodeTransport)
+		if err != nil {
+			return failRuntime(err)
+		}
+		constructed = append(constructed, nodeKeeper)
+		keeperClient = tuneKeeperClient(nodeKeeper)
 	}
 	txClient := opts.TxClient
 	// Build the signer once. A local key file would otherwise be decrypted on
