@@ -19,12 +19,18 @@ import (
 type fakeRescueTx struct {
 	mu   sync.Mutex
 	reqs []txclient.Request
+	// refusals is how many of the next Submits are refused.
+	refusals int
 }
 
 func (f *fakeRescueTx) Submit(_ context.Context, r txclient.Request) (txclient.Observation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, r)
+	if f.refusals > 0 {
+		f.refusals--
+		return txclient.Observation{TaskID: r.TaskID, Kind: r.Kind, TxHash: "CD34", Rejected: true, RejectReason: "account sequence mismatch"}, nil
+	}
 	return txclient.Observation{TaskID: r.TaskID, Kind: r.Kind, TxHash: "AB12"}, nil
 }
 
@@ -113,6 +119,27 @@ func TestRecordedReceiptIsSelfRescuedNearTheInferDeadline(t *testing.T) {
 	}
 	if c, _ := layout.ReceiptRescueCandidates(ctx, y.st); len(c) != 0 {
 		t.Fatal("an accepted receipt leaves the rescue index")
+	}
+}
+
+// A refused rescue is reported, not recorded as sent, and tried again.
+func TestARefusedRescueIsTriedAgain(t *testing.T) {
+	ctx := context.Background()
+	tx := &fakeRescueTx{refusals: 1}
+	x, _, _ := seedDispatchedInferWith(t, func(c *DispatcherConfig) { c.Tx, c.ServiceAddress, c.ReceiptRescueMarginBlocks = tx, hrCortex, 5 })
+	rec := x.record(t)
+	if err := (dispatchGate{st: x.st}).ReceiptSigned(ctx, codec.Hash(rec.TicketHash), dpSignedReceipt(t, rec)); err != nil {
+		t.Fatal(err)
+	}
+	x.chain.with(func(f *fakeDispatchChain) { f.height = 145 })
+	if err := x.d.Sweep(ctx); err == nil || !strings.Contains(err.Error(), "account sequence mismatch") {
+		t.Fatalf("Sweep = %v, want the refusal", err)
+	}
+	if got := x.record(t); got.RescueTxHash != "" {
+		t.Fatalf("a refused rescue is recorded as %s", got.RescueTxHash)
+	}
+	if err := x.d.Sweep(ctx); err != nil || len(tx.requests()) != 2 || x.record(t).RescueTxHash != "AB12" {
+		t.Fatalf("Sweep = %v, %d requests, record %+v; want the second one recorded", err, len(tx.requests()), x.record(t))
 	}
 }
 
