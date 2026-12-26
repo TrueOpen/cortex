@@ -367,17 +367,19 @@ func NewAuditMaterialPlane(cfg AuditMaterialPlaneConfig) (*AuditMaterialPlane, e
 	log := cfg.Logger
 	keys.SetBrakeObserver(func(active bool, u auditmat.Usage) {
 		if active {
-			log.Error("audit material key directory is nearly full: this node takes no new orders until sampled audits conclude",
-				"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks)
+			log.Error("audit material key directory is nearly full: this node takes no new orders until sampled audits conclude or reserved room is released",
+				"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks,
+				"reserved_bytes", u.Reserved, "reservations", u.Reservations)
 			return
 		}
 		log.Info("audit material key directory has room again: new orders are taken",
-			"bytes", u.Bytes, "tasks", u.Tasks)
+			"bytes", u.Bytes, "tasks", u.Tasks, "reserved_bytes", u.Reserved, "reservations", u.Reservations)
 	})
 	if keys.AdmissionBrakeActive() {
 		u := keys.Usage()
-		log.Error("audit material key directory is nearly full at start: this node takes no new orders until sampled audits conclude",
-			"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks)
+		log.Error("audit material key directory is nearly full at start: this node takes no new orders until sampled audits conclude or reserved room is released",
+			"key_dir", cfg.KeyDir, "bytes", u.Bytes, "max_bytes", cfg.Limits.MaxBytes, "tasks", u.Tasks, "max_tasks", cfg.Limits.MaxTasks,
+			"reserved_bytes", u.Reserved, "reservations", u.Reservations)
 	}
 	serviceAddress, _ := cfg.Runtime.WorkloadIdentity()
 	svc, err := auditmat.New(auditmat.Config{

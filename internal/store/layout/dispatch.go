@@ -776,7 +776,12 @@ func DispatchEvidenceScope(taskHash, ticket StoredHash) StoredHash {
 	return out
 }
 
-// hasWorkerLease reports whether ticket holds a pre-record lease.
+// HasWorkerLease reports whether ticket holds a pre-record lease.
+func HasWorkerLease(ctx context.Context, s *store.Store, ticket StoredHash) (bool, error) {
+	return hasWorkerLease(ctx, s, ticket)
+}
+
+// hasWorkerLease is HasWorkerLease for this package.
 func hasWorkerLease(ctx context.Context, s *store.Store, ticket StoredHash) (bool, error) {
 	_, err := s.GetRaw(ctx, WorkerTicketLeaseKey(ticket))
 	if errors.Is(err, store.ErrNotFound) {

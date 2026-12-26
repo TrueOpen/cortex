@@ -13,7 +13,7 @@ import (
 // OmissionWatcher that take it as their Infer, reach them: TaskRunnerConfig
 // takes the link (DispatchRecords, DispatchEvents, ReleaseDispatchLease) and
 // Bind attaches the plane before any runner or poller starts. Unbound, every
-// call is retryable.
+// call but StoreReceipt is retryable.
 type DispatchLink struct{ plane atomic.Pointer[DispatchPlane] }
 
 func NewDispatchLink() *DispatchLink { return &DispatchLink{} }
@@ -62,6 +62,18 @@ func (l *DispatchLink) ReleaseFailedInferLease(ctx context.Context, taskID, tick
 		return err
 	}
 	return p.dispatcher.ReleaseFailedInferLease(ctx, taskID, ticket)
+}
+
+// StoreReceipt is TaskRunnerConfig.StoreDispatchReceipt. Unlike the other
+// calls it does not fail unbound: the receipt of finished work is then stored
+// directly. No plane means no release of room either, so what the task holds
+// stays with it.
+func (l *DispatchLink) StoreReceipt(ctx context.Context, ticket layout.StoredHash, store func() error) error {
+	p := l.plane.Load()
+	if p == nil {
+		return store()
+	}
+	return p.dispatcher.StoreReceipt(ctx, ticket, store)
 }
 
 var (

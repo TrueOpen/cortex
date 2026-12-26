@@ -256,7 +256,7 @@ func (s *KeyStore) updateBrake() func() {
 	if s.brake.Swap(active) == active || s.onBrake == nil {
 		return func() {}
 	}
-	fn, u := s.onBrake, Usage{Bytes: s.used, Tasks: len(s.sizes)}
+	fn, u := s.onBrake, Usage{Bytes: s.used, Tasks: len(s.sizes), Reserved: s.reserved, Reservations: len(s.reservations)}
 	return func() { fn(active, u) }
 }
 
@@ -729,11 +729,38 @@ func (s *KeyStore) Resize(taskID [32]byte, bytes int64) {
 	s.reserved += bytes - r.Bytes
 }
 
-// Unreserve drops the reservation of a task (nothing when it has none).
-func (s *KeyStore) Unreserve(taskID [32]byte) error {
+// Unreserve drops the reservation of a task and reports whether it had one.
+// Material already written for the task is not touched, nor is its accounting:
+// PreparePhase dropped the reservation when the material took its room.
+func (s *KeyStore) Unreserve(taskID [32]byte) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.unreserveLocked(taskID)
+	if _, ok := s.reservations[taskID]; !ok {
+		return false, nil
+	}
+	if err := s.unreserveLocked(taskID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// HasReservation reports whether a task holds a reservation.
+func (s *KeyStore) HasReservation(taskID [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.reservations[taskID]
+	return ok
+}
+
+// Reserved lists the tasks that hold a reservation.
+func (s *KeyStore) Reserved() [][32]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][32]byte, 0, len(s.reservations))
+	for id := range s.reservations {
+		out = append(out, id)
+	}
+	return out
 }
 
 func (s *KeyStore) unreserveLocked(taskID [32]byte) error {

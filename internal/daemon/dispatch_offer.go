@@ -240,7 +240,10 @@ func (d *Dispatcher) HandleOffer(ctx context.Context, builder string, offer *nex
 		}
 		bytes := auditMaterialReservation(rec.InputSizeBytes, tokens, ev.diffusion != "")
 		expires := max(so.GetOrder().GetOrderExpireHeight(), ev.height) + d.cfg.MaterialReservationGraceBlocks
-		if rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires); rerr != nil {
+		d.roomMu.RLock()
+		rerr := d.cfg.MaterialRoom.Reserve(rec.TaskID, bytes, expires)
+		d.roomMu.RUnlock()
+		if rerr != nil {
 			// The lease goes back, and the audit slot with it.
 			if err := d.releaseLease(ctx, ticket); err != nil {
 				return err
@@ -710,6 +713,7 @@ func (d *Dispatcher) resume(ctx context.Context, enq DispatchEnqueuer, rec layou
 		if err := d.releaseLease(ctx, rec.TicketHash); err != nil {
 			return err
 		}
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
 		return d.sendReject(ctx, enq, rec)
 	case layout.DispatchAccepted:
 		if rec.InputCommitted {
@@ -763,6 +767,7 @@ func (d *Dispatcher) reject(ctx context.Context, enq DispatchEnqueuer, rec layou
 	if err := d.releaseLease(ctx, rec.TicketHash); err != nil {
 		return err
 	}
+	d.releaseMaterialRoom(ctx, rec.TaskID, false)
 	return d.sendReject(ctx, enq, stored)
 }
 
@@ -830,6 +835,7 @@ func (d *Dispatcher) accept(ctx context.Context, enq DispatchEnqueuer, rec layou
 		if rerr := d.releaseLease(ctx, rec.TicketHash); rerr != nil {
 			return rerr
 		}
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
 		return fmt.Errorf("refusing to accept ticket %s: %w", rec.TicketHash, err)
 	}
 	if err != nil {

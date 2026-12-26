@@ -287,6 +287,17 @@ type Dispatcher struct {
 	// liab holds the task liability of accepted tickets the chain has not recorded yet (D9).
 	liab *acceptedLiabilities
 
+	// roomMu makes the release of a task's audit material room one step
+	// against the Reserve of an offer and the storing of a receipt
+	// (releaseMaterialRoom, StoreReceipt; those two share it); neither ReleaseTaskLease nor
+	// StoreReceipt holds the work lock. The rest is sweepMaterialRoom's,
+	// guarded by the work lock: when its last pass began, the tasks left of
+	// it, and the tasks known to have a signed receipt.
+	roomMu        sync.RWMutex
+	roomCheckedAt time.Time
+	roomQueue     []layout.StoredHash
+	roomSigned    map[layout.StoredHash]bool
+
 	// offerMu guards offerChecks (the offer-stage input reads in flight by
 	// ticket) and inlineInputs (verified inline_input payloads staged between
 	// HandleOffer and sendAccept, each at most InlineInputMaxBytes and dropped
@@ -526,7 +537,13 @@ func (d *Dispatcher) releaseIfNotAccepted(ctx context.Context, ticket layout.Sto
 	if err == nil && rec.State.HoldsDuty() {
 		return nil
 	}
-	return d.releaseLease(ctx, ticket)
+	if rerr := d.releaseLease(ctx, ticket); rerr != nil {
+		return rerr
+	}
+	if err == nil {
+		d.releaseMaterialRoom(ctx, rec.TaskID, false)
+	}
+	return nil
 }
 
 // release ends rec's local responsibility: it stops the inference, returns
@@ -565,6 +582,7 @@ func (d *Dispatcher) releaseWith(ctx context.Context, rec layout.DispatchRecord,
 	}); err != nil {
 		return builderclient.Retryable(fmt.Errorf("record %s: %w", state, err))
 	}
+	d.releaseMaterialRoom(ctx, rec.TaskID, false)
 	d.forgetDeadline(rec.TicketHash)
 	d.cfg.Logger.Info("dispatch ticket released", "builder", rec.Builder, "ticket", rec.TicketHash.String(), "state", state, "why", why)
 	return nil
@@ -665,6 +683,7 @@ func (d *Dispatcher) ReleaseTaskLease(ctx context.Context, taskID layout.StoredH
 		// no anchor commitment, so its audit slot goes back. A task that did
 		// sign one keeps the slot until the sidecar lists it as seen.
 		d.cfg.AnchorAdmission.ReleaseTask(taskID)
+		d.releaseMaterialRoom(ctx, taskID, true)
 	}
 	if released {
 		d.cfg.Handraise.Notify()
