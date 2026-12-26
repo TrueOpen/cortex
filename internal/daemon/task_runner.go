@@ -97,6 +97,8 @@ type TaskRunnerConfig struct {
 	MaxOutputBytes             uint64
 	AttachBillingTokenMetadata bool
 	InlineOutputMaxBytes       uint64
+	InlineUploadMax            time.Duration
+	InlineUploadStall          time.Duration
 	SegmentParsers             SegmentParserReader
 	// AsyncFramePersistence toggles asynchronous batched output-frame disk
 	// persistence on the Worker (nil or *true: enabled; *false: synchronous

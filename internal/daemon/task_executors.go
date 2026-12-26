@@ -267,6 +267,7 @@ func (e *productionInferExecutor) RunInfer(ctx context.Context, taskHash codec.H
 	wcfg.AsyncFramePersistence = e.cfg.AsyncFramePersistence
 	wcfg.AttachBillingTokenMetadata = e.cfg.AttachBillingTokenMetadata
 	wcfg.InlineOutputMaxBytes = e.cfg.InlineOutputMaxBytes
+	wcfg.InlineUploadMax, wcfg.InlineUploadStall = e.cfg.InlineUploadMax, e.cfg.InlineUploadStall
 	// Release at delivery (task_runner_finishing.go): the delivery is held
 	// for the re-entries, the runner is told when it reached the dispatch
 	// Builder, and an attempt without a model slot must use the held one.

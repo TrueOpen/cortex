@@ -617,9 +617,14 @@ func (c *ConnectTaskDataClient) DeliverInlineMedia(ctx context.Context, endpoint
 		url.PathEscape(canonicalIngressHash32(proof.SessionID)) + "/" + url.PathEscape(canonicalIngressHash32(proof.TaskID))
 	others, otherBytes, leave := c.uploads.enter(uint64(len(data)))
 	defer leave()
-	req, err := http.NewRequestWithContext(traceUpload(ctx, others, otherBytes), http.MethodPost, target, bytes.NewReader(data))
+	progress := UploadProgressFrom(ctx)
+	req, err := http.NewRequestWithContext(progress.trace(traceUpload(ctx, others, otherBytes)), http.MethodPost, target, bytes.NewReader(data))
 	if err != nil {
 		return err
+	}
+	if progress != nil {
+		req.Body = progress.body(data)
+		req.GetBody = func() (io.ReadCloser, error) { return progress.body(data), nil }
 	}
 	req.ContentLength = int64(len(data))
 	c.authorize(req.Header)
