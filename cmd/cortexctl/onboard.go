@@ -217,7 +217,9 @@ func printOnboardResult(stdout io.Writer, result onboardResult, amount string) {
 	fmt.Fprintf(stdout, "operator address   %s\n", result.OperatorAddress)
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "The operator address signs and pays for the registration; fund it before running the")
-	fmt.Fprintln(stdout, "transaction below. The service address holds no funds and is never funded.")
+	fmt.Fprintln(stdout, "transaction below.")
+	fmt.Fprintln(stdout, "Send a small amount to the service address too, before starting the node: it has no")
+	fmt.Fprintln(stdout, "account on chain until it receives coins, and cannot send any transaction without one.")
 	fmt.Fprintln(stdout)
 	if amount == "" {
 		fmt.Fprintln(stdout, "Replace <ATOMIC_UNITS> with the bond amount, then run:")
