@@ -21,6 +21,7 @@ type mempoolNode struct {
 	visible   map[string]InclusionResult
 	never     map[string]bool // task IDs the node refuses for another reason than the sequence
 	refused   int
+	onRefused func()              // runs with every refusal for the sequence, under mu
 	signed    map[uint64][]string // task IDs signed per sequence
 	landed    []string            // task IDs in blocks, in order
 }
@@ -75,6 +76,9 @@ func (n *mempoolNode) BroadcastTx(_ context.Context, tx []byte) (BroadcastResult
 	}
 	if want := n.committed + uint64(len(n.pool)); p.seq != want {
 		n.refused++
+		if n.onRefused != nil {
+			n.onRefused()
+		}
 		return BroadcastResult{Code: CodeWrongSequence, TxHash: p.hash,
 			Log: fmt.Sprintf("account sequence mismatch, expected %d, got %d: incorrect account sequence", want, p.seq)}, nil
 	}
@@ -331,14 +335,16 @@ func TestAWaitingTransactionKeepsItsSequence(t *testing.T) {
 	node, shared := newMempoolNode(5), NewAccountSequences()
 	release := shared.of("cortex1operator").hold(5) // sent earlier, lost by the node since
 	defer release()
-	out := node.send(t, shared, manyPolls, "task-1", 0)
-	node.until(t, "more refusals than attempts", func() bool { return node.refused >= 10 })
-	node.with(func() {
+	node.onRefused = func() {
+		if node.refused != 10 {
+			return
+		}
 		if len(node.signed[5]) != 0 || len(node.pool) != 0 {
 			t.Errorf("signed %v, mempool %v while sequence 5 was held", node.signed, node.pool)
 		}
 		node.pool = append(node.pool, poolTx{seq: 5, task: "first", hash: "first"}) // its own Submit sent it again
-	})
+	}
+	out := node.send(t, shared, manyPolls, "task-1", 0)
 	node.until(t, "the message in the mempool", func() bool { return len(node.pool) == 2 })
 	node.block(true)
 	included(t, out, 6)
@@ -352,15 +358,19 @@ func TestANodeBehindTheLastInclusionDoesNotGetItsSequenceSignedAgain(t *testing.
 	first := node.sendInOrder(t, shared, []uint64{0}, "first")[0]
 	node.block(true)
 	included(t, first, 5)
-	node.with(func() { node.committed, node.height = 5, 90 }) // the other node
-	out := node.send(t, shared, manyPolls, "second", 0)
-	node.until(t, "more refusals than attempts", func() bool { return node.refused >= 10 })
 	node.with(func() {
-		if len(node.signed[5]) != 1 || len(node.pool) != 0 {
-			t.Errorf("signed %v, mempool %v on the node behind", node.signed, node.pool)
+		node.committed, node.height = 5, 90 // the other node
+		node.onRefused = func() {
+			if node.refused != 10 {
+				return
+			}
+			if len(node.signed[5]) != 1 || len(node.pool) != 0 {
+				t.Errorf("signed %v, mempool %v on the node behind", node.signed, node.pool)
+			}
+			node.committed, node.height = 6, 101
 		}
-		node.committed, node.height = 6, 101
 	})
+	out := node.send(t, shared, manyPolls, "second", 0)
 	node.until(t, "the second in the mempool", func() bool { return len(node.pool) == 1 })
 	node.block(true)
 	included(t, out, 6)
